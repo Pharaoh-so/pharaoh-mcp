@@ -16,8 +16,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  design-smoke:
+    name: Signed design workflow smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.15.0
+      - name: Install the frozen proxy toolchain and exercise the signed workflow fixture
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          node --test test/design-workflow.test.mjs
   quality:
     name: quality
+    needs: design-smoke
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -29,6 +49,10 @@ jobs:
       version: ${{ steps.pack.outputs.version }}
       should-publish: ${{ steps.intent.outputs.should-publish }}
     steps:
+      - name: Require the signed design workflow smoke to pass
+        env:
+          SMOKE_RESULT: ${{ needs.design-smoke.result }}
+        run: test "$SMOKE_RESULT" = success
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -44,16 +68,12 @@ jobs:
         run: node scripts/release.mjs intent
       - name: Frozen standalone install
         run: npm ci --ignore-scripts
-      - name: Lint, typecheck and build the proxy
+      - name: Lint, typecheck, build and all proxy tests
+        id: tests
         run: |
           npm run lint
           npm run typecheck
           npm run build
-      - name: Exercise the reusable design workflow on a signed fixture
-        run: node --test test/design-workflow.test.mjs
-      - name: Run all proxy suites and release tests
-        id: tests
-        run: |
           npm test
           node --test test/release.test.mjs
       - name: Report cold Node startup when proxy tests fail

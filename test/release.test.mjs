@@ -11,6 +11,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -1049,6 +1050,21 @@ test("publish permissions are separated from package builds and write access", (
 		new URL("../.github/workflows/publish-mcp-proxy.yml", import.meta.url),
 		"utf8",
 	);
+	const require = createRequire(import.meta.url);
+	const releaseTools = createRequire(require.resolve("@eslint/eslintrc/package.json"));
+	const { jobs } = releaseTools("js-yaml").load(workflow);
+	const smoke = jobs["design-smoke"], quality = jobs.quality;
+	assert.deepEqual(smoke.permissions, { contents: "read" });
+	assert.ok(smoke.steps.some(step => step.run?.includes("node --test test/design-workflow.test.mjs")));
+	assert.equal(quality.needs, "design-smoke");
+	assert.equal(quality.if, "always()");
+	const guard = quality.steps[0];
+	assert.equal(guard.env.SMOKE_RESULT, "${{ needs.design-smoke.result }}");
+	for (const result of ["success", "failure", "cancelled", "skipped", ""]) {
+		const check = () => execFileSync("sh", ["-c", guard.run], { env: { SMOKE_RESULT: result } });
+		if (result === "success") check();
+		else assert.throws(check);
+	}
 	const publisher = workflow.split("\n  publish:\n")[1].split("\n  tag:\n")[0];
 	assert.match(publisher, /environment: npm-publish/);
 	assert.match(publisher, /needs\.quality\.outputs\.should-publish == 'true'/);
