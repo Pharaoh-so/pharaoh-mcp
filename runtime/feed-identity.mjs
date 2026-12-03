@@ -190,9 +190,9 @@ export function feedCheckoutIdentity(checkout) {
 /**
  * Read only a stable, bounded Git HEAD without executing repository configuration.
  * @param checkout Canonical checkout root established by resolveFeedCheckout.
- * @returns The local branch, null for a detached commit, or undefined when unavailable.
+ * @returns The local branch or exact detached commit, or undefined when unavailable.
  */
-export function readFeedBranch(checkout) {
+function readGitHead(checkout) {
 	if (typeof checkout !== "string" || !isAbsolute(checkout) || checkout.length > 4096) return;
 	try {
 		if (realpathSync(checkout) !== checkout) return;
@@ -230,7 +230,8 @@ export function readFeedBranch(checkout) {
 				: !markerAfter.isFile() || !sameMetadata(pointer.stat, markerAfter))
 		)
 			return;
-		if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})\r?\n?$/i.test(head.text)) return null;
+		if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})\r?\n?$/i.test(head.text))
+			return { detached: head.text.trim().toLowerCase() };
 		const branch = /^ref: refs\/heads\/([^\r\n\0]+)\r?\n?$/.exec(head.text)?.[1];
 		if (
 			!branch ||
@@ -245,10 +246,20 @@ export function readFeedBranch(checkout) {
 			branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))
 		)
 			return;
-		return branch;
+		return { branch };
 	} catch {
 		return undefined;
 	}
+}
+/** Stable local branch name, null if detached, undefined when unverified. */
+export function readFeedBranch(checkout) {
+	const head = readGitHead(checkout);
+	return head ? (head.branch ?? null) : undefined;
+}
+/** Opaque stable branch or exact detached commit. Never use a filename from an untrusted hook. */
+export function readFeedHeadIdentity(checkout) {
+	const head = readGitHead(checkout);
+	return head ? feedHash(JSON.stringify(head)) : null;
 }
 /** Produce identical scoped bytes in the proxy and native hook; server argv means only the --server option. */
 export function deriveFeedCohortKey(scope) {

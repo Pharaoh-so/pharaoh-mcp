@@ -146,6 +146,24 @@ try {
 				input,
 				reviewOptions,
 			);
+			// A classic prompt carrying its own ID already opened the capture log.
+			if (completion === "bindCompletionTurn" && response?.needsCaptureNonce && captureEnabled) {
+				try {
+					const { beginTurn, captureDirectory } = await import("./capture.mjs");
+					// The scan has finished. Capture has its own time left before the hook exits.
+					if (performance.now() < deadline)
+						beginTurn(
+							{ ...input, prompt_id: response.reviewTurn },
+							{
+								client,
+								target: eligible,
+								directory: captureDirectory(memoryClientRoot()),
+							},
+						);
+				} catch {
+					/* Optional capture cannot suppress the recovered review binding. */
+				}
+			}
 			if (completion && response && performance.now() < deadline)
 				await new Promise((done) => process.stdout.write(JSON.stringify(response), done));
 			process.exit(0);

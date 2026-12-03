@@ -14,7 +14,7 @@ import { dirname, join, relative } from "node:path";
 // Executable files encoded as base64 need more room than any one file.
 // These artifact bounds are independent of memory capture and diagnostic limits.
 // Includes the local review verifier and the credential reader's native sign-in closure.
-const BUNDLE_LIMIT = 352 * 1024;
+const BUNDLE_LIMIT = 384 * 1024;
 const FILE_LIMIT = 256 * 1024;
 export const LEGACY_MEMORY_RUNTIME_FILES = [
 	"execute-turn.mjs",

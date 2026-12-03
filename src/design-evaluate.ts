@@ -7,10 +7,10 @@ import { type DesignQuery, validDesignQuery } from "../runtime/design-contract.m
 import {
 	approvedProjection,
 	authorizedRequest,
-	bundleLimit,
 	type CiBinding,
 	DesignError,
 	digest,
+	projectionResponseLimit,
 	verifyProjection,
 } from "./design-projection.js";
 import type { VerifiedCheckout } from "./local/dispatch.js";
@@ -234,15 +234,16 @@ export async function ciPolicy(
 	checkout: VerifiedCheckout,
 	path: string,
 	signal: AbortSignal,
+	requirePq = false,
 ) {
 	const ci = ciBinding(checkout);
 	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
 		const stat = await handle.stat();
-		if (!stat.isFile() || stat.size > bundleLimit)
+		if (!stat.isFile() || stat.size > projectionResponseLimit)
 			throw new DesignError(2, "Invalid CI bundle file.");
-		const { bundle } = JSON.parse(await handle.readFile("utf8"));
-		return verifyProjection(origin, bundle, ci, signal, ci);
+		const { bundle, pqSignature } = JSON.parse(await handle.readFile("utf8"));
+		return verifyProjection(origin, bundle, ci, signal, ci, pqSignature, requirePq);
 	} finally {
 		await handle.close();
 	}
@@ -251,12 +252,12 @@ export async function runDesignLint(
 	origin: string,
 	checkout: VerifiedCheckout,
 	analyzer: LocalAnalyzer,
-	options: { bundle?: string; eslint: boolean },
+	options: { bundle?: string; eslint: boolean; requirePq?: boolean },
 	signal: AbortSignal,
 ) {
 	const policy = options.bundle
-		? await ciPolicy(origin, checkout, options.bundle, signal)
-		: await approvedProjection(origin, checkout.repoSlug, signal);
+		? await ciPolicy(origin, checkout, options.bundle, signal, options.requirePq)
+		: await approvedProjection(origin, checkout.repoSlug, signal, options.requirePq);
 	const initial = await vision(checkout, analyzer, signal);
 	const snapshot = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
 	if (options.bundle) confirmCiInputs(checkout, snapshot, initial.text);

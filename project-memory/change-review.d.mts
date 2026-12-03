@@ -1,3 +1,5 @@
+import type { RECOVERED_CAPTURE_START } from "./capture.mjs";
+
 /** Native JSON is validated by the local review implementation. */
 export type ReviewInput = Record<string, unknown>;
 export type ReviewOptions = {
@@ -30,7 +32,10 @@ export function readReviewRun(directory: string, id: string): Record<string, unk
 export function writeReviewRun(directory: string, run: Record<string, unknown>): void;
 export function cleanupReviewRuns(directory: string, now?: number): number;
 export function beginReviewTurn(input: ReviewInput, options: ReviewOptions): string | undefined;
-export function reviewTurnInput(input: ReviewInput, options: ReviewOptions): ReviewInput;
+export function reviewTurnInput(
+	input: ReviewInput,
+	options: ReviewOptions,
+): ReviewInput & { [RECOVERED_CAPTURE_START]?: number };
 export function reviewStop(
 	input: ReviewInput,
 	options: ReviewOptions,
@@ -39,11 +44,17 @@ export function observeReviewTool(input: ReviewInput, options: ReviewOptions): v
 export function completionBoundary(
 	input: ReviewInput,
 	options: ReviewOptions,
-): { previousReviewTurn: string | null } | undefined;
+):
+	| { previousReviewTurn: string; retryToken?: never }
+	| { previousReviewTurn: null; retryToken?: string }
+	| undefined;
 export function bindCompletionTurn(
 	input: ReviewInput,
 	options: ReviewOptions,
-): { reviewTurn: string } | undefined;
+):
+	| { reviewTurn: string; recovered?: never; needsCaptureNonce?: never }
+	| { reviewTurn: string; recovered: true; needsCaptureNonce?: true }
+	| undefined;
 export function takeReviewCaptureCheck(
 	input: ReviewInput,
 	options: ReviewOptions,

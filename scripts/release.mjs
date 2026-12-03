@@ -65,6 +65,12 @@ const DESIGN_RUNTIME_PATHS = [
 	"runtime/design-contract.mjs",
 	"runtime/design-eslint.mjs",
 ];
+// Allow the public preparatory change before the new source is promoted.
+// Once present in the verified source, both files must be packed and hash-bound.
+const DESIGN_PQ_RUNTIME_PATHS = [
+	"runtime/design-signature.d.mts",
+	"runtime/design-signature.mjs",
+];
 // Split out of user-target.mjs (Pharaoh-so/pharaoh#1691): required once the verified source has it.
 const MEMORY_CLIENT_SETTINGS_PACK_PATHS = ["project-memory/client-settings.mjs"];
 // Checkout scoping ships as one complete, source-bound helper group when introduced.
@@ -122,6 +128,7 @@ const NATIVE_CONTEXT_PACK_PATHS = [
 	...NATIVE_CONTEXT_RAW_PATHS,
 	...NATIVE_CONTEXT_MODULES.flatMap((name) => [`dist/${name}.js`, `dist/${name}.d.ts`]),
 ];
+const FEED_RECAP_PATHS = ["runtime/feed-recap.d.mts", "runtime/feed-recap.mjs"];
 // The once-a-day update notice and the consented updater's stable launcher ship separately,
 // so each is its own complete group of raw files, hash-bound to source.
 const UPDATE_NOTICE_PACK_PATHS = ["runtime/update-notice.d.mts", "runtime/update-notice.mjs"];
@@ -214,6 +221,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				SETUP_PROMPT_PACK_PATHS.includes(path) ||
 				NATIVE_RUNTIME_PACK_PATHS.includes(path) ||
 				NATIVE_CONTEXT_PACK_PATHS.includes(path) ||
+				FEED_RECAP_PATHS.includes(path) ||
 				UPDATE_RUNTIME_PACK_PATHS.includes(path) ||
 				LOCAL_WORKTREE_PACK_PATHS.includes(path) ||
 				WORKTREE_CUE_PACK_PATHS.includes(path) ||
@@ -222,6 +230,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				CHANGE_REVIEW_PACK_PATHS.includes(path) ||
 				CHANGE_REVIEW_COMPLETION_PATHS.includes(path) ||
 				DESIGN_RUNTIME_PATHS.includes(path) ||
+				DESIGN_PQ_RUNTIME_PATHS.includes(path) ||
 				MEMORY_CLIENT_SETTINGS_PACK_PATHS.includes(path) ||
 				INSTALL_SCOPE_PACK_PATHS.includes(path) ||
 				/^(?:package\.json|README\.md|LICENSE|NOTICE|CHANGELOG\.md|\.mcp\.json|inspect-tools\.json|trace-app\.html|\.claude-plugin\/plugin\.json|dist\/[a-z][a-z0-9-]*\.(?:js|d\.ts)(?:\.map)?|skills\/(?:\.gitkeep|[a-z-]+\/SKILL\.md)|npx-skills\/[a-z-]+\/SKILL\.md|commands\/(?:plan|review|sessions)\.md|hooks\/(?:hooks\.json|route-grep\.mjs))$/.test(
@@ -234,6 +243,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Setup prompt", SETUP_PROMPT_PACK_PATHS, ["src/setup-prompt.generated.ts"]],
 		["Native runtime", NATIVE_RUNTIME_PACK_PATHS, NATIVE_RUNTIME_PACK_PATHS],
 		["Native context", NATIVE_CONTEXT_PACK_PATHS, NATIVE_CONTEXT_SOURCE_PATHS],
+		["Feed recap", FEED_RECAP_PATHS, FEED_RECAP_PATHS],
 		["Update notice", UPDATE_NOTICE_PACK_PATHS, UPDATE_NOTICE_PACK_PATHS],
 		["Update launcher", UPDATE_LAUNCHER_PACK_PATHS, UPDATE_LAUNCHER_PACK_PATHS],
 		["Local worktree", LOCAL_WORKTREE_PACK_PATHS, LOCAL_WORKTREE_SOURCE_PATHS],
@@ -241,6 +251,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Change review", CHANGE_REVIEW_PACK_PATHS, CHANGE_REVIEW_PACK_PATHS],
 		["Change review completion", CHANGE_REVIEW_COMPLETION_PATHS, CHANGE_REVIEW_COMPLETION_PATHS],
 		["Design runtime", DESIGN_RUNTIME_PATHS, DESIGN_RUNTIME_PATHS],
+		["Design signature", DESIGN_PQ_RUNTIME_PATHS, DESIGN_PQ_RUNTIME_PATHS],
 	]) {
 		if (
 			!packed.some((path) => paths.includes(path)) &&
@@ -406,12 +417,14 @@ export function validateArtifact(directory, expectedCommit, expectedManifestHash
 	for (const path of [
 		...NATIVE_RUNTIME_PACK_PATHS,
 		...NATIVE_CONTEXT_RAW_PATHS,
+		...FEED_RECAP_PATHS,
 		...UPDATE_RUNTIME_PACK_PATHS,
 		...LOCAL_WORKTREE_RAW_PATHS,
 		...INSTALL_SCOPE_PACK_PATHS,
 		...CHANGE_REVIEW_PACK_PATHS,
 		...CHANGE_REVIEW_COMPLETION_PATHS,
 		...DESIGN_RUNTIME_PATHS,
+		...DESIGN_PQ_RUNTIME_PATHS,
 	]) {
 		if (!names.includes(`package/${path}`)) continue;
 		const archived = execFileSync("tar", ["-xOzf", tarball, `package/${path}`], {

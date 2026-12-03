@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
 	feedCheckoutIdentity,
 	feedServerOrigin,
+	readFeedHeadIdentity,
 	readFeedSignInGeneration,
 } from "./feed-identity.mjs";
 import {
@@ -19,6 +20,20 @@ import {
 	removeFeedFile,
 	writeFeedJSON,
 } from "./feed-io.mjs";
+import {
+	cleanFeedRecap,
+	dropOtherRecapRevision,
+	liveRecapRevision,
+	markFeedRecapPartial,
+	noteFeedBoundary,
+	noteFeedCounter,
+	noteFeedEvents,
+	noteFeedHandoff,
+	noteFeedObservation,
+	pendingFeedClaim,
+	replaceFeedClaim,
+	trimFeedRecap,
+} from "./feed-recap.mjs";
 import { readFeedSignIn } from "./feed-signin.mjs";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -192,6 +207,11 @@ const containsCapability = (state, value) =>
 		(entry) =>
 			UUID.test(entry.capability ?? "") && JSON.stringify(value).includes(entry.capability),
 	);
+const validEventIds = (ids) =>
+	Array.isArray(ids) &&
+	ids.length <= MAX_EVENTS + MAX_PREVIEW_EVENTS &&
+	ids.every((id) => typeof id === "string" && UUID.test(id)) &&
+	new Set(ids).size === ids.length;
 const sameEpoch = (left, right) => String(left) === String(right);
 /** Stable authorization scope, excluding renewal time but including physical checkout identity. */
 export function feedProofIdentity(value) {
@@ -393,12 +413,16 @@ export function createFeedStore(options = {}) {
 			.filter((entry) => entry.createdAt > now() - TTL)
 			.slice(-MAX_EVENTS);
 		state.receipts = state.receipts.filter((entry) => entry.expiresAt > now()).slice(-64);
+		// Older builds may have left disposable correlation on operational recipient rows.
+		for (const recipient of state.recipients) delete recipient.recapClaim;
+		cleanFeedRecap(state, now());
 		return state;
 	}
 	function writeState(state, touch = true) {
 		if (touch) state.updatedAt = now();
 		// Count limits alone are insufficient for long paths or many concurrent workers.
 		while (feedPayloadBytes(JSON.stringify(state)) > STATE_LIMIT) {
+			if (trimFeedRecap(state, now())) continue;
 			if (state.hostedWatches.length) state.hostedWatches.shift();
 			else if (state.previewEvents.length) {
 				state.previewEvents.shift();
@@ -478,7 +502,8 @@ export function createFeedStore(options = {}) {
 						const state = load(cohort);
 						if (!state) return false;
 						const requiresAuthorization = guard.authorize !== false;
-						const identity = requiresAuthorization ? authorizationIdentity(cohort, state) : null;
+						const access = requiresAuthorization ? proof(cohort, state) : null;
+						const identity = access ? scopeKey(proofKey(access), access.scopeRevision) : null;
 						if (
 							requiresAuthorization &&
 							(!identity ||
@@ -486,13 +511,23 @@ export function createFeedStore(options = {}) {
 						)
 							return false;
 						if (guard.expectedRevision && guard.expectedRevision !== state.revision) return false;
-						const result = operation(state);
+						// Operational transport can continue when the independent checkout scope for recap is gone.
+						const needsHead = requiresAuthorization && Boolean(guard.capture || state.recap);
+						const revision = needsHead ? liveRecapRevision(access) : null;
+						if (needsHead) dropOtherRecapRevision(state, revision);
+						const result = operation(state, revision);
 						if (result === false || result === null) return result;
-						if (requiresAuthorization && authorizationIdentity(cohort, state) !== identity)
+						const after = requiresAuthorization ? proof(cohort, state) : null;
+						if (
+							requiresAuthorization &&
+							(!after || scopeKey(proofKey(after), after.scopeRevision) !== identity)
+						)
 							return false;
+						const stableHead = !needsHead || (revision && liveRecapRevision(after) === revision);
+						if (!stableHead) dropOtherRecapRevision(state, null);
 						if (result === "irrelevant") return result;
 						if (!writeState(state)) return false;
-						return result;
+						return guard.captureOnly && !stableHead ? false : result;
 					},
 					`${cohort}.lock`,
 					now(),
@@ -580,6 +615,7 @@ export function createFeedStore(options = {}) {
 				feedPayloadBytes(
 					JSON.stringify({
 						...state,
+						recap: undefined,
 						sequence: event.sequence,
 						updatedAt: now(),
 						previewScope,
@@ -600,6 +636,7 @@ export function createFeedStore(options = {}) {
 			state.events = state.events.slice(-MAX_EVENTS);
 		}
 		state.sequence = event.sequence;
+		noteFeedEvents(state, input.rootId, "published", [event]);
 		return event;
 	}
 	function rebuild(cohort) {
@@ -850,29 +887,56 @@ export function createFeedStore(options = {}) {
 				{ authorize: false },
 			);
 		},
+		recordRecapBoundary(input) {
+			if (!rootRecord(input) || !["parent", "unknown"].includes(input.actor)) return false;
+			return mutate(
+				input.cohort,
+				(state, revision) => {
+					noteFeedBoundary(state, input, now(), revision);
+					return true;
+				},
+				{ capture: true, captureOnly: true },
+			);
+		},
 		registerRecipient(input) {
 			if (!authorized(input) || !safePaths(input.interests ?? [])) return false;
-			return mutate(input.cohort, (state) => {
-				const key = recipientKey(input);
-				let entry = state.recipients.find((item) => item.key === key);
-				if (!entry) {
-					if (state.recipients.length >= 64) return false;
-					entry = {
-						key,
-						rootId: input.rootId,
-						agentId: input.agentId,
-						interests: [],
-						claimed: [],
-						pendingClaims: [],
-						lastSeen: now(),
-					};
-					state.recipients.push(entry);
-				}
-				entry.proofIdentity = state.proofIdentity;
-				entry.interests = boundedInterests([...entry.interests, ...(input.interests ?? [])]);
-				entry.lastSeen = now();
-				return true;
-			});
+			return mutate(
+				input.cohort,
+				(state, revision) => {
+					const key = recipientKey(input);
+					let entry = state.recipients.find((item) => item.key === key);
+					if (!entry) {
+						if (state.recipients.length >= 64) return false;
+						entry = {
+							key,
+							rootId: input.rootId,
+							agentId: input.agentId,
+							interests: [],
+							claimed: [],
+							pendingClaims: [],
+							lastSeen: now(),
+						};
+						state.recipients.push(entry);
+					}
+					entry.proofIdentity = state.proofIdentity;
+					entry.interests = boundedInterests([...entry.interests, ...(input.interests ?? [])]);
+					if (input.recapBoundary)
+						noteFeedBoundary(
+							state,
+							{
+								...input.recapBoundary,
+								rootId: input.rootId,
+								agentId: input.agentId,
+								actor: "worker",
+							},
+							now(),
+							revision,
+						);
+					entry.lastSeen = now();
+					return true;
+				},
+				{ capture: Boolean(input.recapBoundary) },
+			);
 		},
 		recordObservation(input) {
 			if (!authorized(input) || !safePaths(input.paths) || !input.paths.length) return false;
@@ -880,6 +944,7 @@ export function createFeedStore(options = {}) {
 				const entry = state.recipients.find((item) => item.key === recipientKey(input));
 				if (!entry) return false;
 				entry.interests = boundedInterests([...entry.interests, ...input.paths]);
+				noteFeedObservation(state, input);
 				entry.lastSeen = now();
 				state.observations.push({
 					id: randomUUID(),
@@ -1157,6 +1222,10 @@ export function createFeedStore(options = {}) {
 					const packetClaim = selected.length || seedNeeded || gap;
 					const claimId = packetClaim || hostedGap ? randomUUID() : null;
 					const hosted = [];
+					noteFeedEvents(state, input.rootId, "claimed", selected);
+					if (gap || hostedGap) noteFeedCounter(state, input.rootId, "gaps");
+					// The transport has one current claim; a later drain replaces any outstanding packet.
+					replaceFeedClaim(state, input, claimId, selected);
 					for (const event of selected) {
 						(event.previewOnly === true ? previewClaimed : claimed).add(event.id);
 						if (event.hosted) hosted.push(event.id);
@@ -1200,6 +1269,23 @@ export function createFeedStore(options = {}) {
 						entry.pendingAuthorization !== authorizationIdentity(input.cohort, state)
 					)
 						return false;
+					const pending = pendingFeedClaim(state, input);
+					const ids = input.renderedEventIds;
+					if (ids !== undefined && !validEventIds(ids)) return false;
+					if (!validEventIds(pending)) {
+						// A previous launcher can create a valid transport claim without recording its rows.
+						// Acknowledge that packet but never infer per-event credit from caller-supplied IDs.
+						markFeedRecapPartial(state, input.rootId);
+					} else if (ids !== undefined) {
+						if (!ids.every((id) => pending.includes(id))) return false;
+						const requested = new Set(ids);
+						const rendered = [...state.events, ...state.previewEvents].filter(
+							(e) => e.rootId === input.rootId && requested.has(e.id),
+						);
+						if (rendered.length !== ids.length) markFeedRecapPartial(state, input.rootId);
+						noteFeedHandoff(state, input, rendered);
+					} else if (pending.length) markFeedRecapPartial(state, input.rootId);
+					replaceFeedClaim(state, input, null, []);
 					entry.pendingClaims = entry.pendingClaims.filter((id) => id !== input.claimId);
 					delete entry.pendingHostedGapClaim;
 					// A claim can contain notices that the hook subsequently filters out.
@@ -1261,6 +1347,7 @@ export function createFeedStore(options = {}) {
 					const identity = proofKey(value);
 					if (state.proofIdentity !== identity) {
 						state.events = [];
+						delete state.recap;
 						clearPreview(state);
 						clearHosted(state);
 						state.observations = [];
@@ -1269,6 +1356,7 @@ export function createFeedStore(options = {}) {
 						state.revision = randomUUID();
 						for (const recipient of state.recipients) {
 							recipient.seeded = false;
+							delete recipient.recapClaim;
 							recipient.claimed = [];
 							recipient.pendingClaims = [];
 							recipient.capability = null;
@@ -1277,7 +1365,11 @@ export function createFeedStore(options = {}) {
 					}
 					state.proofIdentity = identity;
 					delete state.dormantHostedProof;
-					const stored = { ...value, scopeRevision: state.revision };
+					const stored = {
+						...value,
+						scopeRevision: state.revision,
+						recapRevision: readFeedHeadIdentity(value.checkout),
+					};
 					writeFeedJSON(directory("proofs", true), `${cohort}.json`, stored, 4096);
 					if (!proof(cohort, state)) {
 						removeFeedFile(join(directory("proofs"), `${cohort}.json`));
@@ -1383,6 +1475,7 @@ export function createFeedStore(options = {}) {
 						expiresAt: Math.min(now() + 60_000, proof(cohort, state).expiresAt),
 					});
 					state.receipts = state.receipts.slice(-64);
+					noteFeedCounter(state, recipient.rootId, "acceptedShares");
 					return receiptId;
 				}) || null
 			);
@@ -1403,7 +1496,9 @@ export function createFeedStore(options = {}) {
 					);
 					if (index < 0) return false;
 					const [receipt] = state.receipts.splice(index, 1);
-					return append(state, { ...receipt.finding, ...input });
+					const event = append(state, { ...receipt.finding, ...input });
+					if (event) noteFeedCounter(state, input.rootId, "publishedShares");
+					return event;
 				}) || null
 			);
 		},

@@ -27,6 +27,7 @@ import {
 	resolveFeedProfile,
 } from "../runtime/feed-identity.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
+import { liveRecapRevision, summarizeFeedRuns } from "../runtime/feed-recap.mjs";
 import {
 	createFeedStore,
 	type FeedAccessProof,
@@ -76,6 +77,7 @@ async function context(client: Client, file: string, withProof = true) {
 	homes.push(home);
 	mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
 	mkdirSync(join(home, "repo", ".git"), { recursive: true });
+	writeFileSync(join(home, "repo", ".git", "HEAD"), "ref: refs/heads/main\n");
 	const checkout = realpathSync(join(home, "repo"));
 	const credentialsPath = join(home, ".pharaoh", "credentials.json");
 	await saveAuthorizedCredentials(
@@ -196,6 +198,177 @@ function publish(ctx: Context, summary = PRIVATE_DELTA, rootId = ctx.rootId) {
 		}),
 	).not.toBeNull();
 }
+
+function singleRecap(ctx: Context) {
+	const state = join(feedRoot({ home: ctx.home }), "state", `${ctx.cohort}.json`);
+	const revision = liveRecapRevision(ctx.store.readAccessProof({ cohort: ctx.cohort }));
+	const runs = summarizeFeedRuns(
+		JSON.parse(readFileSync(state, "utf8")),
+		ctx.options.now(),
+		revision,
+	).runs;
+	expect(runs).toHaveLength(1);
+	return runs[0];
+}
+
+describe("native session recap boundaries", () => {
+	it("separates attributed calls, unkeyed shell boundaries and unknown actors without retaining raw tool data", async () => {
+		const ctx = await context("codex", "codex-0.166.0.json");
+		deliver(ctx.start, ctx.options);
+		const shell = {
+			...ctx.checkpoint,
+			tool_input: { command: "cat private-customer-filename.ts" },
+			tool_response: "PRIVATE_NATIVE_TOOL_OUTPUT",
+		};
+		deliver({ ...shell, tool_use_id: "native-worker-call" }, ctx.options);
+		deliver({ ...shell, tool_use_id: "native-worker-call" }, ctx.options);
+		deliver({ ...shell, tool_use_id: undefined }, ctx.options);
+		const lookup = {
+			...shell,
+			tool_name: "mcp__pharaoh__pharaoh_recon",
+			tool_use_id: "native-parent-call",
+			agent_id: undefined,
+			agent_type: undefined,
+		};
+		deliver(lookup, ctx.options);
+		deliver(lookup, ctx.options);
+		deliver(
+			{ ...lookup, agent_id: "malformed actor", tool_use_id: "native-unknown-call" },
+			ctx.options,
+		);
+		deliver({ ...lookup, tool_name: "mcp__pharaoh__UNRECOGNIZED_PRIVATE_NAME" }, ctx.options);
+		const recap = singleRecap(ctx);
+		expect(recap.workers).toBe(1);
+		expect(recap.toolCalls.worker.shell).toBe(1);
+		expect(recap.unkeyedToolBoundaries.worker.shell).toBe(1);
+		expect(recap.toolCalls.parent.pharaoh_recon).toBe(1);
+		expect(recap.toolCalls.unknown.pharaoh_recon).toBe(1);
+		expect(ctx.store.readObservations({ cohort: ctx.cohort })).toEqual([]);
+		const saved = readFileSync(
+			join(feedRoot({ home: ctx.home }), "state", `${ctx.cohort}.json`),
+			"utf8",
+		);
+		for (const secret of [
+			"private-customer-filename",
+			"PRIVATE_NATIVE_TOOL_OUTPUT",
+			"UNRECOGNIZED_PRIVATE_NAME",
+			"native-worker-call",
+			"native-parent-call",
+		])
+			expect(saved).not.toContain(secret);
+	});
+
+	it("links an independently corroborated native file callback recorded after a confirmed handoff", async () => {
+		const ctx = await context("claude-code", "claude-code-2.1.328.json");
+		const file = join(ctx.checkout, PATH);
+		mkdirSync(join(ctx.checkout, "src"));
+		writeFileSync(file, "fixture");
+		const read = {
+			...ctx.checkpoint,
+			tool_input: { file_path: file },
+			tool_response: { type: "text", file: { filePath: file } },
+			tool_use_id: "first-read",
+		};
+		deliver(ctx.start, ctx.options);
+		interest(ctx, ctx.rootId, SIBLING);
+		expect(
+			ctx.store.publishFinding({
+				cohort: ctx.cohort,
+				rootId: ctx.rootId,
+				agentId: SIBLING,
+				kind: "invalidation",
+				references: [PATH],
+			}),
+		).not.toBeNull();
+		const notice = runNativeFeedHook(read, ctx.options);
+		expect(text(notice)).toContain(PATH);
+		expect(singleRecap(ctx).handedOff.invalidation ?? 0).toBe(0);
+		if (!notice) throw new Error("Expected selected notice");
+		expect(confirmNativeFeedEmission(notice)).toBe(true);
+		expect(confirmNativeFeedEmission(notice)).toBe(false);
+		expect(singleRecap(ctx).handedOff.invalidation).toBe(1);
+		ctx.advance(1);
+		deliver(read, ctx.options);
+		deliver(
+			{
+				...read,
+				tool_name: "mcp__pharaoh__get_blast_radius",
+				tool_input: { repo: REPO, entity_type: "file", entity: PATH },
+				tool_use_id: "file-selector",
+			},
+			ctx.options,
+		);
+		deliver(
+			{ ...read, tool_response: { success: false }, tool_use_id: "failed-read" },
+			ctx.options,
+		);
+		deliver(
+			{
+				...read,
+				tool_response: { file: { filePath: join(ctx.checkout, "other.ts") } },
+				tool_use_id: "mismatched-read",
+			},
+			ctx.options,
+		);
+		// Matching relative strings from a subdirectory cannot corroborate the root-relative notice.
+		deliver(
+			{
+				...read,
+				cwd: join(ctx.checkout, "src"),
+				tool_input: { file_path: PATH },
+				tool_response: { file: { filePath: PATH } },
+				tool_use_id: "relative-read",
+			},
+			ctx.options,
+		);
+		expect(singleRecap(ctx).followups.read).toBe(0);
+		ctx.advance(1);
+		deliver({ ...read, tool_use_id: "second-read" }, ctx.options);
+		expect(singleRecap(ctx).followups.read).toBe(1);
+	});
+
+	it("counts Codex patch calls but never equates their host cwd or success rows with a local executor", async () => {
+		const ctx = await context("codex", "codex-0.166.0.json");
+		const nested = join(ctx.checkout, "src");
+		mkdirSync(nested);
+		writeFileSync(join(ctx.checkout, PATH), "fixture");
+		deliver(ctx.start, ctx.options);
+		interest(ctx);
+		publish(ctx);
+		expect(text(deliver(ctx.checkpoint, ctx.options))).toContain(PATH);
+		const changed = "elsewhere.ts";
+		const envelope = "Success. Updated the following files:";
+		const command = (file: string) =>
+			`*** Begin Patch\n*** Update File: ${file}\n*** Update File: ${changed}\n*** End Patch\n`;
+		const rows = [
+			// Header alone, a partial multi-file result, a misleading nested cwd,
+			// and fully matching absolute input/output on an unidentified executor.
+			[ctx.checkout, PATH, envelope],
+			[ctx.checkout, PATH, `${envelope}\nM ${changed}`],
+			[nested, PATH, `${envelope}\nM ${PATH}`],
+			[ctx.checkout, join(ctx.checkout, PATH), `${envelope}\nM ${join(ctx.checkout, PATH)}`],
+		];
+		for (const [idx, [cwd, file, tool_response]] of rows.entries())
+			deliver(
+				{
+					...ctx.checkpoint,
+					cwd,
+					tool_name: "apply_patch",
+					tool_input: { command: command(file) },
+					tool_response,
+					tool_use_id: `patch-${idx}`,
+				},
+				ctx.options,
+			);
+		const recap = singleRecap(ctx);
+		expect(recap.toolCalls.worker.apply_patch).toBe(rows.length);
+		expect(recap.followups.edit).toBe(0);
+		// Existing interest and producer behavior still sees accepted patches.
+		expect(
+			ctx.store.readObservations({ cohort: ctx.cohort }).filter((e) => e.kind === "edit"),
+		).toHaveLength(rows.length);
+	});
+});
 
 describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 	it("seeds a native child, delivers a later sibling update, and does not repeat it", async () => {

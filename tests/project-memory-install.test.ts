@@ -2312,20 +2312,44 @@ it.each([
 	});
 	const answer = { text: "Done" };
 	const next = vi.fn(async () => answer);
-	const operation = vi.fn(async (args: string[]): Promise<{ exitCode: number; stdout: string }> => {
-		if (args.includes("--completion-boundary"))
-			return { exitCode: 0, stdout: JSON.stringify({ previousReviewTurn: null }) };
-		if (args.includes("--completion-bind"))
-			return { exitCode: 0, stdout: JSON.stringify({ reviewTurn: "fixture-nonce" }) };
-		if (queued)
-			await hooks["prompt.submit"](client, { turnId: "first", origin: { kind: "composer" } }, next);
-		return { exitCode: 0, stdout: JSON.stringify({ message: "Fixture receipt" }) };
-	});
+	const operation = vi.fn(
+		async (
+			args: string[],
+			options: { stdin: string },
+		): Promise<{ exitCode: number; stdout: string }> => {
+			if (args.includes("--completion-boundary"))
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({ previousReviewTurn: null, retryToken: "fixture-retry-token" }),
+				};
+			if (args.includes("--completion-bind")) {
+				expect(JSON.parse(options.stdin).retry_token).toBe("fixture-retry-token");
+				return { exitCode: 0, stdout: JSON.stringify({ reviewTurn: "fixture-nonce" }) };
+			}
+			if (queued)
+				await hooks["prompt.submit"](
+					client,
+					{ turnId: "first", origin: { kind: "composer" } },
+					next,
+				);
+			return { exitCode: 0, stdout: JSON.stringify({ message: "Fixture receipt" }) };
+		},
+	);
 	const client = {
 		session: { id: () => "session", root: () => checkout },
 		process: { run: operation },
 	};
-	await hooks["prompt.submit"](client, { origin: { kind: "composer" } }, next);
+	const submit = () => hooks["prompt.submit"](client, { origin: { kind: "composer" } }, next);
+	await submit();
+	await submit();
+	await hooks["turn.start"](client, { turnId: "ambiguous" }, next);
+	expect(operation.mock.calls.map(([args]) => args[3])).toEqual([
+		"--completion-boundary",
+		"--completion-boundary",
+	]);
+	operation.mockClear();
+
+	await submit();
 	runHook(settings, "UserPromptSubmit", {
 		session_id: "session",
 		prompt: "Implement the requested change.",
@@ -2493,6 +2517,158 @@ it("startup does not resync a declined graph installation merely because a revie
 			ensureMemoryHooks({ name: "claude-code" }, credentials, { ...installOptions() }),
 		).toEqual([]);
 		expect(readFileSync(settings, "utf8")).toBe(before);
+	}
+});
+
+it.each([
+	{ promptId: undefined, loseResponse: false },
+	{ promptId: "classic-prompt-id", loseResponse: false },
+	{ promptId: undefined, loseResponse: true },
+])("preserves first-edit capture (classic ID $promptId, lost bind response $loseResponse)", async ({
+	promptId,
+	loseResponse,
+}) => {
+	if (promptId === undefined) {
+		// Let the real recovery commit, then either run out of its review slice or stall
+		// until the native bridge kills the child before it can open the capture log.
+		const module = new URL("project-memory/change-review.mjs", packageRoot);
+		const source = readFileSync(module, "utf8");
+		const delay = loseResponse
+			? "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4000);"
+			: "const now = performance.now.bind(performance); Object.defineProperty(performance, 'now', { value: () => Math.max(now(), options.deadline + 1) });";
+		writeFileSync(
+			module,
+			source.replace("export function bindCompletionTurn(", "function originalBind(") +
+				`
+export function bindCompletionTurn(input, options) {
+					const binding = originalBind(input, options);
+					if (binding?.needsCaptureNonce) { ${delay} }
+					return binding;
+				}
+`,
+		);
+	}
+	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
+	expect(configureChangeReview(true, installOptions())).toEqual([]);
+	await retrieval(SESSION);
+
+	const session = randomUUID();
+	const stateRoot = memoryClientRoot(home);
+	const captureFile = join(
+		stateRoot,
+		"capture",
+		`turn-${createHash("sha256").update(`claude-code\0${session}`).digest("hex")}.json`,
+	);
+	const file = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
+	const { register } = await import(pathToFileURL(file).href);
+	type Handler = (
+		client: unknown,
+		event: object,
+		next: (event: object) => Promise<object>,
+	) => Promise<object>;
+	const hooks: Record<string, Handler> = {};
+	register((name: string, handler: Handler) => {
+		hooks[name] = handler;
+	});
+	const calls: Array<{
+		operation: string;
+		input: Record<string, unknown>;
+		output: string;
+		error?: string;
+	}> = [];
+	const client = {
+		session: { id: () => session, root: () => checkout },
+		process: {
+			run(args: string[], options: { stdin: string; timeoutMs: number }) {
+				const child = spawnSync(args[0], args.slice(1), {
+					encoding: "utf8",
+					input: options.stdin,
+					timeout: options.timeoutMs,
+					killSignal: "SIGKILL",
+					cwd: checkout,
+					env: { ...process.env, HOME: home },
+				});
+				calls.push({
+					operation: args[3],
+					input: JSON.parse(options.stdin),
+					output: child.stdout,
+					error: child.error && (child.error as NodeJS.ErrnoException).code,
+				});
+				return { exitCode: child.status ?? 1, stdout: child.stdout };
+			},
+		},
+	};
+	const next = async () => ({ text: "Done" });
+	await hooks["prompt.submit"](client, { origin: { kind: "composer" } }, next);
+	const boundary = JSON.parse(calls[0].output);
+	expect(boundary.previousReviewTurn).toBeNull();
+	expect(boundary.retryToken).toBeTruthy();
+
+	// The classic scan refuses a hidden index entry. Restore the same bytes before native start.
+	writeFileSync(join(checkout, "first.ts"), "export const first = 1;\n");
+	git("add", "first.ts");
+	git("update-index", "--assume-unchanged", "first.ts");
+	runHook(settings, "UserPromptSubmit", {
+		session_id: session,
+		prompt_id: promptId,
+		prompt: "Update the first function.",
+	});
+	git("update-index", "--no-assume-unchanged", "first.ts");
+	const existing = promptId ? readJson(captureFile) : undefined;
+	const native = randomUUID();
+	await hooks["turn.start"](client, { turnId: native }, next);
+	const capture = existsSync(captureFile) ? readJson(captureFile) : undefined;
+	if (loseResponse) {
+		expect(calls[1].error).toBe("ETIMEDOUT");
+		expect(capture).toBeUndefined();
+	} else {
+		const binding = JSON.parse(calls[1].output);
+		expect(binding.recovered).toBe(true);
+		expect(capture.turn).toBe(promptId ?? binding.reviewTurn);
+		if (existing) expect(capture).toEqual(existing);
+	}
+	// A shell edit emits no Edit hook. The next ID-less check must still cite the file.
+	execFileSync(
+		process.execPath,
+		["-e", "require('node:fs').writeFileSync('shell-only.ts', 'export const changed = true;')"],
+		{ cwd: checkout },
+	);
+	const digest = readActiveMemoryClients(home)["claude-code"];
+	if (!digest) throw new Error("Expected an installed Claude memory hook");
+	execFileSync(
+		process.execPath,
+		[join(stateRoot, digest, "pharaoh-memory-hook.mjs"), "claude-code", "--capture"],
+		{
+			cwd: checkout,
+			encoding: "utf8",
+			env: { ...process.env, HOME: home },
+			input: JSON.stringify({
+				hook_event_name: "PostToolUse",
+				cwd: checkout,
+				session_id: session,
+				tool_name: "Bash",
+				tool_input: { command: "npm test" },
+				tool_response: { exit_code: 0, output: "Tests  1 passed (1)" },
+			}),
+		},
+	);
+	const checked = readJson(captureFile);
+	if (capture) {
+		expect(checked.turn).toBe(capture.turn);
+		expect(checked.startedAt).toBe(capture.startedAt);
+	}
+	expect(checked.events).toContainEqual({ edit: expect.arrayContaining(["shell-only.ts"]) });
+	expect(checked.events.at(-1)).toMatchObject({ check: "npm test", status: "pass" });
+	if (loseResponse) {
+		const final = { turnId: native, answer: "Done", reason: "answer" };
+		expect(await hooks["turn.complete"](client, final, next)).toEqual({ text: "Done" });
+		expect(calls[2]).toMatchObject({
+			operation: "--completion-receipt",
+			input: { retry_token: boundary.retryToken, completion_turn_id: native },
+		});
+		expect(calls[2].input).not.toHaveProperty("review_turn");
+		expect(await hooks["turn.complete"](client, final, next)).toEqual({ text: "Done" });
+		expect(calls).toHaveLength(3);
 	}
 });
 

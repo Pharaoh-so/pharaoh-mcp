@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { designPqSigningKey, signDesignPq } from "../runtime/design-signature.mjs";
 import { runDesignCommand } from "../src/design-cli.js";
 import { designOrigin, verifyProjection } from "../src/design-projection.js";
 import { callerWorkflow } from "../src/design-wiring.js";
@@ -54,12 +55,12 @@ function signed(value: unknown, head: Record<string, unknown> = { alg: "EdDSA", 
 	const bytes = [encode(head), encode(value)].join(".");
 	return `${bytes}.${sign(null, Buffer.from(bytes), privateKey).toString("base64url")}`;
 }
-function keys() {
+function keys(extraKeys: unknown[] = []) {
 	const fetch = vi.fn(async (url: string, opts: RequestInit) => {
 		expect(url).toBe(`${origin}/api/design/keys`);
 		expect(opts.redirect).toBe("error");
 		expect(opts.headers).toEqual({});
-		return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "primary" }] });
+		return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "primary" }, ...extraKeys] });
 	});
 	vi.stubGlobal("fetch", fetch);
 	return fetch;
@@ -81,6 +82,34 @@ describe("signed design evaluation boundary", () => {
 			code: 2,
 		});
 	});
+	it("rejects an Ed25519-only projection when strict verification was requested", async () => {
+		keys();
+		await expect(verifyProjection(origin, signed(payload), binding, signal(), undefined, undefined, true))
+			.rejects.toMatchObject({ code: 2 });
+	});
+	it.runIf(Number(process.versions.node.split(".")[0]) >= 24)(
+		"verifies both signatures on identical payload bytes and rejects ambiguity or replacement",
+		async () => {
+			const jwk = generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" });
+			const signer = designPqSigningKey({ ...jwk, kid: "pq-current" });
+			const token = signed(payload);
+			const proof = signDesignPq(token, signer);
+			const verifyStrict = (t: string, p?: unknown) =>
+				verifyProjection(origin, t, binding, signal(), undefined, p, true);
+			keys([signer.jwk]);
+			await expect(verifyStrict(token, proof)).resolves.toMatchObject({ revision: 1 });
+			await expect(verifyStrict(signed({ ...payload, revision: 2 }), proof))
+				.rejects.toMatchObject({ code: 2 });
+			await expect(verifyStrict(token, null)).rejects.toMatchObject({ code: 2 });
+			const badEd = token.split(".");
+			badEd[2] = Buffer.alloc(64).toString("base64url");
+			await expect(verifyStrict(badEd.join("."), proof)).rejects.toMatchObject({ code: 2 });
+			keys([{ ...signer.jwk, kid: "retired" }]);
+			await expect(verifyStrict(token, proof)).rejects.toMatchObject({ code: 2 });
+			keys([signer.jwk, signer.jwk]);
+			await expect(verifyStrict(token, proof)).rejects.toMatchObject({ code: 2 });
+		},
+	);
 	it.each([
 		{ aud: "generic-mcp" },
 		{ repoId: "41" },
