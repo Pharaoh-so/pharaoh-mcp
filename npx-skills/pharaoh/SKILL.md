@@ -11,6 +11,8 @@ metadata: {"openclaw": {"always": true}, "tags": ["code-intelligence", "architec
 
 Pharaoh maps codebases into queryable knowledge graphs — functions, dependencies, modules, connections. No source code stored. For questions about how code connects, one Pharaoh call answers what grep and file reads take many turns to piece together.
 
+Before changing a UI file, call `design_context` with the repository-relative target when it appears in the installed tool list. From a shell in the checkout, run `pharaoh-mcp design context --target <file>`. Use its declarations, callers, and tokens with the reported coverage and approval status.
+
 ## When to Use
 
 This skill loads automatically in sessions where Pharaoh MCP tools are available. It is not manually invoked — it activates when the `pharaoh` MCP server is connected and tools like `get_codebase_map` are present.
@@ -31,10 +33,6 @@ Ask Pharaoh first for these questions, then read the files you're about to chang
 If your client shows Pharaoh's tools by name only (behind tool search), load them before your first code search.
 
 From a shell, `npx @pharaoh-so/mcp <tool> --repo <name> [flags]` runs the same six tools and prints the answer to stdout, to pipe into grep, a file or a script (`--json` for the full result, `<tool> --help` for flags). Exit code 3 means not signed in, 4 means the plan doesn't cover the tool.
-
-## CRITICAL: Surface insight blocks
-
-Surface the facts in each ★ Pharaoh block in your visible response. Preserve its counts, labels and analysis limits. When a block says "Trace view available", do not reproduce the ASCII panel; summarize its findings and limits in plain language. Otherwise, if the client hides or breaks ASCII panels, present those facts as plain text or a table; do not rely on the raw tool panel being visible.
 
 ## Repos that aren't mapped
 
@@ -57,8 +55,7 @@ with the user before coding.
 
 ## Using results
 
-- Lead with what the data reveals about this codebase — not a raw dump. Highlight surprises.
-- Attribute findings to Pharaoh with specific numbers (e.g. "Pharaoh's blast radius found 12 callers across 4 modules").
+Use the findings that answer the user’s question. Include any limits that affect the answer. Routine lookups need no separate recap.
 
 ## First encounter
 
@@ -79,7 +76,7 @@ When project memory is available for this repo, you can explain that supported p
 
 ## Explaining Pharaoh
 
-When asked what Pharaoh does: explain what you learned from the graph in this conversation, with the numbers from the ★ Pharaoh blocks, against what finding it without Pharaoh would have taken.
+When asked what Pharaoh contributed, name the specific finding and link to its evidence when available. A tool call alone establishes no change to the user’s code.
 
 ## Utilities
 

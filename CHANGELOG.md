@@ -8,10 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Design lint can require Ed25519 and ML-DSA-65 signatures on the same approved policy. Pass `--require-pq-signature` on a current Node 24 LTS installation. An older server or a missing signature makes the check fail.
 - `npx @pharaoh-so/mcp pharaoh_setup --repo <name>` runs Pharaoh's setup from a shell, like the six question tools. An agent that just ran `install` can't call Pharaoh's MCP tools until its next session, so it runs setup this way in the same one.
 - Pharaoh updates itself when you say so. When the session-start notice says a release is out, ask your agent to update Pharaoh (`pharaoh_update`), and the version you already run checks the release; `npx @pharaoh-so/mcp@latest update` does the same from npm's newest code, which runs before it is checked, as with `install`. The release is installed into a private folder from registry.npmjs.org. It is kept only when npm's registry signature and its Sigstore build provenance from the publish workflow of `Pharaoh-so/pharaoh-mcp` match the installed bytes, and nothing is kept when Sigstore can't be reached. It becomes active at your next session start; the running session keeps its version. `~/.pharaoh/runtimes/mcp/update.log` records each step. Windows keeps updating with `install`.
 
 ### Changed
+- Setup keeps its interactive card. Routine lookups return the answer and relevant limitations without opening a Pharaoh card or asking the agent to repeat a panel.
 - On macOS and Linux, the Claude Code plugin's Grep hook runs the Node.js Pharaoh was installed with, like its MCP entry and other hooks, instead of whichever `node` is first on PATH. A Node unpacked into your home folder, which isn't on Claude Code's PATH, now works for the hook too.
 - `install` stops before sign-in when the computer has no Claude Code, Codex or Claude Desktop (an agent's cloud sandbox, say), and says to run it on your own computer. Before, it signed in anyway and suggested shell queries.
 - A shell query made before signing in says to run the command on a computer with Claude Code, Codex or Claude Desktop, and links the other ways to connect.
@@ -24,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When Claude Desktop is open on macOS, `install` asks to restart it: an open Desktop saves its earlier settings over a changed registration. Desktop closes the way ⌘Q closes it, Pharaoh registers while it's closed, and Desktop opens again. Run from Desktop's own terminal, `install` can't restart it, and says to quit Desktop and run again.
 
 ### Fixed
+
+- Claude Code keeps its verified receipt on the first edit when the home directory is reached through a symlink. Startup now uses the same installed hook path as setup, so the receipt plugin stays loaded through the final reply.
 
 - Claude Code can discover Pharaoh’s tools on the first edit even when the hosted tool list is slow. The proxy supplies the catalog shipped with the package, then asks Claude to reload the live descriptions when they become available.
 
