@@ -46,6 +46,7 @@ const profiles = [
 	{ client: "codex" as Client, file: "codex-0.166.0.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.328.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.327.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.334.json" },
 ];
 const homes: string[] = [];
 const SERVER = "https://mcp.pharaoh.so";
