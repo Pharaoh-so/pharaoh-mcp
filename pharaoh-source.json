@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "08bfd29cf90fa972a59905c24a294fa2fa8949fe",
-  "payloadSha256": "62612f0994c3876e5d7912deb24760ef912fa61737a460902586e07114a0ba1c",
+  "commit": "a25da449690aa63db3f395f9b19e12eaf0c8ec80",
+  "payloadSha256": "66b488b4b67c53faf8586294e1a0f2539342ffb6b8a1ff201b7fd632c7e8e3a9",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -346,7 +346,7 @@
     },
     {
       "path": "runtime/feed-profiles.mjs",
-      "sha256": "2072f619967ce4e6be91ca861724b0da14c884afe832a9590558952acc481296",
+      "sha256": "bed3f2b2ec973eeff46bdce9549112d2cbf581ff35710a7096e692dcef446506",
       "mode": "100644"
     },
     {
@@ -801,7 +801,7 @@
     },
     {
       "path": "tests/fixtures/native-feed/README.md",
-      "sha256": "9336d964119ee77351a823496574b4a3251b0333b0c5a11453f5264047fd6c36",
+      "sha256": "6ca72b6a6ac61d26ef50ffd6f5ba74ccd2bc137cafe15ee4608dae72d00070d9",
       "mode": "100644"
     },
     {
@@ -812,6 +812,11 @@
     {
       "path": "tests/fixtures/native-feed/claude-code-2.1.328.json",
       "sha256": "41566f02c876a2da4371aa6584d322c45c86d69bcc79a3565aaefa68bac93f1a",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.334.json",
+      "sha256": "26472d5d01ed9bcb447ede9e19d32a38c4e2df54152ca96a8d7f4e63b79519f8",
       "mode": "100644"
     },
     {
@@ -876,7 +881,7 @@
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "070506e65fa437cddf8cf1c4015f9805cc45ea1997b14899dff4975fe7893424",
+      "sha256": "18bc48365df0c1cf954467c953d4b6c1685a3f176fae9887c7705328da1963a2",
       "mode": "100644"
     },
     {

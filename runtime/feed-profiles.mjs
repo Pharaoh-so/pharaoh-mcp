@@ -23,6 +23,13 @@ export const TESTED_FEED_PROFILES = Object.freeze([
 		contract: "additional-context-v1",
 		events: EVENTS,
 	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.334",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
 ]);
 /** Select only a recorded exact native version that supports this event/output contract. */
 export function classifyFeedProfile(name, version, event, contract = "additional-context-v1") {
