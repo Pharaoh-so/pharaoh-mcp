@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "a25da449690aa63db3f395f9b19e12eaf0c8ec80",
-  "payloadSha256": "66b488b4b67c53faf8586294e1a0f2539342ffb6b8a1ff201b7fd632c7e8e3a9",
+  "commit": "405360726793bfc82853965a7fbc83f281208cf4",
+  "payloadSha256": "acb590afef6691d227b03aee1f58b42fb6503c16b7d41a4eb1b40e51cf8b38dd",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -16,7 +16,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "4ee90c5f5bfd5d8643c399a996c603f4675b243be582b422e59de2ee1865bf78",
+      "sha256": "320a58355c1959fa0777eefec13a82a996665ae3c9222c58b7df5e4c32b70fac",
       "mode": "100644"
     },
     {
@@ -300,6 +300,16 @@
       "mode": "100644"
     },
     {
+      "path": "runtime/design-signature.d.mts",
+      "sha256": "1d37c76a641f1c93c9a91fcef5f077d1f662720da73ed55ef393c3bceb3abd84",
+      "mode": "100644"
+    },
+    {
+      "path": "runtime/design-signature.mjs",
+      "sha256": "1eab8a12f09cc3d66864f166e2ed19a2d52f2c8e5d75dfcb4411b59d27ee1ff9",
+      "mode": "100644"
+    },
+    {
       "path": "runtime/feed-hooks.d.mts",
       "sha256": "5bdf74aa03c8c1f2c00a1184741a49eb31b107684c91dee34d92afa405bc8c41",
       "mode": "100644"
@@ -576,12 +586,12 @@
     },
     {
       "path": "src/design-cli.ts",
-      "sha256": "41420eabe339dbad674938dc6f4ed2fda376a0d4c23f42334be67f84e39a4d99",
+      "sha256": "3d1df11a42d16f6330c729caf8e5f1523ab666e3bbb31fabe5f89e490e93d0f6",
       "mode": "100644"
     },
     {
       "path": "src/design-evaluate.ts",
-      "sha256": "892ba3afe7c27a9250a51eda13d6271f5431a239ca88f2cfed7dcc571e3f716b",
+      "sha256": "eddb12d8a875fa70eea1cbd833229da3fcddd1c68dbbb939e0ed3bca9701aa40",
       "mode": "100644"
     },
     {
@@ -591,7 +601,7 @@
     },
     {
       "path": "src/design-projection.ts",
-      "sha256": "e49ca100ea41d8a8bcb6f09a1e7d06aaa1429290175c4a91bbd40eeb1c8c4ec9",
+      "sha256": "860d1064eef79f3c1a1e576bb0f2486289b612d424a88d222c37e34e594dd923",
       "mode": "100644"
     },
     {
@@ -791,7 +801,7 @@
     },
     {
       "path": "tests/design-lint.test.ts",
-      "sha256": "7d8f6cb5b03a8807f1e434fc7659ce21400d287c27e9ebf2927dd19f727a1216",
+      "sha256": "099d2baf044dd332dbc03c1ab5fe503132438f7ee110acd33cd5be383dcbb593",
       "mode": "100644"
     },
     {
