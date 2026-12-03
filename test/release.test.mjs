@@ -443,6 +443,14 @@ test("native feed recap files must match the complete promoted source", () => {
 	);
 });
 
+test("the post-quantum transport files must match the complete promoted source", () => {
+	assertSourceBoundAssets(
+		["runtime/pharaoh-tls.d.mts", "runtime/pharaoh-tls.mjs"],
+		/Missing PQ transport/,
+		"runtime/pharaoh-tls-unlisted.mjs",
+	);
+});
+
 test("the design contract and ESLint runtime must ship together from verified source", () => {
 	assertSourceBoundAssets(
 		["runtime/design-contract.d.mts", "runtime/design-contract.mjs", "runtime/design-eslint.mjs"],
