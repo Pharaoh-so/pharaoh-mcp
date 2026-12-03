@@ -1,6 +1,14 @@
 /** Local status reports authorized retained metadata and distinguishes claims from delivery. */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -68,6 +76,7 @@ beforeEach(async () => {
 	checkout = join(home, "repo");
 	mkdirSync(checkout);
 	mkdirSync(join(checkout, ".git"));
+	writeFileSync(join(checkout, ".git", "HEAD"), "ref: refs/heads/main\n");
 	credentialsPath = join(home, ".pharaoh", "credentials.json");
 	await saveAuthorizedCredentials(
 		{
@@ -144,6 +153,114 @@ describe("native feed status", () => {
 			emittedPackets: 1,
 			pendingClaims: 0,
 		});
+	});
+
+	it("keeps tool activity scoped to each native session and summarizes workers without identifiers", () => {
+		const quietRoot = "other-private-session";
+		for (const rootId of [ROOT, quietRoot]) {
+			expect(store.registerFeedRoot({ cohort, rootId, checkout })).toBe(true);
+			expect(
+				store.recordRecapBoundary({ cohort, rootId, actor: "parent", event: "SessionStart" }),
+			).toBe(true);
+		}
+		expect(
+			store.recordRecapBoundary({
+				cohort,
+				rootId: ROOT,
+				actor: "parent",
+				event: "PostToolUse",
+				tool: "pharaoh_recon",
+				toolUseId: "private-parent-invocation",
+			}),
+		).toBe(true);
+		for (const agentId of ["private-worker-one", "private-worker-two"]) {
+			expect(
+				store.registerRecipient({
+					cohort,
+					rootId: ROOT,
+					agentId,
+					checkout,
+					recapBoundary: { actor: "worker", event: "SubagentStart" },
+				}),
+			).toBe(true);
+		}
+		for (let retry = 0; retry < 2; retry++) {
+			expect(
+				store.registerRecipient({
+					cohort,
+					rootId: ROOT,
+					agentId: "private-worker-one",
+					checkout,
+					recapBoundary: {
+						actor: "worker",
+						event: "PostToolUse",
+						tool: "shell",
+						toolUseId: "private-worker-invocation",
+					},
+				}),
+			).toBe(true);
+		}
+		const [cohortView] = nativeFeedStatus(options()).cohorts;
+		expect(cohortView?.sessionRecap.coverage).toBe("partial");
+		expect(cohortView?.sessionRecap.runs).toHaveLength(2);
+		const worked = cohortView?.sessionRecap.runs.find((run) => run.workers === 2);
+		expect(worked).toMatchObject({
+			toolCalls: { parent: { pharaoh_recon: 1 }, worker: { shell: 1 } },
+			distinctFiles: 0,
+			acceptedShares: 0,
+			followups: { read: 0, edit: 0 },
+		});
+		expect(cohortView?.sessionRecap.runs.find((run) => run.workers === 0)).toMatchObject({
+			toolCalls: { parent: {}, worker: {} },
+		});
+		expect(new Set(cohortView?.sessionRecap.runs.map((run) => run.runRef)).size).toBe(2);
+		const json = JSON.stringify(cohortView?.sessionRecap);
+		for (const privateValue of [ROOT, quietRoot, "private-worker", "private-parent", checkout]) {
+			expect(json).not.toContain(privateValue);
+		}
+	});
+
+	it.each([
+		["ref: refs/heads/main", "ref: refs/heads/next"],
+		["ref: refs/heads/main", "a".repeat(40)],
+		["a".repeat(40), "b".repeat(40)],
+	])("hides recaps immediately when the current HEAD changes (%s → %s)", (previous, next) => {
+		const head = join(checkout, ".git", "HEAD");
+		writeFileSync(head, `${previous}\n`);
+		vi.advanceTimersByTime(1);
+		expect(store.putAccessProof({ cohort, proof: proof() })).toBe(true);
+		publish();
+		expect(
+			store.recordRecapBoundary({ cohort, rootId: ROOT, actor: "parent", event: "SessionStart" }),
+		).toBe(true);
+		const before = nativeFeedStatus(options()).cohorts[0];
+		expect(before.sessionRecap.runs).toHaveLength(1);
+		writeFileSync(head, `${next}\n`);
+		// No new hook, maintenance pass, access proof, or authorization change.
+		const after = nativeFeedStatus(options()).cohorts[0];
+		expect(after).toMatchObject({
+			queuedEvents: 1,
+			recipients: 2,
+			sessionRecap: { coverage: "unknown", runs: [] },
+		});
+		expect(JSON.stringify(after)).not.toContain(before.sessionRecap.runs[0].runRef);
+	});
+
+	it("keeps authorized legacy cohort counters without inventing a zero for missing or corrupt recaps", () => {
+		publish();
+		const path = join(feedRoot(options()), "state", `${cohort}.json`);
+		const state = JSON.parse(readFileSync(path, "utf8"));
+		delete state.recap;
+		writeFileSync(path, JSON.stringify(state));
+		expect(nativeFeedStatus(options()).cohorts[0]).toMatchObject({
+			queuedEvents: 1,
+			sessionRecap: { coverage: "unknown", runs: [] },
+		});
+		state.recap = { version: 1, scope: "private-recap-text", runs: [{}] };
+		writeFileSync(path, JSON.stringify(state));
+		const inspected = nativeFeedStatus(options());
+		expect(inspected.cohorts[0]?.sessionRecap).toEqual({ coverage: "unknown", runs: [] });
+		expect(JSON.stringify(inspected)).not.toContain("private-recap-text");
 	});
 
 	it("marks disabled delivery unavailable while preserving the current authorized inspection", () => {
@@ -223,8 +340,49 @@ describe("native feed status", () => {
 		expect(result.cohorts).toHaveLength(32);
 		expect(result.truncated).toBe(true);
 		expect(result.status).toBe("partial");
-		expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(65_536);
+		expect(Buffer.byteLength(`${JSON.stringify(result, null, 2)}\n`)).toBeLessThanOrEqual(65_536);
 	});
+
+	it("reserves the output budget for all authorized delivery counters before truncating session recaps", () => {
+		const keys = [cohort];
+		for (let index = 1; index < 16; index++) {
+			const key = index.toString(16).padStart(64, "0");
+			expect(store.putAccessProof({ cohort: key, proof: proof() })).toBe(true);
+			keys.push(key);
+		}
+		for (const key of keys) {
+			cohort = key;
+			publish();
+			const packet = store.drainRecipient({ cohort, rootId: ROOT, agentId: "reader" })!;
+			expect(
+				store.markEmitted({ cohort, rootId: ROOT, agentId: "reader", claimId: packet.claimId! }),
+			).toBe(true);
+			for (let index = 0; index < 8; index++) {
+				const rootId = index === 0 ? ROOT : `cap-root-${index}`;
+				expect(store.registerFeedRoot({ cohort, rootId, checkout })).toBe(true);
+				expect(
+					store.recordRecapBoundary({ cohort, rootId, actor: "parent", event: "SessionStart" }),
+				).toBe(true);
+			}
+		}
+		const result = nativeFeedStatus(options());
+		expect(result.status).toBe("partial");
+		expect(result.truncated).toBe(true);
+		expect(result.cohorts.map((view) => view.cohort).sort()).toEqual(keys.sort());
+		for (const view of result.cohorts) {
+			expect(view).toMatchObject({
+				recipients: 2,
+				queuedEvents: 1,
+				claimedEvents: 1,
+				emittedPackets: 1,
+				pendingClaims: 0,
+				events: [{ kind: "reported", references: ["src/example.ts"] }],
+			});
+			expect(view.sessionRecap.runs.length).toBeGreaterThan(0);
+		}
+		expect(result.cohorts.some((view) => view.sessionRecap.runs.length < 8)).toBe(true);
+		expect(Buffer.byteLength(`${JSON.stringify(result, null, 2)}\n`)).toBeLessThanOrEqual(65_536);
+	}, 20_000);
 
 	it("does not create any files when native feed state is absent", () => {
 		const absent = join(home, "absent");

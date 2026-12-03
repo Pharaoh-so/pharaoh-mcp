@@ -10,6 +10,8 @@ export function resolveFeedCheckout(cwd: unknown): string | null;
 export function feedCheckoutIdentity(checkout: string): string | null;
 /** Stable local branch, detached HEAD (null), or unavailable metadata (undefined). */
 export function readFeedBranch(checkout: unknown): string | null | undefined;
+/** Checked local branch or exact detached commit, represented by an opaque digest. */
+export function readFeedHeadIdentity(checkout: unknown): string | null;
 export function deriveFeedCohortKey(scope: {
 	client: string;
 	registration: string;

@@ -1,3 +1,4 @@
+import type { FeedRecapBoundary } from "./feed-recap.mjs";
 /** Public native feed contracts; compatibility metadata never grants repository access. */
 /** Whether data-only text is safe to retain or render in a feed notice. */
 export function safeFeedText(value: unknown): value is string;
@@ -47,6 +48,8 @@ export interface FeedAccessProof {
 	checkout: string;
 	/** Hash of verified physical checkout and repository identity. */
 	checkoutIdentity: string;
+	/** Local Git branch or detached commit verified when the proof was saved. */
+	recapRevision?: string | null;
 	/** Local request start in milliseconds. */
 	requestedAt: number;
 	/** At most sixty seconds after request start. */
@@ -115,9 +118,19 @@ export interface FeedStore {
 		basis?: string;
 		exactVersion?: string;
 	}): boolean;
-	registerRecipient(input: FeedScope & { checkout: string; interests?: string[] }): boolean;
+	/** Optional run counts on an admitted non-worker native hook. */
+	recordRecapBoundary(input: FeedRecapBoundary & { cohort: string; rootId: string }): boolean;
+	registerRecipient(
+		input: FeedScope & {
+			checkout: string;
+			interests?: string[];
+			recapBoundary?: FeedRecapBoundary;
+		},
+	): boolean;
 	recipientCapability(input: FeedScope): string | null;
-	recordObservation(input: FeedScope & { paths: string[]; kind?: string }): boolean;
+	recordObservation(
+		input: FeedScope & { paths: string[]; kind?: string; qualified?: boolean; toolUseId?: string },
+	): boolean;
 	/** Register exact module interest following a verified native child result. */
 	recordHostedModuleWatch(
 		input: FeedScope & { module: string; authorizationIdentity: string },
@@ -169,6 +182,7 @@ export interface FeedStore {
 			authorizationIdentity?: string;
 			hostedGap?: boolean;
 			hostedNoticeIds?: string[];
+			renderedEventIds?: string[];
 		},
 	): boolean;
 	readScopeRevision(input: { cohort: string }): string | null;

@@ -34,6 +34,9 @@ import {
 import { requestMemory } from "./memory-api.mjs";
 import { projectMemorySession, readMemoryCredentials } from "./user-target.mjs";
 
+// Only the local change-review runtime can add this property to a native JSON event.
+export const RECOVERED_CAPTURE_START = Symbol("recovered capture start");
+
 const TURN_TTL = 12 * 60 * 60 * 1000;
 const MAX_EVENTS = 24;
 const MAX_PATHS = 6;
@@ -162,8 +165,17 @@ function turnId(input) {
 	return typeof id === "string" && id.length <= 256 ? id : undefined;
 }
 
-/** When this turn began: Codex turn ids are UUIDv7, which lead with a millisecond time. */
+/** A recovered pre-edit bind and a Codex UUIDv7 can establish the start of a missing log. */
 function turnStart(input, now) {
+	const recovered = input[RECOVERED_CAPTURE_START];
+	if (
+		!input.turn_id &&
+		Number.isFinite(recovered) &&
+		recovered >= 0 &&
+		recovered <= now &&
+		now - recovered < TURN_TTL
+	)
+		return recovered;
 	const id = input.turn_id;
 	if (typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(id)) {
 		const time = Number.parseInt(id.replace(/-/g, "").slice(0, 12), 16);
@@ -223,7 +235,7 @@ function freshState(input, target, turn, now) {
 		events: [],
 		startedAt,
 		scannedAt: startedAt,
-		expires: now + TURN_TTL,
+		expires: (startedAt === input[RECOVERED_CAPTURE_START] ? startedAt : now) + TURN_TTL,
 	};
 }
 

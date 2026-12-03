@@ -424,7 +424,7 @@ export function printUsage(): void {
 		"  --path <path>     Select the checkout for --scope local (default: current checkout)",
 		"  --skip-runtime    Turn off runtime analytics during install and remember the choice",
 		"  install --scope global --native-delegation  Offer optional pilot guidance for eligible native CLIs",
-		"  --native-context-status  Inspect local queued, claimed and emitted updates",
+		"  --native-context-status  Inspect local delivery counts and observed session activity",
 		"  --disable-native-context [--client <name>]  Stop native subagent context updates",
 		"  --enable-native-context [--client <name>]   Enable native context updates on the next install",
 		"  --enable-native-context-preview [--client <name>]   Opt into new native context notices",

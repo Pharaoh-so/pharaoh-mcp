@@ -24,15 +24,23 @@ export function register(on) {
 	let active;
 
 	on("prompt.submit", async ($, event, next) => {
-		const overlapping = Boolean(submitted || event.turnId);
+		const pending = submitted;
 		submitted = undefined;
 		active = undefined;
-		if (!overlapping && event.origin?.kind === "composer" && !event.command) {
+		if (!event.turnId && event.origin?.kind === "composer" && !event.command) {
+			if (pending) {
+				// Neither start can be attributed safely. Retire the abandoned authorization
+				// before forwarding the new prompt, so its classic hook can still review it.
+				await bridge($, "--completion-boundary", {});
+				return next(event);
+			}
 			const submission = {};
 			submitted = submission;
 			const boundary = await bridge($, "--completion-boundary", {});
 			if (boundary?.previousReviewTurn === null || typeof boundary?.previousReviewTurn === "string")
 				submission.previous = boundary.previousReviewTurn;
+			if (boundary?.previousReviewTurn === null && typeof boundary.retryToken === "string")
+				submission.retryToken = boundary.retryToken;
 		}
 		return next(event);
 	});
@@ -48,8 +56,12 @@ export function register(on) {
 				const binding = await bridge($, "--completion-bind", {
 					completion_turn_id: turn.id,
 					previous_review_turn: submission.previous,
+					retry_token: submission.retryToken,
 				});
 				if (typeof binding?.reviewTurn === "string") turn.nonce = binding.reviewTurn;
+				// A timed-out process can already have committed the pre-edit binding. At final
+				// completion the verifier can authenticate that exact recovery with its cold token.
+				else if (binding === null && submission.retryToken) turn.retryToken = submission.retryToken;
 			}
 		}
 		return next(event);
@@ -61,7 +73,7 @@ export function register(on) {
 		if (event.agentId || !turn || turn.consuming || active !== turn || turn.id !== event.turnId)
 			return previous;
 		if (
-			!turn.nonce ||
+			(!turn.nonce && !turn.retryToken) ||
 			event.isAborted ||
 			event.reason !== "answer" ||
 			!event.answer?.trim() ||
@@ -73,7 +85,7 @@ export function register(on) {
 		turn.consuming = true;
 		const receipt = await bridge($, "--completion-receipt", {
 			completion_turn_id: turn.id,
-			review_turn: turn.nonce,
+			...(turn.nonce ? { review_turn: turn.nonce } : { retry_token: turn.retryToken }),
 		});
 		if (active !== turn) return previous;
 		active = undefined;
