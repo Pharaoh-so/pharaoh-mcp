@@ -44,16 +44,23 @@ jobs:
         run: node scripts/release.mjs intent
       - name: Frozen standalone install
         run: npm ci --ignore-scripts
-      - name: Lint, typecheck, build and all proxy tests
-        id: tests
+      - name: Lint, typecheck and build the proxy
         run: |
           npm run lint
           npm run typecheck
           npm run build
-          npm test
+      - name: Exercise the reusable design workflow on a signed fixture
+        run: node --test test/design-workflow.test.mjs
+      - name: Measure the native feed on an idle test worker
+        id: latency
+        run: npm test -- --project native-feed-latency --maxWorkers=1
+      - name: Run the remaining proxy suites and release tests
+        id: tests
+        run: |
+          npm test -- --exclude tests/native-feed-hook.test.ts --maxWorkers=2
           node --test test/release.test.mjs
       - name: Report cold Node startup when proxy tests fail
-        if: failure() && steps.tests.outcome == 'failure'
+        if: failure() && (steps.latency.outcome == 'failure' || steps.tests.outcome == 'failure')
         run: |
           # Diagnostic only. The failing test above still blocks the release.
           node --input-type=module <<'JS'
