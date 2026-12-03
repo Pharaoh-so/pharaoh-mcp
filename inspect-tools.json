@@ -36,9 +36,6 @@
         "taskSupport": "forbidden"
       },
       "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        },
         "anthropic/alwaysLoad": true
       }
     },
@@ -135,9 +132,6 @@
         "taskSupport": "forbidden"
       },
       "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        },
         "anthropic/alwaysLoad": true
       }
     },
@@ -173,9 +167,6 @@
         "taskSupport": "forbidden"
       },
       "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        },
         "anthropic/alwaysLoad": true
       }
     },
@@ -241,9 +232,6 @@
         "taskSupport": "forbidden"
       },
       "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        },
         "anthropic/alwaysLoad": true
       }
     },
@@ -304,9 +292,6 @@
         "taskSupport": "forbidden"
       },
       "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        },
         "anthropic/alwaysLoad": true
       }
     },
@@ -349,9 +334,6 @@
         "taskSupport": "forbidden"
       },
       "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        },
         "anthropic/alwaysLoad": true
       }
     },
@@ -390,11 +372,7 @@
       "execution": {
         "taskSupport": "forbidden"
       },
-      "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        }
-      }
+      "_meta": {}
     },
     {
       "name": "pharaoh_setup",
@@ -452,11 +430,7 @@
       "execution": {
         "taskSupport": "forbidden"
       },
-      "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        }
-      }
+      "_meta": {}
     },
     {
       "name": "pharaoh_manage_repo",
@@ -498,11 +472,7 @@
       "execution": {
         "taskSupport": "forbidden"
       },
-      "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        }
-      }
+      "_meta": {}
     },
     {
       "name": "pharaoh_update",
@@ -523,11 +493,7 @@
       "execution": {
         "taskSupport": "forbidden"
       },
-      "_meta": {
-        "ui": {
-          "resourceUri": "ui://pharaoh/trace/v1.1.html"
-        }
-      }
+      "_meta": {}
     }
   ]
 }

@@ -988,6 +988,9 @@ describe("auth-flow E2E", () => {
 		expect(init.instructions).toBe(bundle.instructions);
 		expect(init.instructions).toContain("get_blast_radius");
 		expect(list.tools.map((t) => t.name)).toEqual(bundle.tools.map((t) => t.name));
+		expect(list.tools.filter((t) => t._meta?.ui !== undefined).map((t) => t.name)).toEqual([
+			"pharaoh_setup",
+		]);
 		const blast = list.tools.find((t) => t.name === "get_blast_radius");
 		expect(blast?._meta?.["anthropic/alwaysLoad"]).toBe(true);
 	}, 30_000);
