@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "26075932f965133923b473f15245f9d0fa702a8d",
-  "payloadSha256": "5a66f4ca1b3fefcfa611c2bbc1592c6a649cb5abfae87d614ad948d90b35294c",
+  "commit": "08bfd29cf90fa972a59905c24a294fa2fa8949fe",
+  "payloadSha256": "62612f0994c3876e5d7912deb24760ef912fa61737a460902586e07114a0ba1c",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -11,12 +11,12 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "a2aa078894811f50dd0668b86740a32378f8e3cf4714c5ec52492e235770e60f",
+      "sha256": "99cd300d6411e6fdd46a504afd6944617bd4611e9e5d5919763533778e850f74",
       "mode": "100644"
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "39302775fd74b2cfa95d87ecdfa19a6e2b81aca781529d3662dc2e1754343f15",
+      "sha256": "4ee90c5f5bfd5d8643c399a996c603f4675b243be582b422e59de2ee1865bf78",
       "mode": "100644"
     },
     {
@@ -56,7 +56,7 @@
     },
     {
       "path": "inspect-tools.json",
-      "sha256": "2dad6bc8439e47bcdf09c78ae500c7f74c83953cb1e535f5c36a808541d15b23",
+      "sha256": "328d4c646669462e3ed4dc8f64aadca7bbef28e9d621b143e61e7715a1649ad0",
       "mode": "100644"
     },
     {
@@ -71,7 +71,7 @@
     },
     {
       "path": "npx-skills/pharaoh/SKILL.md",
-      "sha256": "54716479f8c3341dd43fecbee9c15debb6ca303e3119f744a3f23f6a3c22e626",
+      "sha256": "216b6b840b9c176ddb876828b7ee65c8436d6509d967fddffece653188f78f8d",
       "mode": "100644"
     },
     {
@@ -101,7 +101,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "e66680c2a602e6391d1381fd4f24d578f2a8919c1bf631f1bc20384831cb8751",
+      "sha256": "7ad530dcd4d79ae8fd72113359f41f186d31abca399fe2f6beee8921542146be",
       "mode": "100644"
     },
     {
@@ -111,7 +111,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "ba704d5f24e5152ed780ad5aa31c187562a9304aa3c4db595ea4f248220e787c",
+      "sha256": "e8ba04795de82f17118369ffa88ff00a4f6625d4e600c47826b9022479f91539",
       "mode": "100644"
     },
     {
@@ -516,7 +516,7 @@
     },
     {
       "path": "skills/pharaoh/SKILL.md",
-      "sha256": "cc9db5a2e772dce9c623112662c92eb5270b2c83731f1519c0d885155d3aec0e",
+      "sha256": "2a87a0790bf9fcd24176cdee7750c380ee8d76e135c9811a7bad0324ce47e6cb",
       "mode": "100644"
     },
     {
@@ -576,7 +576,7 @@
     },
     {
       "path": "src/design-cli.ts",
-      "sha256": "66a55aaf5d5a83b16151e6b59f2d959814f83930edb536a989922d644eaec79d",
+      "sha256": "41420eabe339dbad674938dc6f4ed2fda376a0d4c23f42334be67f84e39a4d99",
       "mode": "100644"
     },
     {
@@ -596,7 +596,7 @@
     },
     {
       "path": "src/design-wiring.ts",
-      "sha256": "c624fb2b3b2238ef80dde808c989ace302768b7378beb6ef86ee3510ab1b8f0b",
+      "sha256": "5d0184d1966b268e005234adcbc0757f860377cdad524ead5847fe7b2e8fa061",
       "mode": "100644"
     },
     {
@@ -766,7 +766,7 @@
     },
     {
       "path": "tests/auth-flow-e2e.integration.test.ts",
-      "sha256": "c23f4cab20fda6769433525719e98e8ca05d66e04ba26db9b1471b3561e1957a",
+      "sha256": "3e139c6c87c7a4cb93a129aded8c9d0971059ee5b9fd62b3252cfa76d80141ee",
       "mode": "100644"
     },
     {
@@ -776,7 +776,7 @@
     },
     {
       "path": "tests/backend.integration.test.ts",
-      "sha256": "1cf28a07a2e5d49efb9f81749c23b90146fa0088c856fab631ee89923e90243a",
+      "sha256": "70136960a60d428ceeb4534b446452813e599d146a013879d9f0c56cebe641bc",
       "mode": "100644"
     },
     {
@@ -791,7 +791,7 @@
     },
     {
       "path": "tests/design-lint.test.ts",
-      "sha256": "9ef54a8c66722e50a85ffa09ae43bca96ddf65b44922d7e50591e2a313d96c63",
+      "sha256": "7d8f6cb5b03a8807f1e434fc7659ce21400d287c27e9ebf2927dd19f727a1216",
       "mode": "100644"
     },
     {

@@ -26,6 +26,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthRequiredBackend, type Backend, type DownstreamClient } from "../src/backend.js";
 import { loadBundledCatalog } from "../src/catalog.js";
 
+// Exercise hosted catalog discovery independently of the analyzer installed on the test runner.
+vi.mock(import("../src/local/worker-host.js"), async (importOriginal) => ({
+	...(await importOriginal()),
+	installedLocalAnalyzer: () => undefined,
+}));
+
 // Stub openBrowser — this test uses a stub gateway so the real import is
 // never called, but belt-and-suspenders against Stryker mutations that
 // might execute unexpected code paths.
@@ -33,6 +39,15 @@ vi.mock("../src/auth.js", async () => {
 	const actual = await vi.importActual<typeof import("../src/auth.js")>("../src/auth.js");
 	return { ...actual, openBrowser: vi.fn() };
 });
+
+// These sessions exercise hosted catalogs outside a verified local checkout.
+// The installed-design acceptance job exercises the optional checkout capability.
+vi.mock("../src/design-evaluate.js", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../src/design-evaluate.js")>()),
+	localDesignCheckout() {
+		throw new Error("No local checkout for the hosted catalog fixture");
+	},
+}));
 
 import type { DeviceFlowGateway, ToolAuthResponse } from "../src/gateway.js";
 import type { LocalBlastRuntime } from "../src/local/contracts.js";
