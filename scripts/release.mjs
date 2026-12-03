@@ -134,6 +134,19 @@ const NATIVE_SAVE_PATHS = [
 	"runtime/feed-native-host.mjs",
 	"runtime/feed-saves.mjs",
 ];
+const ART_HANDOFF_PATHS = [
+	"runtime/art-activity.d.mts",
+	"runtime/art-activity.mjs",
+	"runtime/art-delivery.mjs",
+	"runtime/art-grant.mjs",
+	"runtime/art-helper.mjs",
+	"runtime/art-maintenance.d.mts",
+	"runtime/art-maintenance.mjs",
+	"runtime/art-review-files.mjs",
+	"runtime/art-review-ui.mjs",
+	"runtime/art-review.mjs",
+	"runtime/art-trust.mjs",
+];
 const FEED_RECAP_PATHS = ["runtime/feed-recap.d.mts", "runtime/feed-recap.mjs"];
 // Every proxy connection to Pharaoh goes through this hybrid post-quantum TLS transport.
 const PQ_TRANSPORT_PATHS = ["runtime/pharaoh-tls.d.mts", "runtime/pharaoh-tls.mjs"];
@@ -231,6 +244,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				NATIVE_CONTEXT_PACK_PATHS.includes(path) ||
 				FEED_RECAP_PATHS.includes(path) ||
 				NATIVE_SAVE_PATHS.includes(path) ||
+				ART_HANDOFF_PATHS.includes(path) ||
 				PQ_TRANSPORT_PATHS.includes(path) ||
 				UPDATE_RUNTIME_PACK_PATHS.includes(path) ||
 				LOCAL_WORKTREE_PACK_PATHS.includes(path) ||
@@ -255,6 +269,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Native context", NATIVE_CONTEXT_PACK_PATHS, NATIVE_CONTEXT_SOURCE_PATHS],
 		["Feed recap", FEED_RECAP_PATHS, FEED_RECAP_PATHS],
 		["Native save", NATIVE_SAVE_PATHS, NATIVE_SAVE_PATHS],
+		["Art handoff", ART_HANDOFF_PATHS, ART_HANDOFF_PATHS],
 		["PQ transport", PQ_TRANSPORT_PATHS, PQ_TRANSPORT_PATHS],
 		["Update notice", UPDATE_NOTICE_PACK_PATHS, UPDATE_NOTICE_PACK_PATHS],
 		["Update launcher", UPDATE_LAUNCHER_PACK_PATHS, UPDATE_LAUNCHER_PACK_PATHS],
@@ -431,6 +446,7 @@ export function validateArtifact(directory, expectedCommit, expectedManifestHash
 		...NATIVE_CONTEXT_RAW_PATHS,
 		...FEED_RECAP_PATHS,
 		...NATIVE_SAVE_PATHS,
+		...ART_HANDOFF_PATHS,
 		...PQ_TRANSPORT_PATHS,
 		...UPDATE_RUNTIME_PACK_PATHS,
 		...LOCAL_WORKTREE_RAW_PATHS,
