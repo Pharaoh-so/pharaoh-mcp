@@ -11,7 +11,7 @@ on:
         type: string
         default: ''
       eslint:
-        description: Include the project's npm ESLint flat config
+        description: Include npm flat-config ESLint when project dependencies install without registry credentials
         type: boolean
         default: false
 permissions: {}
@@ -66,18 +66,44 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           PROXY_VERSION: ${{ steps.metadata.outputs.version }}
+          LOCK_SHA256: a31de0cbcdf7db2952857a2285dac52fd5e496a60bd721910c0f9b6544e21735
+          WORKFLOW_JOB: ${{ toJSON(job) }}
         run: |
+          set -euo pipefail
           umask 077
+          pin=$(jq -er 'select((.workflow_repository | ascii_downcase) == "pharaoh-so/pharaoh-mcp") | .workflow_sha | select(test("^[a-f0-9]{40}$"))' <<<"$WORKFLOW_JOB")
+          [[ "$PROXY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tool="$RUNNER_TEMP/design-tool"
+          mkdir -m 700 "$tool"
           npm_tmp=$(mktemp -d "$RUNNER_TEMP/design-npm.XXXXXXXX")
-          trap 'node -e "require(\"node:fs\").rmSync(process.argv[1],{recursive:true,force:true})" "$npm_tmp"' EXIT
+          trap 'rm -rf -- "$npm_tmp"' EXIT
           touch "$npm_tmp/user.npmrc" "$npm_tmp/global.npmrc"
-          npm install --prefix "$RUNNER_TEMP/design-tool" --userconfig "$npm_tmp/user.npmrc" --globalconfig "$npm_tmp/global.npmrc" --cache "$npm_tmp/cache" --prefer-online --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "@pharaoh-so/mcp@$PROXY_VERSION"
-          node -e "const p=require(process.argv[1]); if (p.name!=='@pharaoh-so/mcp'||p.version!==process.argv[2]) process.exit(1)" "$RUNNER_TEMP/design-tool/node_modules/@pharaoh-so/mcp/package.json" "$PROXY_VERSION"
+          curl --fail --silent --show-error --max-time 30 --retry 2 --proto '=https' \
+            "https://raw.githubusercontent.com/Pharaoh-so/pharaoh-mcp/$pin/.github/design-lint/runtime-$PROXY_VERSION.lock.json" -o "$tool/package-lock.json"
+          (cd "$tool" && printf '%s  package-lock.json\n' "$LOCK_SHA256" | sha256sum --check --status)
+          jq -e '.packages[""] | {name, private: true, dependencies}' "$tool/package-lock.json" > "$tool/package.json"
+          env -i HOME="$npm_tmp" PATH="$PATH" npm ci --prefix "$tool" --userconfig "$npm_tmp/user.npmrc" --globalconfig "$npm_tmp/global.npmrc" --cache "$npm_tmp/cache" --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+          node -e 'const p=require(process.argv[1]); if(p.name!=="@pharaoh-so/mcp"||p.version!==process.argv[2]) process.exit(1)' "$tool/node_modules/@pharaoh-so/mcp/package.json" "$PROXY_VERSION"
       - id: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Restore signed Git blob bytes before evaluation
+        id: materialize
+        run: |
+          set -euo pipefail
+          umask 077
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+          git_cmd=(/usr/bin/git --no-replace-objects -c core.autocrlf=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null)
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && "$("${git_cmd[@]}" rev-parse --verify HEAD)" == "$GITHUB_SHA" ]] || exit 1
+          # On this fresh Actions checkout only Git owns .git; never write through a symlink or existing attributes file.
+          [[ -d .git && ! -L .git && ! -L .git/info && ! -e .git/info/attributes && ! -L .git/info/attributes ]] || exit 1
+          mkdir -p -- .git/info
+          (set -C; printf '%s\n' '* -text -ident !crlf !eol !filter !working-tree-encoding' > .git/info/attributes)
+          # Git validates paths and restores its own object types. The released CLI independently hashes every captured input.
+          "${git_cmd[@]}" read-tree "$GITHUB_SHA"
+          "${git_cmd[@]}" checkout-index --all --force
       - name: Exchange a fresh run credential for the signed policy
         id: exchange
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
@@ -131,6 +157,7 @@ jobs:
           METADATA_OUTCOME: ${{ steps.metadata.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          MATERIALIZE_OUTCOME: ${{ steps.materialize.outcome }}
           EXCHANGE_OUTCOME: ${{ steps.exchange.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
           LINT_OUTCOME: ${{ steps.lint.outcome }}
@@ -146,6 +173,8 @@ jobs:
           function classify() {
             const base = [env.METADATA_OUTCOME, env.INSTALL_OUTCOME, env.CHECKOUT_OUTCOME];
             if (!current || base.some(status => status !== 'success')) return 'invalid_result';
+            if (env.MATERIALIZE_OUTCOME === 'failure') return 'verification_failed';
+            if (env.MATERIALIZE_OUTCOME !== 'success') return 'invalid_result';
             if (env.EXCHANGE_OUTCOME === 'failure') return 'access_unavailable';
             if (env.EXCHANGE_OUTCOME !== 'success') return 'invalid_result';
             if (env.VERIFY_OUTCOME === 'failure') return 'verification_failed';
@@ -217,13 +246,26 @@ jobs:
       - name: Install the pinned native ESLint adapter outside the customer checkout
         id: install
         working-directory: ${{ runner.temp }}
+        env:
+          PROXY_VERSION: ${{ env.ADAPTER_VERSION }}
+          LOCK_SHA256: a31de0cbcdf7db2952857a2285dac52fd5e496a60bd721910c0f9b6544e21735
+          WORKFLOW_JOB: ${{ toJSON(job) }}
         run: |
+          set -euo pipefail
           umask 077
+          pin=$(jq -er 'select((.workflow_repository | ascii_downcase) == "pharaoh-so/pharaoh-mcp") | .workflow_sha | select(test("^[a-f0-9]{40}$"))' <<<"$WORKFLOW_JOB")
+          [[ "$PROXY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tool="$RUNNER_TEMP/design-tool"
+          mkdir -m 700 "$tool"
           npm_tmp=$(mktemp -d "$RUNNER_TEMP/design-npm.XXXXXXXX")
-          trap 'node -e "require(\"node:fs\").rmSync(process.argv[1],{recursive:true,force:true})" "$npm_tmp"' EXIT
+          trap 'rm -rf -- "$npm_tmp"' EXIT
           touch "$npm_tmp/user.npmrc" "$npm_tmp/global.npmrc"
-          npm install --prefix "$RUNNER_TEMP/design-tool" --userconfig "$npm_tmp/user.npmrc" --globalconfig "$npm_tmp/global.npmrc" --cache "$npm_tmp/cache" --prefer-online --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org "@pharaoh-so/mcp@$ADAPTER_VERSION"
-          node -e "const p=require(process.argv[1]); if (p.name!=='@pharaoh-so/mcp'||p.version!==process.argv[2]) process.exit(1)" "$RUNNER_TEMP/design-tool/node_modules/@pharaoh-so/mcp/package.json" "$ADAPTER_VERSION"
+          curl --fail --silent --show-error --max-time 30 --retry 2 --proto '=https' \
+            "https://raw.githubusercontent.com/Pharaoh-so/pharaoh-mcp/$pin/.github/design-lint/runtime-$PROXY_VERSION.lock.json" -o "$tool/package-lock.json"
+          (cd "$tool" && printf '%s  package-lock.json\n' "$LOCK_SHA256" | sha256sum --check --status)
+          jq -e '.packages[""] | {name, private: true, dependencies}' "$tool/package-lock.json" > "$tool/package.json"
+          env -i HOME="$npm_tmp" PATH="$PATH" npm ci --prefix "$tool" --userconfig "$npm_tmp/user.npmrc" --globalconfig "$npm_tmp/global.npmrc" --cache "$npm_tmp/cache" --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+          node -e 'const p=require(process.argv[1]); if(p.name!=="@pharaoh-so/mcp"||p.version!==process.argv[2]) process.exit(1)' "$tool/node_modules/@pharaoh-so/mcp/package.json" "$PROXY_VERSION"
       - id: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -233,10 +275,13 @@ jobs:
         id: dependencies
         run: |
           mkdir -m 700 "$RUNNER_TEMP/design-customer-home"
-          env -i HOME="$RUNNER_TEMP/design-customer-home" PATH="$PATH" CI=true \
+          if ! env -i HOME="$RUNNER_TEMP/design-customer-home" PATH="$PATH" CI=true \
             GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REPOSITORY_OWNER="$GITHUB_REPOSITORY_OWNER" \
             GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_REF="$GITHUB_REF" GITHUB_SHA="$GITHUB_SHA" \
-            npm ci --ignore-scripts --no-audit --no-fund
+            npm ci --ignore-scripts --no-audit --no-fund; then
+            printf '%s\n' 'Could not install project ESLint dependencies. This job does not receive registry credentials. If private packages require sign-in, run native ESLint in your existing CI and leave the Pharaoh eslint input off.' >&2
+            exit 1
+          fi
       - name: Run the project's ESLint without design policy or findings
         id: eslint
         run: |

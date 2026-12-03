@@ -1,4 +1,5 @@
 /** Adversarial release handoff, rollback and verified provenance identity regressions. */
+import "./design-workflow.test.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
