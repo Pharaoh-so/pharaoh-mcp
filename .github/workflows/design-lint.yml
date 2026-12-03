@@ -1,0 +1,351 @@
+name: Pharaoh Design Lint
+on:
+  workflow_call:
+    inputs:
+      require-post-quantum-signatures:
+        description: Require both Ed25519 and ML-DSA-65 on this run's design policy
+        type: boolean
+        default: false
+      post-quantum-key-thumbprints:
+        description: Optional independently provisioned comma-separated ML-DSA-65 JWK thumbprints
+        type: string
+        default: ''
+      eslint:
+        description: Include npm flat-config ESLint when project dependencies install without registry credentials
+        type: boolean
+        default: false
+permissions: {}
+jobs:
+  evaluate:
+    if: >-
+      ${{ github.event.repository.private == true &&
+      github.event.repository.id != null && github.repository_id != '' &&
+      github.event.repository.id == github.repository_id &&
+      github.actor != '' && github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) ||
+       (github.event_name == 'pull_request' && github.event.pull_request.user.login != '' &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.event.pull_request.head.repo.id != null && github.event.pull_request.base.repo.id != null &&
+        github.event.pull_request.head.repo.id == github.repository_id &&
+        github.event.pull_request.base.repo.id == github.repository_id)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EVALUATOR_VERSION: '0.3.97'
+      PHARAOH_DESIGN_REQUIRE_PQ: ${{ (inputs.require-post-quantum-signatures || inputs.post-quantum-key-thumbprints != '') && '1' || '0' }}
+      PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS: ${{ inputs.post-quantum-key-thumbprints }}
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      completion_marker: ${{ steps.classify.outputs.completion_marker }}
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Verify the evaluator release at the immutable workflow commit
+        id: metadata
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            try {
+              const jwt = await core.getIDToken('pharaoh-design-ci');
+              const {job_workflow_sha: sha} = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url'));
+              if (!/^[a-f0-9]{40}$/.test(sha)) throw Error();
+              const res = await fetch('https://raw.githubusercontent.com/Pharaoh-so/pharaoh-mcp/'+sha+'/package.json', {
+                redirect: 'error', signal: AbortSignal.timeout(15000)
+              });
+              if (!res.ok) throw Error();
+              const pkg = await res.json();
+              if (pkg.name !== '@pharaoh-so/mcp' || pkg.version !== process.env.EVALUATOR_VERSION) throw Error();
+              core.setOutput('version', pkg.version);
+            } catch { core.setFailed('Cannot verify the evaluator release at the pinned workflow commit.'); }
+      - name: Install the trusted evaluator outside the customer checkout
+        id: install
+        working-directory: ${{ runner.temp }}
+        env:
+          PROXY_VERSION: ${{ steps.metadata.outputs.version }}
+          LOCK_SHA256: a31de0cbcdf7db2952857a2285dac52fd5e496a60bd721910c0f9b6544e21735
+          WORKFLOW_JOB: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          umask 077
+          pin=$(jq -er 'select((.workflow_repository | ascii_downcase) == "pharaoh-so/pharaoh-mcp") | .workflow_sha | select(test("^[a-f0-9]{40}$"))' <<<"$WORKFLOW_JOB")
+          [[ "$PROXY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tool="$RUNNER_TEMP/design-tool"
+          mkdir -m 700 "$tool"
+          npm_tmp=$(mktemp -d "$RUNNER_TEMP/design-npm.XXXXXXXX")
+          trap 'rm -rf -- "$npm_tmp"' EXIT
+          touch "$npm_tmp/user.npmrc" "$npm_tmp/global.npmrc"
+          curl --fail --silent --show-error --max-time 30 --retry 2 --proto '=https' \
+            "https://raw.githubusercontent.com/Pharaoh-so/pharaoh-mcp/$pin/.github/design-lint/runtime-$PROXY_VERSION.lock.json" -o "$tool/package-lock.json"
+          (cd "$tool" && printf '%s  package-lock.json\n' "$LOCK_SHA256" | sha256sum --check --status)
+          jq -e '.packages[""] | {name, private: true, dependencies}' "$tool/package-lock.json" > "$tool/package.json"
+          env -i HOME="$npm_tmp" PATH="$PATH" npm ci --prefix "$tool" --userconfig "$npm_tmp/user.npmrc" --globalconfig "$npm_tmp/global.npmrc" --cache "$npm_tmp/cache" --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+          node -e 'const p=require(process.argv[1]); if(p.name!=="@pharaoh-so/mcp"||p.version!==process.argv[2]) process.exit(1)' "$tool/node_modules/@pharaoh-so/mcp/package.json" "$PROXY_VERSION"
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Restore signed Git blob bytes before evaluation
+        id: materialize
+        run: |
+          set -euo pipefail
+          umask 077
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1
+          git_cmd=(/usr/bin/git --no-replace-objects -c core.autocrlf=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null)
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && "$("${git_cmd[@]}" rev-parse --verify HEAD)" == "$GITHUB_SHA" ]] || exit 1
+          # On this fresh Actions checkout only Git owns .git; never write through a symlink or existing attributes file.
+          [[ -d .git && ! -L .git && ! -L .git/info && ! -e .git/info/attributes && ! -L .git/info/attributes ]] || exit 1
+          mkdir -p -- .git/info
+          (set -C; printf '%s\n' '* -text -ident !crlf !eol !filter !working-tree-encoding' > .git/info/attributes)
+          # Git validates paths and restores its own object types. The released CLI independently hashes every captured input.
+          "${git_cmd[@]}" read-tree "$GITHUB_SHA"
+          "${git_cmd[@]}" checkout-index --all --force
+      - name: Exchange a fresh run credential for the signed policy
+        id: exchange
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            const fs = require('node:fs/promises');
+            const path = require('node:path');
+            try {
+              const jwt = await core.getIDToken('pharaoh-design-ci');
+              const res = await fetch('https://mcp.pharaoh.so/api/design/ci/exchange', {
+                method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+                headers: {Authorization: 'Bearer '+jwt, 'Content-Type': 'application/json'}, body: '{}'
+              });
+              if (!res.ok || !res.body) throw Error();
+              const chunks = [];
+              let bytes = 0;
+              for await (const chunk of res.body) {
+                bytes += chunk.length;
+                if (bytes > 532480) throw Error();
+                chunks.push(chunk);
+              }
+              const {bundle, pqSignature} = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+              if (typeof bundle !== 'string' || !bundle || bundle.length > 524288) throw Error();
+              if (pqSignature !== undefined && (typeof pqSignature !== 'string' || pqSignature.length > 4800)) throw Error();
+              const body = JSON.stringify({bundle, pqSignature});
+              if (Buffer.byteLength(body) > 532480) throw Error();
+              await fs.writeFile(path.join(process.env.RUNNER_TEMP, 'design-policy.json'), body, {mode: 0o600, flag: 'wx'});
+            } catch { core.setFailed('Design CI access unavailable.'); }
+      - name: Verify the signed binding and exact checkout
+        id: verify
+        run: |
+          umask 077
+          extra=()
+          if [[ "$PHARAOH_DESIGN_REQUIRE_PQ" == 1 ]]; then extra+=(--require-pq-signature); fi
+          "$RUNNER_TEMP/design-tool/node_modules/.bin/pharaoh-mcp" design verify-ci --bundle "$RUNNER_TEMP/design-policy.json" "${extra[@]}" > "$RUNNER_TEMP/design-verification.log" 2>&1
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          printf 'Verified design checkout %s for attempt %s.\n' "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
+      - name: Evaluate the approved revision without running project scripts or config
+        id: lint
+        run: |
+          umask 077
+          extra=()
+          if [[ "$PHARAOH_DESIGN_REQUIRE_PQ" == 1 ]]; then extra+=(--require-pq-signature); fi
+          code=0
+          "$RUNNER_TEMP/design-tool/node_modules/.bin/pharaoh-mcp" design lint --json --bundle "$RUNNER_TEMP/design-policy.json" "${extra[@]}" > "$RUNNER_TEMP/design-report.json" 2> "$RUNNER_TEMP/design-diagnostics" || code=$?
+          printf 'exit_code=%s\n' "$code" >> "$GITHUB_OUTPUT"
+      - name: Classify the completed evaluation
+        id: classify
+        if: always()
+        env:
+          METADATA_OUTCOME: ${{ steps.metadata.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          MATERIALIZE_OUTCOME: ${{ steps.materialize.outcome }}
+          EXCHANGE_OUTCOME: ${{ steps.exchange.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          LINT_EXIT: ${{ steps.lint.outputs.exit_code }}
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const env = process.env;
+          const positive = value => /^[1-9]\d*$/.test(value || '');
+          const current = positive(env.GITHUB_RUN_ID) && positive(env.GITHUB_RUN_ATTEMPT) && /^[a-f0-9]{40}$/.test(env.GITHUB_SHA || '');
+          let classification = 'invalid_result';
+          function classify() {
+            const base = [env.METADATA_OUTCOME, env.INSTALL_OUTCOME, env.CHECKOUT_OUTCOME];
+            if (!current || base.some(status => status !== 'success')) return 'invalid_result';
+            if (env.MATERIALIZE_OUTCOME === 'failure') return 'verification_failed';
+            if (env.MATERIALIZE_OUTCOME !== 'success') return 'invalid_result';
+            if (env.EXCHANGE_OUTCOME === 'failure') return 'access_unavailable';
+            if (env.EXCHANGE_OUTCOME !== 'success') return 'invalid_result';
+            if (env.VERIFY_OUTCOME === 'failure') return 'verification_failed';
+            if (env.VERIFY_OUTCOME !== 'success' || env.LINT_OUTCOME !== 'success') return 'invalid_result';
+            const file = path.join(env.RUNNER_TEMP, 'design-report.json');
+            const stat = fs.lstatSync(file);
+            if (!stat.isFile() || stat.size > 1048576) return 'invalid_result';
+            const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+            const strings = v => typeof v === 'string' && v.length > 0;
+            const ruleId = v => strings(v) && v.length <= 80 && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(v);
+            const position = v => Number.isSafeInteger(v) && v > 0;
+            const finding = f => f && ruleId(f.ruleId) && strings(f.file) && position(f.line) && position(f.column) &&
+              strings(f.message) && typeof f.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(f.fingerprint) &&
+              ['error', 'warning'].includes(f.severity);
+            if (!r || r.kind !== 'lint' || r.completed !== true || !Number.isSafeInteger(r.revision) || r.revision < 1 ||
+                typeof r.partial !== 'boolean' || !Array.isArray(r.evaluated) || r.evaluated.length > 64 || !r.evaluated.every(ruleId) ||
+                !Array.isArray(r.findings) || r.findings.length > 256 || !r.findings.every(finding) ||
+                !Array.isArray(r.unknown) || r.unknown.length > 64 || !r.unknown.every(u => u && ruleId(u.ruleId) && strings(u.file) && strings(u.reason))) return 'invalid_result';
+            if (r.reviewUrl !== undefined) {
+              if (typeof r.reviewUrl !== 'string') return 'invalid_result';
+              const url = /^https:\/\/mcp\.pharaoh\.so\/setup\/design\/([1-9]\d*)\/pending\/([1-9]\d*)\/(deleted|[a-f0-9]{64})$/.exec(r.reviewUrl);
+              if (!url || url[0] !== r.reviewUrl || url[1] !== env.GITHUB_REPOSITORY_ID || url[2] !== String(r.revision)) return 'invalid_result';
+            }
+            const errors = r.findings.some(f => f.severity === 'error');
+            let code = 'invalid_result';
+            if (env.LINT_EXIT === '0' && !errors && !r.unknown.length) code = 'pass';
+            if (env.LINT_EXIT === '1' && errors && !r.unknown.length) code = 'blocking_findings';
+            if (env.LINT_EXIT === '2' && r.unknown.length) code = 'incomplete_coverage';
+            if (code !== 'invalid_result') {
+              console.log('Design revision '+r.revision+' · '+r.evaluated.length+' rules evaluated · '+r.findings.length+' findings · '+r.unknown.length+' unknown');
+              if (r.reviewUrl !== undefined) console.log(r.reviewUrl);
+            }
+            return code;
+          }
+          try { classification = classify(); } catch { /* An absent or invalid report cannot pass. */ }
+          fs.appendFileSync(env.GITHUB_OUTPUT, 'classification='+classification+'\n');
+          if (current) fs.appendFileSync(env.GITHUB_OUTPUT, 'completion_marker='+[env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, env.GITHUB_SHA].join(':')+'\n');
+          if (classification !== 'pass') process.exitCode = 1;
+          NODE
+      - name: Remove local policy, report and diagnostics
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          node -e "for (const file of ['design-policy.json','design-report.json','design-verification.log','design-diagnostics']) require('node:fs').rmSync(file,{force:true})"
+  native-eslint:
+    if: >-
+      ${{ inputs.eslint && github.event.repository.private == true &&
+      github.event.repository.id != null && github.repository_id != '' &&
+      github.event.repository.id == github.repository_id &&
+      github.actor != '' && github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) ||
+       (github.event_name == 'pull_request' && github.event.pull_request.user.login != '' &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.event.pull_request.head.repo.id != null && github.event.pull_request.base.repo.id != null &&
+        github.event.pull_request.head.repo.id == github.repository_id &&
+        github.event.pull_request.base.repo.id == github.repository_id)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      ADAPTER_VERSION: '0.3.97'
+    outputs:
+      completion_marker: ${{ format('{0}:{1}:{2}', github.run_id, github.run_attempt, github.sha) }}
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install the pinned native ESLint adapter outside the customer checkout
+        id: install
+        working-directory: ${{ runner.temp }}
+        env:
+          PROXY_VERSION: ${{ env.ADAPTER_VERSION }}
+          LOCK_SHA256: a31de0cbcdf7db2952857a2285dac52fd5e496a60bd721910c0f9b6544e21735
+          WORKFLOW_JOB: ${{ toJSON(job) }}
+        run: |
+          set -euo pipefail
+          umask 077
+          pin=$(jq -er 'select((.workflow_repository | ascii_downcase) == "pharaoh-so/pharaoh-mcp") | .workflow_sha | select(test("^[a-f0-9]{40}$"))' <<<"$WORKFLOW_JOB")
+          [[ "$PROXY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tool="$RUNNER_TEMP/design-tool"
+          mkdir -m 700 "$tool"
+          npm_tmp=$(mktemp -d "$RUNNER_TEMP/design-npm.XXXXXXXX")
+          trap 'rm -rf -- "$npm_tmp"' EXIT
+          touch "$npm_tmp/user.npmrc" "$npm_tmp/global.npmrc"
+          curl --fail --silent --show-error --max-time 30 --retry 2 --proto '=https' \
+            "https://raw.githubusercontent.com/Pharaoh-so/pharaoh-mcp/$pin/.github/design-lint/runtime-$PROXY_VERSION.lock.json" -o "$tool/package-lock.json"
+          (cd "$tool" && printf '%s  package-lock.json\n' "$LOCK_SHA256" | sha256sum --check --status)
+          jq -e '.packages[""] | {name, private: true, dependencies}' "$tool/package-lock.json" > "$tool/package.json"
+          env -i HOME="$npm_tmp" PATH="$PATH" npm ci --prefix "$tool" --userconfig "$npm_tmp/user.npmrc" --globalconfig "$npm_tmp/global.npmrc" --cache "$npm_tmp/cache" --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+          node -e 'const p=require(process.argv[1]); if(p.name!=="@pharaoh-so/mcp"||p.version!==process.argv[2]) process.exit(1)' "$tool/node_modules/@pharaoh-so/mcp/package.json" "$PROXY_VERSION"
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare the project's ESLint dependencies
+        id: dependencies
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/design-customer-home"
+          if ! env -i HOME="$RUNNER_TEMP/design-customer-home" PATH="$PATH" CI=true \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REPOSITORY_OWNER="$GITHUB_REPOSITORY_OWNER" \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_REF="$GITHUB_REF" GITHUB_SHA="$GITHUB_SHA" \
+            npm ci --ignore-scripts --no-audit --no-fund; then
+            printf '%s\n' 'Could not install project ESLint dependencies. This job does not receive registry credentials. If private packages require sign-in, run native ESLint in your existing CI and leave the Pharaoh eslint input off.' >&2
+            exit 1
+          fi
+      - name: Run the project's ESLint without design policy or findings
+        id: eslint
+        run: |
+          printf '[]\n' | env -i PATH="$PATH" CI=true \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_REPOSITORY_OWNER="$GITHUB_REPOSITORY_OWNER" \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_REF="$GITHUB_REF" GITHUB_SHA="$GITHUB_SHA" \
+            node "$RUNNER_TEMP/design-tool/node_modules/@pharaoh-so/mcp/runtime/design-eslint.mjs"
+  result:
+    needs: [evaluate, native-eslint]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Require fresh results from eligible workers
+        id: gate
+        env:
+          ELIGIBLE: >-
+            ${{ github.event.repository.private == true &&
+            github.event.repository.id != null && github.repository_id != '' &&
+            github.event.repository.id == github.repository_id &&
+            github.actor != '' && github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' &&
+            ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) ||
+             (github.event_name == 'pull_request' && github.event.pull_request.user.login != '' &&
+              github.event.pull_request.user.login != 'dependabot[bot]' &&
+              github.event.pull_request.head.repo.id != null && github.event.pull_request.base.repo.id != null &&
+              github.event.pull_request.head.repo.id == github.repository_id &&
+              github.event.pull_request.base.repo.id == github.repository_id)) }}
+          ESLINT_ENABLED: ${{ inputs.eslint }}
+          EVALUATION: ${{ needs.evaluate.result }}
+          CLASSIFICATION: ${{ needs.evaluate.outputs.classification }}
+          EVALUATION_MARKER: ${{ needs.evaluate.outputs.completion_marker }}
+          NATIVE_RESULT: ${{ needs.native-eslint.result }}
+          NATIVE_MARKER: ${{ needs.native-eslint.outputs.completion_marker }}
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const env = process.env;
+          const notes = new Set();
+          if (env.ELIGIBLE !== 'true') {
+            notes.add('Ask a maintainer to resubmit from an eligible private branch.');
+          } else {
+            const positive = value => /^[1-9]\d*$/.test(value || '');
+            const valid = positive(env.GITHUB_RUN_ID) && positive(env.GITHUB_RUN_ATTEMPT) && /^[a-f0-9]{40}$/.test(env.GITHUB_SHA || '');
+            const marker = [env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, env.GITHUB_SHA].join(':');
+            const guidance = new Map([
+              ['access_unavailable', 'Ask a maintainer with enrollment access to enroll the repository.'],
+              ['verification_failed', 'Check the trusted pin and signed checkout.'],
+              ['blocking_findings', 'Inspect scoped local design-lint evidence.'],
+              ['incomplete_coverage', 'Inspect the unsupported target.']
+            ]);
+            const invalid = 'Verify the evaluator version and restore a valid report.';
+            if (!valid || env.EVALUATION_MARKER !== marker) notes.add('Use Re-run all jobs.');
+            if (env.EVALUATION === 'failure' && guidance.has(env.CLASSIFICATION)) {
+              notes.add(guidance.get(env.CLASSIFICATION));
+            } else if (env.EVALUATION !== 'success' || env.CLASSIFICATION !== 'pass') {
+              notes.add(invalid);
+            }
+            if (env.ESLINT_ENABLED === 'true') {
+              if (!valid || env.NATIVE_MARKER !== marker) notes.add('Use Re-run all jobs.');
+              if (env.NATIVE_RESULT !== 'success') notes.add('Inspect the independent native ESLint job.');
+            } else if (env.ESLINT_ENABLED !== 'false' || env.NATIVE_RESULT !== 'skipped') {
+              notes.add('Inspect the independent native ESLint job.');
+            }
+          }
+          for (const message of notes) console.log(message);
+          if (notes.size) process.exitCode = 1;
+          NODE
