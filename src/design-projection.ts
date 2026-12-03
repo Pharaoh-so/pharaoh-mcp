@@ -2,14 +2,16 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type DesignRule, validDesignRules } from "../runtime/design-contract.mjs";
+import { designPqRequired, verifyDesignPq } from "../runtime/design-signature.mjs";
 import { originBoundRefresh } from "./refresh.js";
 
 export class DesignError extends Error {
 	constructor(
 		readonly code: 1 | 2 | 3 | 4,
 		message: string,
+		options?: ErrorOptions,
 	) {
-		super(message);
+		super(message, options);
 	}
 }
 export const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -44,8 +46,10 @@ export interface Projection extends Binding {
 	visionStatus: "present" | "deleted";
 	rules: DesignRule[];
 }
-export const bundleLimit = 512 * 1024;
-async function readResponse(response: Response) {
+const bundleLimit = 512 * 1024;
+// A detached ML-DSA-65 signature and its JSON wrapper add less than 8 KiB.
+export const projectionResponseLimit = bundleLimit + 8192;
+async function readResponse(response: Response, limit: number) {
 	const reader = response.body?.getReader();
 	if (!reader) throw new DesignError(2, "Pharaoh returned an empty response.");
 	const chunks: Buffer[] = [];
@@ -54,7 +58,7 @@ async function readResponse(response: Response) {
 		const { value, done } = await reader.read();
 		if (done) break;
 		size += value.length;
-		if (size > bundleLimit) {
+		if (size > limit) {
 			await reader.cancel();
 			throw new DesignError(2, "Pharaoh response exceeds the protocol limit.");
 		}
@@ -84,7 +88,7 @@ async function request(
 		throw new DesignError(3, "Pharaoh is unavailable. Check your connection and retry.");
 	}
 }
-async function checked(response: Response) {
+async function checked(response: Response, limit = bundleLimit) {
 	if (response.status === 401) throw new DesignError(3, "Sign in with pharaoh-mcp design login.");
 	if ([403, 404, 409, 410, 422].includes(response.status))
 		throw new DesignError(
@@ -95,7 +99,7 @@ async function checked(response: Response) {
 		throw new DesignError(3, "Pharaoh is temporarily unavailable. Retry shortly.");
 	if (!response.ok)
 		throw new DesignError(2, `Pharaoh rejected the design request (HTTP ${response.status}).`);
-	return readResponse(response);
+	return readResponse(response, limit);
 }
 export async function authorizedRequest(
 	origin: string,
@@ -114,7 +118,7 @@ export async function authorizedRequest(
 			throw new DesignError(3, "Design sign-in expired. Run pharaoh-mcp design login.");
 		response = await request(origin, path, signal, renewed.creds.access_token, body);
 	}
-	return checked(response);
+	return checked(response, path.endsWith("/projection") ? projectionResponseLimit : bundleLimit);
 }
 export async function resolveBinding(
 	origin: string,
@@ -151,6 +155,8 @@ export async function verifyProjection(
 	binding: Binding,
 	signal: AbortSignal,
 	ci?: CiBinding,
+	pqSignature?: unknown,
+	requirePq = false,
 ): Promise<Projection> {
 	if (typeof token !== "string" || token.length > bundleLimit) throw invalid();
 	const parts = token.split(".");
@@ -179,6 +185,17 @@ export async function verifyProjection(
 		!verify(null, Buffer.from(parts.slice(0, 2).join(".")), key, Buffer.from(parts[2], "base64url"))
 	)
 		throw invalid();
+	// Only local verifier policy determines whether two signatures are required.
+	// A response from an old server, an old artifact, or an unsupported runtime
+	// cannot select legacy verification on behalf of a strict caller.
+	const pins = process.env.PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS;
+	if (designPqRequired(process.env.PHARAOH_DESIGN_REQUIRE_PQ) || requirePq || pins) {
+		try {
+			verifyDesignPq(token, pqSignature, jwks.keys, pins);
+		} catch (cause) {
+			throw new DesignError(2, "Post-quantum design signature verification failed.", { cause });
+		}
+	}
 	const p = JSON.parse(Buffer.from(parts[1], "base64url").toString());
 	const now = Math.floor(Date.now() / 1000);
 	if (
@@ -215,12 +232,17 @@ export async function verifyProjection(
 		rules: p.rules,
 	};
 }
-export async function approvedProjection(origin: string, slug: string, signal: AbortSignal) {
+export async function approvedProjection(
+	origin: string,
+	slug: string,
+	signal: AbortSignal,
+	requirePq = false,
+) {
 	const binding = await resolveBinding(origin, slug, signal);
-	const { bundle } = await authorizedRequest(
+	const { bundle, pqSignature } = await authorizedRequest(
 		origin,
 		`/api/design/repos/${binding.repoId}/projection`,
 		signal,
 	);
-	return verifyProjection(origin, bundle, binding, signal);
+	return verifyProjection(origin, bundle, binding, signal, undefined, pqSignature, requirePq);
 }

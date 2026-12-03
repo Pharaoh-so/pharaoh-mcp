@@ -32,7 +32,7 @@ import { readDesignVision } from "./local/snapshot.js";
 const usage = `pharaoh-mcp design context --target <file> [--search <name>]
 pharaoh-mcp design login [--draft] | logout | evidence [--revision <number>] [--cursor <id>]
 pharaoh-mcp design bootstrap [--eslint] [--maintain] | upgrade | maintain [--off] | uninstall
-pharaoh-mcp design lint [--eslint] [--json]
+pharaoh-mcp design lint [--eslint] [--json] [--require-pq-signature]
 pharaoh-mcp design propose --rules <file.json> --base-revision <number> --reason <text>
 Use --server <origin> for a dedicated Pharaoh installation.`;
 export function safeDesignError(e: unknown) {
@@ -65,6 +65,7 @@ const DESIGN_OPTIONS = {
 	target: { type: "string" },
 	search: { type: "string" },
 	bundle: { type: "string" },
+	"require-pq-signature": { type: "boolean" },
 	rules: { type: "string" },
 	reason: { type: "string" },
 	"base-revision": { type: "string" },
@@ -94,6 +95,8 @@ export async function runDesignCommand(argv: string[]): Promise<number> {
 		}
 		if (positionals.length !== 1) throw new DesignError(2, usage);
 		const [action] = positionals;
+		if (values["require-pq-signature"] && !["lint", "verify-ci"].includes(action))
+			throw new DesignError(2, "Use --require-pq-signature with design lint or verify-ci.");
 		const origin = designOrigin(values.server);
 		await ensureInteractiveLogin(action, origin, values);
 		const signal = AbortSignal.timeout(120000);
@@ -165,7 +168,13 @@ async function runCheckoutAction(
 ): Promise<number> {
 	const { analyzer, checkout } = localDesignCheckout();
 	if (action === "verify-ci" && values.bundle) {
-		const policy = await ciPolicy(origin, checkout, values.bundle, signal);
+		const policy = await ciPolicy(
+			origin,
+			checkout,
+			values.bundle,
+			signal,
+			values["require-pq-signature"],
+		);
 		console.log(
 			`Verified design revision ${policy.revision} at ${process.env.GITHUB_SHA} for this GitHub run.`,
 		);
@@ -199,7 +208,11 @@ async function designLint(
 		origin,
 		checkout,
 		analyzer,
-		{ eslint: values.eslint ?? false, bundle: values.bundle },
+		{
+			eslint: values.eslint ?? false,
+			bundle: values.bundle,
+			requirePq: values["require-pq-signature"],
+		},
 		signal,
 	);
 	if (values.json) console.log(JSON.stringify(report));

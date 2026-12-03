@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Design lint can require Ed25519 and ML-DSA-65 signatures on the same approved policy. Pass `--require-pq-signature` on a current Node 24 LTS installation. An older server or a missing signature makes the check fail.
 - `npx @pharaoh-so/mcp pharaoh_setup --repo <name>` runs Pharaoh's setup from a shell, like the six question tools. An agent that just ran `install` can't call Pharaoh's MCP tools until its next session, so it runs setup this way in the same one.
 - Pharaoh updates itself when you say so. When the session-start notice says a release is out, ask your agent to update Pharaoh (`pharaoh_update`), and the version you already run checks the release; `npx @pharaoh-so/mcp@latest update` does the same from npm's newest code, which runs before it is checked, as with `install`. The release is installed into a private folder from registry.npmjs.org. It is kept only when npm's registry signature and its Sigstore build provenance from the publish workflow of `Pharaoh-so/pharaoh-mcp` match the installed bytes, and nothing is kept when Sigstore can't be reached. It becomes active at your next session start; the running session keeps its version. `~/.pharaoh/runtimes/mcp/update.log` records each step. Windows keeps updating with `install`.
 
