@@ -45,12 +45,44 @@ jobs:
       - name: Frozen standalone install
         run: npm ci --ignore-scripts
       - name: Lint, typecheck, build and all proxy tests
+        id: tests
         run: |
           npm run lint
           npm run typecheck
           npm run build
           npm test
           node --test test/release.test.mjs
+      - name: Report cold Node startup when proxy tests fail
+        if: failure() && steps.tests.outcome == 'failure'
+        run: |
+          # Diagnostic only. The failing test above still blocks the release.
+          node --input-type=module <<'JS'
+          import { spawnSync } from 'node:child_process';
+          const arms = {
+            node: 'process.stdout.write("ok")',
+            hookImports: 'import "./runtime/native-feed-hook.mjs"; process.stdout.write("ok")'
+          };
+          const samples = { node: [], hookImports: [] };
+          for (let round = 0; round < 24; round++) {
+            const order = round % 2 ? ['node', 'hookImports'] : ['hookImports', 'node'];
+            for (const arm of order) {
+              const start = performance.now();
+              const child = spawnSync(process.execPath, ['--input-type=module', '-e', arms[arm]],
+                { encoding: 'utf8', timeout: 2000 });
+              const elapsed = performance.now() - start;
+              if (child.status !== 0 || child.stdout !== 'ok') {
+                console.log('Startup diagnostic unavailable for', arm);
+                process.exit(0);
+              }
+              if (round >= 4) samples[arm].push(elapsed);
+            }
+          }
+          for (const [arm, times] of Object.entries(samples)) {
+            times.sort((a, b) => a - b);
+            const p95 = times[Math.ceil(0.95 * times.length) - 1];
+            console.log(arm, 'startup p95 (ms)', p95.toFixed(1), 'on', process.version, process.arch);
+          }
+          JS
       - name: Verify source boundary and pack the release once
         id: pack
         run: node scripts/release.mjs prepare release
