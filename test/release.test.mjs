@@ -419,6 +419,14 @@ function assertSourceBoundAssets(assets, missingAssetsMessage, unlistedPath) {
 	}
 }
 
+test("native save assets must ship together from verified source", () => {
+	assertSourceBoundAssets(
+		["runtime/feed-native-host.d.mts", "runtime/feed-native-host.mjs", "runtime/feed-saves.mjs"],
+		/Missing Native save npm assets/,
+		"runtime/feed-saves-unlisted.mjs",
+	);
+});
+
 test("the change review completion mod and installer must ship together from verified source", () => {
 	assertSourceBoundAssets(
 		["hooks/change-review-completion.js", "project-memory/change-review-plugin.mjs"],

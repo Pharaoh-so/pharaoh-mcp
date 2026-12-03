@@ -128,6 +128,12 @@ const NATIVE_CONTEXT_PACK_PATHS = [
 	...NATIVE_CONTEXT_RAW_PATHS,
 	...NATIVE_CONTEXT_MODULES.flatMap((name) => [`dist/${name}.js`, `dist/${name}.d.ts`]),
 ];
+// The native save notice introduces these three source-bound files together.
+const NATIVE_SAVE_PATHS = [
+	"runtime/feed-native-host.d.mts",
+	"runtime/feed-native-host.mjs",
+	"runtime/feed-saves.mjs",
+];
 const FEED_RECAP_PATHS = ["runtime/feed-recap.d.mts", "runtime/feed-recap.mjs"];
 // Every proxy connection to Pharaoh goes through this hybrid post-quantum TLS transport.
 const PQ_TRANSPORT_PATHS = ["runtime/pharaoh-tls.d.mts", "runtime/pharaoh-tls.mjs"];
@@ -224,6 +230,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				NATIVE_RUNTIME_PACK_PATHS.includes(path) ||
 				NATIVE_CONTEXT_PACK_PATHS.includes(path) ||
 				FEED_RECAP_PATHS.includes(path) ||
+				NATIVE_SAVE_PATHS.includes(path) ||
 				PQ_TRANSPORT_PATHS.includes(path) ||
 				UPDATE_RUNTIME_PACK_PATHS.includes(path) ||
 				LOCAL_WORKTREE_PACK_PATHS.includes(path) ||
@@ -247,6 +254,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Native runtime", NATIVE_RUNTIME_PACK_PATHS, NATIVE_RUNTIME_PACK_PATHS],
 		["Native context", NATIVE_CONTEXT_PACK_PATHS, NATIVE_CONTEXT_SOURCE_PATHS],
 		["Feed recap", FEED_RECAP_PATHS, FEED_RECAP_PATHS],
+		["Native save", NATIVE_SAVE_PATHS, NATIVE_SAVE_PATHS],
 		["PQ transport", PQ_TRANSPORT_PATHS, PQ_TRANSPORT_PATHS],
 		["Update notice", UPDATE_NOTICE_PACK_PATHS, UPDATE_NOTICE_PACK_PATHS],
 		["Update launcher", UPDATE_LAUNCHER_PACK_PATHS, UPDATE_LAUNCHER_PACK_PATHS],
@@ -422,6 +430,7 @@ export function validateArtifact(directory, expectedCommit, expectedManifestHash
 		...NATIVE_RUNTIME_PACK_PATHS,
 		...NATIVE_CONTEXT_RAW_PATHS,
 		...FEED_RECAP_PATHS,
+		...NATIVE_SAVE_PATHS,
 		...PQ_TRANSPORT_PATHS,
 		...UPDATE_RUNTIME_PACK_PATHS,
 		...LOCAL_WORKTREE_RAW_PATHS,
