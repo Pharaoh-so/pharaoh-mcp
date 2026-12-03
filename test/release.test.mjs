@@ -388,7 +388,10 @@ function assertSourceBoundAssets(assets, missingAssetsMessage, unlistedPath) {
 	for (const missing of assets) {
 		const partial = complete.filter((path) => path !== missing);
 		assert.throws(() => verifyPackPaths(partial, [], complete), missingAssetsMessage);
-		assert.throws(() => verifyPackPaths(complete, [], partial), /incomplete in the verified source/);
+		assert.throws(
+			() => verifyPackPaths(complete, [], partial),
+			/incomplete in the verified source/,
+		);
 	}
 	assert.throws(() => verifyPackPaths(complete), /verified source/);
 	assert.throws(
@@ -487,18 +490,29 @@ test("change review is optional until introduced, then requires its complete sou
 	verifyPackPaths(complete, [], complete);
 	for (const missing of review) {
 		assert.throws(
-			() => verifyPackPaths(complete.filter((path) => path !== missing), [], complete),
+			() =>
+				verifyPackPaths(
+					complete.filter((path) => path !== missing),
+					[],
+					complete,
+				),
 			/Missing Change review npm assets/,
 		);
 		assert.throws(
-			() => verifyPackPaths(complete, [], complete.filter((path) => path !== missing)),
+			() =>
+				verifyPackPaths(
+					complete,
+					[],
+					complete.filter((path) => path !== missing),
+				),
 			/Change review is absent or incomplete in the verified source/,
 		);
 	}
 	assert.throws(() => verifyPackPaths(paths, [], complete), /Missing Change review npm assets/);
 	assert.throws(() => verifyPackPaths(complete), /verified source/);
 	assert.throws(
-		() => verifyPackPaths([...complete, "project-memory/change-review-receipts.json"], [], complete),
+		() =>
+			verifyPackPaths([...complete, "project-memory/change-review-receipts.json"], [], complete),
 		/Unexpected npm file/,
 	);
 	const item = fixture(complete);
@@ -1077,9 +1091,12 @@ test("publish permissions are separated from package builds and write access", (
 	const require = createRequire(import.meta.url);
 	const releaseTools = createRequire(require.resolve("@eslint/eslintrc/package.json"));
 	const { jobs } = releaseTools("js-yaml").load(workflow);
-	const smoke = jobs["design-smoke"], quality = jobs.quality;
+	const smoke = jobs["design-smoke"],
+		quality = jobs.quality;
 	assert.deepEqual(smoke.permissions, { contents: "read" });
-	assert.ok(smoke.steps.some(step => step.run?.includes("node --test test/design-workflow.test.mjs")));
+	assert.ok(
+		smoke.steps.some((step) => step.run?.includes("node --test test/design-workflow.test.mjs")),
+	);
 	assert.equal(quality.needs, "design-smoke");
 	assert.equal(quality.if, "always()");
 	const guard = quality.steps[0];
@@ -1089,6 +1106,11 @@ test("publish permissions are separated from package builds and write access", (
 		if (result === "success") check();
 		else assert.throws(check);
 	}
+	const signer = workflow.split("\n  evidence:\n")[1].split("\n  publish:\n")[0];
+	assert.match(signer, /environment: npm-publish/);
+	assert.match(signer, /permissions:\n {6}contents: write\n {4}steps:/);
+	assert.doesNotMatch(signer, /id-token|npm ci|npm run|NPM_TOKEN/);
+	assert.deepEqual(jobs.publish.needs, ["quality", "evidence"]);
 	const publisher = workflow.split("\n  publish:\n")[1].split("\n  tag:\n")[0];
 	assert.match(publisher, /environment: npm-publish/);
 	assert.match(publisher, /needs\.quality\.outputs\.should-publish == 'true'/);
@@ -1098,4 +1120,23 @@ test("publish permissions are separated from package builds and write access", (
 	assert.doesNotMatch(publisher, /npm ci|npm run|NPM_TOKEN|NODE_AUTH_TOKEN|contents: write/);
 	assert.match(workflow, /cancel-in-progress: false/);
 	assert.match(workflow, /node --test test\/release\.test\.mjs/);
+});
+
+test("release signing takes both keys or none, and signs only under keys clients pin", async () => {
+	const { releaseKeys, signingPins } = await import("../scripts/sign-release.mjs");
+	const { generateKeyPairSync } = await import("node:crypto");
+	assert.equal(releaseKeys({}), null);
+	assert.throws(
+		() => releaseKeys({ PHARAOH_RELEASE_SIGNING_JWK: "{}" }),
+		/both release signing keys/,
+	);
+	const jwk = (type) => ({
+		...generateKeyPairSync(type).privateKey.export({ format: "jwk" }),
+		kid: type,
+	});
+	const keys = { ed25519: jwk("ed25519"), mlDsa65: jwk("ml-dsa-65") };
+	const own = signingPins(keys, { ed25519: [], mlDsa65: [] });
+	assert.ok(own.ed25519[0].length === 43 && own.mlDsa65[0].length === 43);
+	const pinned = { ed25519: ["a".repeat(43)], mlDsa65: ["b".repeat(43)] };
+	assert.equal(signingPins(keys, pinned), pinned);
 });
