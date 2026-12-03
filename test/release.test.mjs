@@ -434,6 +434,14 @@ test("post-quantum design verification files must match the complete promoted so
 	);
 });
 
+test("native feed recap files must match the complete promoted source", () => {
+	assertSourceBoundAssets(
+		["runtime/feed-recap.d.mts", "runtime/feed-recap.mjs"],
+		/Missing Feed recap/,
+		"runtime/feed-recap-unlisted.mjs",
+	);
+});
+
 test("the design contract and ESLint runtime must ship together from verified source", () => {
 	assertSourceBoundAssets(
 		["runtime/design-contract.d.mts", "runtime/design-contract.mjs", "runtime/design-eslint.mjs"],
