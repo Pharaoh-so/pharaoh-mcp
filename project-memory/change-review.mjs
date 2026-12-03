@@ -17,12 +17,25 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { RECOVERED_CAPTURE_START } from "./capture.mjs";
 import { readActiveMemoryClients } from "./client-settings.mjs";
 import { atomicWrite, gitRawBefore, REPO, shellWord, updateLocalState } from "./local.mjs";
 import { changeReviewEnabled } from "./preferences.mjs";
 import { localReviewHooksInstalled } from "./user-target.mjs";
 
 const TTL = 12 * 60 * 60 * 1000;
+const RETRY_TTL = 30_000;
+const RETRY_FIELDS = new Set([
+	"version",
+	"key",
+	"root",
+	"repo",
+	"installRoot",
+	"expires",
+	"retryPhase",
+	"retryToken",
+	"nativeTurn",
+]);
 const MAX_DIFF = 2 * 1024 * 1024;
 const MAX_INPUT = 128 * 1024 * 1024;
 const MAX_FILES = 12_000;
@@ -166,11 +179,17 @@ function identity(input, options) {
 		!realpathSync(input.cwd ?? root).startsWith(`${root}${sep}`)
 	)
 		return;
-	if (!REPO.test(options.target.repo)) return;
+	if (typeof options.target.repo !== "string" || !REPO.test(options.target.repo)) return;
 	const key = sha(`${options.client}\0${input.session_id}\0${root}`);
 	const turn = input.turn_id ?? input.prompt_id;
-	if (turn !== undefined && (typeof turn !== "string" || turn.length > 256)) return;
-	return { key, root, turn, repo: options.target.repo, installRoot: options.scope?.root ?? null };
+	if (turn !== undefined && !validClassicId(turn)) return;
+	return {
+		key,
+		root,
+		turn,
+		repo: options.target.repo.toLowerCase(),
+		installRoot: options.scope?.root ?? null,
+	};
 }
 
 function enabled(options) {
@@ -265,54 +284,185 @@ export function cleanupReviewRuns(directory, now = Date.now()) {
 	return removed;
 }
 
-/** Begin an actual native user turn; clients without prompt IDs receive a local nonce. */
+function validClassicId(value) {
+	return typeof value === "string" && value.length > 0 && value.length <= 256;
+}
+
+function validNonce(value) {
+	return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+}
+
+function belongsToCheckout(state, who) {
+	return (
+		state?.version === 1 &&
+		state.key === who.key &&
+		state.root === who.root &&
+		typeof state.repo === "string" &&
+		REPO.test(state.repo) &&
+		(state.installRoot === undefined ||
+			state.installRoot === null ||
+			state.installRoot === who.root) &&
+		Number.isFinite(state.expires)
+	);
+}
+
+// The session and checkout own the file. Origin and installation decide which stored
+// result can be used; a change of either still permits a fresh eligible prompt.
+function sameOwner(state, who) {
+	return (
+		state.repo.toLowerCase() === who.repo &&
+		(!Object.hasOwn(state, "installRoot") || state.installRoot === who.installRoot)
+	);
+}
+
+function isReviewTurn(state, who) {
+	return (
+		belongsToCheckout(state, who) &&
+		!Object.hasOwn(state, "retryPhase") &&
+		validNonce(state.turn) &&
+		typeof state.baseline === "string" &&
+		/^[a-f0-9]{64}$/.test(state.baseline) &&
+		typeof state.attempted === "boolean" &&
+		(state.nativeTurn === undefined || validClassicId(state.nativeTurn)) &&
+		(state.retryToken === undefined || validNonce(state.retryToken))
+	);
+}
+
+function matches(state, who, now) {
+	return (
+		isReviewTurn(state, who) &&
+		sameOwner(state, who) &&
+		state.expires > now &&
+		(!who.turn || state.nativeTurn === who.turn)
+	);
+}
+
+function isRetry(state, who, now) {
+	return (
+		belongsToCheckout(state, who) &&
+		Object.hasOwn(state, "installRoot") &&
+		state.expires <= now + RETRY_TTL &&
+		validNonce(state.retryToken) &&
+		["reserved", "authorized", "spent", "retired"].includes(state.retryPhase) &&
+		Object.keys(state).every((field) => RETRY_FIELDS.has(field)) &&
+		(state.nativeTurn === undefined ||
+			(state.retryPhase !== "reserved" && validClassicId(state.nativeTurn)))
+	);
+}
+
+// A read-only result uses the same lock without rewriting private state. For transitions,
+// validate the file descriptor under lock so a symlink, hard link or unsafe mode cannot arm a retry.
+function lockedTurn(who, options, transition) {
+	const name = stateName(who.key);
+	let readResult;
+	const written = updateLocalState(
+		options.directory,
+		name,
+		(previous) => {
+			const state =
+				previous === undefined
+					? undefined
+					: JSON.parse(privateBytes(join(options.directory, name), 8192));
+			timeLeft(options.deadline ?? Infinity);
+			const change = transition(state, options.now ?? Date.now());
+			if (change?.state) return change;
+			readResult = change?.context;
+		},
+		options.now ?? Date.now(),
+	);
+	return written ?? readResult;
+}
+
+function newTurn(who, manifest, now) {
+	return {
+		version: 1,
+		key: who.key,
+		root: who.root,
+		repo: who.repo,
+		installRoot: who.installRoot,
+		nativeTurn: who.turn,
+		turn: randomUUID(),
+		baseline: manifest.codeFingerprint,
+		expires: now + TTL,
+		attempted: false,
+	};
+}
+
+function retryState(who, phase, now) {
+	return {
+		version: 1,
+		key: who.key,
+		root: who.root,
+		repo: who.repo,
+		installRoot: who.installRoot,
+		expires: now + RETRY_TTL,
+		retryPhase: phase,
+		retryToken: randomUUID(),
+	};
+}
+
+/** Begin an eligible classic prompt, authorizing its one cold retry before scanning. */
 export function beginReviewTurn(input, options) {
 	try {
 		if (!enabled(options)) return;
 		const who = identity(input, options);
 		if (!who) return;
+		const permit = lockedTurn(who, options, (state, now) => {
+			if (state === undefined) return { context: { previousTurn: null } };
+			const ordinary = isReviewTurn(state, who);
+			if (!ordinary && !isRetry(state, who, now)) return;
+			const distinctPrompt = who.turn && state.nativeTurn && who.turn !== state.nativeTurn;
+			if (
+				!sameOwner(state, who) ||
+				(!ordinary &&
+					(state.expires <= now || (state.retryPhase === "authorized" && distinctPrompt)))
+			) {
+				const retired = retryState(who, "retired", now);
+				return { state: retired, context: { retiredToken: retired.retryToken } };
+			}
+			if (ordinary) return { context: { previousTurn: state.turn } };
+			if (state.retryPhase === "retired") return { context: { retiredToken: state.retryToken } };
+			if (state.retryPhase !== "reserved") return;
+			return {
+				state: { ...state, retryPhase: "authorized", nativeTurn: who.turn },
+				context: { retryToken: state.retryToken },
+			};
+		});
+		if (!permit) return;
 		const manifest = reviewManifest(who.root, options.deadline);
-		const now = options.now ?? Date.now();
-		return updateLocalState(
-			options.directory,
-			stateName(who.key),
-			(previous) => {
-				if (who.turn && previous?.nativeTurn === who.turn && previous.expires > now)
-					return { state: previous, context: previous.turn };
-				const turn = randomUUID();
-				return {
-					state: {
-						version: 1,
-						key: who.key,
-						root: who.root,
-						repo: options.target.repo,
-						nativeTurn: who.turn,
-						installRoot: who.installRoot,
-						turn,
-						baseline: manifest.codeFingerprint,
-						expires: now + TTL,
-						attempted: false,
-					},
-					context: turn,
-				};
-			},
-			now,
-		);
+		return lockedTurn(who, options, (state, now) => {
+			if (permit.retryToken) {
+				if (
+					!isRetry(state, who, now) ||
+					!sameOwner(state, who) ||
+					state.retryToken !== permit.retryToken ||
+					state.retryPhase !== "authorized" ||
+					state.nativeTurn !== who.turn ||
+					state.expires <= now
+				)
+					return;
+			} else if (permit.retiredToken) {
+				if (
+					!isRetry(state, who, now) ||
+					!sameOwner(state, who) ||
+					state.retryToken !== permit.retiredToken ||
+					state.retryPhase !== "retired"
+				)
+					return;
+			} else if (state === undefined) {
+				if (permit.previousTurn !== null) return;
+			} else {
+				if (!isReviewTurn(state, who) || !sameOwner(state, who)) return;
+				if (who.turn && matches(state, who, now)) return { context: state.turn };
+				if (state.turn !== permit.previousTurn) return;
+			}
+			const turn = newTurn(who, manifest, now);
+			if (permit.retryToken) turn.retryToken = permit.retryToken;
+			return { state: turn, context: turn.turn };
+		});
 	} catch {
 		/* Optional review never prevents the original task. */
 	}
-}
-
-function matches(state, who, now) {
-	return (
-		state?.version === 1 &&
-		state.root === who.root &&
-		state.repo === who.repo &&
-		state.key === who.key &&
-		(!Object.hasOwn(state, "installRoot") || state.installRoot === who.installRoot) &&
-		state.expires > now &&
-		(!who.turn || state.nativeTurn === who.turn)
-	);
 }
 
 /** Add the locally generated prompt identity to legacy capture only; review receives the original event. */
@@ -322,17 +472,22 @@ export function reviewTurnInput(input, options) {
 		if (!enabled(options)) return input;
 		const who = identity(input, options);
 		if (!who) return input;
-		const now = options.now ?? Date.now();
 		return (
-			updateLocalState(
-				options.directory,
-				stateName(who.key),
-				(state) => {
-					if (!matches(state, who, now)) return;
-					return { state, context: { ...input, prompt_id: state.turn } };
-				},
-				now,
-			) ?? input
+			lockedTurn(who, options, (state, now) => {
+				if (!matches(state, who, now)) return;
+				const recovered = state.recoveredAtStart === true;
+				const captureId = recovered ? (state.nativeTurn ?? state.turn) : state.turn;
+				const event = { ...input, prompt_id: captureId };
+				if (
+					recovered &&
+					state.nativeTurn === undefined &&
+					validNonce(state.completionTurn) &&
+					validNonce(state.retryToken) &&
+					state.recoveredStartedAt === state.expires - TTL
+				)
+					event[RECOVERED_CAPTURE_START] = state.recoveredStartedAt;
+				return { context: event };
+			}) ?? input
 		);
 	} catch {
 		return input;
@@ -495,53 +650,120 @@ export function observeReviewTool(input, options) {
 	}
 }
 
-/** Read the preceding classic nonce before the native prompt enters the session. */
+/** Read the preceding nonce, reserving one short-lived retry on a genuinely cold submission. */
 export function completionBoundary(input, options) {
 	try {
 		if (!enabled(options)) return;
 		const who = identity(input, options);
 		if (!who) return;
-		privateDirectory(options.directory);
-		try {
-			const previous = JSON.parse(privateBytes(join(options.directory, stateName(who.key)), 8192));
-			if (previous.key === who.key && ID.test(previous.turn))
-				return { previousReviewTurn: previous.turn };
-		} catch (error) {
-			if (error.code === "ENOENT") return { previousReviewTurn: null };
-		}
+		return lockedTurn(who, options, (state, now) => {
+			if (state === undefined) {
+				const reservation = retryState(who, "reserved", now);
+				return {
+					state: reservation,
+					context: { previousReviewTurn: null, retryToken: reservation.retryToken },
+				};
+			}
+			const ordinary = isReviewTurn(state, who);
+			if (ordinary && sameOwner(state, who) && !(state.retryToken && !state.completionTurn))
+				return { context: { previousReviewTurn: state.turn } };
+			if (!ordinary && !isRetry(state, who, now)) return;
+			// Supersession also revokes a cold classic baseline whose native start never bound it.
+			// A fresh submission revokes all older retry/commit permits under the same lock.
+			// Its classic hook may write an ordinary baseline, without inheriting authorization.
+			return { state: retryState(who, "retired", now), context: { previousReviewTurn: null } };
+		});
 	} catch {
 		/* Unreadable prior state cannot authenticate a new prompt. */
 	}
 }
 
-/** Pair native turn.start with the new classic nonce created after prompt.submit. */
+/** Bind the new classic nonce or spend its authorized retry before foreground work begins. */
 export function bindCompletionTurn(input, options) {
 	try {
 		const prior = input.previous_review_turn;
 		const native = input.completion_turn_id;
-		if (!enabled(options) || !ID.test(native) || !(prior === null || ID.test(prior))) return;
+		const token = input.retry_token;
+		if (
+			!enabled(options) ||
+			!validNonce(native) ||
+			!(prior === null || validNonce(prior)) ||
+			(token !== undefined && (prior !== null || !validNonce(token)))
+		)
+			return;
 		const who = identity(input, options);
 		if (!who) return;
-		const now = options.now ?? Date.now();
-		return updateLocalState(
-			options.directory,
-			stateName(who.key),
-			(state) => {
+		const binding = lockedTurn(who, options, (state, now) => {
+			if (matches(state, who, now)) {
 				if (
-					!matches(state, who, now) ||
 					state.installRoot !== who.installRoot ||
 					state.turn === prior ||
+					state.retryToken !== token ||
 					state.attempted ||
 					(state.completionTurn && state.completionTurn !== native)
 				)
 					return;
 				return { state: { ...state, completionTurn: native }, context: { reviewTurn: state.turn } };
-			},
-			now,
-		);
+			}
+			if (
+				!isRetry(state, who, now) ||
+				!sameOwner(state, who) ||
+				state.retryToken !== token ||
+				state.expires <= now
+			)
+				return;
+			if (who.turn && state.nativeTurn !== who.turn) return;
+			if (state.retryPhase === "reserved") return { state: { ...state, retryPhase: "spent" } };
+			if (state.retryPhase !== "authorized") return;
+			return {
+				state: { ...state, retryPhase: "spent" },
+				context: { nativeTurn: state.nativeTurn },
+			};
+		});
+		if (!binding || binding.reviewTurn) return binding;
+		const manifest = reviewManifest(who.root, options.deadline);
+		return lockedTurn(who, options, (state, now) => {
+			if (
+				!isRetry(state, who, now) ||
+				!sameOwner(state, who) ||
+				state.retryPhase !== "spent" ||
+				state.retryToken !== token ||
+				state.nativeTurn !== binding.nativeTurn ||
+				state.expires <= now
+			)
+				return;
+			const turn = newTurn({ ...who, turn: binding.nativeTurn }, manifest, now);
+			return {
+				state: {
+					...turn,
+					completionTurn: native,
+					retryToken: token,
+					recoveredAtStart: true,
+					recoveredStartedAt: now,
+				},
+				context: {
+					reviewTurn: turn.turn,
+					recovered: true,
+					...(binding.nativeTurn === undefined && { needsCaptureNonce: true }),
+				},
+			};
+		});
 	} catch {
 		/* Ambiguous or stale native observations earn no receipt. */
 	}
+}
+
+function matchesCompletionClaim(input, state) {
+	if (!validNonce(input.completion_turn_id) || input.completion_turn_id !== state.completionTurn)
+		return false;
+	if (input.retry_token === undefined) return input.review_turn === state.turn;
+	// The native bridge may lose its response after the pre-edit recovery was committed.
+	return (
+		input.review_turn === undefined &&
+		state.recoveredAtStart === true &&
+		validNonce(input.retry_token) &&
+		input.retry_token === state.retryToken
+	);
 }
 
 function claimVerifiedReview(input, options, display) {
@@ -549,66 +771,58 @@ function claimVerifiedReview(input, options, display) {
 		if (!enabled(options)) return;
 		const who = identity(input, options);
 		if (!who) return;
-		const now = options.now ?? Date.now();
-		return updateLocalState(
-			options.directory,
-			stateName(who.key),
-			(state) => {
-				if (!matches(state, who, now) || !state.reviewId) return;
-				if (display) {
-					if (
-						state.delivered ||
-						state.installRoot !== who.installRoot ||
-						!ID.test(input.completion_turn_id) ||
-						state.completionTurn !== input.completion_turn_id ||
-						state.turn !== input.review_turn
-					)
-						return;
-				} else if (state.captureCheckTaken || state.delivered) return;
-				const run = readReviewRun(options.directory, state.reviewId);
+		return lockedTurn(who, options, (state, now) => {
+			if (!matches(state, who, now) || !state.reviewId) return;
+			if (display) {
 				if (
-					run.turn !== state.turn ||
-					run.key !== who.key ||
-					run.root !== who.root ||
-					run.repo !== who.repo ||
-					(run.scope?.root ?? null) !== who.installRoot
+					state.delivered ||
+					state.installRoot !== who.installRoot ||
+					!matchesCompletionClaim(input, state)
 				)
 					return;
-				if (run.phase !== "verified" || !run.receipt) {
-					if (!display && input.stop_hook_active === true) {
-						run.phase = "unproven";
-						writeReviewRun(options.directory, run);
-					}
-					return;
+			} else if (state.captureCheckTaken || state.delivered) return;
+			const run = readReviewRun(options.directory, state.reviewId);
+			if (
+				run.turn !== state.turn ||
+				run.key !== who.key ||
+				run.root !== who.root ||
+				typeof run.repo !== "string" ||
+				run.repo.toLowerCase() !== who.repo ||
+				(run.scope?.root ?? null) !== who.installRoot
+			)
+				return;
+			if (run.phase !== "verified" || !run.receipt) {
+				if (!display && input.stop_hook_active === true) {
+					run.phase = "unproven";
+					writeReviewRun(options.directory, run);
 				}
-				if (!display && options.captureEnabled === false) return;
-				if (reviewManifest(who.root, options.deadline).fingerprint !== run.receipt.finalFingerprint)
-					return;
-				const proof = join(realpathSync(options.directory), `proof-${run.id}.json`);
-				// Old private records can still supply their existing capture check. Visible delivery
-				// requires the verified artifact written by this version to remain byte-identical.
-				if (
-					(display || run.receipt.proofHash) &&
-					(run.receipt.path !== proof ||
-						sha(privateBytes(proof, MAX_RUN)) !== run.receipt.proofHash)
-				)
-					return;
-				if (display) {
-					const message = `Pharaoh caught: ${run.finding.replace(/[.!?]+$/, "")}. Test failed before the fix; passed after. Proof: ${proof}`;
-					return { state: { ...state, delivered: true }, context: { message } };
-				}
-				if (!run.receipt.command) return;
-				return {
-					state: { ...state, captureCheckTaken: true },
-					context: {
-						paths: run.receipt.repairedPaths,
-						check: run.receipt.command,
-						evidence: "the same behavioral test failed before repair and passed afterward",
-					},
-				};
-			},
-			now,
-		);
+				return;
+			}
+			if (!display && options.captureEnabled === false) return;
+			if (reviewManifest(who.root, options.deadline).fingerprint !== run.receipt.finalFingerprint)
+				return;
+			const proof = join(realpathSync(options.directory), `proof-${run.id}.json`);
+			// Old private records can still supply their existing capture check. Visible delivery
+			// requires the verified artifact written by this version to remain byte-identical.
+			if (
+				(display || run.receipt.proofHash) &&
+				(run.receipt.path !== proof || sha(privateBytes(proof, MAX_RUN)) !== run.receipt.proofHash)
+			)
+				return;
+			if (display) {
+				const message = `Pharaoh caught: ${run.finding.replace(/[.!?]+$/, "")}. Test failed before the fix; passed after. Proof: ${proof}`;
+				return { state: { ...state, delivered: true }, context: { message } };
+			}
+			if (!run.receipt.command) return;
+			return {
+				state: { ...state, captureCheckTaken: true },
+				context: {
+					paths: run.receipt.repairedPaths,
+					check: run.receipt.command,
+					evidence: "the same behavioral test failed before repair and passed afterward",
+				},
+			};
+		});
 	} catch {
 		/* A stale or absent proof is never displayed as a success. */
 	}

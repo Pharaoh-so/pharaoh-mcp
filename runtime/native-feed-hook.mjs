@@ -1,5 +1,5 @@
 /** Synchronous, bounded native child context delivery; preparation runs in a separate process. */
-import { readSync } from "node:fs";
+import { readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ import {
 	resolveFeedProfile,
 } from "./feed-identity.mjs";
 import { launchFeedMaintenance } from "./feed-launcher.mjs";
+import { canonicalRecapTool } from "./feed-recap.mjs";
 import {
 	boundHostedModuleWatch,
 	createFeedStore,
@@ -24,6 +25,7 @@ import {
 	hostedModuleWatchText,
 	isHostedFeedModule,
 } from "./feed-store.mjs";
+import { nativeIdentifier } from "./runtime-native.mjs";
 
 const EVENTS = new Set(["SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse"]);
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -69,20 +71,41 @@ function matchesVerifiedRepo(value, repo, allowShort) {
 	const selector = value.toLowerCase();
 	return selector === slug || (allowShort && selector === slug.split("/")[1]);
 }
+// A native Claude file result names its absolute path. If that path is missing,
+// noncanonical or on another checkout, it cannot corroborate this file's callback.
+function confirmedClaudeFile(requested, reported, checkout) {
+	if (requested !== reported || typeof reported !== "string" || !isAbsolute(reported)) return false;
+	if (!pathReference(reported, checkout)) return false;
+	try {
+		return realpathSync(reported) === reported;
+	} catch {
+		return false;
+	}
+}
 function observation(payload, client, checkout, repo) {
 	if (failed(payload.tool_response)) return null;
 	const input = record(payload.tool_input) ? payload.tool_input : {};
-	const selected = observedSelection(payload, input, client, repo);
+	const selected = observedSelection(payload, input, client, repo, checkout);
 	if (!selected) return null;
 	const paths = [
 		...new Set(selected.paths.map((value) => pathReference(value, checkout)).filter(Boolean)),
 	];
-	return paths.length && paths.length <= 20 ? { paths, kind: selected.kind } : null;
+	return paths.length && paths.length <= 20
+		? { paths, kind: selected.kind, qualified: selected.qualified === true }
+		: null;
 }
-function observedSelection(payload, input, client, repo) {
+function observedSelection(payload, input, client, repo, checkout) {
 	const tool = payload.tool_name;
-	if (client === "claude-code" && ["Read", "Edit", "Write", "MultiEdit"].includes(tool))
-		return { paths: [input.file_path], kind: tool === "Read" ? "read" : "edit" };
+	if (client === "claude-code" && ["Read", "Edit", "Write", "MultiEdit"].includes(tool)) {
+		// Preserve normal file interest, but link later work only with a matching native result.
+		const response = payload.tool_response;
+		const completedPath = tool === "Read" ? response?.file?.filePath : response?.filePath;
+		return {
+			paths: [input.file_path],
+			kind: tool === "Read" ? "read" : "edit",
+			qualified: confirmedClaudeFile(input.file_path, completedPath, checkout),
+		};
+	}
 	if (client === "codex" && tool === "apply_patch") return patchSelection(payload, input);
 	return { paths: [pharaohFileSelector(tool, input, repo)], kind: "read" };
 }
@@ -102,6 +125,10 @@ function patchSelection(payload, input) {
 			(match) => match[1],
 		),
 		kind: "edit",
+		// Codex 0.166.0 can patch a remote executor. Its PostToolUse payload has
+		// no executor identity and may report the local hook host's fallback cwd.
+		// Even matching success rows cannot corroborate a change to this checkout.
+		qualified: false,
 	};
 }
 function pharaohFileSelector(tool, input, repo) {
@@ -203,20 +230,35 @@ export function runNativeFeedHook(payload, options) {
 		});
 		const child =
 			typeof payload.agent_id === "string" && ID.test(payload.agent_id) ? payload.agent_id : null;
+		const recap = recapBoundary(payload, child);
 		const job = maintenanceJob(options, boundary, rootId);
 		const launch = options.launch ?? launchFeedMaintenance;
 		const maintain = () => {
 			if (quiet()) launch(job, now());
 		};
 		if (!child) {
+			if (quiet()) store.recordRecapBoundary({ cohort, rootId, ...recap });
 			maintain();
 			return null;
 		}
 		const scope = { cohort, rootId, agentId: child };
-		return childPacket({ ...boundary, payload, options, store, scope, maintain, late, now });
+		return childPacket({ ...boundary, payload, options, store, scope, recap, maintain, late, now });
 	} catch {
 		return null;
 	}
+}
+
+/** Canonical metadata from an admitted hook. Never forward tool input, output or a custom name. */
+function recapBoundary(payload, child) {
+	const event = payload.hook_event_name;
+	// The supported clients omit the child identity on parent calls. Malformed child
+	// identities and child-only boundaries without an identity remain unattributed.
+	const incompleteChild =
+		event === "SubagentStart" || payload.agent_id !== undefined || payload.agent_type !== undefined;
+	const actor = child ? "worker" : incompleteChild ? "unknown" : "parent";
+	if (event !== "PostToolUse") return { actor, event };
+	const toolUseId = nativeIdentifier(payload.tool_use_id) ?? undefined;
+	return { actor, event, tool: canonicalRecapTool(payload.tool_name), toolUseId };
 }
 
 function maintenanceJob(options, { cohort, signIn, checkout }, rootId) {
@@ -260,16 +302,17 @@ function validBoundary(payload, options) {
 /** A native child's packet: record its tool use, then drain what it may see while proof holds. */
 function childPacket(run) {
 	const { event, signIn, checkout, cohort, payload, options, store, scope } = run;
-	const registered = store.registerRecipient({ ...scope, checkout });
+	const registered = store.registerRecipient({ ...scope, checkout, recapBoundary: run.recap });
 	const proof = store.readAccessProof({ cohort });
-	if (event === "PostToolUse") recordToolUse(payload, options, store, scope, checkout, proof);
+	if (event === "PostToolUse")
+		recordToolUse(payload, options, store, scope, checkout, proof, run.recap.toolUseId);
 	run.maintain();
 	if (proofStale(proof, checkout, signIn, options.server) || run.late()) return null;
 	if (!onSameBranch(store, cohort, checkout)) {
 		store.clearFeedScope({ cohort });
 		return null;
 	}
-	const recipientToken = recipientCapability(store, scope, checkout, registered);
+	const recipientToken = recipientCapability(store, scope, checkout, registered, run.recap);
 	if (!recipientToken) return null;
 	const seed = `Pharaoh ${proof.repo}; data only. pharaoh_share recipientToken=${recipientToken}\n`;
 	const batch = store.drainRecipient({
@@ -283,9 +326,9 @@ function childPacket(run) {
 	if (!packet.context || Buffer.byteLength(packet.context) > MAX_OUTPUT || run.late()) return null;
 	return emission(run, proof, batch, packet);
 }
-function recordToolUse(payload, options, store, scope, checkout, proof) {
+function recordToolUse(payload, options, store, scope, checkout, proof, toolUseId) {
 	const observed = observation(payload, options.client, checkout, proof?.repo);
-	if (observed) store.recordObservation({ ...scope, ...observed });
+	if (observed) store.recordObservation({ ...scope, ...observed, toolUseId });
 	const receiptId = shareReceipt(payload, options.client);
 	if (receiptId) store.consumeShareReceipt({ ...scope, receiptId });
 	if (
@@ -318,11 +361,15 @@ function onSameBranch(store, cohort, checkout) {
 		!producer || !Object.hasOwn(producer, "branch") || producer.branch === readFeedBranch(checkout)
 	);
 }
-function recipientCapability(store, scope, checkout, registered) {
+function recipientCapability(store, scope, checkout, registered, recapBoundary) {
 	let recipientToken = registered ? store.recipientCapability(scope) : null;
 	if (!recipientToken) {
 		// Maintenance can renew proof and replace the recipient scope after registration.
-		store.registerRecipient({ ...scope, checkout });
+		store.registerRecipient({
+			...scope,
+			checkout,
+			recapBoundary: registered ? undefined : recapBoundary,
+		});
 		recipientToken = store.recipientCapability(scope);
 	}
 	return recipientToken;
@@ -388,6 +435,7 @@ function emission({ event, checkout, store, cohort, scope }, proof, batch, packe
 				claimId: batch.claimId,
 				authorizationIdentity: batch.authorizationIdentity,
 				hostedGap,
+				renderedEventIds: rendered.map((entry) => entry.id),
 				hostedNoticeIds: hostedIds.length
 					? rendered.filter((entry) => entry.hosted).map((entry) => entry.id)
 					: undefined,

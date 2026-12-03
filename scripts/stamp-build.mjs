@@ -5,8 +5,11 @@
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { packagedMemoryBundle } from "../project-memory/bundle.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+// Exercise the installer with the real compiled credential helpers before packing a release.
+packagedMemoryBundle(new URL("../", import.meta.url));
 
 const entry = join(root, "dist", "index.js");
 const code = readFileSync(entry, "utf8");

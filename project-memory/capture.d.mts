@@ -1,5 +1,5 @@
 // Native hook payloads are client-defined JSON; the module validates every field it reads.
-type HookInput = Record<string, unknown>;
+type HookInput = Record<string, unknown> & { [RECOVERED_CAPTURE_START]?: number };
 type Request = (
 	operation: string,
 	payload: Record<string, unknown>,
@@ -14,6 +14,8 @@ type CaptureOptions = {
 	now?: number;
 };
 
+/** Trusted local metadata; JSON hook events cannot set this symbol. */
+export const RECOVERED_CAPTURE_START: unique symbol;
 export const UNDO_COMMAND: string;
 export const OFF_COMMAND: string;
 export function captureDirectory(root: string): string;

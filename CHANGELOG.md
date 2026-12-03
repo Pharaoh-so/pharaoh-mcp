@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When Claude Desktop is open on macOS, `install` asks to restart it: an open Desktop saves its earlier settings over a changed registration. Desktop closes the way ⌘Q closes it, Pharaoh registers while it's closed, and Desktop opens again. Run from Desktop's own terminal, `install` can't restart it, and says to quit Desktop and run again.
 
 ### Fixed
+- Opted-in Claude Code change review can retry a missed first snapshot once before the agent starts editing. The retry preserves the original capture history.
 
 - Claude Code keeps its verified receipt on the first edit when the home directory is reached through a symlink. Startup now uses the same installed hook path as setup, so the receipt plugin stays loaded through the final reply.
 

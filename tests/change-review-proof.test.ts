@@ -83,20 +83,49 @@ function graph(parts = [graphAnswer], tool = "get_blast_radius", extra = {}) {
 		options,
 	);
 }
-function reserve() {
-	const boundary = review.completionBoundary(event(), options);
-	review.beginReviewTurn(event(), options);
-	reviewTurn = review.bindCompletionTurn(
+function bindAtBoundary(
+	boundary: ReturnType<typeof review.completionBoundary>,
+	extra = {},
+	bindOptions = options,
+) {
+	return review.bindCompletionTurn(
 		event({
 			completion_turn_id: completionId,
 			previous_review_turn: boundary?.previousReviewTurn,
+			retry_token: boundary?.retryToken,
+			...extra,
 		}),
-		options,
-	)?.reviewTurn;
+		bindOptions,
+	);
+}
+function turnRecord() {
+	const paths = fs
+		.readdirSync(options.directory)
+		.filter((name) => /^turn-[a-f0-9]{64}\.json$/.test(name));
+	expect(paths).toHaveLength(1);
+	return join(options.directory, paths[0]);
+}
+function reserve(recoverFirstScan = false) {
+	const boundary = review.completionBoundary(event(), options);
+	if (recoverFirstScan) git("update-index", "--assume-unchanged", source);
+	const classic = review.beginReviewTurn(event(), options);
+	if (recoverFirstScan) {
+		expect(classic).toBeUndefined();
+		git("update-index", "--no-assume-unchanged", source);
+	}
+	const binding = bindAtBoundary(boundary);
+	if (recoverFirstScan) expect(binding?.recovered).toBe(true);
+	reviewTurn = binding?.reviewTurn;
 	put(source, "export function total(price) { return price - 1; }\n");
 	const cue = stop();
 	runId = cue?.reason.match(/snapshot '([a-f0-9-]{36})'/)?.[1] ?? "";
+	return boundary?.retryToken;
 }
+const consumeByRetry = (retryToken: unknown, extra = {}) =>
+	review.consumeReviewReceipt(
+		event({ completion_turn_id: completionId, retry_token: retryToken, ...extra }),
+		options,
+	);
 async function prepare(contents = test, observe = true) {
 	reserve();
 	await command("snapshot");
@@ -147,6 +176,133 @@ it("supports native-ID-free turns and requests at most one review after an edit"
 	expect(stop()).toBeUndefined();
 	expect(stop({ stop_hook_active: true })).toBeUndefined();
 });
+it.each([
+	undefined,
+	"native-prompt",
+])("recovers the pre-edit checkout after a failed first scan with prompt ID %s", (promptId) => {
+	// The user's uncommitted source differs from HEAD before either hook runs.
+	put(source, good);
+	const original = review.reviewManifest(root).codeFingerprint;
+	const boundary = review.completionBoundary(event(), options);
+	expect(boundary).toMatchObject({ previousReviewTurn: null, retryToken: expect.any(String) });
+	git("update-index", "--assume-unchanged", source);
+	expect(review.beginReviewTurn(event({ prompt_id: promptId }), options)).toBeUndefined();
+	git("update-index", "--no-assume-unchanged", source);
+	for (const invalid of [
+		{ retry_token: undefined },
+		{ retry_token: "malformed" },
+		{ retry_token: completionId },
+		{ prompt_id: "different-prompt" },
+		{ session_id: "different-session" },
+	]) {
+		expect(bindAtBoundary(boundary, invalid)).toBeUndefined();
+	}
+	const binding = bindAtBoundary(boundary);
+	expect(binding).toEqual({
+		reviewTurn: expect.any(String),
+		recovered: true,
+		...(promptId ? {} : { needsCaptureNonce: true }),
+	});
+	expect(json(turnRecord())).toMatchObject({
+		baseline: original,
+		completionTurn: completionId,
+		turn: binding?.reviewTurn,
+	});
+	expect(review.reviewTurnInput(event(), options).prompt_id).toBe(promptId ?? binding?.reviewTurn);
+	expect(bindAtBoundary(boundary)).toEqual({ reviewTurn: binding?.reviewTurn });
+	expect(
+		bindAtBoundary(boundary, { completion_turn_id: "48a13dcb-b6c4-4aad-ad6e-257fd65e5a36" }),
+	).toBeUndefined();
+	expect(stop()).toBeUndefined();
+	git("restore", "--", source);
+	expect(stop()?.decision).toBe("block");
+	expect(stop()).toBeUndefined();
+});
+it.each(["locked", "malformed"])("keeps %s first-turn state untouched", (kind) => {
+	const boundary = review.completionBoundary(event(), options);
+	const path = turnRecord();
+	if (kind === "locked") {
+		fs.mkdirSync(`${path}.lock`, { mode: 0o700 });
+		json(join(`${path}.lock`, `owner-${completionId}.json`), {
+			pid: process.pid,
+			createdAt: Date.now(),
+		});
+	} else {
+		json(path, { ...json(path), retryPhase: "unknown" });
+	}
+	const before = fs.readFileSync(path);
+	expect(review.completionBoundary(event(), options)).toBeUndefined();
+	expect(review.beginReviewTurn(event(), options)).toBeUndefined();
+	expect(bindAtBoundary(boundary)).toBeUndefined();
+	expect(fs.readFileSync(path)).toEqual(before);
+});
+it("spends a failed retry once and permits the next ordinary turn", () => {
+	const first = review.completionBoundary(event(), options);
+	expect(first?.retryToken).toBeTruthy();
+	git("update-index", "--assume-unchanged", source);
+	expect(review.beginReviewTurn(event(), options)).toBeUndefined();
+	expect(bindAtBoundary(first)).toBeUndefined();
+	git("update-index", "--no-assume-unchanged", source);
+	expect(bindAtBoundary(first)).toBeUndefined();
+	expect(review.reviewTurnInput(event(), options).prompt_id).toBeUndefined();
+	const next = review.completionBoundary(event(), options);
+	expect(next).toEqual({ previousReviewTurn: null });
+	const nonce = review.beginReviewTurn(event(), options);
+	expect(nonce).toBeTruthy();
+	expect(bindAtBoundary(next)).toEqual({ reviewTurn: nonce });
+});
+it.each([
+	"owner/repo",
+	"new-owner/moved-repo",
+])("lets the next prompt immediately review %s after an abandoned retry", (repo) => {
+	options.now = Date.now();
+	const abandoned = review.completionBoundary(event(), options);
+	expect(abandoned?.retryToken).toBeTruthy();
+	git("update-index", "--assume-unchanged", source);
+	expect(review.beginReviewTurn(event({ prompt_id: "first" }), options)).toBeUndefined();
+	git("update-index", "--no-assume-unchanged", source);
+	options.target = { root, repo };
+	const next = review.completionBoundary(event(), options);
+	expect(next).toEqual({ previousReviewTurn: null });
+	expect(bindAtBoundary(abandoned)).toBeUndefined();
+	const nonce = review.beginReviewTurn(event({ prompt_id: "second" }), options);
+	expect(nonce).toBeTruthy();
+	expect(bindAtBoundary(abandoned)).toBeUndefined();
+	expect(bindAtBoundary(next)).toEqual({ reviewTurn: nonce });
+	put(source, good);
+	expect(stop({ prompt_id: "first" })).toBeUndefined();
+	expect(stop({ prompt_id: "second" })?.decision).toBe("block");
+});
+it("retires a successful first scan when its native bind never arrived", () => {
+	const abandoned = review.completionBoundary(event(), options);
+	expect(abandoned?.retryToken).toBeTruthy();
+	const oldNonce = review.beginReviewTurn(event({ prompt_id: "first" }), options);
+	expect(oldNonce).toBeTruthy();
+	const next = review.completionBoundary(event(), options);
+	expect(next).toEqual({ previousReviewTurn: null });
+	expect(bindAtBoundary(abandoned)).toBeUndefined();
+	const nonce = review.beginReviewTurn(event({ prompt_id: "second" }), options);
+	expect(nonce).toBeTruthy();
+	expect(nonce).not.toBe(oldNonce);
+	expect(bindAtBoundary(abandoned)).toBeUndefined();
+	expect(bindAtBoundary(next)).toEqual({ reviewTurn: nonce });
+});
+it.each(["skipped submit", "expired reservation"])("never recovers a %s", (reason) => {
+	const now = Date.now();
+	options.now = now;
+	const boundary = review.completionBoundary(event(), options);
+	expect(boundary?.retryToken).toBeTruthy();
+	if (reason === "expired reservation") {
+		git("update-index", "--assume-unchanged", source);
+		expect(review.beginReviewTurn(event(), options)).toBeUndefined();
+		git("update-index", "--no-assume-unchanged", source);
+		options.now = now + 30_001;
+	}
+	// Skipped submit never reaches beginReviewTurn, even though the plugin saw the prompt.
+	expect(bindAtBoundary(boundary)).toBeUndefined();
+	put(source, good);
+	expect(stop()).toBeUndefined();
+});
 it("binds only a nonce created after the native submit", () => {
 	const bind = (previous: unknown, id = completionId) =>
 		review.bindCompletionTurn(
@@ -186,14 +342,41 @@ it.each([
 	install(join(memoryClientRoot(home), "e".repeat(64), "pharaoh-memory-hook.mjs"));
 	expect(review.beginReviewTurn(event(), options)).toBeTruthy();
 	expect(review.beginReviewTurn(event(), local)).toBeUndefined();
+	input.session_id = "scope-transition";
+	const abandoned = review.completionBoundary(event(), options);
+	expect(abandoned?.retryToken).toBeTruthy();
+	git("update-index", "--assume-unchanged", source);
+	expect(review.beginReviewTurn(event(), options)).toBeUndefined();
+	git("update-index", "--no-assume-unchanged", source);
 	install(pinned);
+	const boundary = review.completionBoundary(event(), local);
+	expect(boundary).toBeDefined();
+	expect(bindAtBoundary(abandoned, {}, local)).toBeUndefined();
 	const order = globalFirst ? [options, local] : [local, options];
 	const nonces = order.map((opts) => review.beginReviewTurn(event(), opts));
 	expect(nonces[globalFirst ? 0 : 1]).toBeUndefined();
 	expect(nonces[globalFirst ? 1 : 0]).toBeTruthy();
+	expect(bindAtBoundary(abandoned, {}, local)).toBeUndefined();
+	expect(bindAtBoundary(boundary, {}, local)).toEqual({ reviewTurn: nonces[globalFirst ? 1 : 0] });
 	expect(review.completionBoundary(event(), options)).toBeUndefined();
 	setChangeReview(false, home, scope);
 	expect(review.beginReviewTurn(event(), options)).toBeTruthy();
+});
+it("keeps review working across case-equivalent GitHub origin spellings", () => {
+	const first = review.beginReviewTurn(event({ prompt_id: "first" }), options);
+	expect(first).toBeTruthy();
+	const path = turnRecord();
+	// Existing installations persisted the spelling supplied by the remote.
+	json(path, { ...json(path), repo: "Owner/Repo" });
+	const recased = { ...options, target: { root, repo: "OWNER/REPO" } };
+	const boundary = review.completionBoundary(event(), recased);
+	expect(boundary).toEqual({ previousReviewTurn: first });
+	const next = review.beginReviewTurn(event({ prompt_id: "next" }), recased);
+	expect(next).toBeTruthy();
+	expect(next).not.toBe(first);
+	expect(bindAtBoundary(boundary)).toEqual({ reviewTurn: next });
+	put(source, good);
+	expect(stop({ prompt_id: "next" })?.decision).toBe("block");
 });
 it("requires matching native prompt, session and worktree identity", () => {
 	input.prompt_id = "p1";
@@ -232,6 +415,9 @@ it("retries through an aliased subdirectory and delivers one verified receipt", 
 	expect(proof.before.failure).toBe(true);
 	expect(proof.after.pass).toBe(true);
 	expect(fs.existsSync(join(options.directory, `files-${runId}`))).toBe(false);
+	const ordinaryToken = json(turnRecord()).retryToken;
+	expect(ordinaryToken).toBeTruthy();
+	expect(consumeByRetry(ordinaryToken)).toBeUndefined();
 	const consume = (extra = {}) =>
 		review.consumeReviewReceipt(
 			event({ completion_turn_id: completionId, review_turn: reviewTurn, ...extra }),
@@ -268,6 +454,40 @@ it("retries through an aliased subdirectory and delivers one verified receipt", 
 	put(source, good);
 	expect(consume()?.message).toContain("Pharaoh caught");
 	expect(consume()).toBeUndefined();
+});
+it("delivers one verified receipt after a lost recovery response using the original submission token", async () => {
+	const token = reserve(true);
+	expect(token).toBeTruthy();
+	expect(consumeByRetry(token)).toBeUndefined();
+	await command("snapshot");
+	graph();
+	put(testFile, test);
+	expect((await command("before", beforeArgs)).status).toBe("reproduced");
+	expect(consumeByRetry(token)).toBeUndefined();
+	put(source, good);
+	const verified = await command("after");
+	expect(verified.status).toBe("verified");
+	expect(json(String(verified.proof))).toMatchObject({
+		before: { failure: true },
+		after: { pass: true },
+	});
+	for (const other of [
+		{ retry_token: completionId },
+		{ completion_turn_id: "48a13dcb-b6c4-4aad-ad6e-257fd65e5a36" },
+		{ review_turn: reviewTurn },
+		{ session_id: "another-session" },
+	])
+		expect(consumeByRetry(token, other)).toBeUndefined();
+	expect(consumeByRetry(token)?.message).toContain(
+		"Pharaoh caught: incorrect discount. Test failed before the fix; passed after.",
+	);
+	expect(consumeByRetry(token)).toBeUndefined();
+	expect(
+		review.consumeReviewReceipt(
+			event({ completion_turn_id: completionId, review_turn: reviewTurn }),
+			options,
+		),
+	).toBeUndefined();
 });
 it.each([
 	["absent graph", "before", "No successful Pharaoh", undefined],

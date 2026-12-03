@@ -25,6 +25,7 @@ import {
 	resolveFeedProfile,
 } from "../runtime/feed-identity.mjs";
 import { feedHash, feedRoot, writeFeedJSON } from "../runtime/feed-io.mjs";
+import { liveRecapRevision, summarizeFeedRuns } from "../runtime/feed-recap.mjs";
 import { beginFeedSignIn, commitFeedSignIn } from "../runtime/feed-signin.mjs";
 import {
 	createFeedStore,
@@ -974,5 +975,406 @@ describe("native feed authorization and sibling claims", () => {
 		}
 		visit(resolve(import.meta.dirname, "../runtime/feed-identity.mjs"));
 		expect(visited.size).toBeGreaterThan(2);
+	});
+});
+
+describe("authorized native session accounting", () => {
+	const state = () =>
+		JSON.parse(readFileSync(join(feedRoot(options()), "state", `${cohort}.json`), "utf8"));
+	const revision = () => liveRecapRevision(store.readAccessProof({ cohort }));
+	const recap = () => summarizeFeedRuns(state(), time, revision());
+	function start(head = "ref: refs/heads/main\n") {
+		writeFileSync(join(checkout, ".git", "HEAD"), head, { mode: 0o600 });
+		authorize();
+		recipient("writer");
+		recipient("reader");
+		expect(
+			store.recordRecapBoundary({ cohort, rootId, actor: "parent", event: "SessionStart" }),
+		).toBe(true);
+		for (const agent of ["writer", "reader"])
+			expect(
+				store.registerRecipient({
+					...scope(agent),
+					checkout,
+					recapBoundary: { actor: "worker", event: "SubagentStart" },
+				}),
+			).toBe(true);
+	}
+	it("accounts each approved share stage and only confirmed rendered rows, without storing their text or references in recap", () => {
+		start();
+		const writer = scope("writer"),
+			reader = scope("reader");
+		const token = store.recipientCapability(writer)!;
+		const receipt = store.createShareReceipt({
+			cohort,
+			recipientToken: token,
+			finding: {
+				kind: "reported",
+				summary: "Retry requires review.",
+				references: ["src/shared.ts"],
+			},
+		})!;
+		expect(recap().runs[0]).toMatchObject({ workers: 2, acceptedShares: 1, publishedShares: 0 });
+		const shared = store.consumeShareReceipt({ ...writer, receiptId: receipt })!;
+		expect(store.consumeShareReceipt({ ...writer, receiptId: receipt })).toBeNull();
+		const change = store.publishFinding({
+			...writer,
+			kind: "invalidation",
+			references: ["src/shared.ts"],
+		})!;
+		const read = {
+			...reader,
+			kind: "read",
+			paths: ["src/shared.ts"],
+			qualified: true,
+			toolUseId: "call-original",
+		};
+		expect(store.recordObservation(read)).toBe(true);
+		const batch = store.drainRecipient(reader)!;
+		expect(batch.events.map((e) => e.id)).toEqual([shared.id, change.id]);
+		const mark = {
+			...reader,
+			claimId: batch.claimId!,
+			authorizationIdentity: batch.authorizationIdentity,
+		};
+		expect(store.markEmitted({ ...mark, renderedEventIds: [randomUUID()] })).toBe(false);
+		expect(store.markEmitted({ ...mark, renderedEventIds: [change.id, change.id] })).toBe(false);
+		expect(store.markEmitted({ ...mark, renderedEventIds: [change.id] })).toBe(true);
+		expect(store.markEmitted({ ...mark, renderedEventIds: [change.id] })).toBe(false);
+		expect(store.recordObservation(read)).toBe(true);
+		expect(store.recordObservation({ ...read, ...writer, toolUseId: "other-worker" })).toBe(true);
+		expect(
+			store.recordObservation({ ...read, paths: ["src/other.ts"], toolUseId: "other-file" }),
+		).toBe(true);
+		expect(store.recordObservation({ ...read, qualified: false, toolUseId: "selector" })).toBe(
+			true,
+		);
+		expect(recap().runs[0]).toMatchObject({
+			publishedShares: 1,
+			published: { reported: 1, invalidation: 1 },
+			claimed: { reported: 1, invalidation: 1 },
+			handedOff: { invalidation: 1 },
+			distinctFiles: 1,
+			followups: { read: 0, edit: 0 },
+		});
+		expect(store.recordObservation({ ...read, toolUseId: "later" })).toBe(true);
+		expect(store.recordObservation({ ...read, kind: "edit", toolUseId: "later-edit" })).toBe(true);
+		expect(recap().runs[0].followups).toEqual({ read: 1, edit: 1 });
+		const stored = JSON.stringify(state().recap);
+		for (const privateText of [
+			"src/shared.ts",
+			"Retry requires review.",
+			"writer",
+			"reader",
+			"later-edit",
+			token,
+			receipt,
+			rootId,
+		])
+			expect(stored).not.toContain(privateText);
+	});
+	it.each([
+		"missing",
+		"previous claim",
+		"malformed",
+		"older hook",
+	])("acknowledges the current packet and hosted notice with %s recap metadata without crediting unverified rows", (mode) => {
+		start();
+		const reader = scope("reader");
+		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
+		const access = { cohort, authorizationIdentity };
+		expect(
+			store.recordHostedModuleWatch({ ...reader, module: "auth", authorizationIdentity }),
+		).toBe(true);
+		const baseline = publication(1, [{ module: "auth", edges: [] }]);
+		const changed = publication(2, [{ module: "auth", edges: [["auth", "db"]] }]);
+		for (const published of [baseline, changed])
+			expect(store.applyHostedModulePublication({ ...access, publication: published })).toBe(true);
+		const packet = store.drainRecipient({ ...reader, preview: true })!;
+		const notice = packet.events.find((e) => e.hosted)!;
+		const snapshot = state();
+		const run = snapshot.recap.runs[0];
+		if (mode === "missing") delete run.pending;
+		else if (mode === "previous claim") run.pending[0].id = randomUUID();
+		else if (mode === "malformed") run.pending[0].events = "bad";
+		writeFeedJSON(join(feedRoot(options()), "state"), `${cohort}.json`, snapshot, 262144);
+
+		const mark = {
+			...reader,
+			claimId: packet.claimId!,
+			authorizationIdentity,
+			hostedNoticeIds: [notice.id],
+		};
+		expect(store.markEmitted({ ...mark, renderedEventIds: ["invalid"] })).toBe(false);
+		expect(
+			store.markEmitted({
+				...mark,
+				authorizationIdentity: "1".repeat(64),
+				renderedEventIds: [notice.id],
+			}),
+		).toBe(false);
+		expect(
+			store.markEmitted(mode === "older hook" ? mark : { ...mark, renderedEventIds: [notice.id] }),
+		).toBe(true);
+		expect(store.markEmitted(mark)).toBe(false);
+		expect(recap().runs[0]).toMatchObject({ partial: true, handedOff: {}, distinctFiles: 0 });
+		expect(store.retireHostedModuleNotices(access)).toBe(true);
+		expect(store.drainRecipient({ ...reader, preview: true })).toMatchObject({
+			hostedGap: false,
+			gap: false,
+			events: [],
+		});
+	});
+	it("supersedes a single outstanding claim with a gap and rejects acknowledgements for the old claim or its events", () => {
+		start();
+		const reader = scope("reader");
+		const row = store.publishFinding({
+			...scope("writer"),
+			kind: "invalidation",
+			references: ["src/shared.ts"],
+		})!;
+		const first = store.drainRecipient(reader)!;
+		expect(first.events.map((e) => e.id)).toEqual([row.id]);
+		const second = store.drainRecipient(reader)!;
+		expect(second).toMatchObject({ events: [], gap: true });
+		expect(second.claimId).not.toBe(first.claimId);
+		expect(
+			store.markEmitted({ ...reader, claimId: first.claimId!, renderedEventIds: [row.id] }),
+		).toBe(false);
+		expect(
+			store.markEmitted({ ...reader, claimId: second.claimId!, renderedEventIds: [row.id] }),
+		).toBe(false);
+		expect(store.markEmitted({ ...reader, claimId: second.claimId!, renderedEventIds: [] })).toBe(
+			true,
+		);
+		expect(recap().runs[0]).toMatchObject({
+			partial: true,
+			claimed: { invalidation: 1 },
+			handedOff: {},
+			gaps: 1,
+		});
+	});
+	it("keeps root and role counters separate, deduplicates stable calls and distinguishes unkeyed observations", () => {
+		start();
+		const anchor = {
+			cohort,
+			rootId,
+			actor: "parent" as const,
+			event: "PostToolUse",
+			tool: "pharaoh_recon",
+			toolUseId: "call-1",
+		};
+		expect(store.recordRecapBoundary(anchor)).toBe(true);
+		expect(store.recordRecapBoundary(anchor)).toBe(true);
+		for (const id of ["writer", "reader"])
+			expect(
+				store.registerRecipient({
+					...scope(id),
+					checkout,
+					recapBoundary: { ...anchor, actor: "worker" },
+				}),
+			).toBe(true);
+		expect(store.recordRecapBoundary({ ...anchor, tool: "shell", toolUseId: undefined })).toBe(
+			true,
+		);
+		expect(store.recordRecapBoundary({ ...anchor, actor: "unknown", tool: "pharaoh_share" })).toBe(
+			true,
+		);
+		expect(
+			store.recordRecapBoundary({
+				...anchor,
+				tool: "secret command output",
+				toolUseId: "never-stored",
+			}),
+		).toBe(true);
+		expect(store.registerFeedRoot({ cohort, rootId: "another-root", checkout })).toBe(true);
+		expect(
+			store.recordRecapBoundary({ ...anchor, rootId: "another-root", event: "SessionStart" }),
+		).toBe(true);
+		const view = recap();
+		expect(view.runs).toHaveLength(2);
+		expect(view.coverage).toBe("partial");
+		const r = view.runs.find((run) => run.workers === 2)!;
+		expect(r.toolCalls).toEqual({
+			parent: { pharaoh_recon: 1 },
+			worker: { pharaoh_recon: 2 },
+			unknown: { pharaoh_share: 1 },
+		});
+		expect(r.unkeyedToolBoundaries.parent).toEqual({ shell: 1 });
+		expect(JSON.stringify(state().recap)).not.toContain("never-stored");
+		expect(recap().runs.find((run) => run.workers === 0)?.toolCalls.parent).toEqual({});
+		authorize(2);
+		expect(recap()).toEqual({ coverage: "unknown", runs: [] });
+	});
+	it("retains later per-role boundary activity after the invocation budget without inflating unique calls", () => {
+		start();
+		const call = { cohort, rootId, event: "PostToolUse", actor: "parent" as const, tool: "shell" };
+		for (let n = 0; n < 128; n++)
+			expect(store.recordRecapBoundary({ ...call, toolUseId: `call-${n}` })).toBe(true);
+		expect(store.recordRecapBoundary({ ...call, toolUseId: "call-0" })).toBe(true);
+		for (let n = 0; n < 2; n++) {
+			expect(store.recordRecapBoundary({ ...call, toolUseId: "call-extra" })).toBe(true);
+			expect(
+				store.registerRecipient({
+					...scope("reader"),
+					checkout,
+					recapBoundary: {
+						event: "PostToolUse",
+						actor: "worker",
+						tool: "Read",
+						toolUseId: "call-worker",
+					},
+				}),
+			).toBe(true);
+		}
+		expect(recap().runs[0]).toMatchObject({
+			partial: true,
+			toolCalls: { parent: { shell: 128 }, worker: {}, unknown: {} },
+			unkeyedToolBoundaries: { parent: { shell: 2 }, worker: { Read: 2 }, unknown: {} },
+		});
+		expect(state().recap.runs[0].calls).toHaveLength(128);
+	});
+	it.each([
+		["ref: refs/heads/main", "ref: refs/heads/feature"],
+		["ref: refs/heads/main", "a".repeat(40)],
+		["a".repeat(40), "b".repeat(40)],
+	])("rejects old reads and writes immediately on a Git HEAD change from %s to %s", (before, after) => {
+		start(before + "\n");
+		const previous = recap().runs[0].runRef;
+		const boundary = {
+			cohort,
+			rootId,
+			actor: "parent" as const,
+			event: "PostToolUse",
+			tool: "shell",
+			toolUseId: "after-change",
+		};
+		writeFileSync(join(checkout, ".git", "HEAD"), after + "\n");
+		expect(store.readAccessProof({ cohort })).not.toBeNull();
+		expect(recap()).toEqual({ coverage: "unknown", runs: [] });
+		expect(store.recordRecapBoundary(boundary)).toBe(false);
+		expect(state().recap).toBeUndefined();
+		expect(
+			store.registerRecipient({
+				...scope("reader"),
+				checkout,
+				recapBoundary: {
+					actor: "worker",
+					event: "PostToolUse",
+					tool: "Read",
+					toolUseId: "after-change",
+				},
+			}),
+		).toBe(true);
+		expect(recap()).toEqual({ coverage: "unknown", runs: [] });
+		authorize();
+		expect(store.recordRecapBoundary(boundary)).toBe(true);
+		expect(recap().runs[0]).toMatchObject({
+			partial: true,
+			workers: 0,
+			toolCalls: { parent: { shell: 1 }, worker: {} },
+		});
+		expect(recap().runs[0].runRef).not.toBe(previous);
+	});
+	it("rechecks checkout HEAD just before committing a capture and loses no operational rows", () => {
+		start();
+		const head = join(checkout, ".git", "HEAD");
+		const before = state();
+		expect(
+			store.recordRecapBoundary({
+				cohort,
+				rootId,
+				actor: "parent",
+				event: "PostToolUse",
+				toolUseId: "call",
+				get tool() {
+					writeFileSync(head, "ref: refs/heads/new\n");
+					return "shell";
+				},
+			}),
+		).toBe(false);
+		expect(state().recap).toBeUndefined();
+		expect(state().recipients).toEqual(before.recipients);
+	});
+	it.each([
+		"current",
+		"older recipient metadata",
+	])("drops %s correlation before preview capacity checks and preserves transport acknowledgements", (mode) => {
+		start();
+		const reader = scope("reader");
+		const writer = scope("writer");
+		const row = store.publishFinding({
+			...writer,
+			kind: "reported",
+			references: ["src/shared.ts"],
+		})!;
+		const claim = store.drainRecipient(reader)!;
+		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
+		expect(
+			store.recordHostedModuleWatch({ ...reader, module: "auth", authorizationIdentity }),
+		).toBe(true);
+		const snapshot = state();
+		const entry = snapshot.recipients.find(
+			(r: { agentId: string }) => r.agentId === reader.agentId,
+		);
+		expect(entry.recapClaim).toBeUndefined();
+		expect(snapshot.recap.runs[0].pending[0].events).toEqual([row.id]);
+		if (mode !== "current") {
+			delete snapshot.recap;
+			entry.recapClaim = {
+				id: claim.claimId,
+				events: Array.from({ length: 32 }, () => randomUUID()),
+			};
+		}
+		// Simulate a prior loader's retained fields at the hard byte cap.
+		snapshot.padding = "";
+		snapshot.padding = "x".repeat(262144 - Buffer.byteLength(JSON.stringify(snapshot)) - 16);
+		writeFeedJSON(join(feedRoot(options()), "state"), `${cohort}.json`, snapshot, 262144);
+		const preview = store.publishFinding({
+			...writer,
+			kind: "fact",
+			previewOnly: true,
+			references: ["src/shared.ts"],
+		});
+		expect(preview).not.toBeNull();
+		const saved = state();
+		expect(saved.events.map((e: { id: string }) => e.id)).toEqual([row.id]);
+		expect(saved.previewEvents.map((e: { id: string }) => e.id)).toEqual([preview!.id]);
+		expect(saved.hostedWatches).toHaveLength(1);
+		expect(saved.recipients).toHaveLength(snapshot.recipients.length);
+		expect(saved.previewEviction).toBe(snapshot.previewEviction);
+		expect(
+			saved.recipients.every((r: { recapClaim?: unknown }) => r.recapClaim === undefined),
+		).toBe(true);
+		expect(
+			store.markEmitted({ ...reader, claimId: claim.claimId!, renderedEventIds: [row.id] }),
+		).toBe(true);
+	});
+	it("never resurrects old accounting on epoch fallback, and limits run cardinality without evicting feed data", () => {
+		start();
+		const st = state();
+		expect(recap().coverage).toBe("partial");
+		expect(summarizeFeedRuns({ ...st, revision: randomUUID() }, time, revision()).coverage).toBe(
+			"unknown",
+		);
+		expect(summarizeFeedRuns(st, time + 30 * 60_000, revision()).coverage).toBe("unknown");
+		const event = store.publishFinding({
+			...scope("writer"),
+			kind: "reported",
+			references: ["src/shared.ts"],
+		})!;
+		for (let i = 0; i < 10; i++) {
+			time++;
+			const id = "session-" + i;
+			expect(store.registerFeedRoot({ cohort, rootId: id, checkout })).toBe(true);
+			expect(
+				store.recordRecapBoundary({ cohort, rootId: id, actor: "parent", event: "SessionStart" }),
+			).toBe(true);
+		}
+		expect(recap().runs).toHaveLength(8);
+		expect(recap().coverage).toBe("partial");
+		expect(store.drainRecipient(scope("reader"))?.events.map((e) => e.id)).toContain(event.id);
+		expect(store.clearFeedScope({ cohort })).toBe(true);
+		expect(recap().coverage).toBe("unknown");
 	});
 });
