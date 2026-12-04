@@ -186,6 +186,21 @@ export function consumeLocalWorktreeContext(
 	options: LocalWorktreeHookOptions & { generation: LocalRuntimeGeneration | undefined },
 ): VerifiedCheckout | undefined;
 
+/** One client's active memory runtime against a Pharaoh version's project-memory files. */
+export interface MemoryRuntimeState {
+	/** Native client family. */
+	client: "claude-code" | "codex";
+	/** "current" and "absent" allow local context; any other state withholds it from every client. */
+	state: "current" | "absent" | "split" | "unbound" | "stale" | "unreadable";
+}
+
+/** Each client's memory runtime against `source` (the hook's own project-memory/ by default). */
+export function memoryRuntimeStates(
+	home?: string,
+	scope?: { kind: "global" } | { kind: "local"; root: string },
+	source?: URL,
+): MemoryRuntimeState[];
+
 /** Check the diagnostic privacy prerequisites without writing a fence. */
 export function localWorktreeDiagnosticsReady(
 	home?: string,

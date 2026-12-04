@@ -1140,47 +1140,73 @@ async function readHookInput() {
 	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function suppressionCompatible(home, scope) {
-	const prefs = readHookPreferences(home);
+/** The memory runtime files that must match the hook's own version before local context is shared. */
+const GUARDED_MEMORY_FILES = [
+	"local.mjs",
+	"diagnostics-collector.mjs",
+	"memory-api.mjs",
+	"hook-events.mjs",
+	"execute-turn.mjs",
+	"pharaoh-memory-hook.mjs",
+];
+
+/**
+ * Each client's active memory runtime, checked against `source`'s project-memory files.
+ * Only "current" and "absent" allow local context: an older memory hook could read shared state.
+ * @param {string} home
+ * @param {{ kind: "global" } | { kind: "local", root: string } | undefined} scope
+ * @param {URL} source - The project-memory directory to compare with; the hook's own by default
+ * @returns {Array<{ client: string, state: "current" | "absent" | "split" | "unbound" | "stale" | "unreadable" }>}
+ */
+export function memoryRuntimeStates(
+	home = homedir(),
+	scope = undefined,
+	source = new URL("../project-memory/", import.meta.url),
+) {
+	let prefs;
+	try {
+		prefs = readHookPreferences(home);
+	} catch {
+		return CLIENTS.map((client) => ({ client, state: "unreadable" }));
+	}
 	const active = readActiveMemoryClients(home);
 	const local = scope?.kind === "local" ? readActiveMemoryClients(home, scope) : {};
 	const memory = memoryClientRoot(home);
-	for (const client of CLIENTS) {
+	return CLIENTS.map((client) => {
 		const runtime = local[client] ?? active[client];
-		if (active[client] && active[client] !== runtime) return false;
+		// A checkout's runtime that differs from the global one.
+		if (active[client] && active[client] !== runtime) return { client, state: "split" };
 		if (!runtime) {
-			if (prefs[client]?.diagnostics === true && prefs[client]?.memory !== false) return false;
-			continue;
+			// Saved diagnostics consent with no runtime to hold it.
+			const unbound = prefs[client]?.diagnostics === true && prefs[client]?.memory !== false;
+			return { client, state: unbound ? "unbound" : "absent" };
 		}
-		// An older pinned copy has no marker check. Verify the active files
-		// instead of assuming a newer NPX runtime upgraded its memory hooks.
-		const directory = join(memory, runtime);
-		privatePath(memory, true);
-		privatePath(directory, true);
-		for (const name of [
-			"local.mjs",
-			"diagnostics-collector.mjs",
-			"memory-api.mjs",
-			"hook-events.mjs",
-			"execute-turn.mjs",
-			"pharaoh-memory-hook.mjs",
-		]) {
-			const path = join(directory, name);
-			if (privatePath(path).size > 262_144) return false;
-			const current = readFileSync(new URL(`../project-memory/${name}`, import.meta.url));
-			if (!readFileSync(path).equals(current)) return false;
+		try {
+			// An older pinned copy has no marker check. Verify the active files
+			// instead of assuming a newer NPX runtime upgraded its memory hooks.
+			const directory = join(memory, runtime);
+			privatePath(memory, true);
+			privatePath(directory, true);
+			for (const name of GUARDED_MEMORY_FILES) {
+				const path = join(directory, name);
+				if (
+					privatePath(path).size > 262_144 ||
+					!readFileSync(path).equals(readFileSync(new URL(name, source)))
+				)
+					return { client, state: "stale" };
+			}
+			return { client, state: "current" };
+		} catch {
+			return { client, state: "unreadable" };
 		}
-	}
-	return true;
+	});
 }
 
 /** Check the diagnostic privacy prerequisites without changing user state. */
 export function localWorktreeDiagnosticsReady(home = homedir(), scope) {
-	try {
-		return suppressionCompatible(home, scope);
-	} catch {
-		return false;
-	}
+	return memoryRuntimeStates(home, scope).every(
+		({ state }) => state === "current" || state === "absent",
+	);
 }
 
 /** Shell calls cannot mark a native conversation, so they need inactive memory hooks. */

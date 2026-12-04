@@ -3,15 +3,25 @@
  * client-install.test.ts, including desktop-only installation and preservation.
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
-import { diagnoseLocalSetup } from "../src/doctor.js";
+import { diagnoseLocalSetup, renderLocalSetupDiagnosis } from "../src/doctor.js";
 import { hasClaude } from "../src/setup.js";
 import { fetchLatestVersion, getPackageVersion, isNewerVersion } from "../src/version.js";
+import { activate, memoryRuntime, PACKAGE_MEMORY } from "./fixtures/memory-runtime.js";
 
 const PKG_ROOT = join(__dirname, "..");
 const CLI = [createRequire(import.meta.url).resolve("tsx/cli"), join(PKG_ROOT, "src/index.ts")];
@@ -127,6 +137,39 @@ describe("SC-2: package launch metadata is pinned to the running version", () =>
 			diagnoseLocalSetup({ home, cwd: project, env: {}, clientName: "claude-code" }).instructions
 				.project,
 		).toBe("mention");
+	});
+
+	/** Breaks when: the doctor misses a memory runtime that turns design guidance and recall off,
+	 * judges it against its own package instead of the version the hooks run, or prints a path. */
+	it("--doctor names the stale memory runtime against the version the hooks run, and its repair", () => {
+		// The launcher runs 0.3.98, whose local.mjs differs from this package's.
+		const runtimes = join(home, ".pharaoh", "runtimes", "mcp");
+		const pkg = join(runtimes, "0.3.98", "node_modules", "@pharaoh-so", "mcp");
+		mkdirSync(join(pkg, "dist"), { recursive: true });
+		writeJson(join(pkg, "package.json"), { name: "@pharaoh-so/mcp", version: "0.3.98" });
+		writeFileSync(join(pkg, "dist", "index.js"), "");
+		writeJson(join(runtimes, "0.3.98", ".pharaoh-runtime.json"), {
+			package: "@pharaoh-so/mcp",
+			version: "0.3.98",
+		});
+		writeJson(join(runtimes, "current.json"), { version: "0.3.98" });
+		const hooks = pathToFileURL(join(pkg, "project-memory", "/"));
+		cpSync(PACKAGE_MEMORY, hooks, { recursive: true });
+		writeFileSync(new URL("local.mjs", hooks), "// 0.3.98\n");
+		// Codex refreshed to 0.3.98 at its start; Claude Code kept this package's runtime.
+		memoryRuntime(home, "b".repeat(64), hooks);
+		memoryRuntime(home, "a".repeat(64));
+		activate(home, { "claude-code": "a".repeat(64), codex: "b".repeat(64) });
+		const doctor = () => renderLocalSetupDiagnosis(diagnoseLocalSetup({ home, env: {} }));
+		const stale = doctor();
+		expect(stale).toContain("Memory runtime (claude-code): stale;");
+		expect(stale).toContain("Memory runtime (codex): current.");
+		expect(stale).toContain(
+			"Design guidance and recall: off in every client. npx @pharaoh-so/mcp@latest install refreshes the memory runtime for Claude Code.",
+		);
+		expect(stale).not.toContain(home);
+		activate(home, { "claude-code": "b".repeat(64), codex: "b".repeat(64) });
+		expect(doctor()).toContain("Design guidance and recall: no memory runtime holds them back.");
 	});
 });
 

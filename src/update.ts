@@ -31,6 +31,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { memoryHookStateForClient } from "../project-memory/preferences.mjs";
 import {
 	LAUNCHER_NAME,
 	logUpdate,
@@ -49,6 +50,7 @@ import {
 } from "../runtime/launcher-v1.mjs";
 import { fetchReleaseEvidence } from "../runtime/release-evidence.mjs";
 import { CLIENT_LABELS, listClients, moveToLauncher } from "./client-install.js";
+import { heldMemoryRuntimes, memoryRuntimeFor } from "./doctor.js";
 import type { ClientInstallOptions, ClientOutcome } from "./install-types.js";
 import {
 	NPM_REGISTRY,
@@ -98,6 +100,8 @@ export type UpdateResult = (
 ) & {
 	/** Registrations that were pinned to one version, and what moving them onto the launcher did. */
 	clients?: ClientOutcome[];
+	/** Clients whose memory runtime won't match this version and won't refresh at their next start. */
+	strandedMemory?: ("claude-code" | "codex")[];
 };
 
 /** A Sigstore bundle check: resolves when the bundle verifies under `options`, throws otherwise. */
@@ -438,7 +442,37 @@ export async function runUpdate(
 	}
 	// Even with nothing newer, a client pinned to one version would never run a newer one.
 	const clients = movePinnedClients(root, home, options);
-	return clients.length ? { ...result, clients } : result;
+	const stranded =
+		result.status === "staged" || result.status === "current"
+			? strandedMemory(home, result.version, options)
+			: [];
+	return {
+		...result,
+		...(clients.length ? { clients } : {}),
+		...(stranded.length ? { strandedMemory: stranded } : {}),
+	};
+}
+
+/**
+ * Clients whose memory runtime won't match `version` and won't refresh on its own: a client
+ * refreshes its runtime at its next session start only through Pharaoh's exact hook entry
+ * ("installed") or a fresh one ("absent"). Until it matches, design guidance and recall stay
+ * off in every client (memoryRuntimeStates). Reads files only.
+ */
+function strandedMemory(
+	home: string,
+	version: string,
+	options: UpdateOptions,
+): ("claude-code" | "codex")[] {
+	const env = options.clients?.env ?? process.env;
+	return heldMemoryRuntimes(memoryRuntimeFor(home, version))
+		.map(({ client }) => client)
+		.filter(
+			(client) =>
+				!["installed", "absent"].includes(
+					memoryHookStateForClient({ name: client }, { home, env }),
+				),
+		);
 }
 
 /** Remove a pending whose release has no evidence that verifies under `pins`, under .activate-lock. */
@@ -607,7 +641,16 @@ async function stageNewest(
  * @param result - What runUpdate returned
  */
 function describeUpdate(result: UpdateResult): string {
-	return [describeVersion(result), ...describeClients(result.clients)].join("\n");
+	const stranded = result.strandedMemory?.map((client) => ({ client }));
+	return [
+		describeVersion(result),
+		...describeClients(result.clients),
+		...(stranded
+			? [
+					`${listClients(stranded)}: the project memory runtime won't match that version or refresh on its own. Until it does, design guidance and recall are off in every client. ${MANUAL} refreshes it.`,
+				]
+			: []),
+	].join("\n");
 }
 
 function describeVersion(result: UpdateResult): string {

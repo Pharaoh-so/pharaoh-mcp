@@ -9,6 +9,7 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -31,6 +32,7 @@ import { registryLock, releaseAssets } from "../runtime/release-evidence.mjs";
 import { refreshLauncher } from "../src/runtime.js";
 import { PUBLISHER, runUpdate, type UpdateOptions, verifySigstoreBundle } from "../src/update.js";
 import { getPackageVersion } from "../src/version.js";
+import { activate, memoryRuntime, PACKAGE_MEMORY } from "./fixtures/memory-runtime.js";
 import {
 	mlDsaKeys,
 	type ReleaseInput,
@@ -380,6 +382,32 @@ it("moves a registration pinned to one version onto the launcher, even with noth
 		command: process.execPath,
 		args: [join(root, "launcher-v1.mjs")],
 	});
+});
+
+/** Breaks when: an update stays quiet about a memory runtime that won't match the version and
+ * that no session start will refresh, or warns about one the client refreshes itself. */
+it("names a client whose memory runtime won't refresh on its own", async () => {
+	const pkg = join(root, CURRENT, "node_modules", "@pharaoh-so", "mcp");
+	cpSync(PACKAGE_MEMORY, join(pkg, "project-memory"), { recursive: true });
+	memoryRuntime(home, "a".repeat(64), PACKAGE_MEMORY, "local.mjs");
+	activate(home, { "claude-code": "a".repeat(64) });
+	// Settings synced from another machine name its hook, so this Claude Code never refreshes it.
+	const elsewhere = `/Users/elsewhere/.pharaoh/project-memory-client/${"a".repeat(64)}`;
+	const command = `'/opt/homebrew/bin/node' '${elsewhere}/pharaoh-memory-hook.mjs' 'claude-code' '--user' # pharaoh-project-memory:user-v1`;
+	const settings = join(home, ".claude", "settings.json");
+	write(
+		settings,
+		JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command }] }] } }),
+	);
+	const current = options({ fetchImpl: async () => Response.json({ version: CURRENT, dist: {} }) });
+	expect(await runUpdate("tool", current)).toEqual({
+		status: "current",
+		version: CURRENT,
+		strandedMemory: ["claude-code"],
+	});
+	// With no Pharaoh hook there, the next session start installs a fresh one: nothing to say.
+	rmSync(settings);
+	expect(await runUpdate("tool", current)).toEqual({ status: "current", version: CURRENT });
 });
 
 /** Breaks when: a version directory that is damaged, or that install made without a receipt,

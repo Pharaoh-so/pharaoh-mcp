@@ -1,9 +1,10 @@
 /** Native scope needs a harmless attachment proof and an exact, later local call. */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import {
 	conversationMemoryBinding,
 	markSessionLocal,
@@ -16,7 +17,9 @@ import {
 	type LocalRuntimeGeneration,
 	localWorktreeBinding,
 	localWorktreeClaimCurrent,
+	localWorktreeDiagnosticsReady,
 	localWorktreeShellReady,
+	memoryRuntimeStates,
 	nativeMemoryCallCurrent,
 	nativeMemoryRuntimeBinding,
 	observeRuntimeGeneration,
@@ -28,6 +31,7 @@ import {
 } from "../runtime/local-worktree-hook.mjs";
 import { runtimeLock } from "../runtime/runtime-storage.mjs";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
+import { activate, memoryRuntime } from "./fixtures/memory-runtime.js";
 
 const START = Date.now();
 const APPROVAL_MS = 30 * 60_000;
@@ -369,6 +373,38 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 			{ mode: 0o600 },
 		);
 		expect(localWorktreeShellReady(root, home)).toBe(false);
+	});
+
+	/** Breaks when: a memory runtime whose files differ from this package's, or that can't be
+	 * read, lets local context through for any client, or a matching one withholds it. */
+	it("withholds local context from every client while one memory runtime is stale", () => {
+		const [older, current] = ["a".repeat(64), "b".repeat(64)];
+		const states = (scope?: { kind: "local"; root: string }) =>
+			memoryRuntimeStates(home, scope).map(({ state }) => state);
+		expect(states()).toEqual(["absent", "absent"]);
+		expect(localWorktreeDiagnosticsReady(home)).toBe(true);
+		memoryRuntime(home, older, undefined, "local.mjs");
+		memoryRuntime(home, current);
+		activate(home, { "claude-code": older, codex: current });
+		expect(states()).toEqual(["stale", "current"]);
+		expect(localWorktreeDiagnosticsReady(home)).toBe(false);
+		activate(home, { "claude-code": current, codex: current });
+		expect(localWorktreeDiagnosticsReady(home)).toBe(true);
+		const local = { kind: "local", root: join(home, "repo") } as const;
+		activate(home, { codex: older }, local);
+		expect(states(local)).toEqual(["current", "split"]);
+		expect(localWorktreeDiagnosticsReady(home, local)).toBe(false);
+		chmodSync(join(memoryClientRoot(home), current), 0o755);
+		expect(states()).toEqual(["unreadable", "unreadable"]);
+		expect(localWorktreeDiagnosticsReady(home)).toBe(false);
+		activate(home, {});
+		writeFileSync(
+			join(memoryClientRoot(home), "hook-preferences-v1.json"),
+			JSON.stringify({ version: 1, clients: { codex: { diagnostics: true } } }),
+			{ mode: 0o600 },
+		);
+		expect(states()).toEqual(["absent", "unbound"]);
+		expect(localWorktreeDiagnosticsReady(home)).toBe(false);
 	});
 
 	it.each([

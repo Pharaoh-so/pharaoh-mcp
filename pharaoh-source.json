@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "d6342ec2a89c1c70aa1c98eba92e647ee5fa9683",
-  "payloadSha256": "821a8872a570b5e1f5b7e0b4c41ac5abee73117fa7e2f812a94b2e1513f2a52b",
+  "commit": "3651ad106564fcdef3da6cfb17bf4129b7eb01c6",
+  "payloadSha256": "51c734597f9cd2119713fdbd69b276dee1e4b8d026b9c0928ad3ff974902ea20",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -21,7 +21,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "016a457581820f776183ffb5392e3a88383e475125ee5c808ca5c781ba2b57a2",
+      "sha256": "fd724860e5e494d507b602ef2f8f747255b3c206332809b6d01961a50a31214d",
       "mode": "100644"
     },
     {
@@ -426,12 +426,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "e5853621da6729e1a0a8dbba1c95c9eb15b33d16180bb8f93d2ec2ec6fd5d84b",
+      "sha256": "072fb734c446b658ef5d81b1eca40e1a049aa70ff91c3132a423ceace45c5f84",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "dddcd773214776ec849717164edec5f3a2faca67049b2f3404bbd523b784656e",
+      "sha256": "d5a891fee206b333fb2e845f082a261531e972c58487a6e7ea5751c5c8bd13ec",
       "mode": "100644"
     },
     {
@@ -686,7 +686,7 @@
     },
     {
       "path": "src/doctor.ts",
-      "sha256": "7310a3405dd18de04573fc93312e9e009100059a5936a77d381af9fe50f027f8",
+      "sha256": "194e20f65eefb4ecc654e8e94f79532b8e962a1770307a5c7877bf3a4a4e641d",
       "mode": "100644"
     },
     {
@@ -841,7 +841,7 @@
     },
     {
       "path": "src/update.ts",
-      "sha256": "a83e2de1cdd1f45875471ed2bd14d040e210e1dc4495b030b5d4002d8ce2b337",
+      "sha256": "6eceed9aca8e47a42d3989c01115209ac7c1678669b1d0a54e6b321773c014ac",
       "mode": "100644"
     },
     {
@@ -892,6 +892,11 @@
     {
       "path": "tests/fixtures/global-fetch-transport.mjs",
       "sha256": "7b8f762e8de54990e12481b28f0fa059566058994a5f8067db650de884e1c712",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/memory-runtime.ts",
+      "sha256": "67ea0968563cd716ef0f2e9f2fc154a753026c20d08b1f6eb095ed2022f76889",
       "mode": "100644"
     },
     {
@@ -971,7 +976,7 @@
     },
     {
       "path": "tests/local-worktree-hook.test.ts",
-      "sha256": "5470b78314c263dc74b09750be44156f5ca747742a113cfef96307ef1bae1047",
+      "sha256": "84cf9ab77fbe06ea566b37630c7f4064106a96d7a6e3d110906bda2f10d500cf",
       "mode": "100644"
     },
     {
@@ -986,7 +991,7 @@
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "cb545cec737453dfe829ecb6422b942324d45d10df27c384a664203d7edf77ab",
+      "sha256": "540be56474043605b9a0782eec10882405a947eee0a29e41cf75eceb7125c478",
       "mode": "100644"
     },
     {
@@ -1026,7 +1031,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "10e512ac5828937e745ec8e55c1a8891c3de41d0d5eea835ae0bd69b8dd6667e",
+      "sha256": "4a87ed346becdbae851ac7ad5c9aba985428307eacc73f279bf93357e5894ece",
       "mode": "100644"
     },
     {
@@ -1056,7 +1061,7 @@
     },
     {
       "path": "tests/setup.test.ts",
-      "sha256": "099328dff6300d65ad1b7e9fae73b3fcda0161d8477918ca079dd8226eb3b566",
+      "sha256": "d9df4590205df954a6379bf14d465f4258e2b60156978605a74a27c9fb0e4c0b",
       "mode": "100644"
     },
     {
@@ -1066,7 +1071,7 @@
     },
     {
       "path": "tests/update.test.ts",
-      "sha256": "60fe974712d069a6d176ea983aac88878091840a7c3778f5fddbc8b623b94ad1",
+      "sha256": "abd420562c74e6831a6a29efd1855936c8f1d2bdb6d02daf9345ee550fb1001c",
       "mode": "100644"
     },
     {
