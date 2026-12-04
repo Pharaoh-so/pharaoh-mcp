@@ -70,6 +70,7 @@ import {
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
 import {
 	firstPromptMemory,
+	firstPromptRequest,
 	localWorktreeDiagnosticsReady,
 	memoryRuntimeStates,
 } from "../runtime/local-worktree-hook.mjs";
@@ -261,26 +262,41 @@ it.each([
 	};
 	const send = vi.fn(async (_url: string, _init: RequestInit) => Response.json(packet));
 	let turn = true;
-	const read = (timeout = 1500, signal = new AbortController().signal) =>
-		firstPromptMemory(
-			{ root: checkout, repoSlug: repo, worktreeId: "c".repeat(64), device: "1", inode: "1" },
-			{
-				home,
-				client,
-				credentials: readJson(path),
-				scope,
-				currentTurn: () => turn,
-				deadline: performance.now() + timeout,
-				signal,
-				send,
-			},
-		);
+	const verified = {
+		root: checkout,
+		repoSlug: repo,
+		worktreeId: "c".repeat(64),
+		device: "1",
+		inode: "1",
+	};
+	const options = (timeout = 1500, signal = new AbortController().signal) => ({
+		home,
+		client,
+		credentials: readJson(path),
+		scope,
+		currentTurn: () => turn,
+		deadline: performance.now() + timeout,
+		signal,
+		send,
+	});
+	const read = (timeout?: number, signal?: AbortSignal) =>
+		firstPromptMemory(verified, options(timeout, signal));
 	const stateDirectory = memoryClientRoot(home);
 	const launch = vi.fn();
 	const prime = () => primeAnchoredMemory(repo, { binding: SESSION, stateDirectory, launch });
 	// Either sibling can run first. A first-prompt response must never claim or populate the edit cache.
 	if (kind === "local") prime();
-	const render = await read();
+	// Opting out skips only the hosted read; the hook still targets locally with the rest of the prompt.
+	const optedOut = firstPromptRequest("Restyle the Button without project memory", options());
+	expect(optedOut.prepare).toBeUndefined();
+	expect(optedOut.prompt).not.toMatch(/memory/);
+	// The design read closes its window before the hook renders. That cancels only the request.
+	const readWindow = new AbortController();
+	const render = await firstPromptRequest("Restyle the Button", options()).prepare?.(
+		verified,
+		readWindow.signal,
+	);
+	readWindow.abort();
 	if (kind === "global") prime();
 	expect(launch).toHaveBeenCalledExactlyOnceWith(repo);
 	await refreshAnchoredMemory(repo, {

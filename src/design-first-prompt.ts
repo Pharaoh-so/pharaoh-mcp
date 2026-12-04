@@ -375,16 +375,26 @@ function formatFirstPromptFacts(
 const RECHECK_FLOOR_MS = 500;
 /** or this multiple of how long the first check took, whichever is larger. */
 const RECHECK_HEADROOM = 3;
+/** Time left between the final check and the caller's deadline, for the hook's own last checks. */
+const RETURN_MS = 100;
 
-/** Analyze local facts and share only the verified checkout identity with the native hook callback. */
-export async function readFirstPromptDesign(
+/**
+ * Analyze local facts and share only the verified checkout identity with the native hook callback.
+ * `prepare` may start one hosted read once a target is chosen. Its signal aborts when only the
+ * final recheck's reserve remains; `recall` carries its value only when a completed recheck
+ * covered the time it arrived. Local guidance never waits on it past that point.
+ */
+export async function readFirstPromptDesign<T>(
 	cwd: string,
 	prompt: string,
 	signal: AbortSignal,
 	deadline = performance.now() + 2100,
-	prepare?: (checkout: VerifiedCheckout) => Promise<void>,
-): Promise<FirstPromptDesign | undefined> {
+	prepare?: (checkout: VerifiedCheckout, signal: AbortSignal) => Promise<T | undefined>,
+): Promise<(FirstPromptDesign & { recall?: T }) | undefined> {
 	if (signal.aborted || performance.now() >= deadline || !visualRequest(prompt)) return;
+	const hostedWindow = new AbortController();
+	const close = () => hostedWindow.abort();
+	signal.addEventListener("abort", close, { once: true });
 	try {
 		const analyzer = installedLocalAnalyzer();
 		if (!analyzer?.designAnalysisV1) return;
@@ -397,14 +407,20 @@ export async function readFirstPromptDesign(
 		if (!choice) return;
 		const { target, representative } = choice;
 		// The hook can start a bounded repo-only lookup while analysis runs. The target and prompt stay local.
-		let pending = Boolean(prepare);
+		let recall: T | undefined;
+		let settled = !prepare;
 		const prepared =
 			prepare &&
 			Promise.resolve()
-				.then(() => prepare(checkout))
-				.catch(() => undefined)
+				.then(() => prepare(checkout, hostedWindow.signal))
+				.then(
+					(value) => {
+						recall = value;
+					},
+					() => undefined,
+				)
 				.finally(() => {
-					pending = false;
+					settled = true;
 				});
 		const configPaths = inventory
 			.filter(
@@ -434,47 +450,70 @@ export async function readFirstPromptDesign(
 		);
 		const result = formatFirstPromptFacts(target, representative, prompt, facts, snapshot, styles);
 		if (!result || signal.aborted || performance.now() >= deadline) return;
-		const stillCurrent = async () => {
-			const current = await capturePromptDesignSnapshot(checkout, analyzer.reader, all, signal);
-			if (current.fingerprint !== snapshot.fingerprint) return false;
-			const paths = listLocalCheckoutPaths(checkout, analyzer.reader, deadline);
-			if (!paths || paths.length !== inventory.length || paths.some((p, i) => p !== inventory[i]))
-				return false;
-			const end = resolveLocalCheckout(cwd, analyzer.reader, deadline);
-			return (
-				end.kind === "checkout" &&
-				end.checkout.worktreeId === checkout.worktreeId &&
-				end.checkout.repoSlug === checkout.repoSlug &&
-				!signal.aborted &&
-				performance.now() < deadline
-			);
-		};
-		// Complete local checks independently. While hosted recall is pending, wait only as long
-		// as leaves room to repeat the measured check (with headroom for a slower second run). The
-		// hosted read carries its own deadline, so the wait ends when it settles.
-		const start = performance.now();
-		if (!(await stillCurrent())) return;
-		const now = performance.now();
-		const reserve = Math.max(RECHECK_FLOOR_MS, RECHECK_HEADROOM * (now - start));
-		const grace = deadline - now - reserve;
-		if (pending && grace > 0) {
-			let timer: ReturnType<typeof setTimeout> | undefined;
+		/** True when nothing changed, false when something did, undefined when it couldn't finish by `until`. */
+		const recheck = async (until: number): Promise<boolean | undefined> => {
+			const late = () => signal.aborted || performance.now() >= until;
+			const bounded = AbortSignal.any([
+				signal,
+				AbortSignal.timeout(Math.max(0, Math.ceil(until - performance.now()))),
+			]);
+			let current: LocalSnapshot;
 			try {
-				await Promise.race([
-					prepared,
-					new Promise<void>((resolve) => {
-						timer = setTimeout(resolve, grace);
-					}),
-				]);
-			} finally {
-				clearTimeout(timer);
+				current = await capturePromptDesignSnapshot(checkout, analyzer.reader, all, bounded);
+			} catch {
+				return bounded.aborted ? undefined : false;
 			}
-			// A changed source, new competing target or switched checkout invalidates both cues.
-			if (!(await stillCurrent())) return;
+			if (current.fingerprint !== snapshot.fingerprint) return false;
+			const paths = listLocalCheckoutPaths(checkout, analyzer.reader, until);
+			if (!paths) return late() ? undefined : false;
+			if (paths.length !== inventory.length || paths.some((p, i) => p !== inventory[i]))
+				return false;
+			const end = resolveLocalCheckout(cwd, analyzer.reader, until);
+			// "unverified" also covers running out of time; "hosted-only" is a definite change.
+			if (end.kind === "unverified") return late() ? undefined : false;
+			if (end.kind !== "checkout") return false;
+			if (
+				end.checkout.worktreeId !== checkout.worktreeId ||
+				end.checkout.repoSlug !== checkout.repoSlug
+			)
+				return false;
+			return late() ? undefined : true;
+		};
+		const withRecall = () => (recall === undefined ? result : { ...result, recall });
+		// Complete local checks independently. A hosted read that settled by the end of this check
+		// needed no extra wait.
+		const start = performance.now();
+		if ((await recheck(deadline)) !== true) return;
+		if (settled) return withRecall();
+		// Otherwise wait only while there is room to repeat the measured check (with headroom for a
+		// slower second run) and still return before the deadline. Then close the hosted window, so a
+		// late answer neither blocks the recheck nor gets attached.
+		const reserve = Math.max(RECHECK_FLOOR_MS, RECHECK_HEADROOM * (performance.now() - start));
+		const grace = deadline - RETURN_MS - reserve - performance.now();
+		if (grace <= 0) return result;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				prepared,
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, grace);
+				}),
+			]);
+		} finally {
+			clearTimeout(timer);
 		}
-		return result;
+		const arrived = settled;
+		hostedWindow.abort();
+		// A changed source, new competing target or switched checkout invalidates both cues. A recheck
+		// that runs out of time proves nothing, so the local cue verified above stands on its own.
+		const verdict = await recheck(deadline - RETURN_MS);
+		if (verdict === false) return;
+		return verdict && arrived ? withRecall() : result;
 	} catch {
 		// A missing capability, failed capture or interrupted worker must never interrupt the user's request.
 		return;
+	} finally {
+		hostedWindow.abort();
+		signal.removeEventListener("abort", close);
 	}
 }

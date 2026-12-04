@@ -1363,10 +1363,21 @@ async function firstPromptPacket(repo, token, signal, send) {
 /**
  * Start after native checkout and target selection. Revalidate consent and the exact sign-in
  * when rendering. The caller never stores this packet in the ordinary edit-cue cache.
+ * `signal` ends the hook turn and the renderer with it; `readWindow` cancels only the request.
  */
 export async function firstPromptMemory(
 	checkout,
-	{ client, home, scope, credentials, currentTurn, deadline, signal, send = pharaohFetch },
+	{
+		client,
+		home,
+		scope,
+		credentials,
+		currentTurn,
+		deadline,
+		signal,
+		readWindow,
+		send = pharaohFetch,
+	},
 ) {
 	const target = { root: checkout.root, repo: checkout.repoSlug };
 	const hint = matchingMemoryHint(target, projectMemoryHint(credentials));
@@ -1397,7 +1408,7 @@ export async function firstPromptMemory(
 			return false;
 		}
 	};
-	if (!current()) return;
+	if (!current() || readWindow?.aborted) return;
 	const remaining = deadline - performance.now();
 	if (remaining < 1) return;
 	const abort = new AbortController();
@@ -1410,6 +1421,7 @@ export async function firstPromptMemory(
 				resolve(undefined);
 			};
 			signal.addEventListener("abort", cancel, { once: true });
+			readWindow?.addEventListener("abort", cancel, { once: true });
 			timer = setTimeout(cancel, remaining);
 		});
 		const packet = await Promise.race([
@@ -1426,8 +1438,31 @@ export async function firstPromptMemory(
 	} finally {
 		clearTimeout(timer);
 		signal.removeEventListener("abort", cancel);
+		readWindow?.removeEventListener("abort", cancel);
 		cancel();
 	}
+}
+
+/** Wording that opts one prompt out of Pharaoh's hosted project memory. */
+const MEMORY_OPT_OUT =
+	/\b(?:skip|do not use|don['’]t use|without|disable) (?:pharaoh )?(?:project )?memory\b/gi;
+
+/**
+ * The first-prompt request as the hook makes it: the prompt local targeting reads, and the hosted
+ * read it may start. Opt-out wording skips only that read and never picks the target. The design
+ * read hands `prepare` its window, which cancels the request; the renderer lives for `memory.signal`.
+ * @param {string} prompt
+ * @param {object} [memory] - firstPromptMemory options, when this turn may read hosted history
+ */
+export function firstPromptRequest(prompt, memory) {
+	const local = prompt.replace(MEMORY_OPT_OUT, " ");
+	return {
+		prompt: local,
+		prepare:
+			memory && local === prompt && !skipMemoryPrompt(prompt)
+				? (checkout, readWindow) => firstPromptMemory(checkout, { ...memory, readWindow })
+				: undefined,
+	};
 }
 
 /**
@@ -1540,30 +1575,31 @@ async function runHook(client, loadAnalysis) {
 					Math.max(1, designDeadline - performance.now()),
 				);
 			});
-			let render;
-			// Leave time for final local snapshot checks even on a slow connection.
-			const prepare =
+			// The design read closes the hosted window itself, leaving time for its final local checks.
+			const request = firstPromptRequest(
+				input.prompt,
 				binding &&
-				currentTurn &&
-				(!server || (URL.canParse(server) && new URL(server).origin === PROJECT_MEMORY_ORIGIN)) &&
-				!skipMemoryPrompt(input.prompt) &&
-				!/\b(?:skip|do not use|don['’]t use|without|disable) (?:pharaoh )?(?:project )?memory\b/i.test(
-					input.prompt,
-				)
-					? async (checkout) => {
-							render = await firstPromptMemory(checkout, {
-								client,
-								home,
-								scope,
-								credentials,
-								currentTurn,
-								deadline: designDeadline - 650,
-								signal: abort.signal,
-							});
+					currentTurn &&
+					(!server || (URL.canParse(server) && new URL(server).origin === PROJECT_MEMORY_ORIGIN))
+					? {
+							client,
+							home,
+							scope,
+							credentials,
+							currentTurn,
+							deadline: designDeadline,
+							signal: abort.signal,
 						}
-					: undefined;
+					: undefined,
+			);
 			const cue = await Promise.race([
-				readFirstPromptDesign(input.cwd, input.prompt, abort.signal, designDeadline, prepare),
+				readFirstPromptDesign(
+					input.cwd,
+					request.prompt,
+					abort.signal,
+					designDeadline,
+					request.prepare,
+				),
 				timeout,
 			]);
 			if (
@@ -1579,7 +1615,7 @@ async function runHook(client, loadAnalysis) {
 				})
 			) {
 				result.hookSpecificOutput.additionalContext += `\n${cue.text}`;
-				if (render && managed()) result.hookSpecificOutput.additionalContext += render(cue);
+				if (cue.recall && managed()) result.hookSpecificOutput.additionalContext += cue.recall(cue);
 			}
 		} catch {
 			// ALLOWED-CATCH: unsupported, slow, or changing checkouts retain the ordinary hook output.

@@ -51,20 +51,41 @@ export interface FirstPromptDesign {
 	references: Array<{ file: string; name: string; direct: boolean }>;
 }
 
+/** Options for one first-prompt hosted read. */
+export interface FirstPromptMemoryOptions {
+	client: "codex" | "claude-code";
+	home: string;
+	scope?: { kind: "global" } | { kind: "local"; root: string };
+	credentials: unknown;
+	currentTurn: () => boolean;
+	deadline: number;
+	/** Ends the hook turn: cancels the request and invalidates the renderer. */
+	signal: AbortSignal;
+	/** Cancels only the request; a renderer already returned stays valid. */
+	readWindow?: AbortSignal;
+	send?: (url: string, init: RequestInit) => Promise<Response>;
+}
+
 /** Read an eligible repository packet and return a consent-checked local matcher. */
 export function firstPromptMemory(
 	checkout: VerifiedCheckout,
-	options: {
-		client: "codex" | "claude-code";
-		home: string;
-		scope?: { kind: "global" } | { kind: "local"; root: string };
-		credentials: unknown;
-		currentTurn: () => boolean;
-		deadline: number;
-		signal: AbortSignal;
-		send?: (url: string, init: RequestInit) => Promise<Response>;
-	},
+	options: FirstPromptMemoryOptions,
 ): Promise<((design: FirstPromptDesign) => string) | undefined>;
+
+/**
+ * The prompt local targeting reads, and the hosted read it may start. Opt-out wording skips only
+ * that read. `prepare` takes the design read's window, which cancels only the request.
+ */
+export function firstPromptRequest(
+	prompt: string,
+	memory?: Omit<FirstPromptMemoryOptions, "readWindow">,
+): {
+	prompt: string;
+	prepare?: (
+		checkout: VerifiedCheckout,
+		readWindow: AbortSignal,
+	) => Promise<((design: FirstPromptDesign) => string) | undefined>;
+};
 
 /**
  * The compiled analysis a hook command runs with. The hook loads it from this
@@ -72,14 +93,18 @@ export function firstPromptMemory(
  */
 export interface LocalWorktreeAnalysis {
 	visualRequest(prompt: string): boolean;
-	/** Return checkout-local design evidence for an identifiable visual request. */
-	readFirstPromptDesign(
+	/**
+	 * Return checkout-local design evidence for an identifiable visual request. `prepare` starts
+	 * an optional hosted read whose signal aborts when only the final recheck's reserve remains;
+	 * `recall` is its value when a completed recheck covered its arrival.
+	 */
+	readFirstPromptDesign<T>(
 		cwd: string,
 		prompt: string,
 		signal: AbortSignal,
 		deadline?: number,
-		prepare?: (checkout: VerifiedCheckout) => Promise<void>,
-	): Promise<FirstPromptDesign | undefined>;
+		prepare?: (checkout: VerifiedCheckout, signal: AbortSignal) => Promise<T | undefined>,
+	): Promise<(FirstPromptDesign & { recall?: T }) | undefined>;
 	resolveLocalCheckout(cwd: string): CheckoutEvidence;
 	fingerprintLocalSources(
 		checkout: VerifiedCheckout,
