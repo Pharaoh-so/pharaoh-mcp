@@ -161,11 +161,12 @@ test("private PR evaluation, signature policy and optional native results stay b
 	};
 	await run("result", "gate", gate);
 	const verification = () => readFileSync(join(runner, "design-verification.log"), "utf8");
-	// Strict mode without independent pins: from Pharaoh-so/pharaoh#1852 the CLI refuses
-	// before verifying; the CLI promoted before it verified and failed.
-	const refusesWithoutPins = readFileSync(join(root, "src/design-projection.ts"), "utf8").includes(
-		"designVerificationPins",
-	);
+	// Strict mode without configured pins. Before Pharaoh-so/pharaoh#1852 the CLI verified
+	// and failed; from #1852 it refused before verifying; from #1925 it verifies against the
+	// package's pinned design keys (PINNED_SIGNERS), which never pinned this fixture's key.
+	const source = readFileSync(join(root, "src/design-projection.ts"), "utf8");
+	const refusesWithoutPins =
+		source.includes("designVerificationPins") && !source.includes("PINNED_SIGNERS");
 	await run("evaluate", "verify", { PHARAOH_DESIGN_REQUIRE_PQ: "1" }, 2);
 	assert.match(
 		verification(),
