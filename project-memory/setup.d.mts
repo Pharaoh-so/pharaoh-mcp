@@ -28,6 +28,8 @@ type MemoryHookSetup = {
 	node?: string;
 	packageRoot?: URL;
 	scope?: MemoryInstallScope;
+	/** Write Claude Code's Global hooks as portable entries; install sets it once its probe passed. */
+	portable?: boolean;
 };
 
 export function chooseMemoryHooks(options: {

@@ -1,12 +1,13 @@
 /** One-command developer setup. Registration is separate from an answered tool call. */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { nativeFeedHooksReady, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import { TESTED_FEED_PROFILES } from "../runtime/feed-profiles.mjs";
+import { LAUNCHER_NAME } from "../runtime/launcher-v1.mjs";
 import {
 	automaticRuntimeIntent,
 	disableRuntime,
@@ -15,8 +16,11 @@ import {
 } from "../runtime/runtime-client.mjs";
 import {
 	deadPharaohHooks,
+	guardedPharaohHooks,
+	ownAbsolutePharaohHooks,
 	syncLocalWorktreeHooks,
 	syncUpdateNoticeHook,
+	writePortableHookShim,
 } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { copyUpdateNoticeHook } from "../runtime/update-notice.mjs";
@@ -339,6 +343,7 @@ interface InstallAuthResult {
  * @param node - The Node executable their Pharaoh registration runs
  * @param options.home - Home directory (tests)
  * @param options.env - Environment for CLAUDE_CONFIG_DIR / CODEX_HOME (tests)
+ * @param options.portable - Write Claude Code's Global handler as a portable entry
  */
 export async function installUpdateNotice(
 	clients: readonly ("claude-code" | "codex")[],
@@ -347,7 +352,8 @@ export async function installUpdateNotice(
 		home = homedir(),
 		env = process.env,
 		scope,
-	}: { home?: string; env?: NodeJS.ProcessEnv; scope?: InstallScope } = {},
+		portable,
+	}: { home?: string; env?: NodeJS.ProcessEnv; scope?: InstallScope; portable?: boolean } = {},
 ): Promise<void> {
 	const directory = join(home, ".pharaoh");
 	const hook = clients.length ? copyUpdateNoticeHook(directory) : null;
@@ -356,7 +362,7 @@ export async function installUpdateNotice(
 		return;
 	for (const client of clients) {
 		try {
-			syncUpdateNoticeHook(client, hook, { node, home, env, scope });
+			syncUpdateNoticeHook(client, hook, { node, home, env, scope, portable });
 		} catch {
 			// Disabled or unreadable hook settings: this client has no notice, and nothing else changes.
 		}
@@ -452,6 +458,8 @@ interface InstallDependencies {
 	nativeFeedHooks: typeof syncNativeFeedHooks;
 	/** Pharaoh-marked hooks that can't run: their Node or script is gone. */
 	deadHooks: typeof deadPharaohHooks;
+	/** How many Pharaoh-marked hooks are another machine's, guarded so they do nothing here. */
+	foreignHooks: typeof guardedPharaohHooks;
 	bootstrapFeed: typeof bootstrapLegacyFeedSignIn;
 	localAnalyzer: typeof installedLocalAnalyzer;
 	freshRuntimeClients: typeof freshRuntimeClients;
@@ -482,12 +490,17 @@ export interface InstallOptions {
 	) => string[] | Promise<string[]>;
 	/** Ask questions and offer to start an agent (default: canStartAgent()). */
 	interactive?: boolean;
-	/** Optional client setup. Lines passed to `note` show in the summary, after the client list. */
+	/**
+	 * Optional client setup. Lines passed to `note` show in the summary, after the client list.
+	 * `portable` says this machine's hook entry is in place, so Claude Code's Global hooks
+	 * can name it instead of this machine's paths.
+	 */
 	afterConfigure?: (
 		credentials: Credentials,
 		clients: string[],
 		note: (...lines: string[]) => void,
 		scope: InstallScope,
+		portable: boolean,
 	) => Promise<void>;
 	/** Optional, separately consented guidance for a managed Global pilot connection. */
 	offerNativeDelegation?: (
@@ -540,6 +553,8 @@ interface ConnectedInstall extends InstallPlan {
 	outcomes: ClientOutcome[];
 	/** Coding clients (not Claude Desktop) this install configured or found configured. */
 	codingClients: ClientId[];
+	/** Claude Code's Global hooks name this machine's hook entry, not its paths (portableHooks). */
+	portable: boolean;
 	/** Lines the summary prints after the client list. */
 	notes: string[];
 }
@@ -602,6 +617,7 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		updateNotice: installUpdateNotice,
 		nativeFeedHooks: syncNativeFeedHooks,
 		deadHooks: deadPharaohHooks,
+		foreignHooks: guardedPharaohHooks,
 		bootstrapFeed: bootstrapLegacyFeedSignIn,
 		localAnalyzer: installedLocalAnalyzer,
 		freshRuntimeClients,
@@ -713,7 +729,8 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 		migrateLegacy,
 	);
 	const codingClients = codingClientsOf(outcomes);
-	const extras = await runAfterConfigure(plan, credentials, codingClients);
+	const portable = portableHooks(plan, launcher, configuredLaunch.command, codingClients);
+	const extras = await runAfterConfigure(plan, credentials, codingClients, portable.ready);
 	const run: ConnectedInstall = {
 		...plan,
 		ui,
@@ -726,7 +743,8 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 		configuredLaunch,
 		outcomes,
 		codingClients,
-		notes: extras.notes,
+		portable: portable.ready,
+		notes: portable.note ? [portable.note, ...extras.notes] : extras.notes,
 	};
 	await installHooks(run);
 	// Existing setup decides Claude tool permissions before runtime hooks can create settings.json.
@@ -941,11 +959,68 @@ function codingClientsOf(outcomes: ClientOutcome[]): ClientId[] {
 		.map((outcome) => outcome.client);
 }
 
+/** The families a portable hook command names: this machine's entry must run every one. */
+const PORTABLE_FAMILIES = ["local-worktree", "memory", "update-notice"];
+
+/**
+ * Whether Claude Code's Global hooks can name "$HOME/.pharaoh/bin/pharaoh-hook" instead of
+ * this machine's Node and paths, so settings synced between machines run on each. Writes
+ * this machine's entry beside the adopted launcher, then keeps portable hooks only when the
+ * entry's probe lists every family; otherwise the absolute commands stay, said in one line.
+ * @returns Whether to write portable hooks, and the summary line when the entry failed
+ */
+function portableHooks(
+	{ scope }: InstallPlan,
+	launcher: string | null,
+	node: string,
+	codingClients: ClientId[],
+): { ready: boolean; note?: string } {
+	if (!launcher || scope.kind !== "global" || !codingClients.includes("claude-code"))
+		return { ready: false };
+	let entry: string | undefined;
+	try {
+		// The entry goes in the home the launcher's runtimes live in: <home>/.pharaoh/runtimes/mcp.
+		const pharaoh = dirname(dirname(dirname(launcher)));
+		if (
+			basename(pharaoh) !== ".pharaoh" ||
+			join(pharaoh, "runtimes", "mcp", LAUNCHER_NAME) !== launcher
+		)
+			throw new Error("The launcher is outside Pharaoh's home.");
+		const home = dirname(pharaoh);
+		entry = writePortableHookShim({ home, node, launcher });
+		const probe = spawnSync(entry, ["probe"], {
+			encoding: "utf8",
+			timeout: 5_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		const { hooks } = JSON.parse(probe.stdout);
+		if (PORTABLE_FAMILIES.every((family) => hooks.includes(family))) {
+			// A computer with the same home path shares these entries and runs none until it installs.
+			const replaced = ownAbsolutePharaohHooks("claude-code", { home });
+			return replaced
+				? {
+						ready: true,
+						note: "Pharaoh: Claude Code's hooks now run ~/.pharaoh/bin/pharaoh-hook. Every computer that shares these settings needs `npx @pharaoh-so/mcp@latest install` once.",
+					}
+				: { ready: true };
+		}
+	} catch {
+		// ALLOWED-CATCH: without a working entry, Claude Code keeps this machine's absolute commands.
+	}
+	// The startup repair goes portable only when the entry is in place, so drop one that failed.
+	if (entry) rmSync(entry, { force: true });
+	return {
+		ready: false,
+		note: "Pharaoh: ~/.pharaoh/bin/pharaoh-hook could not be set up, so Claude Code's hooks keep this machine's paths.",
+	};
+}
+
 /** The caller's optional client setup: its notes, and whether it failed (a nonzero exit). */
 async function runAfterConfigure(
 	{ options, scope }: InstallPlan,
 	credentials: Credentials,
 	codingClients: ClientId[],
+	portable: boolean,
 ): Promise<{ notes: string[]; extrasFailed: boolean }> {
 	const notes: string[] = [];
 	try {
@@ -954,6 +1029,7 @@ async function runAfterConfigure(
 			codingClients,
 			(...lines) => notes.push(...lines),
 			scope,
+			portable,
 		);
 		return { notes, extrasFailed: false };
 	} catch {
@@ -979,7 +1055,7 @@ async function installHooks(run: ConnectedInstall): Promise<void> {
 					client === "claude-code" || client === "codex",
 			),
 			configuredLaunch.command,
-			{ scope },
+			{ scope, portable: run.portable },
 		);
 	if (analyzer) syncWorktreeHooks(run, managedProxyRoot);
 	// The feed is independent of analyzer, memory, and runtime-analytics enrollment.
@@ -1007,6 +1083,7 @@ function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): voi
 				node: configuredLaunch.command,
 				viaLauncher: launcher !== null,
 				scope,
+				portable: run.portable,
 				...(options.server !== DEFAULT_SERVER ? { server: options.server } : {}),
 			});
 		} catch {
@@ -1022,9 +1099,23 @@ function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): voi
  * the Node or script they name is gone (Node moved, or the settings came from another
  * machine). The hook writers above already replaced the ones this install manages, so what
  * is left stays as it is and is named once, beside the client's registration outcome and
- * its recovery. Unmarked hooks are never counted.
+ * its recovery. Unmarked hooks are never counted. Another machine's hooks a portable install
+ * kept behind a guard are counted once, with the step that finishes them.
  */
-function reportDeadHooks({ dependencies, scope, outcomes }: ConnectedInstall): void {
+function reportDeadHooks({
+	dependencies,
+	scope,
+	outcomes,
+	codingClients,
+	notes,
+}: ConnectedInstall): void {
+	const foreign = codingClients.includes("claude-code")
+		? dependencies.foreignHooks("claude-code", { scope })
+		: 0;
+	if (foreign)
+		notes.push(
+			`${foreign === 1 ? "1 Pharaoh hook from another machine is" : `${foreign} Pharaoh hooks from another machine are`} inactive here; run ${INSTALL_COMMAND} on that machine to finish.`,
+		);
 	for (const [index, outcome] of outcomes.entries()) {
 		if (outcome.client === "claude-desktop") continue;
 		const dead = dependencies.deadHooks(outcome.client, { scope });

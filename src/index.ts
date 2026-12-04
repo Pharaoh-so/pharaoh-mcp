@@ -88,6 +88,7 @@ async function setupMemoryHooks(
 	requested: boolean,
 	note: (...lines: string[]) => void,
 	scope?: InstallScope,
+	portable = false,
 ) {
 	try {
 		if (requested) setMemoryCapture(true);
@@ -100,7 +101,7 @@ async function setupMemoryHooks(
 		});
 		// Memory runs on its own (DECIDED 2026-11-10: hands-off), so install reports only its
 		// failures, which start "Pharaoh:". The Codex trust step is the summary's own check.
-		const notices = applyMemoryHookChoices(decision, { credentials, scope });
+		const notices = applyMemoryHookChoices(decision, { credentials, scope, portable });
 		note(...notices.filter((notice) => notice.startsWith("Pharaoh:")));
 	} catch {
 		note("Pharaoh: could not finish local project memory setup. MCP remains available.");
@@ -687,8 +688,8 @@ async function runInteractiveInstall(
 		...(explicitInstall &&
 			args.includes("--native-delegation") && { offerNativeDelegation: offerDelegationGuidance }),
 		// Questions print as they're asked; the outcomes wait for the install summary.
-		afterConfigure: (credentials, clients, note, scope) =>
-			configureExtras(args, credentials, clients, note, scope),
+		afterConfigure: (credentials, clients, note, scope, portable) =>
+			configureExtras(args, credentials, clients, note, scope, portable),
 	});
 }
 
@@ -724,7 +725,8 @@ async function offerDelegationGuidance(
 /**
  * The install's optional client setup: skills, read-tool permissions, agent
  * instruction lines and project memory. Throws when skills or instruction lines
- * fail; permission and memory problems are reported as notes.
+ * fail; permission and memory problems are reported as notes. `portable` writes
+ * Claude Code's Global memory hooks as portable entries (install's probe passed).
  */
 async function configureExtras(
 	args: string[],
@@ -732,6 +734,7 @@ async function configureExtras(
 	clients: string[],
 	note: (...lines: string[]) => void,
 	scope: InstallScope,
+	portable: boolean,
 ): Promise<void> {
 	setMemoryInstallScope(scope);
 	const codingClients = clients.filter(
@@ -744,7 +747,14 @@ async function configureExtras(
 		if (allowed) note(allowed);
 	}
 	if (!(await offerInstructionLines(codingClients, scope, note))) extraFailures = true;
-	await setupMemoryHooks(credentials, clients, args.includes("--memory-hooks"), note, scope);
+	await setupMemoryHooks(
+		credentials,
+		clients,
+		args.includes("--memory-hooks"),
+		note,
+		scope,
+		portable,
+	);
 	if (extraFailures) throw new Error("Optional client setup needs attention.");
 }
 

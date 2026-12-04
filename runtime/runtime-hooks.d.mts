@@ -19,9 +19,13 @@ export function syncLocalWorktreeHooks(
 		node?: string;
 		settingsPath?: string;
 		viaLauncher?: boolean;
+		home?: string;
+		env?: NodeJS.ProcessEnv;
 		scope?: { kind: "global" } | { kind: "local"; root: string };
 		/** The explicit server flag in the registered proxy launch, when present. */
 		server?: string;
+		/** Write the portable entry (Claude Code, Global, not Windows) and guard another machine's. */
+		portable?: boolean;
 	},
 ): void;
 
@@ -35,6 +39,8 @@ export function syncUpdateNoticeHook(
 		home?: string;
 		env?: NodeJS.ProcessEnv;
 		scope?: { kind: "global" } | { kind: "local"; root: string };
+		/** Write the portable entry (Claude Code, Global, not Windows) and guard another machine's. */
+		portable?: boolean;
 	},
 ): void;
 
@@ -48,6 +54,29 @@ export function deadPharaohHooks(
 		scope?: { kind: "global" } | { kind: "local"; root: string };
 	},
 ): Array<{ event: string; missing: string }>;
+
+/** How many Pharaoh-marked hooks name this machine's own absolute paths, which a portable install replaces. */
+export function ownAbsolutePharaohHooks(
+	client: "claude-code" | "codex",
+	options?: { settingsPath?: string; home?: string; env?: NodeJS.ProcessEnv },
+): number;
+/** How many Pharaoh-marked hooks are another machine's, guarded so they do nothing here. */
+export function guardedPharaohHooks(
+	client: "claude-code" | "codex",
+	options?: {
+		settingsPath?: string;
+		home?: string;
+		env?: NodeJS.ProcessEnv;
+		scope?: { kind: "global" } | { kind: "local"; root: string };
+	},
+): number;
+
+/** Write this machine's hook entry, ~/.pharaoh/bin/pharaoh-hook; returns its path. */
+export function writePortableHookShim(options: {
+	home?: string;
+	node: string;
+	launcher: string;
+}): string;
 
 export function runtimeScopeMatches(
 	scope: { kind: "global" } | { kind: "local"; root: string },

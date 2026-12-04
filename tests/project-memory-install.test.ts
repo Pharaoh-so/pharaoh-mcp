@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -42,6 +42,7 @@ import {
 	retrievalLocked,
 	worktreeCue,
 } from "../project-memory/graph-cues.mjs";
+import { portableHookHome, portableHookReady } from "../project-memory/hook-config.mjs";
 import {
 	conversationMemoryBinding,
 	markSessionLocal,
@@ -68,6 +69,14 @@ import {
 } from "../project-memory/setup.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
 import { firstPromptMemory } from "../runtime/local-worktree-hook.mjs";
+import {
+	deadPharaohHooks,
+	guardedPharaohHooks,
+	syncLocalWorktreeHooks,
+	syncUpdateNoticeHook,
+	writePortableHookShim,
+} from "../runtime/runtime-hooks.mjs";
+import { copyUpdateNoticeHook, writeUpdateState } from "../runtime/update-notice.mjs";
 import type { Backend, DownstreamClient } from "../src/backend.js";
 import { type Credentials, writeCredentials } from "../src/credentials.js";
 import { askYesNoInTerminal, tokenToCredentials } from "../src/helpers.js";
@@ -2871,4 +2880,148 @@ it("keeps Stop quiet when optional capture throws after receiving the verified c
 		stop_hook_active: true,
 	});
 	expect(output.trim()).toBe("");
+});
+
+/** The portable entry, as Claude Code's Global settings name it on every machine. */
+const PORTABLE = `[ -x "$HOME/.pharaoh/bin/pharaoh-hook" ] || exec cat >/dev/null; "$HOME/.pharaoh/bin/pharaoh-hook"`;
+const WORKTREE = `${PORTABLE} 'local-worktree' 'claude-code' --pharaoh-local-worktree-v1`;
+const REMINDER = `${PORTABLE} 'memory' 'claude-code' '--user' # pharaoh-project-memory:user-v1`;
+/** The Mac mini's Pharaoh hooks in the settings it syncs (2026-12-03): its Node and its home. */
+const MINI = "/Users/jason-mini/.pharaoh";
+const MINI_HOOK = `${MINI}/project-memory-client/${"5".repeat(64)}/pharaoh-memory-hook.mjs`;
+const mini = {
+	worktree: `'/opt/homebrew/bin/node' '${MINI}/runtimes/mcp/launcher-v1.mjs' 'hook' 'local-worktree' 'claude-code' --pharaoh-local-worktree-v1`,
+	notice: `'/opt/homebrew/bin/node' '${MINI}/update-notice-hook.mjs' 'claude-code' --pharaoh-update-notice-v1`,
+	memory: `'/opt/homebrew/bin/node' '${MINI_HOOK}' 'claude-code' '--user' # pharaoh-project-memory:user-v1`,
+};
+const handler = (command: string) => ({ type: "command", command, timeout: 3 });
+
+/** One machine's install of the three families, in install's order: memory, update notice, worktree. */
+function installOn(at: string, env: Record<string, string>, portable: boolean) {
+	const pharaoh = join(at, ".pharaoh");
+	const launcher = join(pharaoh, "runtimes/mcp/launcher-v1.mjs");
+	mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
+	cpSync(new URL("../runtime/launcher-v1.mjs", import.meta.url), launcher);
+	if (portable) writePortableHookShim({ home: at, node: process.execPath, launcher });
+	const options = { home: at, env, portable };
+	expect(configure({ ...options, enable: true })).toEqual([]);
+	for (const client of ["claude-code", "codex"] as const)
+		syncUpdateNoticeHook(client, copyUpdateNoticeHook(pharaoh) ?? "", options);
+	syncLocalWorktreeHooks("claude-code", launcher, { ...options, viaLauncher: true });
+	return launcher;
+}
+
+/** Claude settings both machines sync, and every hook command in them (one event, or all). */
+function synced() {
+	const directory = join(home, "synced");
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	const settings = join(directory, "settings.json");
+	const commands = (event?: string): string[] =>
+		Object.entries(readJson(settings).hooks)
+			.filter(([name]) => !event || name === event)
+			.flatMap(([, groups]) => groups as Array<{ hooks: Array<{ command: string }> }>)
+			.flatMap((group) => group.hooks.map((entry) => entry.command));
+	const env = { CLAUDE_CONFIG_DIR: directory, CODEX_HOME: join(home, ".codex") };
+	return { env, settings, commands };
+}
+
+/** Breaks when: an install here rewrites or drops the mini's synced hooks, writes this machine's
+ * paths (Codex excepted), moves a person's hook, isn't idempotent, counts portable or guarded hooks
+ * as dead, the entry can't run memory or the notice, a hook isn't quiet without its entry or script,
+ * the startup repair writes paths, an unsafe bin is used, or Windows goes portable. */
+it("installs portable Claude Code hooks over the mini's synced settings and runs them through this machine's entry", async () => {
+	const { env, settings, commands } = synced();
+	credentials.project_memory_session = SESSION;
+	writeCredentials(credentials, join(home, ".pharaoh/credentials.json"));
+	const reviewGate = handler('"$HOME/.claude/hooks/review-gate/review-gate.sh" hook');
+	writeJson(settings, {
+		hooks: {
+			SessionStart: [{ hooks: [handler(mini.worktree)] }, { hooks: [handler(mini.notice)] }],
+			UserPromptSubmit: [{ hooks: [handler(mini.memory)] }],
+			Stop: [{ hooks: [handler(mini.worktree), reviewGate] }],
+		},
+	});
+	const launcher = installOn(home, env, true);
+	const guardWorktree = `[ -f '${MINI}/runtimes/mcp/launcher-v1.mjs' ] || exec cat >/dev/null; ${mini.worktree}`;
+	expect(commands("SessionStart")).toEqual([
+		guardWorktree,
+		`[ -f '${MINI}/update-notice-hook.mjs' ] || exec cat >/dev/null; ${mini.notice}`,
+		`${PORTABLE} 'update-notice' 'claude-code' --pharaoh-update-notice-v1`,
+		WORKTREE,
+	]);
+	const guardMemory = `[ -f '${MINI_HOOK}' ] || exec cat >/dev/null; ${mini.memory}`;
+	expect(commands("UserPromptSubmit")).toEqual([guardMemory, REMINDER, WORKTREE]);
+	expect(readJson(settings).hooks.Stop[0]).toEqual({ hooks: [handler(guardWorktree), reviewGate] });
+	const written = readFileSync(settings, "utf8");
+	expect(written).not.toContain(home);
+	expect(readFileSync(join(home, ".codex/hooks.json"), "utf8")).not.toContain("$HOME");
+	expect(guardedPharaohHooks("claude-code", { home, env })).toBe(4);
+	expect(deadPharaohHooks("claude-code", { home, env })).toEqual([]);
+	expect(memoryHookStateForClient({ name: "claude-code" }, { home, env })).toBe("installed");
+	installOn(home, env, true);
+	const repair = () =>
+		ensureMemoryHooks({ name: "claude-code" }, credentials, { ...installOptions(), env });
+	expect(repair()).toEqual([]);
+	expect(readFileSync(settings, "utf8")).toBe(written);
+	// A writer that doesn't decide (the change-review toggle, a sync) keeps portable hooks portable.
+	const all = (text: string) =>
+		(Object.values(JSON.parse(text).hooks).flat() as { hooks: { command: string }[] }[])
+			.flatMap((group) => group.hooks.map((entry) => entry.command))
+			.sort();
+	syncMemoryHooks({ ...installOptions(), env, clients: ["claude-code"], enable: true });
+	expect(all(readFileSync(settings, "utf8"))).toEqual(all(written));
+	const entry = join(home, ".pharaoh/bin/pharaoh-hook");
+	const run = (...args: string[]) =>
+		execFileSync(entry, args, { encoding: "utf8", env: { HOME: home } });
+	const families = '"hooks":["local-worktree","memory","native-feed","update-notice"]';
+	expect(run("probe")).toBe(`{"launcher":"v1",${families}}\n`);
+	await retrieval(SESSION);
+	// The first reminder in the synced settings is the mini's: quiet here.
+	expect(prompt(settings, checkout)).toBe("");
+	writeUpdateState({ version: "0.3.84", latest: "0.3.86" }, join(home, ".pharaoh"));
+	expect(run("update-notice", "claude-code", "--pharaoh-update-notice-v1")).toContain("0.3.86");
+	// The proxy-start repair writes portable entries too, once this machine's entry is in place.
+	writeJson(settings, {});
+	expect(repair()).toHaveLength(1);
+	expect(commands("UserPromptSubmit")).toEqual([REMINDER]);
+	expect(prompt(settings, checkout)).toContain("pharaoh_memory_recall");
+	// Without this machine's entry (another machine, or an older release there) it stays quiet.
+	rmSync(entry);
+	expect(prompt(settings, checkout)).toBe("");
+	const bin = dirname(entry);
+	chmodSync(bin, 0o770);
+	const write = () => writePortableHookShim({ home, node: process.execPath, launcher });
+	expect(write).toThrow("not private");
+	rmSync(bin, { recursive: true });
+	symlinkSync(checkout, bin);
+	expect(write).toThrow("not private");
+	expect(portableHookReady(home)).toBe(false);
+	const platform = Object.getOwnPropertyDescriptor(process, "platform") as PropertyDescriptor;
+	Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+	const windows = portableHookHome("claude-code", { kind: "global" }, { portable: true, home });
+	Object.defineProperty(process, "platform", platform);
+	expect(windows).toBeUndefined();
+});
+
+/** Breaks when: synced settings keep a guard or an absolute hook once both machines installed,
+ * or end differently depending on which machine installed first. */
+it("converges synced settings to portable hooks whichever machine installs first", () => {
+	const { env, settings, commands } = synced();
+	const other = join(home, "machine-b");
+	mkdirSync(other, { mode: 0o700 });
+	const ends: string[] = [];
+	for (const first of [other, home]) {
+		const second = first === home ? other : home;
+		rmSync(settings, { force: true });
+		// An older release on the first machine: commands that name its own Node and paths.
+		installOn(first, env, false);
+		installOn(second, env, true);
+		expect(guardedPharaohHooks("claude-code", { home: second, env })).toBe(15);
+		installOn(first, env, true);
+		ends.push(readFileSync(settings, "utf8"));
+	}
+	expect(ends[1]).toBe(ends[0]);
+	expect(commands().map((command) => command.startsWith(`${PORTABLE} '`))).toEqual(
+		Array(15).fill(true),
+	);
 });

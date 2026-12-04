@@ -1,7 +1,14 @@
-/** Independently managed native hooks; memory and unrelated hook definitions are preserved. */
+/**
+ * Independently managed native hooks; memory and unrelated hook definitions are preserved.
+ * Claude Code's Global worktree and update-notice hooks can be portable: they name this
+ * machine's hook entry (writePortableHookShim) instead of its paths, for synced settings.
+ */
 
 import { randomUUID } from "node:crypto";
 import {
+	accessSync,
+	chmodSync,
+	constants,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -10,13 +17,23 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import {
+	guardedHook,
+	portableHook,
+	portableHookCommand,
+	portableHookHome,
+	portableHookPath,
+	settleOwnedHandlers,
+} from "../project-memory/hook-config.mjs";
 import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import { RUNTIME_TOOL_NAMES, runtimeUuid } from "./runtime-native.mjs";
+import { runtimeProfilePath, runtimeScopeArguments, runtimeTargetId } from "./runtime-scope.mjs";
 import { ensurePrivateDirectory, privatePath } from "./runtime-storage.mjs";
 import { UPDATE_NOTICE_HOOK, UPDATE_NOTICE_MARKER } from "./update-notice.mjs";
-import { runtimeProfilePath, runtimeScopeArguments, runtimeTargetId } from "./runtime-scope.mjs";
-export { runtimeScopeMatches, runtimeScopeFromArguments } from "./runtime-scope.mjs";
+
+export { runtimeScopeFromArguments, runtimeScopeMatches } from "./runtime-scope.mjs";
 
 const MARKER = "--pharaoh-runtime-v1";
 const OWNED = / --pharaoh-runtime-v1(?: '[0-9a-f-]{36}')?$/;
@@ -261,13 +278,16 @@ function ownsHandler(handler, marker, script) {
 /**
  * One hook handler. `mode` runs the stable launcher's hook mode instead of a script directly
  * (`hookPath` is then the launcher), so the command never changes when Pharaoh updates.
+ * A `family` writes the portable entry instead, which names no path of this machine.
  */
-function markedHandler(client, hookPath, node, marker, mode = [], scope, server) {
+function markedHandler(client, hookPath, node, marker, mode = [], scope, server, family) {
 	const base = { type: "command", timeout: 3 };
 	const scopeArgs = [...(server ? ["--server", server] : []), ...runtimeScopeArguments(scope)];
+	const tail = `${marker}${scopeArgs.length ? ` ${scopeArgs.map(shellWord).join(" ")}` : ""}`;
+	if (family) return { ...base, command: portableHookCommand([family, client], tail) };
 	if (process.platform === "win32" && client === "claude-code")
 		return { ...base, command: node, args: [hookPath, client, marker, ...scopeArgs] };
-	const command = `${[node, hookPath, ...mode, client].map(shellWord).join(" ")} ${marker}${scopeArgs.length ? ` ${scopeArgs.map(shellWord).join(" ")}` : ""}`;
+	const command = `${[node, hookPath, ...mode, client].map(shellWord).join(" ")} ${tail}`;
 	if (process.platform === "win32")
 		return {
 			...base,
@@ -278,10 +298,11 @@ function markedHandler(client, hookPath, node, marker, mode = [], scope, server)
 }
 
 /**
- * Read a client's user hook settings with this family's handlers taken out.
- * @returns The settings as read, their hooks without ours, and whether any were removed
+ * Read a client's user hook settings with this family's handlers taken out. With a `home`
+ * (a write of portable entries), another machine's stay in place, guarded.
+ * @returns The settings as read, their hooks without ours, and whether any changed
  */
-function settingsWithoutHandlers(client, path, adding, marker, script) {
+function settingsWithoutHandlers(client, path, adding, marker, script, home) {
 	const { config, exists, identity } = readHookSettings(
 		client,
 		path,
@@ -302,8 +323,12 @@ function settingsWithoutHandlers(client, path, adding, marker, script) {
 		if (!Array.isArray(groups)) throw new Error("Invalid native hook configuration.");
 		hooks[event] = groups.flatMap((group) => {
 			if (!Array.isArray(group?.hooks)) throw new Error("Invalid native hook configuration.");
-			const kept = group.hooks.filter((handler) => !ownsHandler(handler, marker, script));
-			if (kept.length === group.hooks.length) return [group];
+			const kept = settleOwnedHandlers(
+				group.hooks,
+				(handler) => ownsHandler(handler, marker, script),
+				home,
+			);
+			if (!kept) return [group];
 			changed = true;
 			return kept.length ? [{ ...group, hooks: kept }] : [];
 		});
@@ -316,12 +341,14 @@ function settingsWithoutHandlers(client, path, adding, marker, script) {
 export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
 	if (hookPath) ensureLocalPrivatePaths(options.scope, [path]);
+	const home = hookPath ? portableHookHome(client, options.scope, options) : undefined;
 	const { config, exists, identity, hooks, ...removal } = settingsWithoutHandlers(
 		client,
 		path,
 		Boolean(hookPath),
 		LOCAL_MARKER,
 		"local-worktree-hook.mjs",
+		home,
 	);
 	let changed = removal.changed;
 	if (hookPath) {
@@ -333,6 +360,7 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 			options.viaLauncher === true ? ["hook", "local-worktree"] : [],
 			options.scope,
 			options.server,
+			home && "local-worktree",
 		);
 		const events =
 			client === "claude-code"
@@ -380,17 +408,19 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
  * trust it once; the command stays the same across updates.
  * @param {"claude-code" | "codex"} client
  * @param {string | null} hookPath - The hook's stable copy, or null to remove it
- * @param {{ node?: string, settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv }} [options]
+ * @param {{ node?: string, settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv, portable?: boolean }} [options]
  */
 export function syncUpdateNoticeHook(client, hookPath, options = {}) {
 	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
 	if (hookPath) ensureLocalPrivatePaths(options.scope, [path]);
+	const home = hookPath ? portableHookHome(client, options.scope, options) : undefined;
 	const { config, exists, identity, hooks, changed } = settingsWithoutHandlers(
 		client,
 		path,
 		Boolean(hookPath),
 		UPDATE_NOTICE_MARKER,
 		UPDATE_NOTICE_HOOK,
+		home,
 	);
 	if (hookPath) {
 		const handler = markedHandler(
@@ -400,17 +430,22 @@ export function syncUpdateNoticeHook(client, hookPath, options = {}) {
 			UPDATE_NOTICE_MARKER,
 			[],
 			options.scope,
+			undefined,
+			home && "update-notice",
 		);
 		// Already in place: keep its position, since Codex records trust by position.
 		const owned = Object.values(config.hooks ?? {})
 			.flat()
 			.flatMap((group) => group.hooks)
 			.filter((entry) => ownsHandler(entry, UPDATE_NOTICE_MARKER, UPDATE_NOTICE_HOOK));
-		const current = JSON.stringify(handler);
+		// Each one settled alone: [] is this machine's, null another machine's already guarded.
+		const settled = owned.map((entry) => settleOwnedHandlers([entry], () => true, home));
+		const mine = owned.filter((_, index) => settled[index]?.length === 0);
 		if (
-			owned.length === 1 &&
-			JSON.stringify(owned[0]) === current &&
-			config.hooks.SessionStart?.some((group) => group.hooks.includes(owned[0]))
+			mine.length === 1 &&
+			settled.every((entry) => !entry?.length) &&
+			JSON.stringify(mine[0]) === JSON.stringify(handler) &&
+			config.hooks.SessionStart?.some((group) => group.hooks.includes(mine[0]))
 		)
 			return;
 		hooks.SessionStart = [...(hooks.SessionStart ?? []), { hooks: [handler] }];
@@ -449,16 +484,8 @@ function markedExecutables(handler) {
 	return words ? [words[1], words[2]].map((word) => word.replaceAll("'\\''", "'")) : [];
 }
 
-/**
- * Pharaoh-marked hooks in a client's hook settings that can't run, because the absolute
- * Node or script path they name is gone: Node moved, or the settings came from another
- * machine. Read-only; unmarked hooks are never counted, and settings the hook writers
- * would refuse to read (or any read failure) report nothing.
- * @param {"claude-code" | "codex"} client
- * @param {{ settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv, scope?: { kind: "global" } | { kind: "local", root: string } }} [options]
- * @returns {Array<{ event: string, missing: string }>} One entry per such handler: its event and the first missing path
- */
-export function deadPharaohHooks(client, options = {}) {
+/** Every handler in a client's hook settings, with its event; none when they can't be read. */
+function settingsHandlers(client, options) {
 	let hooks;
 	try {
 		// `local` reads Windows settings through the same privacy check the hook writers use.
@@ -468,14 +495,110 @@ export function deadPharaohHooks(client, options = {}) {
 		return [];
 	}
 	if (!hooks || typeof hooks !== "object") return [];
-	const dead = [];
-	for (const [event, groups] of Object.entries(hooks))
-		for (const group of Array.isArray(groups) ? groups : [])
-			for (const handler of Array.isArray(group?.hooks) ? group.hooks : []) {
-				const missing = markedExecutables(handler).find(
-					(path) => isAbsolute(path) && !existsSync(path),
-				);
-				if (missing) dead.push({ event, missing });
+	return Object.entries(hooks).flatMap(([event, groups]) =>
+		(Array.isArray(groups) ? groups : []).flatMap((group) =>
+			(Array.isArray(group?.hooks) ? group.hooks : []).map((handler) => ({ event, handler })),
+		),
+	);
+}
+
+/**
+ * Pharaoh-marked hooks in a client's hook settings that can't run, because the absolute
+ * Node or script path they name is gone: Node moved, or the settings came from another
+ * machine. A portable entry can't run only when this machine's hook entry is missing or not
+ * executable; another machine's guarded entry is never counted. Read-only; unmarked hooks
+ * are never counted, and settings the hook writers would refuse to read (or any read
+ * failure) report nothing.
+ * @param {"claude-code" | "codex"} client
+ * @param {{ settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv, scope?: { kind: "global" } | { kind: "local", root: string } }} [options]
+ * @returns {Array<{ event: string, missing: string }>} One entry per such handler: its event and the first missing path
+ */
+export function deadPharaohHooks(client, options = {}) {
+	const entry = portableHookPath(options.home ?? homedir());
+	return settingsHandlers(client, options).flatMap(({ event, handler }) => {
+		const command = String(handler?.command ?? "");
+		let missing;
+		if (!Array.isArray(handler?.args) && portableHook(command) && PHARAOH_MARK.test(command)) {
+			try {
+				accessSync(entry, constants.X_OK);
+			} catch {
+				missing = entry;
 			}
-	return dead;
+		} else
+			missing = markedExecutables(handler).find((path) => isAbsolute(path) && !existsSync(path));
+		return missing ? [{ event, missing }] : [];
+	});
+}
+
+/**
+ * How many Pharaoh-marked hooks in a client's hook settings are another machine's, kept
+ * behind a guard that makes them do nothing here (a portable install leaves them so).
+ * Read-only, like deadPharaohHooks.
+ * @param {"claude-code" | "codex"} client
+ * @param {{ settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv, scope?: { kind: "global" } | { kind: "local", root: string } }} [options]
+ * @returns {number}
+ */
+export function guardedPharaohHooks(client, options = {}) {
+	return settingsHandlers(client, options).filter(({ handler }) => {
+		const command = String(handler?.command ?? "");
+		return guardedHook(command) && PHARAOH_MARK.test(command);
+	}).length;
+}
+
+/**
+ * How many Pharaoh-marked hooks name this machine's own absolute paths (under
+ * `<home>/.pharaoh/`), which a portable install replaces. A computer sharing these settings
+ * with the same home path runs them too until it installs this release. Read-only.
+ * @param {"claude-code" | "codex"} client
+ * @param {{ settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv }} [options]
+ * @returns {number}
+ */
+export function ownAbsolutePharaohHooks(client, options = {}) {
+	const own = join(options.home ?? homedir(), ".pharaoh") + sep;
+	return settingsHandlers(client, options).filter(({ handler }) =>
+		String(markedExecutables(handler)[1] ?? "").startsWith(own),
+	).length;
+}
+
+/**
+ * Write this machine's hook entry, `<home>/.pharaoh/bin/pharaoh-hook`: a shell script that
+ * runs the stable launcher's hook mode with this machine's Node, so synced client settings
+ * name only "$HOME/.pharaoh/bin/pharaoh-hook". Refuses a bin directory that is a link, not
+ * this user's, or not private; leaves an unchanged entry as it is.
+ * @param {{ home?: string, node: string, launcher: string }} options - This machine's Node and launcher
+ * @returns {string} The entry's path
+ */
+export function writePortableHookShim({ home = homedir(), node, launcher }) {
+	const entry = portableHookPath(home);
+	const bin = dirname(entry);
+	if (typeof process.getuid !== "function" || !isAbsolute(node) || !isAbsolute(launcher))
+		throw new Error("Unsupported portable hook entry.");
+	mkdirSync(bin, { recursive: true, mode: 0o700 });
+	const directory = lstatSync(bin);
+	if (!directory.isDirectory() || directory.uid !== process.getuid() || directory.mode & 0o077)
+		throw new Error("The Pharaoh hook directory is not private to this user.");
+	const content = [
+		"#!/bin/sh",
+		`# Pharaoh hook entry for this machine, written by install. Synced client settings name only "$HOME/.pharaoh/bin/pharaoh-hook".`,
+		`exec ${shellWord(node)} ${shellWord(launcher)} hook "$@"`,
+		"",
+	].join("\n");
+	const current = lstatSync(entry, { throwIfNoEntry: false });
+	if (
+		current?.isFile() &&
+		current.uid === process.getuid() &&
+		(current.mode & 0o777) === 0o700 &&
+		readFileSync(entry, "utf8") === content
+	)
+		return entry;
+	const temporary = join(bin, `.pharaoh-hook.${randomUUID()}.tmp`);
+	try {
+		writeFileSync(temporary, content, { flag: "wx", mode: 0o700 });
+		// The mode asked for at creation is narrowed by umask; the entry must be executable.
+		chmodSync(temporary, 0o700);
+		renameSync(temporary, entry);
+	} finally {
+		rmSync(temporary, { force: true });
+	}
+	return entry;
 }

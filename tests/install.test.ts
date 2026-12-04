@@ -2,12 +2,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -20,6 +22,7 @@ import { setNativeFeedEnabled, syncNativeFeedHooks } from "../runtime/feed-hooks
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
 import {
 	deadPharaohHooks,
+	guardedPharaohHooks,
 	syncUpdateNoticeHook,
 	updateRuntimeHooks,
 } from "../runtime/runtime-hooks.mjs";
@@ -166,6 +169,7 @@ describe("NPX developer install", () => {
 				updateNotice: (clients, node) => installUpdateNotice(clients, node, { home, env: {} }),
 				// The fixture runtime has no hook files, so every hook it writes would read as dead.
 				deadHooks: () => [],
+				foreignHooks: () => 0,
 				...overrides.dependencies,
 			},
 		};
@@ -969,8 +973,10 @@ describe("NPX developer install", () => {
 	});
 
 	/** Breaks when: a managed install still registers its versioned path (every update would rewrite
-	 * client settings, and Codex would ask to trust the hooks again). */
-	it("registers the stable launcher and points it at the installed version", async () => {
+	 * client settings, and Codex would ask to trust the hooks again), writes no hook entry for this
+	 * machine, gives Claude Code hooks that name this machine's paths in synced settings, removes
+	 * another machine's hooks, or goes portable without a working entry and says nothing. */
+	it("registers the stable launcher, points it at the installed version and gives Claude Code portable hooks", async () => {
 		const root = join(home, ".pharaoh", "runtimes", "mcp");
 		const pkg = join(root, "0.3.83", "node_modules", "@pharaoh-so", "mcp");
 		mkdirSync(join(pkg, "dist"), { recursive: true });
@@ -985,13 +991,30 @@ describe("NPX developer install", () => {
 		);
 		writeFileSync(join(root, "current.json"), '{"version":"0.3.81"}');
 		writeFileSync(join(root, "pending.json"), '{"version":"0.3.82"}');
-		const status = await installWith({
-			runtime: async () => ({
-				command: process.execPath,
-				args: [join(pkg, "dist", "index.js")],
-			}),
-		});
-		expect(status).toBe(0);
+		const settings = join(home, ".claude", "settings.json");
+		const mini = `'/opt/homebrew/bin/node' '/Users/jason-mini/.pharaoh/update-notice-hook.mjs' 'claude-code' --pharaoh-update-notice-v1`;
+		const foreign = { type: "command", command: mini };
+		// This home's own absolute entry: a computer with the same home path would share it.
+		const own = {
+			type: "command",
+			command: `'/old/node' '${home}/.pharaoh/update-notice-hook.mjs' 'claude-code' --pharaoh-update-notice-v1`,
+		};
+		writeJson(settings, { hooks: { SessionStart: [{ hooks: [foreign] }, { hooks: [own] }] } });
+		const portable: boolean[] = [];
+		const install = (node = process.execPath) =>
+			runFixture({
+				afterConfigure: async (_credentials, _clients, _note, _scope, ready) => {
+					portable.push(ready);
+				},
+				dependencies: {
+					runtime: async () => ({ command: node, args: [join(pkg, "dist", "index.js")] }),
+					nativeFeedHooks: () => {},
+					updateNotice: (clients, node, flags) =>
+						installUpdateNotice(clients, node, { ...flags, home, env: {} }),
+					foreignHooks: (client, flags) => guardedPharaohHooks(client, { ...flags, home, env: {} }),
+				},
+			});
+		expect(await install()).toBe(0);
 		const launcher = join(root, "launcher-v1.mjs");
 		expect(readFileSync(launcher)).toEqual(launcherSource);
 		expect(readJson(join(root, "current.json"))).toMatchObject({
@@ -1003,6 +1026,41 @@ describe("NPX developer install", () => {
 		const claude = readJson(join(home, ".claude.json")).mcpServers.pharaoh;
 		expect(claude.args).toEqual([launcher]);
 		expect(readFileSync(join(home, ".codex", "config.toml"), "utf8")).toContain(launcher);
+		const entry = join(home, ".pharaoh", "bin", "pharaoh-hook");
+		expect(readFileSync(entry, "utf8")).toBe(
+			`#!/bin/sh\n# Pharaoh hook entry for this machine, written by install. Synced client settings name only "$HOME/.pharaoh/bin/pharaoh-hook".\nexec '${process.execPath}' '${launcher}' hook "$@"\n`,
+		);
+		expect(lstatSync(entry).mode & 0o777).toBe(0o700);
+		const notices = () =>
+			readJson(settings).hooks.SessionStart.map(
+				(group: { hooks: [typeof foreign] }) => group.hooks[0].command,
+			);
+		expect(notices()).toEqual([
+			`[ -f '/Users/jason-mini/.pharaoh/update-notice-hook.mjs' ] || exec cat >/dev/null; ${mini}`,
+			`[ -x "$HOME/.pharaoh/bin/pharaoh-hook" ] || exec cat >/dev/null; "$HOME/.pharaoh/bin/pharaoh-hook" 'update-notice' 'claude-code' --pharaoh-update-notice-v1`,
+		]);
+		expect(output).toContain(
+			"1 Pharaoh hook from another machine is inactive here; run npx @pharaoh-so/mcp@latest install on that machine to finish.",
+		);
+		expect(output.join("\n")).toContain(
+			"Every computer that shares these settings needs `npx @pharaoh-so/mcp@latest install` once.",
+		);
+		// An entry written but unable to run (its Node is gone) is removed, so the startup repair
+		// doesn't go portable where install didn't.
+		output.length = 0;
+		expect(await install(join(home, "gone", "node"))).toBe(0);
+		expect(existsSync(entry)).toBe(false);
+		expect(output.join("\n")).toContain("pharaoh-hook could not be set up");
+		// An entry that can't be written (a linked bin) keeps today's absolute commands, said once.
+		rmSync(join(home, ".pharaoh", "bin"), { recursive: true });
+		symlinkSync(tmpdir(), join(home, ".pharaoh", "bin"));
+		output.length = 0;
+		expect(await install()).toBe(0);
+		expect(portable).toEqual([true, false, false]);
+		expect(notices()).toEqual([
+			`'${process.execPath}' '${home}/.pharaoh/update-notice-hook.mjs' 'claude-code' --pharaoh-update-notice-v1`,
+		]);
+		expect(output.join("\n")).toContain("pharaoh-hook could not be set up");
 	});
 
 	it("prepares the runtime before any client configuration changes", async () => {
