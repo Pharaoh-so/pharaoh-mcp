@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	nativeFeedDependencyMode,
 	nativeFeedHooksReady,
 	nativeFeedRegistration,
 	setNativeFeedDependencyMode,
@@ -317,16 +318,30 @@ describe("managed native feed registration", () => {
 		});
 		expect(JSON.parse(readFileSync(path, "utf8")).hooks.SubagentStart).toBeUndefined();
 		setNativeFeedEnabled("claude-code", true, { home });
-		// Dependency enrollment adds failed calls and every possibly-writing tool, then leaves.
+		// The dependency feed is on by default for Claude Code: its hooks add failed calls, the
+		// file tools that may write and the calls workers make between reads, and tell the hook
+		// in its environment (PHARAOH_DEPENDENCY_HOOKS=1). "off" removes them; Codex stays off.
 		const options = { home, settingsPath: path, registration };
-		for (const mode of ["shadow", null] as const) {
+		for (const [mode, expected, on] of [
+			["shadow", "shadow", true],
+			[null, "deliver", true],
+			["off", null, false],
+		] as const) {
 			setNativeFeedDependencyMode("claude-code", mode, { home });
+			expect(nativeFeedDependencyMode("claude-code", { home })).toBe(expected);
 			syncNativeFeedHooks("claude-code", join(home, "hook.mjs"), options);
 			expect(nativeFeedHooksReady("claude-code", join(home, "hook.mjs"), options)).toBe(true);
 			const { hooks } = JSON.parse(readFileSync(path, "utf8"));
-			expect(Boolean(hooks.PostToolUseFailure)).toBe(mode !== null);
-			expect(hooks.PostToolUse.at(-1).matcher.includes("NotebookEdit")).toBe(mode !== null);
+			expect(Boolean(hooks.PostToolUseFailure)).toBe(on);
+			const handler = hooks.PostToolUse.at(-1);
+			expect(handler.hooks[0].command.startsWith("PHARAOH_DEPENDENCY_HOOKS=1 ")).toBe(on);
+			const matcher = new RegExp(handler.matcher);
+			for (const tool of ["NotebookEdit", "ToolSearch", "SendMessage", "TaskStop"])
+				expect(matcher.test(tool)).toBe(on);
 		}
+		expect(nativeFeedDependencyMode("codex", { home })).toBeNull();
+		writeFileSync(join(home, ".pharaoh", "private", "feed", "dependency-claude-code.json"), "{");
+		expect(nativeFeedDependencyMode("claude-code", { home })).toBeNull();
 		writeFileSync(path, JSON.stringify({ disableAllHooks: true }));
 		expect(() =>
 			syncNativeFeedHooks("claude-code", join(home, "hook.mjs"), {

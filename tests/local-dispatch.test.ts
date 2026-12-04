@@ -222,13 +222,14 @@ process.once("message", ({ operation, files }) => {
 		).toEqual(route);
 	});
 
-	it("refuses rows and every caller-set option for a verified local checkout", () => {
+	it("refuses rows, every caller-set option and calls_only for a verified local checkout", () => {
 		for (const option of [
 			{ format: "rows" },
 			{ and_targets: ["src/b.ts:b"] },
 			{ min_targets: 1 },
 			{ exclude: [] },
 			{ exclude_paths: ["src/generated"] },
+			{ calls_only: true },
 		])
 			expect(selectBlastRoute(name, { ...query, ...option }, local, noMarker)).toEqual({
 				kind: "refused",

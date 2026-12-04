@@ -39,7 +39,7 @@ import {
 	runNativeFeedHook,
 } from "../runtime/native-feed-hook.mjs";
 import { readCredentials, saveAuthorizedCredentials } from "../src/credentials.js";
-import { NativeFeedRuntime } from "../src/native-feed.js";
+import { NATIVE_SHARE_TOOL, NativeFeedRuntime } from "../src/native-feed.js";
 import { nativeFeedStatus } from "../src/native-feed-status.js";
 import { fixtureCredentials, fixtureProof, server as SERVER } from "./native-feed-test-support.js";
 
@@ -541,6 +541,72 @@ describe("observed native payload contracts", () => {
 		} finally {
 			runtime.close();
 		}
+	});
+	it("names why a report was refused, and publishes the longest report the schema allows", async () => {
+		// Stage 1 (2026-12-04): 83 of 91 worker reports drew one message. 43 had braces; 40 more
+		// passed the tool's 240-character schema yet formatted past the store's 160-byte event.
+		const ctx = await context("claude-code", "claude-code-2.1.334.json");
+		const recipientToken = /recipientToken=([a-f0-9-]{36})/.exec(text(seedChild(ctx)))?.[1];
+		const credentials = readCredentials(ctx.options.credentialsPath);
+		if (!recipientToken || !credentials) throw new Error("Missing native child fixture");
+		const runtime = new NativeFeedRuntime({ ...ctx.options, cwd: ctx.checkout, credentials });
+		const report = (summary: string, references = ["src/provider.mjs"], token = recipientToken) =>
+			runtime.share({ recipientToken: token, kind: "reported", summary, references });
+		const share = (...args: Parameters<typeof report>) => report(...args)._meta?.errorCode;
+		const { properties } = NATIVE_SHARE_TOOL.inputSchema;
+		try {
+			runtime.start();
+			runtime.connect(ctx.fixture.clientInfo);
+			expect(
+				share("Refresh landed: incident() returns {id, team, time, phase:{caption:status}}."),
+			).toBe("share_unsafe_text");
+			expect(
+				share(
+					"Provider refresh landed. Incident status moved from statusText to nested phase.caption; id, team, time unchanged. Absent status leaves caption undefined.",
+				),
+			).toBe("share_too_long");
+			// Bytes, not characters: 120 characters beside this path format to 161 bytes.
+			expect(share("a".repeat(120))).toBe("share_too_long");
+			// The size check runs before the backtracking content patterns (seconds at this length).
+			const started = performance.now();
+			expect(share(`see http://${":".repeat(80_000)}`)).toBe("share_too_long");
+			expect(performance.now() - started).toBeLessThan(1_000);
+			for (const [summary, references] of [
+				["Status moved to `phase.caption`.", ["src/provider.mjs"]],
+				["Status moved.\u2028Next line.", ["src/provider.mjs"]],
+				["Old status => phase.caption.", ["src/provider.mjs"]],
+				["Status moved.", ["locales/sk-SK.json"]],
+			])
+				expect(share(summary as string, references as string[])).toBe("share_unsafe_text");
+			expect(share("Status moved.", ["x"], randomUUID())).toBe("share_not_accepted");
+			expect(
+				runtime.share({ kind: "reported", summary: "Status moved.", references: ["x"] })._meta,
+			).toEqual({ errorCode: "share_invalid" });
+			expect([properties?.summary, (properties?.references as { items: unknown }).items]).toEqual([
+				expect.objectContaining({ maxLength: 134 }),
+				expect.objectContaining({ maxLength: 134 }),
+			]);
+			expect(share("a".repeat(134), ["x"])).toBeUndefined();
+			expect(share("a".repeat(135), ["x"])).toBe("share_too_long");
+			// Exactly 160 bytes beside the sibling's interest, so it is published, not just receipted.
+			const longest = report("a".repeat(121), [PATH]);
+			expect(longest.isError).not.toBe(true);
+			deliver(
+				{
+					...ctx.checkpoint,
+					tool_name: "mcp__pharaoh__pharaoh_share",
+					tool_response: longest.content,
+				},
+				ctx.options,
+			);
+			interest(ctx, ctx.rootId, SIBLING);
+			expect(text(deliver({ ...ctx.checkpoint, agent_id: SIBLING }, ctx.options))).toContain(
+				"a".repeat(121),
+			);
+		} finally {
+			runtime.close();
+		}
+		expect(share("Status moved.")).toBe("share_unavailable");
 	});
 	it("withholds a prior repository after its Git configuration is retargeted", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");

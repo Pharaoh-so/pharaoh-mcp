@@ -20,9 +20,16 @@ import {
 	designPqSigningKey,
 	designPqThumbprint,
 	signDesignPq,
+	verifyDesignPq,
 } from "../runtime/design-signature.mjs";
+import { PINNED_SIGNERS, verifyMlDsa65 } from "../runtime/launcher-v1.mjs";
 import { runDesignCommand } from "../src/design-cli.js";
-import { designOrigin, digest, verifyProjection } from "../src/design-projection.js";
+import {
+	designOrigin,
+	designVerificationPins,
+	digest,
+	verifyProjection,
+} from "../src/design-projection.js";
 import { callerWorkflow, wireDesignCheckout } from "../src/design-wiring.js";
 
 // These tests answer for Pharaoh with a stubbed global fetch: send its transport there.
@@ -88,6 +95,7 @@ afterEach(() => {
 });
 describe("signed design evaluation boundary", () => {
 	it("binds the trusted key to the exact repository and CI attempt", async () => {
+		vi.stubEnv("PHARAOH_DESIGN_REQUIRE_PQ", "0");
 		keys();
 		const token = signed({ ...payload, ...ci });
 		await expect(verify(token, ci)).resolves.toMatchObject({ rules, revision: 1 });
@@ -99,13 +107,78 @@ describe("signed design evaluation boundary", () => {
 		keys();
 		await rejected(verify(signed(payload), undefined, undefined, true));
 	});
-	it.each([undefined, "", "invalid", `${"A".repeat(43)},${"A".repeat(43)}`])(
-		"rejects missing or malformed independent trust before contacting the key endpoint: %s",
-		async (pins) => {
-			vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", pins);
-			const fetch = keys();
-			await rejected(verify(signed(payload), undefined, undefined, true));
-			expect(fetch).not.toHaveBeenCalled();
+	it.each([
+		"invalid",
+		`${"A".repeat(43)},${"A".repeat(43)}`,
+	])("rejects malformed independent trust before contacting the key endpoint: %s", async (pins) => {
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", pins);
+		const fetch = keys();
+		await rejected(verify(signed(payload), undefined, undefined, true));
+		expect(fetch).not.toHaveBeenCalled();
+	});
+	// Breaks when: strict mode stops defaulting to the shipped pins, trusts the key endpoint,
+	// or lets a revoked key back in through either source.
+	it("defaults strict verification to the package's pinned design keys, never a revoked one", async () => {
+		const [a, b] = ["A", "B"].map((c) => c.repeat(42) + "A");
+		for (const unset of [undefined, ""]) {
+			vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", unset);
+			expect(designVerificationPins(true)).toBe(PINNED_SIGNERS.design.mlDsa65.join(","));
+			expect(designVerificationPins(true, { pinned: [a, b], revoked: [a] })).toBe(b);
+			expect(() => designVerificationPins(true, { pinned: [a], revoked: [a] })).toThrow(
+				/PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS/,
+			);
+		}
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", `${a},${b}`);
+		expect(designVerificationPins(false, { pinned: [], revoked: [b] })).toBe(a);
+		// With the shipped pins, a key the endpoint serves but nobody pinned is refused.
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", undefined);
+		const fetch = keys();
+		await rejected(verify(signed(payload), undefined, undefined, true));
+		expect(fetch).toHaveBeenCalled();
+	});
+	// Breaks when: local lint stops requiring ML-DSA-65 by default, or any value but an exact
+	// "0" (or a malformed one) turns the check off.
+	it("verifies strictly by default; only PHARAOH_DESIGN_REQUIRE_PQ=0 opts out", async () => {
+		const shipped = PINNED_SIGNERS.design.mlDsa65.join(",");
+		for (const unset of [undefined, ""]) {
+			vi.stubEnv("PHARAOH_DESIGN_REQUIRE_PQ", unset);
+			expect(designVerificationPins(false)).toBe(shipped);
+		}
+		keys();
+		await rejected(verify(signed(payload)));
+		vi.stubEnv("PHARAOH_DESIGN_REQUIRE_PQ", "0");
+		expect(designVerificationPins(false)).toBeUndefined();
+		await expect(verify(signed(payload))).resolves.toMatchObject({ revision: 1 });
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", "A".repeat(43));
+		expect(designVerificationPins(false)).toBe("A".repeat(43));
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", undefined);
+		vi.stubEnv("PHARAOH_DESIGN_REQUIRE_PQ", "yes");
+		expect(() => designVerificationPins(false)).toThrow(/PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS/);
+	});
+	// Breaks when: a design proof only verifies with native ML-DSA (Node 24), so Node 22 refuses
+	// every strict policy, or the vendored path accepts an altered signature.
+	it.runIf(Number(process.versions.node.split(".")[0]) >= 24)(
+		"verifies a design proof with the launcher's vendored ML-DSA-65 verifier",
+		() => {
+			const jwk = generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" });
+			const signer = designPqSigningKey({ ...jwk, kid: "pq-vendored" });
+			const token = signed(payload);
+			const proof = signDesignPq(token, signer);
+			let calls = 0;
+			const vendored = (pub: string, message: Uint8Array, signature: Uint8Array) => {
+				calls++;
+				return verifyMlDsa65(pub, message, signature, { native: false });
+			};
+			const pins = designPqThumbprint(signer.jwk);
+			expect(() => verifyDesignPq(token, proof, [signer.jwk], pins, vendored)).not.toThrow();
+			expect(calls).toBe(1);
+			const parts = proof.split(".");
+			const altered = Buffer.from(parts[2], "base64url");
+			altered[7] ^= 1;
+			parts[2] = altered.toString("base64url");
+			expect(() => verifyDesignPq(token, parts.join("."), [signer.jwk], pins, vendored)).toThrow(
+				/Invalid ML-DSA-65 design signature/,
+			);
 		},
 	);
 	it.runIf(Number(process.versions.node.split(".")[0]) >= 24)(
@@ -144,8 +217,13 @@ describe("signed design evaluation boundary", () => {
 		{ exp: 0 },
 		{ rules: [{ kind: "unsupported" }] },
 	])("rejects invalid policy claims %j", async (change) => {
+		// The claim checks run after the ML-DSA-65 check: opt out so these reach them.
+		vi.stubEnv("PHARAOH_DESIGN_REQUIRE_PQ", "0");
 		keys();
-		await rejected(verify(signed({ ...payload, ...change })));
+		await expect(verify(signed({ ...payload, ...change }))).rejects.toMatchObject({
+			code: 2,
+			message: "Invalid, stale or mismatched signed design policy.",
+		});
 	});
 	it("never resolves an artifact-provided signing key or credential origin", async () => {
 		const fetch = keys();
@@ -164,8 +242,8 @@ describe("signed design evaluation boundary", () => {
 	});
 });
 describe("design command arguments", () => {
-	it("rejects unprovisioned strict verification before checkout discovery or network access", async () => {
-		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", undefined);
+	it("rejects malformed strict verification settings before checkout discovery or network access", async () => {
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", "invalid");
 		const fetch = keys();
 		const err = vi.spyOn(console, "error").mockImplementation(() => {});
 		expect(await runDesignCommand(["lint", "--require-pq-signature"])).toBe(2);

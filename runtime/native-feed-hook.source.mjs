@@ -285,7 +285,7 @@ export function runNativeFeedHook(payload, options) {
 	const dependencyCutoff = () => performance.now() - started >= QUIET_MS - DEPENDENCY_RESERVE_MS;
 	try {
 		if (!options) return null;
-		// A failed call never gets context; an enrolled install only marks a possible write.
+		// A failed call never gets context; with the dependency feed on it only marks a possible write.
 		if (payload?.hook_event_name === "PostToolUseFailure") {
 			markBoundary(payload, options, dependencyFailureCandidate(payload));
 			return null;
@@ -423,7 +423,7 @@ function dependencyIntent(payload, options, { checkout, cohort, profile }, now, 
 	const mode = dependencyFeedMode(options.client, options);
 	const agentId =
 		typeof payload.agent_id === "string" && ID.test(payload.agent_id) ? payload.agent_id : null;
-	// Switched off: write nothing, and let state from an earlier opt-in expire.
+	// Switched off: write nothing, and let state from when it was on expire.
 	if (!mode && payload.hook_event_name === "SubagentStart") pruneDependencyFeed(options, now());
 	if (!mode || !agentId || !(profile.admit || profile.reason === "unavailable")) return null;
 	const candidate = forced ?? dependencyCandidate(payload, options.client, checkout);
@@ -792,6 +792,8 @@ export function confirmNativeFeedEmission(output) {
 	return Boolean(base || marked || notified);
 }
 
+// Hook code rejects any argument it doesn't know, so a new signal from the registered
+// command travels in its environment instead (PHARAOH_DEPENDENCY_HOOKS, set by feed-hooks.mjs).
 function argumentsForHook(args) {
 	const options = { server: "https://mcp.pharaoh.so", serverArgv: [] };
 	for (let index = 0; index < args.length; index++) {
@@ -837,6 +839,8 @@ if (process.argv[1] && isEntrypoint()) {
 			if (length > 65_536) break;
 		}
 		const options = argumentsForHook(process.argv.slice(2));
+		// The dependency feed's hooks are registered: its default may deliver.
+		if (options) options.dependencyHooks = process.env.PHARAOH_DEPENDENCY_HOOKS === "1";
 		if (length <= 65_536) {
 			if (options) options.startedAt = performance.now() - process.uptime() * 1000;
 			const output = runNativeFeedHook(

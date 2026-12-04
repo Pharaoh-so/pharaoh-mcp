@@ -59,7 +59,17 @@ export function designPqThumbprint(key) {
 	const { alg, kty, pub } = designPqPublicJwk(key);
 	return createHash("sha256").update(JSON.stringify({ alg, kty, pub })).digest("base64url");
 }
-export function verifyDesignPq(bundle, proof, jwks, trustedThumbprints) {
+/** Native ML-DSA-65 verification (Node 24 with OpenSSL 3.5). */
+function nativeMlDsa65(pub, message, signature) {
+	const key = createPublicKey({ key: { kty: "AKP", alg, pub }, format: "jwk" });
+	return key.asymmetricKeyType === "ml-dsa-65" && verify(null, message, key, signature);
+}
+/**
+ * Verify a detached ML-DSA-65 design JWS over the bundle's payload, from a pinned key.
+ * `verifyMlDsa` lets the CLI verify on Node 22 with the launcher's vendored verifier;
+ * the server keeps native verification.
+ */
+export function verifyDesignPq(bundle, proof, jwks, trustedThumbprints, verifyMlDsa = nativeMlDsa65) {
 	const pins = designPqTrustedThumbprints(trustedThumbprints);
 	if (typeof proof !== "string" || proof.length > 4800 || !Array.isArray(jwks))
 		throw Error("Missing or malformed ML-DSA-65 design signature");
@@ -75,8 +85,7 @@ export function verifyDesignPq(bundle, proof, jwks, trustedThumbprints) {
 	const jwk = designPqPublicJwk(candidates[0]);
 	if (!pins.includes(designPqThumbprint(jwk)))
 		throw Error("Untrusted ML-DSA-65 design key thumbprint");
-	const key = createPublicKey({ key: jwk, format: "jwk" });
 	const input = Buffer.from(parts[0] + "." + payloadSegment(bundle), "ascii");
-	if (key.asymmetricKeyType !== "ml-dsa-65" || !verify(null, input, key, Buffer.from(parts[2], "base64url")))
+	if (!verifyMlDsa(jwk.pub, input, Buffer.from(parts[2], "base64url")))
 		throw Error("Invalid ML-DSA-65 design signature");
 }

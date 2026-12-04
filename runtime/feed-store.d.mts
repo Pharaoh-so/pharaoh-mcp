@@ -264,7 +264,7 @@ export interface FeedStore {
 	createShareReceipt(input: {
 		cohort: string;
 		recipientToken: string;
-		finding: Omit<FeedFinding, "cohort" | "rootId" | "agentId">;
+		finding: ShareFinding;
 	}): string | null;
 	consumeShareReceipt(input: FeedScope & { receiptId: string }): FeedEvent | null;
 	clearFeedScope(input?: {
@@ -307,5 +307,28 @@ export function hostedModuleWatchText(repo: string, module: string): string;
 export const FEED_PACKET_BYTES: number;
 /** Maximum encoded normal event size. */
 export const FEED_EVENT_BYTES: number;
+/** Longest summary, or single reference, any native report can carry beside a minimal other. */
+export const SHARE_TEXT_MAX: number;
+/** A native agent's report, as pharaoh_share passes it to the store. */
+export interface ShareFinding {
+	/** A worker assertion or a proposal. */
+	kind: "reported" | "proposed";
+	/** Trimmed, data-only summary. */
+	summary: string;
+	/** Repository-relative paths the report concerns. */
+	references: string[];
+}
+/** Why a native report cannot become a feed event; null when the store would accept it. */
+export type ShareFindingRefusal =
+	| { reason: "invalid" | "unsafe_text" }
+	| {
+			reason: "too_long";
+			/** The report's formatted UTF-8 size. */
+			bytes: number;
+			/** FEED_EVENT_BYTES. */
+			limit: number;
+	  };
+/** The one admission check for native reports, shared by the share tool and the receipt. */
+export function shareFindingRefusal(finding: ShareFinding): ShareFindingRefusal | null;
 /** UTF-8 byte size for actual output admission. */
 export function feedPayloadBytes(value: string): number;

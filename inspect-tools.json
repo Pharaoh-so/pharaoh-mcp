@@ -97,6 +97,9 @@
                     "text",
                     "rows"
                   ]
+                },
+                "calls_only": {
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -202,7 +205,7 @@
             ]
           },
           "format": {
-            "description": "rows: JSON caller UIDs, files and hops, hosted functions only",
+            "description": "rows: JSON callers, files, hops; hosted only",
             "type": "string",
             "enum": [
               "text",
@@ -218,10 +221,10 @@
             }
           },
           "min_targets": {
-            "description": "Targets each caller must reach (default all)",
+            "description": "Targets a caller must reach (default all)",
             "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
+            "minimum": 1,
+            "maximum": 5
           },
           "exclude": {
             "description": "Drop callers reaching any of these (rows)",
@@ -238,6 +241,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "calls_only": {
+            "description": "Invocations only (rows)",
+            "type": "boolean"
           },
           "scope": {
             "type": "string",
@@ -300,11 +307,11 @@
             "type": "string"
           },
           "file": {
-            "description": "Only this file (full path matches exactly, a file name as a substring)",
+            "description": "Only this file (exact path, or a name substring)",
             "type": "string"
           },
           "exported_only": {
-            "description": "Exported functions only (default false)",
+            "description": "Exported only (default false)",
             "type": "boolean"
           },
           "offset": {
@@ -355,7 +362,7 @@
             "type": "string"
           },
           "functions": {
-            "description": "Function names or Class.method names to check instead of listing everything unused",
+            "description": "Function or Class.method names to check instead of all unused",
             "maxItems": 20,
             "type": "array",
             "items": {
@@ -420,7 +427,7 @@
     {
       "name": "pharaoh_setup",
       "title": "Setup",
-      "description": "Pharaoh's connection and setup status for the repo you're working in. Writes no files.\n\nCALL THIS WHEN:\n• The user asks to set up Pharaoh, or to check its setup\n• Pharaoh was just connected and the user asks what to try first\n\nFor a UI edit in a checkout with the Pharaoh CLI installed, run pharaoh-mcp design context --target <file> there to find reusable components and styles.\n\nRETURNS: Connection, mapped-repo and access status, a Codebase Health link, optional first-use choices, and the Pharaoh-first instructions line only when needed.",
+      "description": "Pharaoh's connection and setup status for the repo you're working in. Writes no files.\n\nCALL THIS WHEN:\n• The user asks to set up Pharaoh, or to check its setup\n• Pharaoh was just connected and the user asks what to try first\n\nRETURNS: Connection, mapped-repo and access status, a Codebase Health link, optional first-use choices, and the Pharaoh-first instructions line only when needed.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",

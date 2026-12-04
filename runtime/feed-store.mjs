@@ -215,19 +215,18 @@ function publicationDigests(publication) {
 	}
 	return digests;
 }
+// Repository-relative and bounded, so the content check below never sees unbounded input.
+const pathShape = (path) =>
+	typeof path === "string" &&
+	path.length > 0 &&
+	path.length <= 512 &&
+	!path.startsWith("/") &&
+	!/^[A-Za-z]:|\\/.test(path) &&
+	!path.split("/").includes("..");
 const safePaths = (values) =>
 	Array.isArray(values) &&
 	values.length <= 16 &&
-	values.every(
-		(path) =>
-			typeof path === "string" &&
-			path.length > 0 &&
-			path.length <= 512 &&
-			!path.startsWith("/") &&
-			!/^[A-Za-z]:|\\/.test(path) &&
-			!path.split("/").includes("..") &&
-			safeText(path),
-	);
+	values.every((path) => pathShape(path) && safeText(path));
 const boundedInterests = (paths) => {
 	const retained = [];
 	for (const path of [...new Set(paths)].slice(-32).reverse()) {
@@ -322,6 +321,8 @@ const currentHostedWatch = (state, event) =>
 			)
 		: undefined;
 
+/** An agent-authored event names its author by the last characters of its agent ID. */
+const AUTHOR_CHARS = 8;
 /** Render only useful event data; private routing IDs and timestamps do not consume context. */
 export function formatFeedEvent(event) {
 	const kind = ["reported", "proposed", "invalidation", "fact"].includes(event?.kind)
@@ -330,7 +331,7 @@ export function formatFeedEvent(event) {
 	const author = event?.hosted
 		? "map"
 		: safeId(event?.agentId)
-			? event.agentId.slice(-8)
+			? event.agentId.slice(-AUTHOR_CHARS)
 			: "unknown";
 	const refs = safePaths(event?.references) ? event.references.join(",") : "";
 	const summary =
@@ -340,6 +341,45 @@ export function formatFeedEvent(event) {
 	const head =
 		typeof event?.provenance?.head === "string" ? ` @${event.provenance.head.slice(0, 12)}` : "";
 	return `[${kind} ${author}] ${summary}${refs ? ` (${refs})` : ""}${head}`;
+}
+
+const WIDEST_AUTHOR = "x".repeat(AUTHOR_CHARS);
+/** Longest summary, or single reference, any native report can carry beside a minimal other. */
+export const SHARE_TEXT_MAX =
+	FEED_EVENT_BYTES -
+	feedPayloadBytes(
+		formatFeedEvent({ kind: "reported", agentId: WIDEST_AUTHOR, summary: "", references: ["x"] }),
+	);
+
+/**
+ * Why a native report cannot become a feed event, or null when it can. The share tool and
+ * the receipt both ask here, so the tool never accepts a report the store would refuse.
+ * @param finding - The report's kind, trimmed summary and references
+ * @returns null, or the refusal: "invalid", "unsafe_text", or "too_long" with its formatted size
+ */
+export function shareFindingRefusal(finding) {
+	const references = finding?.references;
+	if (
+		!["reported", "proposed"].includes(finding?.kind) ||
+		typeof finding.summary !== "string" ||
+		!finding.summary ||
+		!Array.isArray(references) ||
+		references.length === 0 ||
+		references.length > 16 ||
+		!references.every(pathShape)
+	)
+		return { reason: "invalid" };
+	// Size first: it is linear, and the content patterns backtrack on long input.
+	const bytes = feedPayloadBytes(
+		formatFeedEvent({
+			kind: finding.kind,
+			summary: finding.summary,
+			references,
+			agentId: WIDEST_AUTHOR,
+		}),
+	);
+	if (bytes > FEED_EVENT_BYTES) return { reason: "too_long", bytes, limit: FEED_EVENT_BYTES };
+	return safeText(finding.summary) && references.every(safeText) ? null : { reason: "unsafe_text" };
 }
 
 /** Create a bounded feed store. A busy/unsafe local store quietly refuses optional context work. */
@@ -1607,14 +1647,7 @@ export function createFeedStore(options = {}) {
 			);
 		},
 		createShareReceipt({ cohort, recipientToken, finding }) {
-			if (
-				!UUID.test(recipientToken ?? "") ||
-				!finding ||
-				!["reported", "proposed"].includes(finding.kind) ||
-				!safePaths(finding.references) ||
-				!safeText(finding.summary)
-			)
-				return null;
+			if (!UUID.test(recipientToken ?? "") || shareFindingRefusal(finding)) return null;
 			return (
 				mutate(cohort, (state) => {
 					const recipient = state.recipients.find(
@@ -1632,12 +1665,7 @@ export function createFeedStore(options = {}) {
 						summary: finding.summary,
 						references: [...finding.references],
 					};
-					if (
-						feedPayloadBytes(formatFeedEvent({ ...clean, agentId: recipient.agentId })) >
-							FEED_EVENT_BYTES ||
-						clean.summary.includes(recipientToken)
-					)
-						return false;
+					if (clean.summary.includes(recipientToken)) return false;
 					const receiptId = randomUUID();
 					state.receipts.push({
 						receiptId,

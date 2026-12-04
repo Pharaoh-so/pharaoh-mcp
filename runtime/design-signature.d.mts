@@ -22,4 +22,5 @@ export function verifyDesignPq(
 	proof: unknown,
 	jwks: unknown,
 	trustedThumbprints?: string,
+	verifyMlDsa?: (pub: string, message: Uint8Array, signature: Uint8Array) => boolean,
 ): void;

@@ -13,6 +13,8 @@ import {
 } from "./runtime-storage.mjs";
 
 export const NATIVE_FEED_MARKER = "--pharaoh-native-feed-v1";
+/** Set to 1 in the hook command once the dependency feed's hooks are registered. */
+export const DEPENDENCY_HOOKS_ENV = "PHARAOH_DEPENDENCY_HOOKS";
 const CLIENTS = ["claude-code", "codex"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const word = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -63,17 +65,29 @@ export function setNativeFeedPreviewEnabled(client, enabled, options = {}) {
 	);
 }
 
-const DEPENDENCY_MODES = ["deliver", "shadow"];
-/** Read the dependency feed enrollment: "deliver", "shadow", or null when not enrolled. */
+const DEPENDENCY_MODES = ["deliver", "shadow", "off"];
+/**
+ * The dependency feed's mode for this install: "deliver", "shadow", or null when off. On by
+ * default for Claude Code (Dan, 2026-12-04); Codex reads cannot qualify yet, so it stays off
+ * unless chosen. A saved choice wins; a malformed one turns the feed off. Never on Windows.
+ */
 export function nativeFeedDependencyMode(client, options = {}) {
-	if (!CLIENTS.includes(client)) return null;
-	const value = readRuntimeJSON(join(settingsRoot(options), `dependency-${client}.json`), 256);
-	return value?.version === 1 && DEPENDENCY_MODES.includes(value.mode) ? value.mode : null;
+	if (!CLIENTS.includes(client) || process.platform === "win32") return null;
+	const path = join(settingsRoot(options), `dependency-${client}.json`);
+	const value = readRuntimeJSON(path, 256);
+	if (value?.version === 1 && DEPENDENCY_MODES.includes(value.mode))
+		return value.mode === "off" ? null : value.mode;
+	try {
+		lstatSync(path);
+		return null;
+	} catch (error) {
+		return error.code === "ENOENT" && client === "claude-code" ? "deliver" : null;
+	}
 }
 
 /**
- * Enroll a client in the dependency feed (no user-facing command yet), or withdraw with null.
- * Enrollment adds the failure and wider tool boundaries at the next hook sync.
+ * Choose the dependency feed's mode (no user-facing command yet): "deliver", "shadow" or
+ * "off", or null for the default. The hooks follow at the next sync.
  */
 export function setNativeFeedDependencyMode(client, mode, options = {}) {
 	if (
@@ -137,7 +151,19 @@ function desiredFeedHooks(client, hookPath, options) {
 		)
 	)
 		throw new Error("Invalid native context server arguments.");
+	// With the dependency feed on, Claude Code also hears failed calls and the file tools that
+	// may write, so those own changes never look like someone else's (Agent and Monitor are not
+	// heard yet: PROGRESS.md residual risks). Grep, Glob, ToolSearch and SendMessage add quiet
+	// boundaries: in stage 1 a ToolSearch was a worker's only call between a sibling's change
+	// and its own reread. TaskStop adds an ambiguous one. DEPENDENCY_HOOKS_ENV tells the hook
+	// these are registered: only then does the default deliver, so an install whose hooks
+	// predate it stays quiet until install runs again. It is a leading environment
+	// assignment, not an argument: hook code from before it rejects any argument it doesn't
+	// know and then emits nothing at all, and that code can run this command after a
+	// launcher fallback, an older install or a revert. Claude Code runs hooks through a shell.
+	const dependency = client === "claude-code" && nativeFeedDependencyMode(client, options) !== null;
 	const command =
+		(dependency ? `${DEPENDENCY_HOOKS_ENV}=1 ` : "") +
 		[
 			options.node ?? process.execPath,
 			hookPath,
@@ -149,13 +175,12 @@ function desiredFeedHooks(client, hookPath, options) {
 			...serverArgv,
 		]
 			.map(word)
-			.join(" ") + ` ${NATIVE_FEED_MARKER}`;
-	// An enrolled Claude Code install also hears failed calls and every tool that may write,
-	// so a worker's own change can never look like someone else's. Grep and Glob add boundaries.
-	const dependency = client === "claude-code" && nativeFeedDependencyMode(client, options) !== null;
+			.join(" ") +
+		` ${NATIVE_FEED_MARKER}`;
 	const matchers = dependency
 		? {
-				PostToolUse: "^(?:Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|mcp__.*)$",
+				PostToolUse:
+					"^(?:Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|ToolSearch|SendMessage|TaskStop|mcp__.*)$",
 				PostToolUseFailure: "^(?:Bash|NotebookEdit|mcp__.*)$",
 			}
 		: {

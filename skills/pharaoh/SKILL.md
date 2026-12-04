@@ -15,9 +15,6 @@ Pharaoh maps codebases into queryable knowledge graphs — functions, dependenci
 <!-- only: npx -->
 Before changing a UI file, call `design_context` with the repository-relative target when it appears in the installed tool list. From a shell in the checkout, run `pharaoh-mcp design context --target <file>`. Use its declarations, callers, and tokens with the reported coverage and approval status.
 <!-- /only -->
-<!-- only: connector, plugin -->
-For a UI change in a checkout with the Pharaoh CLI installed, run `pharaoh-mcp design context --target <file>` there to find reusable components and styles. Use the reported coverage and approval status.
-<!-- /only -->
 <!-- only: npx -->
 
 ## When to Use
@@ -44,7 +41,7 @@ If your client shows Pharaoh's tools by name only (behind tool search), load the
 From a shell, `npx @pharaoh-so/mcp <tool> --repo <name> [flags]` runs the same six tools and prints the answer to stdout, to pipe into grep, a file or a script (`--json` for the full result, `<tool> --help` for flags). Exit code 3 means not signed in, 4 means the plan doesn't cover the tool.
 
 <!-- /only -->
-<!-- only: connector, plugin -->
+<!-- only: connector, plugin, cursor -->
 The graph reflects the default branch at its last mapped push, and a response says when a newer push is still being mapped. Grep and file reads cover what it leaves out: code that isn't on the default branch yet (other branches, uncommitted edits), literal text (strings, error messages, config values, comments, non-code files) and renames, which change every reference, tests and mocks included.
 <!-- /only -->
 
@@ -53,7 +50,7 @@ The graph reflects the default branch at its last mapped push, and a response sa
 <!-- only: npx -->
 The only supported path is the Pharaoh GitHub App: Pro maps every repo, as does the trial (after the trial, get_codebase_map keeps answering and the other tools say what's needed), and mapped repos re-map on every push. Run `pharaoh_account` to get the exact install link for the user's account or org. Do not suggest workarounds for missing repos.
 <!-- /only -->
-<!-- only: connector, plugin -->
+<!-- only: connector, plugin, cursor -->
 Repos are mapped through the Pharaoh GitHub App, installed on the account or org that owns them. Every repo is mapped during the trial and on Pro, and mapped repos re-map on every push; after the trial, get_codebase_map keeps answering. `pharaoh_account` shows each workspace's plan and, where the App isn't installed, its install link. `search_functions` accepts any of the user's mapped repo names.
 <!-- /only -->
 
@@ -66,7 +63,7 @@ architecture. If a change would violate a MUST-bullet, stop and raise it
 with the user before coding.
 <!-- /only -->
 
-## <!-- only: npx -->Automatic workflows<!-- /only --><!-- only: connector, plugin -->Workflows<!-- /only -->
+## <!-- only: npx -->Automatic workflows<!-- /only --><!-- only: connector, plugin, cursor -->Workflows<!-- /only -->
 
 **PR review:** `pharaoh_recon` (map + touched modules + blast radius) → `get_blast_radius` on the riskiest changed functions. Verdict: SHIP, SHIP WITH CHANGES, or BLOCK.<!-- only: npx --> Any PR touching code governed by a MUST-bullet should reference the assertion in the review.<!-- /only -->
 
@@ -130,4 +127,9 @@ The plugin registers the Pharaoh connector. To connect it and sign in with GitHu
 
 - **Claude Code:** run `/mcp` and select `plugin:pharaoh:pharaoh`.
 - **claude.ai and Cowork:** open Pharaoh in Customize > Plugins and use its Connectors tab.
+<!-- /only -->
+<!-- only: cursor -->
+## Connection
+
+The plugin registers the Pharaoh MCP server as `plugin-pharaoh-pharaoh`. Sign in with GitHub when asked. If its tools are missing, open **Customize** in the sidebar and check that the server is on.
 <!-- /only -->
