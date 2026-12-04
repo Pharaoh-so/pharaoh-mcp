@@ -1,5 +1,19 @@
 /** Canonical native wire types; validation is implemented once in runtime-contract.mjs. */
 export const RUNTIME_POLICY_VERSION: "runtime-v1";
+export const FEED_COUNT_FIELDS: readonly FeedCountField[];
+export const FEED_COUNT_MAX: 10000;
+export const FEED_WORKERS_MAX: 64;
+/** A feed_counts integer: agents, qualified reads, changes, suppressions, notices, follow-ups. */
+export type FeedCountField =
+	| "workers"
+	| "reads"
+	| "deltas"
+	| "blocked"
+	| "budgetMissed"
+	| "noSibling"
+	| "notices"
+	| "followupReads"
+	| "followupEdits";
 export const RUNTIME_MODELS: readonly string[];
 export const RUNTIME_PROFILES: readonly string[];
 export const EXPLORATION_MODELS: readonly string[];
@@ -44,7 +58,8 @@ export interface RuntimeEvent {
 		| "skill_expansion_request"
 		| "tool_call"
 		| "model_request"
-		| "session_state";
+		| "session_state"
+		| "feed_counts";
 	/** Optional negotiated v2 metadata; absence remains legacy evidence. */
 	exploration?: RuntimeExplorationMetadata;
 	/** Previous ambiguous selection to invalidate, never retroactively reattribute. */
@@ -80,6 +95,24 @@ export interface RuntimeEvent {
 		| "unknown";
 	marker?: "exact" | "mention" | "none" | "unknown";
 	skill?: "pharaoh" | "plan" | "review" | "refactor" | "debug" | "verify" | "brainstorm" | "tdd";
+	/** feed_counts only: distinct agents, capped at 64. */
+	workers?: number;
+	/** feed_counts only: qualified reads. Every feed count is capped at 10,000. */
+	reads?: number;
+	/** feed_counts only: changes detected after a read. */
+	deltas?: number;
+	/** feed_counts only: changes withheld as possibly the reader's own. */
+	blocked?: number;
+	/** feed_counts only: first eligible boundaries with no room for the notice. */
+	budgetMissed?: number;
+	/** feed_counts only: changes withheld because no sibling was live. */
+	noSibling?: number;
+	/** feed_counts only: notices delivered. */
+	notices?: number;
+	/** feed_counts only: notices followed by the recipient's reread of that file. */
+	followupReads?: number;
+	/** feed_counts only: notices followed by the recipient's edit of that file. */
+	followupEdits?: number;
 	tokens?: null | {
 		input: number | null;
 		cachedInput: number | null;

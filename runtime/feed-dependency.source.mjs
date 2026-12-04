@@ -31,6 +31,9 @@ import {
 	removeFeedFile,
 	writeFeedJSON,
 } from "./feed-io.mjs";
+import { FEED_COUNT_MAX, FEED_WORKERS_MAX } from "./runtime-contract.mjs";
+import { runtimeTargetId } from "./runtime-scope.mjs";
+import { queueRuntimeFeedCounts, runtimeFeedCountsTarget } from "./runtime-storage.mjs";
 
 const DIRECTORY = "dependency-v1";
 const HEX = /^[a-f0-9]{64}$/;
@@ -57,6 +60,8 @@ const MAX_NOTICE_BYTES = 200;
 const CHECKS = 2;
 const AMBIGUOUS_CHECKS = 4;
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+// Expired roots reported per prune; the rest wait for a later prune, so a hook stays fast.
+const MAX_REPORTS = 2;
 const COUNTERS = Object.freeze([
 	"boundaries",
 	"ambiguousBoundaries",
@@ -782,16 +787,33 @@ export function pruneDependencyFeed(options, now) {
 	}
 }
 
-/** Bounded expiry of other native roots, including roots of replaced sign-ins and scopes. */
-function prune(dirs, now) {
+/**
+ * Bounded expiry of other native roots, including roots of replaced sign-ins and scopes.
+ * With a reporter, an expired root is first offered as one feed_counts event. The reporter
+ * reads a root's state only within this call's budget: a root past it, or one a busy spool
+ * could not take, waits for a later prune; any other outcome expires it.
+ */
+function prune(dirs, now, report, late = () => false) {
+	let reports = 0;
+	const summarize = (rootDir) => () => {
+		if (reports >= MAX_REPORTS) return null;
+		reports++;
+		return rootSummary(rootDir, FEED_WORKERS_MAX);
+	};
 	for (const cohort of boundedEntries(dirs.base, 32)) {
 		if (!HEX.test(cohort)) continue;
 		const cohortDir = join(dirs.base, cohort);
 		for (const root of boundedEntries(cohortDir, 32)) {
 			if (!HEX.test(root) || root === dirs.rootKey) continue;
+			const rootDir = join(cohortDir, root);
 			try {
-				if (lstatSync(join(cohortDir, root)).mtimeMs <= now - TTL)
-					removeOwned(join(cohortDir, root));
+				if (lstatSync(rootDir).mtimeMs > now - TTL) continue;
+				if (report) {
+					if (late()) continue;
+					const outcome = report(summarize(rootDir), now);
+					if (outcome === "busy" || outcome === "later") continue;
+				}
+				removeOwned(rootDir);
 			} catch {
 				/* Already removed. */
 			}
@@ -1129,12 +1151,19 @@ export function advanceDependencyFeed(input) {
 		const dirs = scopeDirectories(options, cohort, rootId, checkoutIdentity, true);
 		if (!dirs) return null;
 		const name = recipientName(dirs.rootKey, agentId);
-		return withLock(
+		let pruneDue = false;
+		const result = withLock(
 			dirs.rootDir,
 			name,
 			() => {
 				const time = now();
 				const state = loadState(join(dirs.rootDir, `${name}.json`), authorization, time);
+				// What this root's feed_counts event needs locally: the client and profile whose runtime
+				// enrollment must cover it, and the native session its envelope references. The
+				// profile is a target hash, never a path; none of these is sent as text.
+				state.client = options.client;
+				state.session = rootId;
+				state.target = profileTarget(options);
 				const marks = boundedEntries(dirs.rootDir, 512)
 					.filter((entry) => entry.startsWith(`${name}.`) && entry.endsWith(".mark"))
 					.slice(0, MAX_MARKS);
@@ -1174,7 +1203,7 @@ export function advanceDependencyFeed(input) {
 				);
 				if (!saveState(dirs.rootDir, `${name}.json`, state)) return false;
 				for (const mark of marks) removeFeedFile(join(dirs.rootDir, mark));
-				if (state.seq % 32 === 1) prune(dirs, time);
+				pruneDue = state.seq % 32 === 1;
 				return {
 					fragments,
 					claim:
@@ -1193,6 +1222,10 @@ export function advanceDependencyFeed(input) {
 			now,
 			late,
 		);
+		// Outside the recipient lock: a report reads sibling state and writes the runtime spool.
+		// A late hook reports nothing and keeps the expired roots for a later prune.
+		if (pruneDue) prune(dirs, now(), feedCountsReporter(options), late);
+		return result;
 	} catch {
 		return null;
 	}
@@ -1241,6 +1274,101 @@ export function settleDependencyClaim(claim, emitted) {
 	});
 }
 
+/** The runtime target (a hash of client and native profile) this hook process runs under. */
+function profileTarget(options) {
+	try {
+		return runtimeTargetId(options.client, { home: options.home, env: options.env });
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * One root's recipients: worker count, summed counters, its client, native session and
+ * profile target (null unless every recipient agrees), and when its feed state began.
+ */
+function rootSummary(directory, limit) {
+	const total = counters();
+	const targets = new Set();
+	let workers = 0;
+	let consumers = 0;
+	let client = null;
+	let session = null;
+	let firstSeen = null;
+	for (const name of boundedEntries(directory, 256)) {
+		if (workers >= limit) break;
+		if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+		const state = readFeedJSON(join(directory, name), STATE_BYTES);
+		if (!record(state) || state.version !== 1) continue;
+		workers++;
+		if (Array.isArray(state.baselines) && state.baselines.length) consumers++;
+		const counts = counters(state.counts);
+		for (const key of COUNTERS) total[key] += counts[key];
+		if (state.client === "claude-code" || state.client === "codex") client ??= state.client;
+		if (typeof state.session === "string") session ??= state.session;
+		targets.add(typeof state.target === "string" ? state.target : null);
+		if (Number.isSafeInteger(state.firstSeen))
+			firstSeen = firstSeen === null ? state.firstSeen : Math.min(firstSeen, state.firstSeen);
+	}
+	const target = targets.size === 1 ? [...targets][0] : null;
+	return { workers, consumers, counts: total, client, session, target, firstSeen };
+}
+
+const capped = (value, max = FEED_COUNT_MAX) => Math.min(value, max);
+
+/** One expired root's feed_counts fields: bounded integers only. */
+function feedCounts({ workers, counts }) {
+	return {
+		workers: capped(workers, FEED_WORKERS_MAX),
+		reads: capped(counts.reads),
+		deltas: capped(counts.deltas),
+		blocked: capped(counts.blocked),
+		budgetMissed: capped(counts.budgetMissed),
+		noSibling: capped(counts.noSibling),
+		notices: capped(counts.handoffs),
+		followupReads: capped(counts.followupReads),
+		followupEdits: capped(counts.followupEdits),
+	};
+}
+
+/**
+ * Offer an expired root to the runtime spool, only when the feed delivered a notice there:
+ * shadow sessions and sessions with nothing to tell send nothing. Only a root that ran under
+ * this process's enrolled client and profile is offered; another profile's or client's root
+ * expires unreported, and so does every root when this process is enrolled for neither client.
+ * The spool then checks that the enrollment was active when the session began.
+ */
+function feedCountsReporter(options) {
+	const runtime = {
+		home: options.home,
+		env: options.env,
+		readOAuthCredentials: options.readOAuthCredentials,
+	};
+	let enrolled;
+	return (summarize, now) => {
+		enrolled ??= {
+			"claude-code": runtimeFeedCountsTarget("claude-code", { ...runtime, now }),
+			codex: runtimeFeedCountsTarget("codex", { ...runtime, now }),
+		};
+		if (!enrolled["claude-code"] && !enrolled.codex) return "off";
+		const summary = summarize();
+		if (!summary) return "later";
+		if (
+			!(summary.counts.handoffs > 0) ||
+			!summary.session ||
+			!summary.target ||
+			summary.target !== enrolled[summary.client]
+		)
+			return "off";
+		return queueRuntimeFeedCounts(summary.client, summary.session, feedCounts(summary), {
+			...runtime,
+			now,
+			target: summary.target,
+			since: summary.firstSeen,
+		});
+	};
+}
+
 /**
  * Local, content-free counts for evaluation. Never includes paths or file contents.
  * @returns one entry per native root with its worker count and summed counters.
@@ -1252,20 +1380,8 @@ export function summarizeDependencyFeed(options = {}) {
 		if (!HEX.test(cohort)) continue;
 		for (const root of boundedEntries(join(base, cohort), 64)) {
 			if (!HEX.test(root)) continue;
-			const directory = join(base, cohort, root);
-			const total = counters();
-			let workers = 0;
-			let consumers = 0;
-			for (const name of boundedEntries(directory, 256)) {
-				if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-				const state = readFeedJSON(join(directory, name), STATE_BYTES);
-				if (!record(state) || state.version !== 1) continue;
-				workers++;
-				if (Array.isArray(state.baselines) && state.baselines.length) consumers++;
-				const counts = counters(state.counts);
-				for (const key of COUNTERS) total[key] += counts[key];
-			}
-			roots.push({ workers, consumers, counts: total });
+			const { workers, consumers, counts } = rootSummary(join(base, cohort, root), 256);
+			roots.push({ workers, consumers, counts });
 		}
 	}
 	return { version: 1, roots };

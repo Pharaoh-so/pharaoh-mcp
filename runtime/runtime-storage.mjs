@@ -1,5 +1,8 @@
-/** Owner-private, bounded storage shared by the opt-in runtime observer. */
-import { spawnSync } from "node:child_process";
+/**
+ * Owner-private, bounded storage shared by the opt-in runtime observer, and the read-only
+ * enrollment gate over it. The bundled native feed hook loads this file, so it holds no
+ * network code: the hook applies the runtime client's exact gate before it queues locally.
+ */
 import { randomUUID } from "node:crypto";
 import {
 	closeSync,
@@ -13,8 +16,21 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import { parseRuntimeEvent, RUNTIME_POLICY_VERSION } from "./runtime-contract.mjs";
+import { nativeIdentifier, RUNTIME_CLIENTS, runtimeRef, runtimeUuid } from "./runtime-native.mjs";
+import {
+	runtimeProfileId,
+	runtimeProfilePath,
+	runtimeScope,
+	runtimeSettingsPath,
+	runtimeTargetId,
+} from "./runtime-scope.mjs";
+
+// The bundled feed hook loads this module on every boundary; child_process loads on first use.
+const builtin = createRequire(import.meta.url);
 
 let windowsPrivatePathHelper;
 
@@ -27,6 +43,7 @@ export function setWindowsPrivatePathHelper(reader) {
 function windowsPrivatePath(kind, path) {
 	if (!windowsPrivatePathHelper || !isAbsolute(path))
 		throw new Error("Private Windows runtime state is unavailable.");
+	const { spawnSync } = builtin("node:child_process");
 	const result = spawnSync(windowsPrivatePathHelper, ["private-path", kind, path], {
 		cwd: dirname(windowsPrivatePathHelper),
 		env: {},
@@ -187,5 +204,300 @@ export function runtimeLock(
 	} catch (error) {
 		release();
 		throw error;
+	}
+}
+
+// Enrollment: read-only checks over the stored records, shared with the runtime client.
+
+export const STATE = "state.json";
+export const QUEUE = "queue.json";
+export const MAX_QUEUE = 256;
+export const MAX_QUEUE_BYTES = 1_048_576;
+export const REF = /^[a-f0-9]{64}$/;
+const SECRET = /^[A-Za-z0-9_-]{32,256}$/;
+const KEY = /^[a-f0-9]{64}$/;
+const time = (options) => options.now ?? Date.now();
+const root = (options) => runtimeRoot(options.home);
+
+/** The client's private runtime directory: the default profile's, or its own per profile. */
+export const clientDirectory = (client, options) => {
+	const base = join(root(options), client);
+	const profile = runtimeProfileId(client, options);
+	if (!profile) return base;
+	const legacy = readRuntimeJSON(join(base, STATE), 65_536);
+	return legacy?.settingsPath === runtimeProfilePath(client, options)
+		? base
+		: join(root(options), "profiles", `${client}-${profile}`);
+};
+
+/** Whether this is a supported native client. */
+export const validClient = (client) => RUNTIME_CLIENTS.includes(client);
+
+/** File name of a pending revocation record for this client and profile. */
+export function pendingName(client, options) {
+	const profile = runtimeProfileId(client, options);
+	const name = `revoke-${client}${profile ? `-${profile}` : ""}.json`;
+	const legacy = `revoke-${client}.json`;
+	return profile &&
+		!pathExists(join(root(options), name)) &&
+		pathExists(join(root(options), legacy))
+		? legacy
+		: name;
+}
+
+/** File name of the person's local on/off choice for this client and profile. */
+export function choiceName(client, options) {
+	const profile = runtimeProfileId(client, options);
+	const name = `choice-${client}${profile ? `-${profile}` : ""}.json`;
+	const legacy = `choice-${client}.json`;
+	return profile &&
+		!pathExists(join(root(options), name)) &&
+		readRuntimeJSON(join(root(options), legacy), 256)?.disabled === true
+		? legacy
+		: name;
+}
+
+/** The hook target this call acts for: explicit, or the one its scope and profile name. */
+export function targetId(client, options) {
+	return options.targetId ?? runtimeTargetId(client, options);
+}
+
+/** The target's id, scope and native settings path. */
+export function targetDescriptor(client, options) {
+	return {
+		id: runtimeTargetId(client, options),
+		scope: runtimeScope(options),
+		settingsPath: runtimeSettingsPath(client, options),
+	};
+}
+
+/** The enrollment's committed descriptor for this call's target, or null. */
+export function activation(base, client, options) {
+	const id = targetId(client, options);
+	if (typeof id !== "string" || !REF.test(id)) return null;
+	const targets = base.targets;
+	const legacy =
+		!targets && id === runtimeTargetId(client, { ...options, scope: { kind: "global" } });
+	const descriptor = legacy
+		? targetDescriptor(client, { ...options, scope: { kind: "global" } })
+		: targets?.[id];
+	if (
+		!descriptor ||
+		descriptor.id !== id ||
+		descriptor.committed === false ||
+		!["global", "local"].includes(descriptor.scope?.kind)
+	)
+		return null;
+	if (
+		descriptor.scope.kind === "local" &&
+		(typeof descriptor.scope.root !== "string" || !isAbsolute(descriptor.scope.root))
+	)
+		return null;
+	if (
+		runtimeTargetId(client, { ...options, scope: descriptor.scope }) !== id ||
+		runtimeSettingsPath(client, { ...options, scope: descriptor.scope }) !== descriptor.settingsPath
+	)
+		return null;
+	if (options.scope && runtimeTargetId(client, options) !== id) return null;
+	return descriptor;
+}
+
+/** An https (or local http) origin without credentials, or null. */
+export function serverOrigin(value) {
+	try {
+		const url = new URL(value);
+		const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+		return !url.username &&
+			!url.password &&
+			(url.protocol === "https:" || (local && url.protocol === "http:"))
+			? url.origin
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+/** Whether a stored record names a valid installation, generation, client and server. */
+export function validIdentity(value) {
+	return (
+		value &&
+		runtimeUuid(value.installationId) &&
+		runtimeUuid(value.generation) &&
+		validClient(value.client) &&
+		serverOrigin(value.server) === value.server
+	);
+}
+
+/** The current Pharaoh sign-in, read from the private credentials file. */
+export function readOAuthCredentials(options) {
+	return options.readOAuthCredentials
+		? options.readOAuthCredentials()
+		: readRuntimeJSON(join(options.home ?? homedir(), ".pharaoh", "credentials.json"), 65_536);
+}
+
+/** Whether an enrollment belongs to the current sign-in. */
+export function matchesSignIn(state, credentials) {
+	return (
+		runtimeUuid(credentials?.runtime_session) &&
+		serverOrigin(credentials.sse_url) === state.server &&
+		runtimeRef(state.hashKey, "sign-in", credentials.runtime_session) === state.signInRef
+	);
+}
+
+/** Whether a path exists; errors other than absence propagate. */
+export function pathExists(path) {
+	try {
+		lstatSync(path);
+		return true;
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+		return false;
+	}
+}
+
+/** The local on/off choice, or null; an unsafe record throws. */
+export function readChoice(client, options) {
+	const path = join(root(options), choiceName(client, options));
+	if (!pathExists(path)) return null;
+	const choice = readRuntimeJSON(path, 256);
+	if (!runtimeUuid(choice?.revision) || typeof choice.disabled !== "boolean")
+		throw new Error("Unsafe runtime choice.");
+	return choice;
+}
+
+/** The stored enrollment this profile owns, even after it can no longer collect: cleanup needs it. */
+export function readOwnedEnrollment(client, options) {
+	if (!validClient(client)) return null;
+	try {
+		privatePath(join(options.home ?? homedir(), ".pharaoh"), true);
+		privatePath(root(options), true);
+		const directory = clientDirectory(client, options);
+		privatePath(directory, true);
+		const value = readRuntimeJSON(join(directory, STATE), 65_536);
+		return validIdentity(value) &&
+			value.client === client &&
+			(options.generation === undefined || options.generation === value.generation) &&
+			(value.profileSettingsPath ?? value.settingsPath) === runtimeProfilePath(client, options)
+			? value
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+/** An enrollment that may collect now: on, unexpired, signed in, not pending revocation. */
+export function readEnrollment(client, options) {
+	try {
+		const value = readOwnedEnrollment(client, options);
+		if (
+			!value ||
+			readChoice(client, options)?.disabled ||
+			value.policyVersion !== RUNTIME_POLICY_VERSION ||
+			typeof value.credential !== "string" ||
+			!SECRET.test(value.credential) ||
+			typeof value.hashKey !== "string" ||
+			!KEY.test(value.hashKey) ||
+			!matchesSignIn(value, readOAuthCredentials(options)) ||
+			!Number.isFinite(Date.parse(value.activatedAt)) ||
+			(value.expiresAt !== null && !(Date.parse(value.expiresAt) > time(options)))
+		)
+			return null;
+		if (options.generation !== undefined && options.generation !== value.generation) return null;
+		const pending = readRuntimeJSON(join(root(options), pendingName(client, options)));
+		return pending?.generation === value.generation ? null : value;
+	} catch {
+		return null;
+	}
+}
+
+/** The global target's active enrollment, as the runtime client's readState resolves it. */
+function globalEnrollment(client, options) {
+	const enrollment = readEnrollment(client, options);
+	const descriptor = enrollment && activation(enrollment, client, options);
+	return descriptor?.scope.kind === "global" && enrollment.settingsPath === descriptor.settingsPath
+		? { ...enrollment, targetId: descriptor.id }
+		: null;
+}
+
+const globalScope = (options) => ({
+	...options,
+	scope: undefined,
+	targetId: undefined,
+	generation: undefined,
+});
+
+/**
+ * The global runtime target this process's profile would collect for, while its enrollment
+ * may collect. A feed root records the target it ran under; only a match may report it.
+ * @param client - The native client.
+ * @param options - home, now (ms), env and readOAuthCredentials, as the runtime client takes.
+ * @returns the target id (a hash, never a path), or null when this profile is not enrolled.
+ */
+export function runtimeFeedCountsTarget(client, options = {}) {
+	try {
+		return (
+			(validClient(client) && globalEnrollment(client, globalScope(options))?.targetId) || null
+		);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Append one native session's feed counts to this client's runtime spool, only while its
+ * global runtime enrollment may collect, for the same profile the session ran under, and only
+ * when that enrollment was already active when the session began. The event rides the standard
+ * pseudonymous envelope; its session reference is the one the runtime hook derives for the same
+ * native session. Local only: the runtime hook's sender delivers it later.
+ * @param client - The native client the session ran in.
+ * @param session - The native session id, the feed's root; it never leaves the machine.
+ * @param counts - The bounded feed counts; validated with the envelope.
+ * @param options - home, now (ms), env and readOAuthCredentials, as the runtime client takes;
+ * target: the runtime target the session ran under; since: when the session's feed began (ms).
+ * @returns "queued"; "off" when not enrolled for that target since the session began,
+ * disabled, revoked, signed out, full or invalid; "busy" when the spool lock is held (the
+ * caller may retry at a later expiry).
+ */
+export function queueRuntimeFeedCounts(client, session, counts, options = {}) {
+	try {
+		const scope = globalScope(options);
+		const nativeSession = nativeIdentifier(session);
+		// Consent is the session's: an enrollment activated after it began, or another profile's
+		// enrollment, never covers it. A revoke and re-enable is a new, later activation.
+		const covers = (state) =>
+			state?.targetId === options.target &&
+			Number.isSafeInteger(options.since) &&
+			Date.parse(state.activatedAt) <= options.since;
+		if (!validClient(client) || !nativeSession || !covers(globalEnrollment(client, scope)))
+			return "off";
+		const directory = clientDirectory(client, scope);
+		const result = runtimeLock(
+			directory,
+			() => {
+				const state = globalEnrollment(client, scope);
+				if (!covers(state)) return "off";
+				const event = parseRuntimeEvent({
+					...counts,
+					eventId: randomUUID(),
+					observedAt: new Date(time(options)).toISOString(),
+					sessionRef: runtimeRef(state.hashKey, "session", nativeSession),
+					episodeRef: runtimeRef(state.hashKey, "feed-counts", nativeSession),
+					kind: "feed_counts",
+					ancestry: "root",
+					clientBuild: state.clientBuild,
+					proxyBuild: state.proxyBuild,
+				});
+				const source = readRuntimeJSON(join(directory, QUEUE), MAX_QUEUE_BYTES);
+				const queue = Array.isArray(source) ? source : [];
+				if (queue.length >= MAX_QUEUE) return "off";
+				queue.push({ ...event, __targetId: state.targetId });
+				writeRuntimeJSON(directory, QUEUE, queue, MAX_QUEUE_BYTES);
+				return "queued";
+			},
+			time(options),
+		);
+		return result ?? "busy";
+	} catch {
+		return "off";
 	}
 }

@@ -18,7 +18,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
 	guardedHook,
 	portableHook,
@@ -29,11 +29,15 @@ import {
 } from "../project-memory/hook-config.mjs";
 import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import { RUNTIME_TOOL_NAMES, runtimeUuid } from "./runtime-native.mjs";
-import { runtimeProfilePath, runtimeScopeArguments, runtimeTargetId } from "./runtime-scope.mjs";
+import { runtimeScopeArguments, runtimeSettingsPath, runtimeTargetId } from "./runtime-scope.mjs";
 import { ensurePrivateDirectory, privatePath } from "./runtime-storage.mjs";
 import { UPDATE_NOTICE_HOOK, UPDATE_NOTICE_MARKER } from "./update-notice.mjs";
 
-export { runtimeScopeFromArguments, runtimeScopeMatches } from "./runtime-scope.mjs";
+export {
+	runtimeScopeFromArguments,
+	runtimeScopeMatches,
+	runtimeSettingsPath,
+} from "./runtime-scope.mjs";
 
 const MARKER = "--pharaoh-runtime-v1";
 const OWNED = / --pharaoh-runtime-v1(?: '[0-9a-f-]{36}')?$/;
@@ -116,18 +120,6 @@ export function updateRuntimeHooks(
 	}
 	if (!hookPath && !changed) return config;
 	return { ...config, hooks };
-}
-
-/** Resolve the active native settings file without creating or reading it. */
-export function runtimeSettingsPath(client, options = {}) {
-	if (options.scope?.kind === "local") {
-		if (!isAbsolute(options.scope.root)) throw new Error("Invalid local runtime root.");
-		return resolve(
-			options.scope.root,
-			client === "codex" ? ".codex/hooks.json" : ".claude/settings.local.json",
-		);
-	}
-	return runtimeProfilePath(client, options);
 }
 
 function settingsIdentity(stat) {

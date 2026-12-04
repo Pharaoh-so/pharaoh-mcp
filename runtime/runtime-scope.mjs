@@ -1,9 +1,12 @@
 /** Private installation selectors. Scope is never part of the runtime wire contract. */
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+
+// The bundled feed hook loads this module on every boundary; child_process loads on first use.
+const builtin = createRequire(import.meta.url);
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 
@@ -30,6 +33,18 @@ export function runtimeScope(options = {}) {
 	return { kind: "local", root: resolve(options.scope.root) };
 }
 
+/** Resolve the active native settings file without creating or reading it. */
+export function runtimeSettingsPath(client, options = {}) {
+	if (options.scope?.kind === "local") {
+		if (!isAbsolute(options.scope.root)) throw new Error("Invalid local runtime root.");
+		return resolve(
+			options.scope.root,
+			client === "codex" ? ".codex/hooks.json" : ".claude/settings.local.json",
+		);
+	}
+	return runtimeProfilePath(client, options);
+}
+
 export function runtimeTargetId(client, options = {}) {
 	const scope = runtimeScope(options);
 	return digest(JSON.stringify([client, runtimeProfilePath(client, options), scope]));
@@ -38,6 +53,7 @@ export function runtimeTargetId(client, options = {}) {
 function checkoutRoot(path) {
 	try {
 		if (typeof path !== "string" || !isAbsolute(path)) return null;
+		const { execFileSync } = builtin("node:child_process");
 		const value = execFileSync(
 			"git",
 			[
