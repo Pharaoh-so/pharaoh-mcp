@@ -82,12 +82,36 @@ describe("SC-2: package launch metadata is pinned to the running version", () =>
 		const credentials = join(home, ".pharaoh", "credentials.json");
 		writeFileSync(credentials, "PRIVATE-CREDENTIAL-SENTINEL");
 		writeFileSync(join(home, ".claude", "CLAUDE.md"), "PRIVATE-INSTRUCTION-SENTINEL");
+		// Hooks from another machine: one of Pharaoh's and one of the person's, both naming a gone Node.
+		const gone = "'/PRIVATE-PATH-SENTINEL/node' '/PRIVATE-PATH-SENTINEL";
+		const settings = join(home, ".claude", "settings.json");
+		const memory = `${gone}/memory.mjs' 'claude-code'`;
+		const hooks = [
+			{ type: "command", command: `${gone}/hook.mjs' 'claude-code' --pharaoh-local-worktree-v1` },
+			// Windows Claude Code handlers: Node as the command, the script and marker as args.
+			{
+				type: "command",
+				command: "/PRIVATE-PATH-SENTINEL/node.exe",
+				args: ["/PRIVATE-PATH-SENTINEL/hook.mjs", "claude-code", "--pharaoh-local-worktree-v1"],
+			},
+			// Project memory's checkout-local and legacy markers.
+			{ type: "command", command: `${memory} # pharaoh-project-memory:local-v1:${"b".repeat(64)}` },
+			{
+				type: "command",
+				command: `${memory} '/repo' 'repo' # pharaoh-project-memory:${"c".repeat(64)}`,
+			},
+			{ type: "command", command: `${gone}/own.mjs'` },
+		];
+		writeFileSync(settings, JSON.stringify({ hooks: { Stop: [{ hooks }] } }));
 		const result = cli(["--doctor", "--server", "http://127.0.0.1:1"], { cwd: home });
 		expect(result.status).toBe(0);
 		expect(result.stderr).toBe("");
 		expect(result.stdout).toContain("Client selection: unverified");
 		expect(result.stdout).toContain("Project instruction marker: unknown");
+		expect(result.stdout).toContain("Pharaoh hooks that can't run (claude-code): 4;");
+		expect(result.stdout).toContain("Pharaoh hooks that can't run (codex): none.");
 		expect(result.stdout).not.toContain("SENTINEL");
+		expect(readFileSync(settings, "utf8")).toBe(JSON.stringify({ hooks: { Stop: [{ hooks }] } }));
 		expect(readFileSync(credentials, "utf8")).toBe("PRIVATE-CREDENTIAL-SENTINEL");
 		expect(readdirSync(home)).toEqual([".claude", ".pharaoh"]);
 		const project = join(home, "repo");

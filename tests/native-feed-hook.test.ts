@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +23,6 @@ import {
 } from "../runtime/feed-hooks.mjs";
 import {
 	deriveFeedCohortKey,
-	feedCheckoutIdentity,
 	readFeedSignInGeneration,
 	resolveFeedProfile,
 } from "../runtime/feed-identity.mjs";
@@ -33,9 +33,15 @@ import {
 	type FeedAccessProof,
 	hostedModuleWatchText,
 } from "../runtime/feed-store.mjs";
-import { confirmNativeFeedEmission, runNativeFeedHook } from "../runtime/native-feed-hook.mjs";
+import {
+	confirmNativeFeedEmission,
+	prepareNativeFeedOutput,
+	runNativeFeedHook,
+} from "../runtime/native-feed-hook.mjs";
 import { readCredentials, saveAuthorizedCredentials } from "../src/credentials.js";
 import { NativeFeedRuntime } from "../src/native-feed.js";
+import { nativeFeedStatus } from "../src/native-feed-status.js";
+import { fixtureCredentials, fixtureProof, server as SERVER } from "./native-feed-test-support.js";
 
 type Client = "codex" | "claude-code";
 interface Fixture {
@@ -50,7 +56,7 @@ const profiles = [
 	{ client: "claude-code" as Client, file: "claude-code-2.1.334.json" },
 ];
 const homes: string[] = [];
-const SERVER = "https://mcp.pharaoh.so";
+
 const REPO = "fixture/native-feed";
 const PATH = "src/example.ts";
 const SIBLING = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -61,7 +67,7 @@ const text = (output: ReturnType<typeof runNativeFeedHook>) =>
 /** Simulate the native transport accepting the returned JSON before marking emission. */
 function deliver(payload: unknown, options: Parameters<typeof runNativeFeedHook>[1]) {
 	const output = runNativeFeedHook(payload, options);
-	if (output) confirmNativeFeedEmission(output);
+	if (output && prepareNativeFeedOutput(output)) confirmNativeFeedEmission(output);
 	return output;
 }
 
@@ -80,21 +86,7 @@ async function context(client: Client, file: string, withProof = true) {
 	writeFileSync(join(home, "repo", ".git", "HEAD"), "ref: refs/heads/main\n");
 	const checkout = realpathSync(join(home, "repo"));
 	const credentialsPath = join(home, ".pharaoh", "credentials.json");
-	await saveAuthorizedCredentials(
-		{
-			version: 2,
-			access_token: "fixture-access",
-			refresh_token: "fixture-refresh",
-			expires_at: "2999-01-01T00:00:00Z",
-			refresh_expires_at: "2999-02-01T00:00:00Z",
-			expires_in: 604800,
-			sse_url: `${SERVER}/sse/fixture`,
-			github_login: "fixture",
-			tenant_name: "fixture",
-			repos: [REPO],
-		},
-		credentialsPath,
-	);
+	await saveAuthorizedCredentials(fixtureCredentials(REPO, "fixture-access"), credentialsPath);
 	let clock = Date.now();
 	const registration = nativeFeedRegistration(client, { home });
 	const signIn = readFeedSignInGeneration({ home, credentialsPath })!;
@@ -118,19 +110,8 @@ async function context(client: Client, file: string, withProof = true) {
 		clientVersion: fixture.clientInfo.version,
 	};
 	expect(store.recordFeedConnection(connection)).toBe(true);
-	const proof = (): FeedAccessProof => ({
-		version: 1,
-		issuer: SERVER,
-		actor: 123,
-		owner: 456,
-		repo: REPO,
-		epoch: 1,
-		signIn,
-		checkout,
-		checkoutIdentity: feedCheckoutIdentity(checkout)!,
-		requestedAt: clock,
-		expiresAt: clock + 60_000,
-	});
+	const proof = (): FeedAccessProof =>
+		fixtureProof(signIn, checkout, clock, { owner: 456, repo: REPO, epoch: 1 });
 	if (withProof) expect(store.putAccessProof({ cohort, proof: proof() })).toBe(true);
 	const launch = vi.fn();
 	const options = {
@@ -850,5 +831,185 @@ describe("observed native payload contracts", () => {
 
 		deliver(hook, ctx.options);
 		expect(watches()).toEqual(["auth"]);
+	});
+});
+
+// Only the network-independent hostname/OS contract is simulated. The signed-in
+// cohort, git directory, scoped store, claims and native output paths are real.
+describe("opt-in sibling save hook", () => {
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	const enable = (os = "darwin") => {
+		Object.defineProperty(process, "platform", { ...platform, value: os });
+		vi.stubEnv("PHARAOH_NATIVE_SIBLING_SAVES", "1");
+	};
+	afterEach(() => {
+		Object.defineProperty(process, "platform", platform);
+		vi.unstubAllEnvs();
+	});
+	async function workers(client: Client = "claude-code", version = "2.1.328") {
+		enable();
+		const ctx = await context(client, `${client}-${version}.json`);
+		const hostInstance = "1".repeat(64);
+		Object.assign(ctx.options, { hostInstance });
+		ctx.store.recordFeedConnection({ ...ctx.connection, hostInstance });
+		mkdirSync(join(ctx.checkout, "src"));
+		const path = join(ctx.checkout, PATH);
+		writeFileSync(path, "new");
+		deliver(ctx.start, ctx.options);
+		deliver({ ...ctx.start, agent_id: SIBLING }, ctx.options);
+		const checkpoint = {
+			...ctx.checkpoint,
+			agent_id: SIBLING,
+			tool_name: "Bash",
+			tool_input: { command: "pwd" },
+			tool_response: "ok",
+			tool_use_id: "call_2",
+		};
+		const saved = {
+			...ctx.checkpoint,
+			tool_name: "Write",
+			tool_use_id: "call_1",
+			tool_input: { file_path: path, content: "new" },
+			tool_response: {
+				filePath: path,
+				type: "create",
+				content: "new",
+				originalFile: null,
+				structuredPatch: [],
+				userModified: false,
+			},
+		};
+		return { ctx, path, saved, checkpoint };
+	}
+	it("delivers and confirms a native Write to a sibling that never selected the file", async () => {
+		const { ctx, saved, checkpoint } = await workers();
+		expect(text(deliver(saved, ctx.options))).not.toContain("Sibling saved");
+		expect(text(deliver(checkpoint, ctx.options))).toContain('Sibling saved "src/example.ts"');
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+		expect(text(deliver(saved, ctx.options))).not.toContain("Sibling saved");
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+	});
+	it("qualifies a typed Edit and preserves a known pre-stdout claim for retry", async () => {
+		const { ctx, saved, checkpoint, path } = await workers();
+		deliver(
+			{
+				...saved,
+				tool_name: "Edit",
+				tool_input: { file_path: path, old_string: "old", new_string: "new" },
+				tool_response: {
+					filePath: path,
+					oldString: "old",
+					newString: "new",
+					structuredPatch: [],
+					originalFile: "old",
+					replaceAll: false,
+					userModified: false,
+				},
+			},
+			ctx.options,
+		);
+		const claimed = runNativeFeedHook(checkpoint, ctx.options)!;
+		expect(text(claimed)).toContain("Sibling saved");
+		vi.stubEnv("PHARAOH_NATIVE_SIBLING_SAVES", "0");
+		expect(prepareNativeFeedOutput(claimed)).toBe(false);
+		expect(text(claimed)).toBe("");
+		vi.stubEnv("PHARAOH_NATIVE_SIBLING_SAVES", "1");
+		expect(text(deliver(checkpoint, ctx.options))).toContain("Sibling saved");
+	});
+	it("keeps mixed version, disabled, unscoped and unproven writes out", async () => {
+		const { ctx, path, saved, checkpoint } = await workers();
+		deliver(saved, { ...ctx.options, hostInstance: "2".repeat(64) });
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+		// The unrepresented process neither sends nor withdraws the genuine worker.
+		deliver({ ...saved, tool_use_id: "genuine" }, ctx.options);
+		expect(text(deliver(checkpoint, ctx.options))).toContain("Sibling saved");
+		const alias = join(ctx.checkout, "symlink.ts");
+		symlinkSync(path, alias);
+		const nested = join(ctx.checkout, "nested", "inside.ts");
+		mkdirSync(join(ctx.checkout, "nested", ".git"), { recursive: true });
+		writeFileSync(nested, "new");
+		for (const [i, delta] of [
+			{ agent_id: undefined },
+			{ tool_use_id: undefined },
+			{ tool_name: "Bash" },
+			{ tool_name: "MultiEdit" },
+			{ tool_response: { filePath: path } },
+			{ tool_response: { ...saved.tool_response, isError: true } },
+			{ tool_response: { ...saved.tool_response, userModified: true } },
+			{ tool_response: { ...saved.tool_response, filePath: join(ctx.checkout, "other") } },
+			{
+				tool_input: { ...saved.tool_input, file_path: alias },
+				tool_response: { ...saved.tool_response, filePath: alias },
+			},
+			{
+				tool_input: { ...saved.tool_input, file_path: nested },
+				tool_response: { ...saved.tool_response, filePath: nested },
+			},
+		].entries()) {
+			deliver({ ...saved, tool_use_id: `invalid${i}`, ...delta }, ctx.options);
+		}
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+		vi.stubEnv("PHARAOH_NATIVE_SIBLING_SAVES", "0");
+		deliver({ ...saved, tool_use_id: "disabled" }, ctx.options);
+		enable("linux");
+		deliver({ ...saved, tool_use_id: "unsupported-os" }, ctx.options);
+		enable();
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+		ctx.store.recordFeedConnection({
+			...ctx.connection,
+			id: randomUUID(),
+			clientVersion: "2.1.334",
+		});
+		deliver({ ...saved, tool_use_id: "mixed" }, ctx.options);
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+	});
+	it("counts a verified save near the deadline and never replays it", async () => {
+		const { ctx, saved, checkpoint } = await workers();
+		const clock = vi.spyOn(performance, "now").mockReturnValue(143);
+		try {
+			deliver(saved, { ...ctx.options, startedAt: 0 });
+		} finally {
+			clock.mockRestore();
+		}
+		const [cohort] = nativeFeedStatus(ctx.options).cohorts;
+		expect(cohort.siblingSaves?.runs[0]?.deadlineMisses).toBe(1);
+		deliver(saved, ctx.options);
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+	});
+	it("rechecks pilot eligibility if maintenance disables it during the saving hook", async () => {
+		const { ctx, saved, checkpoint } = await workers();
+		deliver(saved, {
+			...ctx.options,
+			launch: () => setNativeFeedEnabled("claude-code", false, { home: ctx.home }),
+		});
+		setNativeFeedEnabled("claude-code", true, { home: ctx.home });
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
+	});
+	it("rechecks real checkout revision between assembly and stdout", async () => {
+		const { ctx, saved, checkpoint } = await workers();
+		deliver(saved, ctx.options);
+		const output = runNativeFeedHook(checkpoint, ctx.options)!;
+		expect(text(output)).toContain("Sibling saved");
+		const ordinary = runNativeFeedHook({ ...ctx.start, agent_id: "other-worker" }, ctx.options)!;
+		expect(text(ordinary)).toContain("recipientToken=");
+		writeFileSync(join(ctx.checkout, ".git", "HEAD"), "ref: refs/heads/another\n");
+		expect(prepareNativeFeedOutput(ordinary)).toBe(false);
+		expect(prepareNativeFeedOutput(output)).toBe(false);
+		expect(text(output)).toBe("");
+	});
+	it("does not attribute a Codex patch even when the namesake local file exists", async () => {
+		const { ctx, path, saved, checkpoint } = await workers("codex", "0.166.0");
+		deliver(
+			{
+				...saved,
+				tool_name: "apply_patch",
+				tool_input: {
+					command: `*** Begin Patch\n*** Update File: ${path}\n@@\n-old\n+new\n*** End Patch`,
+				},
+				tool_response: `Success. Updated the following files:\nM ${path}`,
+			},
+			ctx.options,
+		);
+		expect(text(deliver(checkpoint, ctx.options))).not.toContain("Sibling saved");
 	});
 });

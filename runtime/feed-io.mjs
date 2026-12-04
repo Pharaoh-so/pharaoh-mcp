@@ -7,14 +7,13 @@ import {
 	lstatSync,
 	mkdirSync,
 	openSync,
-	readSync,
 	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { feedRootForCredentials } from "./feed-signin.mjs";
+import { feedRootForCredentials, readOpenedFile } from "./feed-signin.mjs";
 
 /** Hash an opaque local identifier before using it as a filename. */
 export function feedHash(value) {
@@ -26,9 +25,13 @@ export function feedRoot(options = {}) {
 		options.credentialsPath ?? join(options.home ?? homedir(), ".pharaoh", "credentials.json"),
 	);
 }
-/** Refuse symlinks, foreign ownership, permissive modes and unsupported Windows ACLs. */
-export function privateFeedPath(path, directory = false) {
-	const stat = lstatSync(path);
+/**
+ * Refuse symlinks, foreign ownership, permissive modes and unsupported Windows ACLs.
+ * @param optional When true, an absent path returns undefined instead of throwing ENOENT.
+ */
+export function privateFeedPath(path, directory = false, optional = false) {
+	const stat = lstatSync(path, { throwIfNoEntry: !optional });
+	if (stat === undefined) return stat;
 	if (
 		process.platform === "win32" ||
 		typeof process.getuid !== "function" ||
@@ -66,8 +69,8 @@ export function readFeedJSON(path, limit = 16_384) {
 	let fd;
 	try {
 		privateFeedPath(dirname(path), true);
-		const stat = privateFeedPath(path);
-		if (stat.size > limit) return null;
+		const stat = privateFeedPath(path, false, true);
+		if (!stat || stat.size > limit) return null;
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		const opened = fstatSync(fd);
 		if (
@@ -77,34 +80,38 @@ export function readFeedJSON(path, limit = 16_384) {
 			opened.size > limit
 		)
 			return null;
-		const bytes = Buffer.alloc(limit + 1);
-		const length = readSync(fd, bytes, 0, bytes.length, 0);
-		if (length > limit) return null;
-		return JSON.parse(bytes.subarray(0, length).toString("utf8"));
+		const bytes = readOpenedFile(fd, opened.size, limit);
+		return bytes && JSON.parse(bytes.toString("utf8"));
 	} catch {
 		return null;
 	} finally {
 		if (fd !== undefined) closeSync(fd);
 	}
 }
-/** Atomically publish bounded data inside an existing private directory. */
-export function writeFeedJSON(directory, name, value, limit = 16_384) {
+/**
+ * Atomically publish bounded data inside an existing private directory.
+ * @param text `value` serialized as JSON, when the caller already holds it.
+ */
+export function writeFeedJSON(
+	directory,
+	name,
+	value,
+	limit = 16_384,
+	text = JSON.stringify(value),
+) {
 	privateFeedPath(directory, true);
 	if (!/^[a-zA-Z0-9.-]+$/.test(name)) throw new Error("Invalid native context filename.");
-	const text = JSON.stringify(value);
 	if (Buffer.byteLength(text) > limit) throw new Error("Native context record is oversized.");
 	const target = join(directory, name);
-	try {
-		privateFeedPath(target);
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
+	privateFeedPath(target, false, true);
 	const temporary = join(directory, `${randomUUID()}.tmp`);
 	try {
 		writeFileSync(temporary, text, { flag: "wx", mode: 0o600 });
 		renameSync(temporary, target);
-	} finally {
+	} catch (error) {
+		// A completed rename leaves no temporary file; only a failed write or rename can.
 		rmSync(temporary, { force: true });
+		throw error;
 	}
 }
 /** Remove one private regular file; an absent file is already removed. */

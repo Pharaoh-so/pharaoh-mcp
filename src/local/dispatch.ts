@@ -4,7 +4,17 @@ const BLAST_RADIUS = "get_blast_radius";
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const SLUG = /^[a-z\d](?:[a-z\d-]{0,38})\/[a-z\d_.-]{1,100}$/i;
 const SELECTOR_LIMIT = 512;
-const LOCAL_KEYS = new Set(["repo", "entity", "entity_type", "depth", "scope", "local_context"]);
+const LOCAL_KEYS = new Set([
+	"repo",
+	"entity",
+	"entity_type",
+	"depth",
+	"scope",
+	"local_context",
+	"format",
+]);
+
+const COMPOSITION_KEYS = ["and_targets", "min_targets", "exclude", "exclude_paths"];
 
 type Args = Readonly<Record<string, unknown>>;
 
@@ -48,7 +58,11 @@ export type BlastRoute =
 	  }
 	| {
 			readonly kind: "refused";
-			readonly code: "invalid_local_request" | "unverified_worktree" | "repo_mismatch";
+			readonly code:
+				| "invalid_local_request"
+				| "unverified_worktree"
+				| "repo_mismatch"
+				| "rows_require_hosted";
 	  };
 
 function matchesCheckout(repo: string, checkout: VerifiedCheckout): boolean {
@@ -76,6 +90,7 @@ function parseQuery(args: Args, checkout: VerifiedCheckout): LocalBlastQuery | u
 	const { entity, entity_type, depth = 3 } = args;
 	if (
 		Object.keys(args).some((key) => !LOCAL_KEYS.has(key)) ||
+		(args.format !== undefined && args.format !== "text") ||
 		typeof entity !== "string" ||
 		entity.length === 0 ||
 		entity.length > SELECTOR_LIMIT ||
@@ -143,6 +158,9 @@ export function selectBlastRoute(
 		if (!localIntent && typeof repo === "string" && SLUG.test(repo)) return { kind: "hosted" };
 		return { kind: "refused", code: "repo_mismatch" };
 	}
+	// Rows, and the caller-set options that compose them, read only the hosted graph.
+	if (args.format === "rows" || COMPOSITION_KEYS.some((key) => Object.hasOwn(args, key)))
+		return { kind: "refused", code: "rows_require_hosted" };
 	const query = parseQuery(args, evidence.checkout);
 	return query
 		? { kind: "local", checkout: evidence.checkout, query }

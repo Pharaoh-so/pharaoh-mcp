@@ -77,7 +77,12 @@ const REFUSAL =
  * @param text - Trusted static guidance, never raw errors
  * @returns Local-only failure response
  */
-export function localRefusal(code: string, text = REFUSAL): CallToolResult {
+export function localRefusal(
+	code: string,
+	text = code === "rows_require_hosted"
+		? 'Rows require hosted scope. Retry with scope="hosted" and omit local_context.'
+		: REFUSAL,
+): CallToolResult {
 	return {
 		isError: code !== "plan_wall:map_only",
 		content: [{ type: "text", text }],

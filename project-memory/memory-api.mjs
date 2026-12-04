@@ -1,9 +1,20 @@
+import { basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { diagnosticEventForEgress, memoryEgressDecision } from "./local.mjs";
 
 export const PROJECT_MEMORY_ORIGIN = "https://mcp.pharaoh.so";
 const READY_TIMEOUT_MS = 1_200;
 const REQUEST_TIMEOUT_MS = 12_000;
 const BUILD = new URL("runtime/refresh.js", import.meta.url);
+// Pharaoh's hybrid-only transport, loaded by its place like the refresh helper: the
+// installed bundle keeps it in runtime/ beside refresh.js; setup runs this file
+// from the package, where runtime/ is one directory up.
+const TRANSPORT = new URL(
+	basename(dirname(fileURLToPath(import.meta.url))) === "project-memory"
+		? "../runtime/pharaoh-tls.mjs"
+		: "runtime/pharaoh-tls.mjs",
+	import.meta.url,
+);
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const STATUS = new Set(["candidate", "approved", "superseded", "retracted", "archived"]);
 const UNCONFIRMED_CAPTURE =
@@ -49,6 +60,12 @@ async function responseJson(response) {
 	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+/** fetch over Pharaoh's hybrid-only TLS (runtime/pharaoh-tls.mjs). */
+async function pharaohFetch(url, init) {
+	const { pharaohFetch: send } = await import(TRANSPORT.href);
+	return send(url, init);
+}
+
 export async function refreshHelper() {
 	try {
 		const helper = await import(BUILD.href);
@@ -76,7 +93,7 @@ export async function requestMemoryReadiness(
 	if (timeout < 1) return;
 	try {
 		if (new URL(credentials.sse_url).origin !== PROJECT_MEMORY_ORIGIN) return;
-		const response = await fetch(`${PROJECT_MEMORY_ORIGIN}/api/project-memory/readiness`, {
+		const response = await pharaohFetch(`${PROJECT_MEMORY_ORIGIN}/api/project-memory/readiness`, {
 			method: "POST",
 			redirect: "error",
 			headers: {
@@ -137,7 +154,7 @@ export async function requestMemory(
 	operation,
 	payload,
 	{
-		fetcher = fetch,
+		fetcher = pharaohFetch,
 		helper,
 		credentials,
 		client,

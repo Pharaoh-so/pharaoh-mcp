@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { type DesignRule, validDesignRules } from "../runtime/design-contract.mjs";
 import { designPqRequired, verifyDesignPq } from "../runtime/design-signature.mjs";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { originBoundRefresh } from "./refresh.js";
 
 export class DesignError extends Error {
@@ -12,6 +13,12 @@ export class DesignError extends Error {
 		options?: ErrorOptions,
 	) {
 		super(message, options);
+	}
+}
+/** A successful authorized lookup with no approved policy is ordinary discovery. */
+export class NoApprovedDesignPolicy extends DesignError {
+	constructor() {
+		super(4, "This repository has no approved design policy.");
 	}
 }
 export const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -74,7 +81,7 @@ async function request(
 	body?: unknown,
 ) {
 	try {
-		return await fetch(origin + path, {
+		return await pharaohFetch(origin + path, {
 			method: body === undefined ? "GET" : "POST",
 			redirect: "error",
 			signal,
@@ -125,7 +132,12 @@ export async function resolveBinding(
 	slug: string,
 	signal: AbortSignal,
 ): Promise<
-	Binding & { visibility: "public" | "private"; workflowSha?: string; revision: number | null }
+	Binding & {
+		visibility: "public" | "private";
+		workflowSha?: string;
+		revision: number | null;
+		governanceState: "unbound" | "unapproved" | "approved";
+	}
 > {
 	const value = await authorizedRequest(
 		origin,
@@ -140,12 +152,20 @@ export async function resolveBinding(
 		throw new DesignError(2, "Pharaoh returned a different repository binding.");
 	if (value.visibility !== "private" && value.visibility !== "public")
 		throw new DesignError(2, "Missing GitHub repository visibility.");
+	const revision = value.revision;
+	if (revision !== null && (!Number.isSafeInteger(revision) || revision < 0))
+		throw new DesignError(2, "Invalid design policy revision.");
+	const governanceState =
+		revision === null ? "unbound" : revision === 0 ? "unapproved" : "approved";
+	if (value.governanceState !== undefined && value.governanceState !== governanceState)
+		throw new DesignError(2, "Inconsistent design policy state.");
 	return {
 		repoId: value.repoId,
 		repoSlug: value.repoSlug,
 		visibility: value.visibility,
 		workflowSha: value.workflowSha,
-		revision: value.revision,
+		revision,
+		governanceState,
 	};
 }
 const invalid = () => new DesignError(2, "Invalid, stale or mismatched signed design policy.");
@@ -239,6 +259,7 @@ export async function approvedProjection(
 	requirePq = false,
 ) {
 	const binding = await resolveBinding(origin, slug, signal);
+	if (binding.governanceState !== "approved") throw new NoApprovedDesignPolicy();
 	const { bundle, pqSignature } = await authorizedRequest(
 		origin,
 		`/api/design/repos/${binding.repoId}/projection`,

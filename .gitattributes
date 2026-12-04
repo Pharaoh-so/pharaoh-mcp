@@ -1,0 +1,2 @@
+# Both source checkouts must reproduce the exact bytes shipped through npm.
+runtime/native-feed-hook.mjs text eol=lf linguist-generated

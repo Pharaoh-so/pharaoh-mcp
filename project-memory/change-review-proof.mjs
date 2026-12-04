@@ -28,7 +28,6 @@ import {
 	reviewPath,
 	writeReviewRun,
 } from "./change-review.mjs";
-import { safeRecap } from "./execute-turn.mjs";
 import { atomicWrite, gitRawBefore, shellWord } from "./local.mjs";
 import { changeReviewEnabled } from "./preferences.mjs";
 
@@ -423,7 +422,8 @@ function options(argv) {
 		if (key === "--directory") result.directory = resolve(value);
 		else if (key === "--test") result.test = value;
 		else if (key === "--name") result.name = value;
-		else if (key === "--finding") result.finding = value;
+		else if (key === "--finding")
+			continue; // Accepted for older callers. Free-form prose is not evidence.
 		else if (key === "--fixture") result.fixtures.push(value);
 		else if (key === "--regression") result.regressions.push(value);
 		else if (key === "--repair") result.repairs.push(value);
@@ -489,15 +489,7 @@ export async function runChangeReview(argv, { cwd = process.cwd() } = {}) {
 				manifest.productionFingerprint !== run.candidate.productionFingerprint
 			)
 				throw new Error("Production changed before the failing check.");
-			if (
-				!opts.test ||
-				!opts.name ||
-				!opts.finding ||
-				opts.finding.length > 180 ||
-				/[\r\n]/.test(opts.finding) ||
-				!safeRecap(opts.finding)
-			)
-				throw new Error("Provide one test, its exact full name, and a short finding.");
+			if (!opts.test || !opts.name) throw new Error("Provide one test and its exact full name.");
 			if (
 				!opts.repairs.length ||
 				opts.repairs.some(
@@ -534,7 +526,6 @@ export async function runChangeReview(argv, { cwd = process.cwd() } = {}) {
 				throw new Error("Inputs changed during the check.");
 			run.test = opts.test;
 			run.testName = opts.name;
-			run.finding = opts.finding;
 			run.inputs = inputs;
 			run.repairs = opts.repairs;
 			run.frozenInputs = manifest.fileHashes.filter(([f]) => !run.repairs.includes(f));
@@ -597,7 +588,6 @@ export async function runChangeReview(argv, { cwd = process.cwd() } = {}) {
 			version: 1,
 			kind: "caught_mistake",
 			reviewId: run.id,
-			finding: run.finding,
 			repo: run.repo,
 			graph: run.graph,
 			beforeFingerprint: run.candidate.fingerprint,
@@ -624,7 +614,7 @@ export async function runChangeReview(argv, { cwd = process.cwd() } = {}) {
 		};
 		writeReviewRun(opts.directory, run);
 		rmSync(base, { recursive: true, force: true });
-		return { status: "verified", kind: "caught_mistake", proof: proofPath, finding: run.finding };
+		return { status: "verified", kind: "caught_mistake", proof: proofPath };
 	} finally {
 		if (attempt) rmSync(attempt, { recursive: true, force: true });
 		release();

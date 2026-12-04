@@ -38,6 +38,17 @@ export function syncUpdateNoticeHook(
 	},
 ): void;
 
+/** Pharaoh-marked hooks whose absolute Node or script path is missing: one entry per handler. */
+export function deadPharaohHooks(
+	client: "claude-code" | "codex",
+	options?: {
+		settingsPath?: string;
+		home?: string;
+		env?: NodeJS.ProcessEnv;
+		scope?: { kind: "global" } | { kind: "local"; root: string };
+	},
+): Array<{ event: string; missing: string }>;
+
 export function runtimeScopeMatches(
 	scope: { kind: "global" } | { kind: "local"; root: string },
 	options?: { cwd?: string; inputCwd?: string },

@@ -4,6 +4,7 @@ import { open } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { validDesignRules } from "../runtime/design-contract.mjs";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { pollForToken, printActivationPrompt, requestDeviceCode } from "./auth.js";
 import {
 	acquireCredentialsLock,
@@ -146,7 +147,7 @@ async function designLogout(origin: string): Promise<number> {
 
 async function revokeDesignSession(origin: string, refreshToken: string): Promise<boolean> {
 	try {
-		const response = await fetch(`${origin}/api/design/logout`, {
+		const response = await pharaohFetch(`${origin}/api/design/logout`, {
 			method: "POST",
 			redirect: "error",
 			signal: AbortSignal.timeout(5000),
@@ -235,8 +236,11 @@ async function designMaintain(
 	signal: AbortSignal,
 ): Promise<number> {
 	const binding = await resolveBinding(origin, checkout.repoSlug, signal);
-	if (binding.revision === null)
-		throw new DesignError(4, `Enroll at ${origin}/setup/design/enroll/${checkout.repoSlug}`);
+	if (binding.governanceState === "unbound")
+		throw new DesignError(
+			4,
+			`Prepare first policy review at ${origin}/setup/design/prepare/${checkout.repoSlug}`,
+		);
 	console.log(await setMappedMaintenance(origin, binding.repoId, !values.off, signal));
 	return 0;
 }
@@ -253,7 +257,7 @@ async function designUninstall(
 		const binding = await resolveBinding(origin, checkout.repoSlug, signal);
 		if (binding.revision !== null)
 			console.log(
-				`An enrolled administrator can disable hosted design lint at ${origin}/setup/design/${binding.repoId}/disable`,
+				`A repository administrator can remove the hosted policy at ${origin}/setup/design/${binding.repoId}/disable`,
 			);
 	} catch (e) {
 		if (!(e instanceof DesignError) || ![3, 4].includes(e.code)) throw e;
@@ -283,6 +287,16 @@ async function printEvidence(
 	values: DesignValues,
 	signal: AbortSignal,
 ): Promise<number> {
+	if (binding.governanceState === "unbound" && !values.revision && !values.cursor) {
+		console.log(
+			JSON.stringify(
+				{ repoSlug: binding.repoSlug, revision: null, evidence: [], nextCursor: null },
+				null,
+				2,
+			),
+		);
+		return 0;
+	}
 	const revision = values.revision ?? (binding.revision || undefined);
 	if (revision !== undefined && !/^[1-9]\d*$/.test(String(revision)))
 		throw new DesignError(2, "Provide a positive approved revision.");
@@ -306,10 +320,12 @@ async function wireLint(
 	values: DesignValues,
 	signal: AbortSignal,
 ): Promise<number> {
-	if (binding.revision === null)
+	if (binding.governanceState !== "approved")
 		throw new DesignError(
 			4,
-			`Enroll this repository in Pharaoh at ${origin}/setup/design/enroll/${checkout.repoSlug} before adding lint.`,
+			binding.governanceState === "unbound"
+				? `Prepare first policy review at ${origin}/setup/design/prepare/${checkout.repoSlug} before adding lint.`
+				: `Approve a policy at ${origin}/setup/design/${binding.repoId} before adding lint.`,
 		);
 	if (binding.visibility === "private") await verifyWorkflowRelease(binding.workflowSha, signal);
 	console.log(
@@ -331,6 +347,11 @@ async function propose(
 	values: DesignValues,
 	signal: AbortSignal,
 ): Promise<number> {
+	if (binding.governanceState === "unbound")
+		throw new DesignError(
+			4,
+			`Prepare first policy review at ${origin}/setup/design/prepare/${checkout.repoSlug}`,
+		);
 	const { parent, rulesFile } = proposalBase(values);
 	const rules = await readRulesFile(rulesFile);
 	if (!validDesignRules(rules)) throw new DesignError(2, "Invalid proposed rules.");

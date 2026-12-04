@@ -14,6 +14,8 @@ export interface PendingFeedSignIn {
 }
 /** Isolated feed root belonging to a credential file. */
 export function feedRootForCredentials(path?: string): string;
+/** Read an opened file as one bounded read of `limit + 1` bytes would; null past the limit. */
+export function readOpenedFile(fd: number, size: number, limit: number): Buffer | null;
 /** Read only an active, internally consistent lifecycle marker. */
 export function readFeedSignIn(path?: string): FeedSignIn | null;
 /** Invalidate the old generation and begin explicit authorization. Caller holds the credential lock. */

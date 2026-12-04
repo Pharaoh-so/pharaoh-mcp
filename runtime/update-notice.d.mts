@@ -11,6 +11,8 @@ export interface UpdateState {
 export const UPDATE_NOTICE_MARKER: "--pharaoh-update-notice-v1";
 /** The hook copy's file name inside ~/.pharaoh. */
 export const UPDATE_NOTICE_HOOK: "update-notice-hook.mjs";
+/** The command that installs the newest release, and repairs a damaged one. */
+export const UPDATE_COMMAND: "npx @pharaoh-so/mcp@latest install";
 
 /** Whether `candidate` is a newer plain x.y.z than `current`. */
 export function newerVersion(candidate: unknown, current: unknown): boolean;

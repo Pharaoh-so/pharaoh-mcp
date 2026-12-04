@@ -16,4 +16,9 @@ export function designPqPublicJwk(key: unknown): DesignPqJwk;
 export function designPqSigningKey(key: unknown): DesignPqSigner;
 export function signDesignPq(bundle: string, key: DesignPqSigner): string;
 export function designPqThumbprint(key: unknown): string;
-export function verifyDesignPq(bundle: string, proof: unknown, jwks: unknown, trustedThumbprints?: string): void;
+export function verifyDesignPq(
+	bundle: string,
+	proof: unknown,
+	jwks: unknown,
+	trustedThumbprints?: string,
+): void;

@@ -1,5 +1,6 @@
 /** The local query is never an input to this transport. */
 import { randomUUID } from "node:crypto";
+import { pharaohFetch } from "../../runtime/pharaoh-tls.mjs";
 import type { Credentials } from "../credentials.js";
 import type { LocalSignIn } from "./contracts.js";
 
@@ -142,7 +143,7 @@ export function createLocalAuthorization(options: LocalAuthorizationOptions) {
 	const server = origin(options.server);
 	const { signIn } = options;
 	const read = () => signIn.read();
-	const fetchReceipt = options.fetch ?? fetch;
+	const fetchReceipt = options.fetch ?? pharaohFetch;
 	const now = options.now ?? Date.now;
 	const requestId = randomUUID();
 	let credentials = read();

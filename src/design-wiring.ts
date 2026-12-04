@@ -362,7 +362,7 @@ function installWiring(w: WiringRun): string {
 		checkUntouched(w);
 		write(w.file, w.workflow);
 		return w.operation === "uninstall"
-			? "Removed managed design lint wiring. Manage enrollment and revoke CI access in Pharaoh setup."
+			? "Removed managed design lint wiring. Manage hosted policy and CI access in Pharaoh setup."
 			: `Review the checkout changes, then run ${w.manager} run lint:design.`;
 	} catch (e) {
 		try {

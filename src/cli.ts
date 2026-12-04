@@ -166,7 +166,7 @@ function help(name: string, schema: Schema): void {
 	}
 	lines.push(
 		"  --args <json>   Argument object; explicit flags override it",
-		"  --json          Full CallToolResult JSON (content contains text, not records)",
+		"  --json          Full MCP tool result as JSON, including all content blocks",
 		"  --server <url>  Server URL (HTTPS, or HTTP on loopback)",
 		"  --help          Show these flags (snake_case aliases are accepted)",
 	);
@@ -264,6 +264,8 @@ export async function runCli(argv: string[]): Promise<void> {
 		);
 		let result: CallToolResult;
 		if (route.kind === "refused") {
+			if (route.code === "rows_require_hosted")
+				throw new UsageError("Rows require hosted scope. Use --scope hosted.");
 			if (route.code === "invalid_local_request")
 				throw new UsageError("Invalid local blast-radius arguments.");
 			result = localRefusal(route.code);

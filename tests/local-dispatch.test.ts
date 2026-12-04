@@ -1,10 +1,13 @@
 /** Verify the local blast-radius claim can never become an upstream route on failure. */
 
+import { createHash } from "node:crypto";
 import {
+	appendFileSync,
 	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -35,32 +38,61 @@ const hosted = { kind: "hosted-only" } as const;
 const query = { repo: "example/work", entity: "src/local.ts:privateEdit", entity_type: "function" };
 const name = "get_blast_radius";
 const noMarker = () => undefined;
+const LINUX_FILES = ["package.json", "dist/analyzer.mjs", "dist/bin/linux-x64/capture"];
+
+/** Pin `files` (a missing one as zeros) in the proxy manifest, beside its exact analyzer pin. */
+function pinAnalyzer(proxy: string, analyzer: string, files = LINUX_FILES, version = "1.2.3") {
+	const sha256 = (path: string) =>
+		existsSync(join(analyzer, path))
+			? createHash("sha256")
+					.update(readFileSync(join(analyzer, path)))
+					.digest("hex")
+			: "0".repeat(64);
+	const pins = { version, files: files.map((path) => ({ path, sha256: sha256(path) })) };
+	const manifest = { optionalDependencies: { "@pharaoh-so/local-analyzer": "1.2.3" } };
+	writeFileSync(
+		join(proxy, "package.json"),
+		JSON.stringify({ ...manifest, pharaohLocalAnalyzer: pins }),
+	);
+}
+
+/** A pinned proxy and analyzer 1.2.3 for linux-x64 on a supported glibc, removed after `run`. */
+function withLinuxInstall(
+	run: (paths: { proxy: string; analyzer: string; scratch: string }) => void,
+) {
+	const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-linux-reader-")));
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	const arch = Object.getOwnPropertyDescriptor(process, "arch")!;
+	const report = vi.spyOn(process.report, "getReport");
+	try {
+		Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+		Object.defineProperty(process, "arch", { ...arch, value: "x64" });
+		report.mockReturnValue({ header: { glibcVersionRuntime: "2.34" } });
+		const proxy = join(scratch, "mcp");
+		const analyzer = join(scratch, "local-analyzer");
+		mkdirSync(proxy);
+		mkdirSync(join(analyzer, "dist", "bin", "linux-x64"), { recursive: true });
+		writeFileSync(
+			join(analyzer, "package.json"),
+			JSON.stringify({ name: "@pharaoh-so/local-analyzer", version: "1.2.3" }),
+		);
+		writeFileSync(join(analyzer, "dist", "analyzer.mjs"), "export {};\n");
+		writeFileSync(join(analyzer, "dist", "bin", "linux-x64", "capture"), "reader");
+		pinAnalyzer(proxy, analyzer);
+		run({ proxy, analyzer, scratch });
+	} finally {
+		report.mockRestore();
+		Object.defineProperty(process, "platform", platform);
+		Object.defineProperty(process, "arch", arch);
+		rmSync(scratch, { recursive: true, force: true });
+	}
+}
 
 describe("saved-worktree routing", () => {
 	it("keeps an exact pinned Linux analyzer hosted-only without a supported glibc runtime", () => {
-		const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-linux-reader-")));
-		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-		const arch = Object.getOwnPropertyDescriptor(process, "arch")!;
-		const report = vi.spyOn(process.report, "getReport");
-		try {
-			Object.defineProperty(process, "platform", { ...platform, value: "linux" });
-			Object.defineProperty(process, "arch", { ...arch, value: "x64" });
-			const proxy = join(scratch, "mcp");
-			const analyzer = join(scratch, "local-analyzer");
+		withLinuxInstall(({ proxy, analyzer, scratch }) => {
 			const reader = join(analyzer, "dist", "bin", "linux-x64", "capture");
-			mkdirSync(proxy);
-			mkdirSync(dirname(reader), { recursive: true });
-			writeFileSync(
-				join(proxy, "package.json"),
-				JSON.stringify({ optionalDependencies: { "@pharaoh-so/local-analyzer": "1.2.3" } }),
-			);
-			writeFileSync(
-				join(analyzer, "package.json"),
-				JSON.stringify({ name: "@pharaoh-so/local-analyzer", version: "1.2.3" }),
-			);
-			writeFileSync(join(analyzer, "dist", "analyzer.mjs"), "");
-			writeFileSync(reader, "");
-
+			const report = vi.mocked(process.report.getReport);
 			for (const glibcVersionRuntime of [undefined, "2.9", "2.33", "invalid"]) {
 				report.mockReturnValue({ header: { glibcVersionRuntime } });
 				expect(localAnalyzerInstallStatus(proxy)).toBe("hosted-only");
@@ -78,6 +110,7 @@ describe("saved-worktree routing", () => {
 					pharaohCapabilities: { savedExportInventoryV1: true },
 				}),
 			);
+			pinAnalyzer(proxy, analyzer);
 			expect(installedLocalAnalyzer(proxy)?.savedExportInventoryV1).toBe(true);
 			const store = join(scratch, "node_modules", ".pnpm");
 			const pnpmProxy = join(store, "@pharaoh-so+mcp@4.0.0", "node_modules", "@pharaoh-so", "mcp");
@@ -100,12 +133,33 @@ describe("saved-worktree routing", () => {
 			expect(installedLocalAnalyzer(pnpmProxy)).toBeUndefined();
 			rmSync(reader);
 			expect(localAnalyzerInstallStatus(proxy)).toBe("repair-needed");
-		} finally {
-			report.mockRestore();
-			Object.defineProperty(process, "platform", platform);
-			Object.defineProperty(process, "arch", arch);
-			rmSync(scratch, { recursive: true, force: true });
-		}
+		});
+	});
+
+	// Breaks when the proxy loads an analyzer file it didn't pin the bytes of, trusts
+	// hashes from anywhere but its own manifest, or refuses without saying how to repair.
+	it("refuses an analyzer whose files don't match the SHA-256 pins the proxy ships", () => {
+		withLinuxInstall(({ proxy, analyzer }) => {
+			const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+			expect(localAnalyzerInstallStatus(proxy)).toBe("ready");
+			appendFileSync(join(analyzer, "dist", "analyzer.mjs"), " ");
+			expect(installedLocalAnalyzer(proxy)).toBeUndefined();
+			expect(localAnalyzerInstallStatus(proxy)).toBe("repair-needed");
+			expect(stderr.mock.calls.map(([line]) => String(line))).toEqual([
+				"Pharaoh: local analyzer 1.2.3 doesn't match the SHA-256 list this proxy ships (dist/analyzer.mjs), so it won't run; answers stay hosted. Run npx @pharaoh-so/mcp@latest install to reinstall it.\n",
+			]);
+			stderr.mockRestore();
+			// A pinned file that's gone, or a reader the pins leave out: repair.
+			for (const files of [[...LINUX_FILES, "dist/wasm/x.wasm"], LINUX_FILES.slice(0, 2)]) {
+				pinAnalyzer(proxy, analyzer, files);
+				expect(localAnalyzerInstallStatus(proxy)).toBe("repair-needed");
+			}
+			// Pins for another version: never loaded, and no reinstall can fix it.
+			pinAnalyzer(proxy, analyzer, LINUX_FILES, "1.2.4");
+			expect(localAnalyzerInstallStatus(proxy)).toBe("hosted-only");
+			pinAnalyzer(proxy, analyzer);
+			expect(installedLocalAnalyzer(proxy)?.root).toBe(analyzer);
+		});
 	});
 
 	it("forks only capable export workers and rejects malformed or expired replies", async () => {
@@ -162,17 +216,33 @@ process.once("message", ({ operation, files }) => {
 			query: { entity: "src/local.ts:privateEdit", entityType: "function", depth: 3 },
 		};
 		expect(selectBlastRoute(name, query, local, noMarker)).toEqual(route);
+		expect(selectBlastRoute(name, { ...query, format: "text" }, local, noMarker)).toEqual(route);
 		expect(
 			selectBlastRoute(name, { ...query, local_context: "a".repeat(43) }, hosted, () => checkout),
 		).toEqual(route);
 	});
 
+	it("refuses rows and every caller-set option for a verified local checkout", () => {
+		for (const option of [
+			{ format: "rows" },
+			{ and_targets: ["src/b.ts:b"] },
+			{ min_targets: 1 },
+			{ exclude: [] },
+			{ exclude_paths: ["src/generated"] },
+		])
+			expect(selectBlastRoute(name, { ...query, ...option }, local, noMarker)).toEqual({
+				kind: "refused",
+				code: "rows_require_hosted",
+			});
+	});
+
 	it("preserves initial hosted access for a hosted client or a different full repo", () => {
-		expect(selectBlastRoute(name, query, hosted, noMarker)).toEqual({ kind: "hosted" });
-		expect(selectBlastRoute(name, { ...query, repo: "other/work" }, local, noMarker)).toEqual({
+		const rows = { ...query, format: "rows" };
+		expect(selectBlastRoute(name, rows, hosted, noMarker)).toEqual({ kind: "hosted" });
+		expect(selectBlastRoute(name, { ...rows, repo: "other/work" }, local, noMarker)).toEqual({
 			kind: "hosted",
 		});
-		expect(selectBlastRoute(name, { ...query, scope: "hosted" }, local, noMarker)).toEqual({
+		expect(selectBlastRoute(name, { ...rows, scope: "hosted" }, local, noMarker)).toEqual({
 			kind: "hosted",
 		});
 	});
@@ -187,7 +257,9 @@ process.once("message", ({ operation, files }) => {
 		]) {
 			expect(selectBlastRoute(name, args, local, noMarker).kind).toBe("refused");
 		}
-		expect(selectBlastRoute(name, { ...query, scope: "local" }, hosted, noMarker)).toEqual({
+		expect(
+			selectBlastRoute(name, { ...query, scope: "local", format: "rows" }, hosted, noMarker),
+		).toEqual({
 			kind: "refused",
 			code: "unverified_worktree",
 		});
@@ -270,6 +342,11 @@ process.once("message", ({ operation, files }) => {
 			const answer = await client.callTool({ name, arguments: query });
 			expect(answer.content).toEqual([{ type: "text", text: "local result" }]);
 			expect(await delivery).toBe(true);
+			const rows = await client.callTool({ name, arguments: { ...query, format: "rows" } });
+			expect(rows).toMatchObject({ isError: true, _meta: { errorCode: "rows_require_hosted" } });
+			expect(rows.content).toEqual([
+				{ type: "text", text: expect.stringMatching(/scope="hosted".*omit local_context/) },
+			]);
 			expect(forwarded).toBe(0);
 		} finally {
 			await client.close().finally(() => proxy.stop());

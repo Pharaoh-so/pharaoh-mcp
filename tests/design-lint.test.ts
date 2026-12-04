@@ -15,11 +15,17 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { designPqSigningKey, signDesignPq } from "../runtime/design-signature.mjs";
 import { runDesignCommand } from "../src/design-cli.js";
-import { designOrigin, verifyProjection } from "../src/design-projection.js";
-import { callerWorkflow } from "../src/design-wiring.js";
+import { designOrigin, digest, verifyProjection } from "../src/design-projection.js";
+import { callerWorkflow, wireDesignCheckout } from "../src/design-wiring.js";
+
+// These tests answer for Pharaoh with a stubbed global fetch: send its transport there.
+vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
+	...(await load<object>()),
+	pharaohFetch: (...request: Parameters<typeof fetch>) => fetch(...request),
+}));
 
 const origin = "https://design.example.com";
 const binding = { repoId: "42", repoSlug: "team/private" };
@@ -60,32 +66,33 @@ function keys(extraKeys: unknown[] = []) {
 		expect(url).toBe(`${origin}/api/design/keys`);
 		expect(opts.redirect).toBe("error");
 		expect(opts.headers).toEqual({});
-		return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "primary" }, ...extraKeys] });
+		return Response.json({
+			keys: [{ ...publicKey.export({ format: "jwk" }), kid: "primary" }, ...extraKeys],
+		});
 	});
 	vi.stubGlobal("fetch", fetch);
 	return fetch;
 }
-const signal = () => AbortSignal.timeout(3000);
-afterEach(() => vi.unstubAllGlobals());
+const verify = (token: string, run?: typeof ci, proof?: unknown, strict = false) =>
+	verifyProjection(origin, token, binding, AbortSignal.timeout(3000), run, proof, strict);
+const rejected = (result: ReturnType<typeof verify>) =>
+	expect(result).rejects.toMatchObject({ code: 2 });
+afterEach(() => {
+	vi.unstubAllGlobals();
+	vi.unstubAllEnvs();
+	vi.restoreAllMocks();
+});
 describe("signed design evaluation boundary", () => {
 	it("binds the trusted key to the exact repository and CI attempt", async () => {
 		keys();
 		const token = signed({ ...payload, ...ci });
-		await expect(verifyProjection(origin, token, binding, signal(), ci)).resolves.toMatchObject({
-			rules,
-			revision: 1,
-		});
-		await expect(
-			verifyProjection(origin, token, binding, signal(), { ...ci, runAttempt: "2" }),
-		).rejects.toMatchObject({ code: 2 });
-		await expect(verifyProjection(origin, token, binding, signal())).rejects.toMatchObject({
-			code: 2,
-		});
+		await expect(verify(token, ci)).resolves.toMatchObject({ rules, revision: 1 });
+		await rejected(verify(token, { ...ci, runAttempt: "2" }));
+		await rejected(verify(token));
 	});
 	it("rejects an Ed25519-only projection when strict verification was requested", async () => {
 		keys();
-		await expect(verifyProjection(origin, signed(payload), binding, signal(), undefined, undefined, true))
-			.rejects.toMatchObject({ code: 2 });
+		await rejected(verify(signed(payload), undefined, undefined, true));
 	});
 	it.runIf(Number(process.versions.node.split(".")[0]) >= 24)(
 		"verifies both signatures on identical payload bytes and rejects ambiguity or replacement",
@@ -94,20 +101,18 @@ describe("signed design evaluation boundary", () => {
 			const signer = designPqSigningKey({ ...jwk, kid: "pq-current" });
 			const token = signed(payload);
 			const proof = signDesignPq(token, signer);
-			const verifyStrict = (t: string, p?: unknown) =>
-				verifyProjection(origin, t, binding, signal(), undefined, p, true);
+			const verifyStrict = (t: string, p?: unknown) => verify(t, undefined, p, true);
 			keys([signer.jwk]);
 			await expect(verifyStrict(token, proof)).resolves.toMatchObject({ revision: 1 });
-			await expect(verifyStrict(signed({ ...payload, revision: 2 }), proof))
-				.rejects.toMatchObject({ code: 2 });
-			await expect(verifyStrict(token, null)).rejects.toMatchObject({ code: 2 });
+			await rejected(verifyStrict(signed({ ...payload, revision: 2 }), proof));
+			await rejected(verifyStrict(token, null));
 			const badEd = token.split(".");
 			badEd[2] = Buffer.alloc(64).toString("base64url");
-			await expect(verifyStrict(badEd.join("."), proof)).rejects.toMatchObject({ code: 2 });
+			await rejected(verifyStrict(badEd.join("."), proof));
 			keys([{ ...signer.jwk, kid: "retired" }]);
-			await expect(verifyStrict(token, proof)).rejects.toMatchObject({ code: 2 });
+			await rejected(verifyStrict(token, proof));
 			keys([signer.jwk, signer.jwk]);
-			await expect(verifyStrict(token, proof)).rejects.toMatchObject({ code: 2 });
+			await rejected(verifyStrict(token, proof));
 		},
 	);
 	it.each([
@@ -118,20 +123,13 @@ describe("signed design evaluation boundary", () => {
 		{ rules: [{ kind: "unsupported" }] },
 	])("rejects invalid policy claims %j", async (change) => {
 		keys();
-		await expect(
-			verifyProjection(origin, signed({ ...payload, ...change }), binding, signal()),
-		).rejects.toMatchObject({ code: 2 });
+		await rejected(verify(signed({ ...payload, ...change })));
 	});
 	it("never resolves an artifact-provided signing key or credential origin", async () => {
 		const fetch = keys();
-		await expect(
-			verifyProjection(
-				origin,
-				signed(payload, { alg: "EdDSA", kid: "primary", jku: "https://attacker.example" }),
-				binding,
-				signal(),
-			),
-		).rejects.toMatchObject({ code: 2 });
+		await rejected(
+			verify(signed(payload, { alg: "EdDSA", kid: "primary", jku: "https://attacker.example" })),
+		);
 		expect(fetch).not.toHaveBeenCalled();
 		expect(() => designOrigin("https://user:password@host.example")).toThrow();
 	});
@@ -153,107 +151,93 @@ describe("design command arguments", () => {
 	])("answers %j with exit %i and its line on console.%s", async (argv, code, stream, line) => {
 		const out = vi.spyOn(console, "log").mockImplementation(() => {});
 		const err = vi.spyOn(console, "error").mockImplementation(() => {});
-		try {
-			expect(await runDesignCommand(argv)).toBe(code);
-			const [used, other] = stream === "log" ? [out, err] : [err, out];
-			expect(used.mock.calls.flat().join("\n")).toContain(line);
-			expect(other).not.toHaveBeenCalled();
-		} finally {
-			out.mockRestore();
-			err.mockRestore();
-		}
+		expect(await runDesignCommand(argv)).toBe(code);
+		const [used, other] = stream === "log" ? [out, err] : [err, out];
+		expect(used.mock.calls.flat().join("\n")).toContain(line);
+		expect(other).not.toHaveBeenCalled();
 	});
 });
+
+function checkout() {
+	const root = mkdtempSync(join(tmpdir(), "pharaoh-design-"));
+	onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+	const file = (name: string) => join(root, name);
+	const read = (name: string) => readFileSync(file(name), "utf8");
+	const write = (name: string, value: string | Buffer) => writeFileSync(file(name), value);
+	const bootstrap = (eslint = false, workflowSha?: string) =>
+		wireDesignCheckout(root, "bootstrap", { eslint, privateCi: !!workflowSha, workflowSha });
+	const workflow = file(".github/workflows/pharaoh-design.yml");
+	const useHome = () => {
+		const home = file("home");
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("USERPROFILE", home);
+		return home;
+	};
+	return { root, file, read, write, bootstrap, workflow, useHome };
+}
 
 describe("opt-in native ESLint", () => {
 	it("preserves native errors and emits the approved overlay only in the managed run", () => {
 		const require = createRequire(import.meta.url);
 		const eslintRoot = dirname(require.resolve("eslint/package.json"));
-		const root = mkdtempSync(join(tmpdir(), "pharaoh-design-eslint-"));
-		try {
-			mkdirSync(join(root, "node_modules"));
-			symlinkSync(eslintRoot, join(root, "node_modules/eslint"), "junction");
-			writeFileSync(join(root, "package.json"), '{"private":true,"type":"module"}');
-			writeFileSync(
-				join(root, "eslint.config.mjs"),
-				'export default [{files:["**/*.jsx"],languageOptions:{parserOptions:{ecmaFeatures:{jsx:true}}},rules:{"no-debugger":"error"}}];',
-			);
-			writeFileSync(join(root, "Button.jsx"), "debugger; export const Button = () => <button/>;");
-			const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot };
-			const native = spawnSync(process.execPath, [join(eslintRoot, "bin/eslint.js"), "."], {
-				cwd: root,
-				env,
-				encoding: "utf8",
-			});
-			expect(native.status).toBe(1);
-			expect(native.stdout).toContain("no-debugger");
-			expect(native.stdout).not.toContain("pharaoh-design/");
-			const entry = fileURLToPath(new URL("../runtime/design-eslint.mjs", import.meta.url));
-			const finding = {
-				file: "Button.jsx",
-				line: 1,
-				column: 37,
-				severity: "error",
-				ruleId: "reuse",
-				message: "Use CanonicalButton",
-			};
-			const managed = spawnSync(process.execPath, [entry], {
-				cwd: root,
-				env,
-				input: JSON.stringify([finding]),
-				encoding: "utf8",
-			});
-			expect(managed.status).toBe(1);
-			expect(managed.stderr).toContain("no-debugger");
-			expect(managed.stderr).toContain("pharaoh-design/error");
-			writeFileSync(join(root, "Button.jsx"), "export const Button = () => <button/>;");
-			expect(
-				execFileSync(process.execPath, [join(eslintRoot, "bin/eslint.js"), "."], {
-					cwd: root,
-					env,
-					encoding: "utf8",
-				}),
-			).toBe("");
-			expect(readFileSync(join(root, "eslint.config.mjs"), "utf8")).not.toContain("pharaoh");
-		} finally {
-			rmSync(root, { recursive: true, force: true });
-		}
+		const { root, file, read, write } = checkout();
+		mkdirSync(file("node_modules"));
+		symlinkSync(eslintRoot, file("node_modules/eslint"), "junction");
+		write("package.json", '{"private":true,"type":"module"}');
+		write(
+			"eslint.config.mjs",
+			'export default [{files:["**/*.jsx"],languageOptions:{parserOptions:{ecmaFeatures:{jsx:true}}},rules:{"no-debugger":"error"}}];',
+		);
+		write("Button.jsx", "debugger; export const Button = () => <button/>;");
+		const cli = [join(eslintRoot, "bin/eslint.js"), "."];
+		const options = {
+			cwd: root,
+			env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+			encoding: "utf8" as const,
+		};
+		const native = spawnSync(process.execPath, cli, options);
+		expect(native.status).toBe(1);
+		expect(native.stdout).toContain("no-debugger");
+		expect(native.stdout).not.toContain("pharaoh-design/");
+		const entry = fileURLToPath(new URL("../runtime/design-eslint.mjs", import.meta.url));
+		const finding = {
+			file: "Button.jsx",
+			line: 1,
+			column: 37,
+			severity: "error",
+			ruleId: "reuse",
+			message: "Use CanonicalButton",
+		};
+		const managed = spawnSync(process.execPath, [entry], {
+			...options,
+			input: JSON.stringify([finding]),
+		});
+		expect(managed.status).toBe(1);
+		expect(managed.stderr).toContain("no-debugger");
+		expect(managed.stderr).toContain("pharaoh-design/error");
+		write("Button.jsx", "export const Button = () => <button/>;");
+		expect(execFileSync(process.execPath, cli, options)).toBe("");
+		expect(read("eslint.config.mjs")).not.toContain("pharaoh");
 	});
 });
 
 describe("authorized checkout wiring", () => {
 	it("refuses to overwrite an existing customer lint command", async () => {
-		const root = mkdtempSync(join(tmpdir(), "pharaoh-design-wiring-"));
+		const { read, write, bootstrap } = checkout();
 		const before = '{"scripts":{"lint:design":"node customer-lint.js"}}';
-		writeFileSync(join(root, "package.json"), before);
-		try {
-			const { wireDesignCheckout } = await import("../src/design-wiring.js");
-			await expect(
-				wireDesignCheckout(root, "bootstrap", { eslint: false, privateCi: false }),
-			).rejects.toThrow(/conflicts/);
-			expect(readFileSync(join(root, "package.json"), "utf8")).toBe(before);
-		} finally {
-			rmSync(root, { recursive: true, force: true });
-		}
+		write("package.json", before);
+		await expect(bootstrap()).rejects.toThrow(/conflicts/);
+		expect(read("package.json")).toBe(before);
 	});
 	it.each([
 		["an opaque native config", [".eslintrc"]],
 		["a pnpm checkout", ["eslint.config.js", "pnpm-lock.yaml"]],
 	])("refuses managed ESLint in %s before creating any managed files", async (_name, files) => {
-		const root = mkdtempSync(join(tmpdir(), "pharaoh-design-legacy-"));
-		writeFileSync(join(root, "package.json"), '{"private":true}');
-		for (const file of files) writeFileSync(join(root, file), "{}");
-		try {
-			const { wireDesignCheckout } = await import("../src/design-wiring.js");
-			await expect(
-				wireDesignCheckout(root, "bootstrap", { eslint: true, privateCi: false }),
-			).rejects.toThrow(/flat config/);
-			expect(JSON.parse(readFileSync(join(root, "package.json"), "utf8"))).toEqual({
-				private: true,
-			});
-		} finally {
-			rmSync(root, { recursive: true, force: true });
-		}
+		const { read, write, bootstrap } = checkout();
+		write("package.json", '{"private":true}');
+		for (const name of files) write(name, "{}");
+		await expect(bootstrap(true)).rejects.toThrow(/flat config/);
+		expect(JSON.parse(read("package.json"))).toEqual({ private: true });
 	});
 });
 
@@ -269,52 +253,41 @@ it.each([
 	live,
 	recoveryRequired,
 }) => {
-	const root = mkdtempSync(join(tmpdir(), "pharaoh-design-interrupted-"));
-	const home = join(root, "home");
-	vi.stubEnv("HOME", home);
-	vi.stubEnv("USERPROFILE", home);
-	const { digest } = await import("../src/design-projection.js");
-	const { wireDesignCheckout } = await import("../src/design-wiring.js");
-	const journalDir = join(home, ".pharaoh/design/installs");
+	const { root, file, read, write, bootstrap, workflow, useHome } = checkout();
+	const journalDir = join(useHome(), ".pharaoh/design/installs");
 	const previous = Buffer.from('{"scripts":{"lint:design":"node native.js"}}');
 	const interrupted = Buffer.from('{"scripts":{"lint:design":"pharaoh-mcp design lint"}}');
-	const workflowPath = join(root, ".github/workflows/pharaoh-design.yml");
-	try {
-		mkdirSync(journalDir, { recursive: true });
-		mkdirSync(dirname(workflowPath), { recursive: true });
-		writeFileSync(join(root, "package.json"), stage === "written" ? interrupted : previous);
-		writeFileSync(join(root, "package-lock.json"), "installed lock");
-		writeFileSync(workflowPath, "engineer edit");
-		writeFileSync(
-			join(journalDir, `${digest(root)}.json`),
-			JSON.stringify({
-				pid: live ? process.pid : 1000000000,
-				...(recoveryRequired && { recoveryRequired }),
-				original: previous.toString("base64"),
-				desired: digest(interrupted),
-				manager: "npm",
-				priorLock: Buffer.from("original lock").toString("base64"),
-				installedLockHash: digest("installed lock"),
-				priorWorkflow: null,
-				nextWorkflow: digest("generated version"),
-			}),
-		);
-		const wiring = wireDesignCheckout(root, "bootstrap", { eslint: false, privateCi: false });
-		if (live && !recoveryRequired) {
-			await expect(wiring).rejects.toThrow(/Another Pharaoh process/);
-			expect(readFileSync(join(root, "package.json"))).toEqual(interrupted);
-			expect(readFileSync(join(root, "package-lock.json"), "utf8")).toBe("installed lock");
-			expect(readdirSync(journalDir)).toHaveLength(1);
-			return;
-		}
-		await expect(wiring).rejects.toThrow(/conflicts/);
-		expect(readFileSync(join(root, "package.json"))).toEqual(previous);
-		expect(readFileSync(join(root, "package-lock.json"), "utf8")).toBe("original lock");
-		expect(readFileSync(workflowPath, "utf8")).toBe("engineer edit");
-	} finally {
-		vi.unstubAllEnvs();
-		rmSync(root, { recursive: true, force: true });
+	mkdirSync(journalDir, { recursive: true });
+	mkdirSync(dirname(workflow), { recursive: true });
+	write("package.json", stage === "written" ? interrupted : previous);
+	write("package-lock.json", "installed lock");
+	writeFileSync(workflow, "engineer edit");
+	writeFileSync(
+		join(journalDir, `${digest(root)}.json`),
+		JSON.stringify({
+			pid: live ? process.pid : 1000000000,
+			...(recoveryRequired && { recoveryRequired }),
+			original: previous.toString("base64"),
+			desired: digest(interrupted),
+			manager: "npm",
+			priorLock: Buffer.from("original lock").toString("base64"),
+			installedLockHash: digest("installed lock"),
+			priorWorkflow: null,
+			nextWorkflow: digest("generated version"),
+		}),
+	);
+	const wiring = bootstrap();
+	if (live && !recoveryRequired) {
+		await expect(wiring).rejects.toThrow(/Another Pharaoh process/);
+		expect(readFileSync(file("package.json"))).toEqual(interrupted);
+		expect(read("package-lock.json")).toBe("installed lock");
+		expect(readdirSync(journalDir)).toHaveLength(1);
+		return;
 	}
+	await expect(wiring).rejects.toThrow(/conflicts/);
+	expect(readFileSync(file("package.json"))).toEqual(previous);
+	expect(read("package-lock.json")).toBe("original lock");
+	expect(readFileSync(workflow, "utf8")).toBe("engineer edit");
 });
 
 describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
@@ -324,18 +297,16 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			"competing-edit",
 			"write-denied",
 		])("restores package.json and the lockfile after %s", async (failure) => {
-			const root = mkdtempSync(join(tmpdir(), "pharaoh-design-late-"));
-			const home = join(root, "home"),
-				bin = join(root, "bin");
-			const workflowDir = join(root, ".github/workflows");
-			const workflow = join(workflowDir, "pharaoh-design.yml");
+			const { file, read, write, bootstrap, workflow, useHome } = checkout();
+			const bin = file("bin"),
+				workflowDir = dirname(workflow);
 			const before = '{"private":true,"scripts":{"lint":"eslint ."}}';
+			mkdirSync(bin);
+			mkdirSync(workflowDir, { recursive: true });
 			try {
-				mkdirSync(bin);
-				mkdirSync(workflowDir, { recursive: true });
-				writeFileSync(join(root, "package.json"), before);
-				writeFileSync(join(root, "package-lock.json"), "original lock");
-				vi.stubEnv("HOME", home);
+				write("package.json", before);
+				write("package-lock.json", "original lock");
+				useHome();
 				vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
 				const action =
 					failure === "competing-edit"
@@ -346,23 +317,14 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 					`#!/bin/sh\nprintf 'updated lock' > package-lock.json\n${action}\n`,
 					{ mode: 0o755 },
 				);
-				const { wireDesignCheckout } = await import("../src/design-wiring.js");
-				await expect(
-					wireDesignCheckout(root, "bootstrap", {
-						eslint: false,
-						privateCi: true,
-						workflowSha: "a".repeat(40),
-					}),
-				).rejects.toThrow();
-				expect(readFileSync(join(root, "package.json"), "utf8")).toBe(before);
-				expect(readFileSync(join(root, "package-lock.json"), "utf8")).toBe("original lock");
+				await expect(bootstrap(false, "a".repeat(40))).rejects.toThrow();
+				expect(read("package.json")).toBe(before);
+				expect(read("package-lock.json")).toBe("original lock");
 				if (failure === "competing-edit")
 					expect(readFileSync(workflow, "utf8")).toBe("human workflow");
 				else expect(existsSync(workflow)).toBe(false);
 			} finally {
-				vi.unstubAllEnvs();
 				chmodSync(workflowDir, 0o755);
-				rmSync(root, { recursive: true, force: true });
 			}
 		});
 	},

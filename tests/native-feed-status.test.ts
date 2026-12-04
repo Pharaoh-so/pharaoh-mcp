@@ -1,67 +1,68 @@
-/** Local status reports authorized retained metadata and distinguishes claims from delivery. */
-import { randomUUID } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { nativeFeedRegistration, setNativeFeedEnabled } from "../runtime/feed-hooks.mjs";
-import {
-	deriveFeedCohortKey,
-	feedCheckoutIdentity,
-	readFeedSignInGeneration,
-} from "../runtime/feed-identity.mjs";
+import { setNativeFeedEnabled } from "../runtime/feed-hooks.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
-import { createFeedStore, type FeedAccessProof } from "../runtime/feed-store.mjs";
+import * as recap from "../runtime/feed-recap.mjs";
+import type { createFeedStore, FeedAccessProof } from "../runtime/feed-store.mjs";
 import { saveAuthorizedCredentials } from "../src/credentials.js";
 import { nativeFeedStatus } from "../src/native-feed-status.js";
+
+import {
+	fixtureConnection,
+	fixtureCredentials,
+	fixtureProof,
+	nativeInstallation,
+} from "./native-feed-test-support.js";
 
 let home: string, credentialsPath: string, checkout: string, cohort: string, generation: string;
 let store: ReturnType<typeof createFeedStore>;
 const ROOT = "root";
 const options = () => ({ home, credentialsPath });
+function authorizedCohorts(total: number) {
+	const keys = [cohort];
+	for (let index = 1; index < total; index++) {
+		const key = index.toString(16).padStart(64, "0");
+		expect(store.putAccessProof({ cohort: key, proof: proof() })).toBe(true);
+		keys.push(key);
+	}
+	return keys;
+}
 function proof(epoch = 1): FeedAccessProof {
-	return {
-		version: 1,
-		issuer: "https://mcp.pharaoh.so",
-		actor: 123,
+	return fixtureProof(generation, checkout, Date.now(), {
 		owner: 456,
 		repo: "fixture/repo",
 		epoch,
-		signIn: generation,
-		checkout,
-		checkoutIdentity: feedCheckoutIdentity(checkout)!,
-		requestedAt: Date.now(),
-		expiresAt: Date.now() + 60_000,
-	};
+	});
 }
-function recipient(agentId: string) {
-	expect(store.registerFeedRoot({ cohort, rootId: ROOT, checkout })).toBe(true);
+const session = (rootId = ROOT) => ({ cohort, rootId, checkout });
+const worker = (agentId: string) => ({ ...session(), agentId });
+function startSession(rootId = ROOT) {
+	const input = session(rootId);
+	expect(store.registerFeedRoot(input)).toBe(true);
+	expect(store.recordRecapBoundary({ ...input, actor: "parent", event: "SessionStart" })).toBe(
+		true,
+	);
+}
+function recipient(
+	agentId: string,
+	recapBoundary?: Parameters<typeof store.registerRecipient>[0]["recapBoundary"],
+) {
 	expect(
-		store.registerRecipient({
-			cohort,
-			rootId: ROOT,
-			agentId,
-			checkout,
-			interests: ["src/example.ts"],
-		}),
+		store.registerRecipient({ ...worker(agentId), interests: ["src/example.ts"], recapBoundary }),
 	).toBe(true);
 }
+function confirmReader(claimId: string) {
+	expect(store.markEmitted({ ...worker("reader"), claimId })).toBe(true);
+}
+const inspect = () => nativeFeedStatus(options());
 function publish() {
+	expect(store.registerFeedRoot(session())).toBe(true);
 	recipient("writer");
 	recipient("reader");
 	expect(
 		store.publishFinding({
-			cohort,
-			rootId: ROOT,
-			agentId: "writer",
+			...worker("writer"),
 			kind: "reported",
 			references: ["src/example.ts"],
 			summary: "DO_NOT_INCLUDE_REPORT_CONTENT",
@@ -71,50 +72,13 @@ function publish() {
 beforeEach(async () => {
 	vi.useFakeTimers();
 	vi.setSystemTime(new Date("2026-11-19T00:00:00Z"));
-	home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-feed-status-")));
-	mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-	checkout = join(home, "repo");
-	mkdirSync(checkout);
-	mkdirSync(join(checkout, ".git"));
+	({ home, checkout, credentialsPath, cohort, generation, store } = await nativeInstallation(
+		Date.now,
+		"fixture/repo",
+		"fixture-access",
+	));
 	writeFileSync(join(checkout, ".git", "HEAD"), "ref: refs/heads/main\n");
-	credentialsPath = join(home, ".pharaoh", "credentials.json");
-	await saveAuthorizedCredentials(
-		{
-			version: 2,
-			access_token: "fixture-access",
-			refresh_token: "fixture-refresh",
-			expires_in: 604800,
-			expires_at: "2999-01-01T00:00:00Z",
-			refresh_expires_at: "2999-02-01T00:00:00Z",
-			sse_url: "https://mcp.pharaoh.so/sse/fixture",
-			github_login: "fixture",
-			tenant_name: "fixture",
-			repos: ["fixture/repo"],
-		},
-		credentialsPath,
-	);
-	generation = readFeedSignInGeneration(options())!;
-	const registration = nativeFeedRegistration("codex", { home });
-	cohort = deriveFeedCohortKey({
-		client: "codex",
-		registration,
-		server: "https://mcp.pharaoh.so",
-		signIn: generation,
-		checkout,
-	})!;
-	store = createFeedStore(options());
-	expect(
-		store.recordFeedConnection({
-			id: randomUUID(),
-			cohort,
-			client: "codex",
-			signIn: generation,
-			checkout,
-			state: "initialized",
-			name: "codex-mcp-client",
-			clientVersion: "0.166.0",
-		}),
-	).toBe(true);
+	expect(store.recordFeedConnection(fixtureConnection(cohort, generation, checkout))).toBe(true);
 	expect(store.putAccessProof({ cohort, proof: proof() })).toBe(true);
 });
 afterEach(() => {
@@ -125,8 +89,8 @@ afterEach(() => {
 describe("native feed status", () => {
 	it("counts queued events, claims and confirmed output separately without exposing report contents", () => {
 		publish();
-		const pending = store.drainRecipient({ cohort, rootId: ROOT, agentId: "reader" })!;
-		const before = nativeFeedStatus(options());
+		const pending = store.drainRecipient(worker("reader"))!;
+		const before = inspect();
 		expect(before.status).toBe("available");
 		expect(before.cohorts[0]).toMatchObject({
 			repo: "fixture/repo",
@@ -140,15 +104,12 @@ describe("native feed status", () => {
 			pendingClaims: 1,
 			events: [{ kind: "reported", references: ["src/example.ts"] }],
 		});
-		expect(JSON.stringify(before)).not.toContain("DO_NOT_INCLUDE_REPORT_CONTENT");
-		expect(JSON.stringify(before)).not.toContain("fixture-access");
-		expect(JSON.stringify(before)).not.toContain(checkout);
+		for (const value of ["DO_NOT_INCLUDE_REPORT_CONTENT", "fixture-access", checkout])
+			expect(JSON.stringify(before)).not.toContain(value);
 		expect(before.semantics.emitted).toContain("not model consumption");
 		expect(before.semantics.observed).toContain("requires independent native evidence");
-		expect(
-			store.markEmitted({ cohort, rootId: ROOT, agentId: "reader", claimId: pending.claimId! }),
-		).toBe(true);
-		expect(nativeFeedStatus(options()).cohorts[0]).toMatchObject({
+		confirmReader(pending.claimId!);
+		expect(inspect().cohorts[0]).toMatchObject({
 			claimedEvents: 1,
 			emittedPackets: 1,
 			pendingClaims: 0,
@@ -157,64 +118,41 @@ describe("native feed status", () => {
 
 	it("keeps tool activity scoped to each native session and summarizes workers without identifiers", () => {
 		const quietRoot = "other-private-session";
-		for (const rootId of [ROOT, quietRoot]) {
-			expect(store.registerFeedRoot({ cohort, rootId, checkout })).toBe(true);
-			expect(
-				store.recordRecapBoundary({ cohort, rootId, actor: "parent", event: "SessionStart" }),
-			).toBe(true);
-		}
+		for (const rootId of [ROOT, quietRoot]) startSession(rootId);
 		expect(
 			store.recordRecapBoundary({
-				cohort,
-				rootId: ROOT,
+				...session(),
 				actor: "parent",
 				event: "PostToolUse",
 				tool: "pharaoh_recon",
 				toolUseId: "private-parent-invocation",
 			}),
 		).toBe(true);
-		for (const agentId of ["private-worker-one", "private-worker-two"]) {
-			expect(
-				store.registerRecipient({
-					cohort,
-					rootId: ROOT,
-					agentId,
-					checkout,
-					recapBoundary: { actor: "worker", event: "SubagentStart" },
-				}),
-			).toBe(true);
-		}
-		for (let retry = 0; retry < 2; retry++) {
-			expect(
-				store.registerRecipient({
-					cohort,
-					rootId: ROOT,
-					agentId: "private-worker-one",
-					checkout,
-					recapBoundary: {
-						actor: "worker",
-						event: "PostToolUse",
-						tool: "shell",
-						toolUseId: "private-worker-invocation",
-					},
-				}),
-			).toBe(true);
-		}
-		const [cohortView] = nativeFeedStatus(options()).cohorts;
-		expect(cohortView?.sessionRecap.coverage).toBe("partial");
-		expect(cohortView?.sessionRecap.runs).toHaveLength(2);
-		const worked = cohortView?.sessionRecap.runs.find((run) => run.workers === 2);
+		for (const id of ["private-worker-one", "private-worker-two"])
+			recipient(id, { actor: "worker", event: "SubagentStart" });
+		for (let retry = 0; retry < 2; retry++)
+			recipient("private-worker-one", {
+				actor: "worker",
+				event: "PostToolUse",
+				tool: "shell",
+				toolUseId: "private-worker-invocation",
+			});
+
+		const recap = inspect().cohorts[0].sessionRecap;
+		expect(recap.coverage).toBe("partial");
+		expect(recap.runs).toHaveLength(2);
+		const worked = recap.runs.find((run) => run.workers === 2);
 		expect(worked).toMatchObject({
 			toolCalls: { parent: { pharaoh_recon: 1 }, worker: { shell: 1 } },
 			distinctFiles: 0,
 			acceptedShares: 0,
 			followups: { read: 0, edit: 0 },
 		});
-		expect(cohortView?.sessionRecap.runs.find((run) => run.workers === 0)).toMatchObject({
+		expect(recap.runs.find((run) => run.workers === 0)).toMatchObject({
 			toolCalls: { parent: {}, worker: {} },
 		});
-		expect(new Set(cohortView?.sessionRecap.runs.map((run) => run.runRef)).size).toBe(2);
-		const json = JSON.stringify(cohortView?.sessionRecap);
+		expect(new Set(recap.runs.map((run) => run.runRef)).size).toBe(2);
+		const json = JSON.stringify(recap);
 		for (const privateValue of [ROOT, quietRoot, "private-worker", "private-parent", checkout]) {
 			expect(json).not.toContain(privateValue);
 		}
@@ -230,14 +168,21 @@ describe("native feed status", () => {
 		vi.advanceTimersByTime(1);
 		expect(store.putAccessProof({ cohort, proof: proof() })).toBe(true);
 		publish();
-		expect(
-			store.recordRecapBoundary({ cohort, rootId: ROOT, actor: "parent", event: "SessionStart" }),
-		).toBe(true);
-		const before = nativeFeedStatus(options()).cohorts[0];
+		startSession();
+		store.registerRecipient({ ...worker("reader"), savePilot: true, saveStart: true });
+		const before = inspect().cohorts[0];
 		expect(before.sessionRecap.runs).toHaveLength(1);
-		writeFileSync(head, `${next}\n`);
-		// No new hook, maintenance pass, access proof, or authorization change.
-		const after = nativeFeedStatus(options()).cohorts[0];
+		expect(before.siblingSaves?.runs).toHaveLength(1);
+		const read = recap.liveRecapRevision;
+		let n = 0;
+		const at = next.startsWith("ref:") ? 1 : previous.startsWith("ref:") ? 2 : 3;
+		const change = vi.spyOn(recap, "liveRecapRevision").mockImplementation((proof) => {
+			if (++n === at) writeFileSync(head, `${next}\n`);
+			return read(proof);
+		});
+		const after = inspect().cohorts[0];
+		change.mockRestore();
+		expect(after.siblingSaves).toBeUndefined();
 		expect(after).toMatchObject({
 			queuedEvents: 1,
 			recipients: 2,
@@ -252,91 +197,72 @@ describe("native feed status", () => {
 		const state = JSON.parse(readFileSync(path, "utf8"));
 		delete state.recap;
 		writeFileSync(path, JSON.stringify(state));
-		expect(nativeFeedStatus(options()).cohorts[0]).toMatchObject({
+		expect(inspect().cohorts[0]).toMatchObject({
 			queuedEvents: 1,
 			sessionRecap: { coverage: "unknown", runs: [] },
 		});
 		state.recap = { version: 1, scope: "private-recap-text", runs: [{}] };
 		writeFileSync(path, JSON.stringify(state));
-		const inspected = nativeFeedStatus(options());
+		const inspected = inspect();
 		expect(inspected.cohorts[0]?.sessionRecap).toEqual({ coverage: "unknown", runs: [] });
 		expect(JSON.stringify(inspected)).not.toContain("private-recap-text");
 	});
 
-	it("marks disabled delivery unavailable while preserving the current authorized inspection", () => {
+	it.each([
+		"disabled",
+		"incompatible",
+	])("keeps authorized counts while delivery is %s", (reason) => {
 		publish();
-		setNativeFeedEnabled("codex", false, { home });
-		expect(nativeFeedStatus(options()).cohorts[0]).toMatchObject({
+		if (reason === "disabled") setNativeFeedEnabled("codex", false, { home });
+		else
+			expect(
+				store.recordFeedConnection(
+					fixtureConnection(cohort, generation, checkout, {
+						clientVersion: "PRIVATE-BUILD-METADATA",
+					}),
+				),
+			).toBe(true);
+		const result = inspect();
+		expect(result.cohorts[0]).toMatchObject({
 			compatibility: "unavailable",
-			compatibilityReason: "disabled",
+			compatibilityReason: reason,
 			observedProfiles: [],
 			queuedEvents: 1,
 		});
+		expect(JSON.stringify(result)).not.toContain("PRIVATE-BUILD-METADATA");
 	});
-
-	it("reports incompatible build metadata without repeating the reported string", () => {
-		expect(
-			store.recordFeedConnection({
-				id: randomUUID(),
-				cohort,
-				client: "codex",
-				signIn: generation,
-				checkout,
-				state: "initialized",
-				name: "codex-mcp-client",
-				clientVersion: "PRIVATE-BUILD-METADATA",
-			}),
-		).toBe(true);
-		const inspected = nativeFeedStatus(options());
-		expect(inspected.cohorts[0]).toMatchObject({
-			compatibility: "unavailable",
-			compatibilityReason: "incompatible",
-			observedProfiles: [],
-		});
-		expect(JSON.stringify(inspected)).not.toContain("PRIVATE-BUILD-METADATA");
-	});
-
 	it("does not expose records after proof expiry or a changed sign-in", async () => {
 		publish();
 		vi.advanceTimersByTime(60_001);
-		const expired = nativeFeedStatus(options());
+		const expired = inspect();
 		expect(expired.status).toBe("unavailable");
 		expect(expired.cohorts).toEqual([]);
 		expect(expired.unavailableCohorts).toBe(1);
 		await saveAuthorizedCredentials(
 			{
-				version: 2,
-				access_token: "replacement",
+				...fixtureCredentials("other/repo", "replacement"),
 				refresh_token: "replacement-refresh",
-				expires_in: 604800,
-				expires_at: "2999-01-01T00:00:00Z",
-				refresh_expires_at: "2999-02-01T00:00:00Z",
-				sse_url: "https://mcp.pharaoh.so/sse/replaced",
 				github_login: "new-person",
-				tenant_name: "other",
 				repos: [],
 			},
 			credentialsPath,
 		);
-		expect(nativeFeedStatus(options()).cohorts).toEqual([]);
+		expect(inspect().cohorts).toEqual([]);
 	});
 
 	it("reports malformed state as unavailable, not an empty successful queue", () => {
 		writeFileSync(join(feedRoot(options()), "state", `${cohort}.json`), '{"version":1}', {
 			mode: 0o600,
 		});
-		const result = nativeFeedStatus(options());
+		const result = inspect();
 		expect(result.status).toBe("unavailable");
 		expect(result.unavailableCohorts).toBe(1);
 		expect(result.cohorts).toEqual([]);
 	});
 
 	it("caps inspection at thirty-two cohort files and states that coverage is incomplete", () => {
-		for (let index = 1; index <= 33; index++) {
-			const key = index.toString(16).padStart(64, "0");
-			expect(store.putAccessProof({ cohort: key, proof: proof() })).toBe(true);
-		}
-		const result = nativeFeedStatus(options());
+		authorizedCohorts(34);
+		const result = inspect();
 		expect(result.cohorts).toHaveLength(32);
 		expect(result.truncated).toBe(true);
 		expect(result.status).toBe("partial");
@@ -344,28 +270,18 @@ describe("native feed status", () => {
 	});
 
 	it("reserves the output budget for all authorized delivery counters before truncating session recaps", () => {
-		const keys = [cohort];
-		for (let index = 1; index < 16; index++) {
-			const key = index.toString(16).padStart(64, "0");
-			expect(store.putAccessProof({ cohort: key, proof: proof() })).toBe(true);
-			keys.push(key);
-		}
+		const keys = authorizedCohorts(16);
 		for (const key of keys) {
 			cohort = key;
 			publish();
-			const packet = store.drainRecipient({ cohort, rootId: ROOT, agentId: "reader" })!;
-			expect(
-				store.markEmitted({ cohort, rootId: ROOT, agentId: "reader", claimId: packet.claimId! }),
-			).toBe(true);
+			const packet = store.drainRecipient(worker("reader"))!;
+			confirmReader(packet.claimId!);
 			for (let index = 0; index < 8; index++) {
 				const rootId = index === 0 ? ROOT : `cap-root-${index}`;
-				expect(store.registerFeedRoot({ cohort, rootId, checkout })).toBe(true);
-				expect(
-					store.recordRecapBoundary({ cohort, rootId, actor: "parent", event: "SessionStart" }),
-				).toBe(true);
+				startSession(rootId);
 			}
 		}
-		const result = nativeFeedStatus(options());
+		const result = inspect();
 		expect(result.status).toBe("partial");
 		expect(result.truncated).toBe(true);
 		expect(result.cohorts.map((view) => view.cohort).sort()).toEqual(keys.sort());

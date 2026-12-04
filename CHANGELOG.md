@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Managed Claude Code and Codex sessions can receive checkout-local component, caller and style references on visual requests. No design enrollment or lint policy is needed. The native-context switch controls delivery.
+
 ### Added
+- On visual requests, managed Claude Code and Codex can receive relevant Project Memory decisions and their recorded reasons before the first edit. A separate entry gives the reason for a matching design policy approval. The hook sends only the repository name with your sign-in and matches the evidence locally.
 - Design lint can require Ed25519 and ML-DSA-65 signatures on the same approved policy. Pass `--require-pq-signature` on a current Node 24 LTS installation. An older server or a missing signature makes the check fail.
 - `npx @pharaoh-so/mcp pharaoh_setup --repo <name>` runs Pharaoh's setup from a shell, like the six question tools. An agent that just ran `install` can't call Pharaoh's MCP tools until its next session, so it runs setup this way in the same one.
 - Pharaoh updates itself when you say so. When the session-start notice says a release is out, ask your agent to update Pharaoh (`pharaoh_update`), and the version you already run checks the release; `npx @pharaoh-so/mcp@latest update` does the same from npm's newest code, which runs before it is checked, as with `install`. The release is installed into a private folder from registry.npmjs.org. It is kept only when npm's registry signature and its Sigstore build provenance from the publish workflow of `Pharaoh-so/pharaoh-mcp` match the installed bytes, and nothing is kept when Sigstore can't be reached. It becomes active at your next session start; the running session keeps its version. `~/.pharaoh/runtimes/mcp/update.log` records each step. Windows keeps updating with `install`.
 
 ### Changed
+- Every connection to Pharaoh (sign-in, token refresh, the MCP connection, project memory, Local authorization and feed publication) uses TLS 1.3 with one key-exchange group, the post-quantum hybrid X25519MLKEM768, set on each connection. A server or network device that won't negotiate it, or doesn't answer within 10 seconds, is refused before the request is sent, with the reason on one line, and nothing falls back to classical TLS. Updates from registry.npmjs.org are unchanged. A loopback `--server` (local development) is exempt.
+- The local analyzer runs only when every one of its files matches the SHA-256 list this package ships for its exact version. A changed or missing file keeps answers hosted and prints the command that reinstalls it.
+- Verified catch receipts report that the same test failed on the draft and passed after the fix. They name the test file when its path is safe to display. The receipt and its proof no longer repeat an agent-written headline.
 - Setup keeps its interactive card. Routine lookups return the answer and relevant limitations without opening a Pharaoh card or asking the agent to repeat a panel.
 - On macOS and Linux, the Claude Code plugin's Grep hook runs the Node.js Pharaoh was installed with, like its MCP entry and other hooks, instead of whichever `node` is first on PATH. A Node unpacked into your home folder, which isn't on Claude Code's PATH, now works for the hook too.
 - `install` stops before sign-in when the computer has no Claude Code, Codex or Claude Desktop (an agent's cloud sandbox, say), and says to run it on your own computer. Before, it signed in anyway and suggested shell queries.
@@ -25,7 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An update (`pharaoh_update`, or `npx @pharaoh-so/mcp@latest update`) also moves any Pharaoh registration still pinned to one version onto the launcher, even when nothing newer is out, so every client on the machine follows updates. It adds no registration and leaves entries you changed alone. An agent still on a pinned version runs that version's update, so update from an agent on the launcher, or from the terminal.
 - When Claude Desktop is open on macOS, `install` asks to restart it: an open Desktop saves its earlier settings over a changed registration. Desktop closes the way ⌘Q closes it, Pharaoh registers while it's closed, and Desktop opens again. Run from Desktop's own terminal, `install` can't restart it, and says to quit Desktop and run again.
 
+### Removed
+- Node 18, 20 and 23, and Node 24 before 24.5: their OpenSSL can't offer ML-KEM. Pharaoh needs Node 22.20 or later (24.5 or later on Node 24), and the check reads the OpenSSL version, so a Node built against an older system OpenSSL is refused too. On an older one, `install` and every command that reaches Pharaoh stop before any request or install step and say which Node to install; `--help`, `--version`, `--doctor`, `--clean`, `cleanup` and `--logout` still run. An install that updates to this release on an older Node keeps its MCP server up, answers every tool call with that line, and records it in `~/.pharaoh/runtimes/mcp/update.log`, until a newer Node runs `install` again. An installed hook on an older Node sends nothing and says the same once. Updates no longer check for Sigstore's Node versions, which the new floor covers.
+
 ### Fixed
+- `install` no longer leaves Claude Code's hooks broken without a word. A Claude Code registration that `claude mcp add` wrote for an older pinned version (`npx @pharaoh-so/mcp@x.y.z` with an empty `env`) was kept silently as custom, so install skipped every Claude Code hook. It now counts as a pin `--migrate-legacy` moves, and the migrated client's hooks are rewritten. Any Pharaoh hook that still can't run because the Node or script it names is gone (Node moved, or settings copied from another machine) is named on that client's summary line, and `--doctor` counts them per client. Your own hooks are never counted or changed.
+
 - Opted-in Claude Code change review can retry a missed first snapshot once before the agent starts editing. The retry preserves the original capture history.
 
 - Claude Code keeps its verified receipt on the first edit when the home directory is reached through a symlink. Startup now uses the same installed hook path as setup, so the receipt plugin stays loaded through the final reply.

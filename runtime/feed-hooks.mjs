@@ -63,6 +63,30 @@ export function setNativeFeedPreviewEnabled(client, enabled, options = {}) {
 	);
 }
 
+const DEPENDENCY_MODES = ["deliver", "shadow"];
+/** Read the dependency feed enrollment: "deliver", "shadow", or null when not enrolled. */
+export function nativeFeedDependencyMode(client, options = {}) {
+	if (!CLIENTS.includes(client)) return null;
+	const value = readRuntimeJSON(join(settingsRoot(options), `dependency-${client}.json`), 256);
+	return value?.version === 1 && DEPENDENCY_MODES.includes(value.mode) ? value.mode : null;
+}
+
+/**
+ * Enroll a client in the dependency feed (no user-facing command yet), or withdraw with null.
+ * Enrollment adds the failure and wider tool boundaries at the next hook sync.
+ */
+export function setNativeFeedDependencyMode(client, mode, options = {}) {
+	if (
+		!CLIENTS.includes(client) ||
+		(mode !== null && !DEPENDENCY_MODES.includes(mode)) ||
+		process.platform === "win32"
+	)
+		throw new Error("The dependency feed is unavailable for this client.");
+	const root = ensureSettingsRoot(options);
+	if (mode === null) rmSync(join(root, `dependency-${client}.json`), { force: true });
+	else writeRuntimeJSON(root, `dependency-${client}.json`, { version: 1, mode }, 256);
+}
+
 /** Resolve the native settings file shared by this adapter's managed feed hooks. */
 export function nativeFeedSettingsPath(client, options = {}) {
 	return runtimeSettingsPath(client, options);
@@ -126,16 +150,24 @@ function desiredFeedHooks(client, hookPath, options) {
 		]
 			.map(word)
 			.join(" ") + ` ${NATIVE_FEED_MARKER}`;
+	// An enrolled Claude Code install also hears failed calls and every tool that may write,
+	// so a worker's own change can never look like someone else's. Grep and Glob add boundaries.
+	const dependency = client === "claude-code" && nativeFeedDependencyMode(client, options) !== null;
+	const matchers = dependency
+		? {
+				PostToolUse: "^(?:Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|mcp__.*)$",
+				PostToolUseFailure: "^(?:Bash|NotebookEdit|mcp__.*)$",
+			}
+		: {
+				PostToolUse:
+					"^(?:Bash|Read|Edit|Write|MultiEdit|apply_patch|exec_command|mcp__pharaoh__.*)$",
+			};
+	const events = ["SessionStart", "UserPromptSubmit", "SubagentStart", ...Object.keys(matchers)];
 	return Object.fromEntries(
-		["SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse"].map((event) => [
+		events.map((event) => [
 			event,
 			{
-				...(event === "PostToolUse"
-					? {
-							matcher:
-								"^(?:Bash|Read|Edit|Write|MultiEdit|apply_patch|exec_command|mcp__pharaoh__.*)$",
-						}
-					: {}),
+				...(matchers[event] ? { matcher: matchers[event] } : {}),
 				hooks: [{ type: "command", command, timeout: 1 }],
 			},
 		]),

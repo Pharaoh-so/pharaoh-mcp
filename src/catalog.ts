@@ -33,7 +33,7 @@ let cached: BundledCatalog | null = null;
  */
 export function loadBundledCatalog(): BundledCatalog {
 	if (cached) return cached;
-	// Resolved from the module URL: the package supports Node 18, before the dirname shortcut.
+	// From the module URL: an old Node, which has no dirname shortcut, runs this to serve its refusal.
 	const path = join(dirname(fileURLToPath(import.meta.url)), "..", "inspect-tools.json");
 	const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<BundledCatalog>;
 	if (typeof parsed.instructions !== "string" || !Array.isArray(parsed.tools)) {

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { LocalWorktreeAnalysis } from "../runtime/local-worktree-hook.mjs";
 import { verifiedCodingClients } from "./client-install.js";
 import { readCredentials } from "./credentials.js";
+import { readFirstPromptDesign, visualRequest } from "./design-first-prompt.js";
 import type { InstallScope } from "./install-types.js";
 import type { LocalHost, LocalSignIn } from "./local/contracts.js";
 import {
@@ -65,6 +66,8 @@ export function localHost(scope?: InstallScope): LocalHost {
  * @public Used by the packaged local-worktree hook through the compiled module.
  */
 export const worktreeHookAnalysis: LocalWorktreeAnalysis = {
+	visualRequest,
+	readFirstPromptDesign,
 	resolveLocalCheckout,
 	fingerprintLocalSources,
 	listLocalCheckoutPaths,

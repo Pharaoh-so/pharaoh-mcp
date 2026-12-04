@@ -8,6 +8,7 @@ import { ensureRuntimeRoot } from "./runtime-storage.mjs";
 const FILES = [
 	"runtime-hook.mjs",
 	"runtime-client.mjs",
+	"pharaoh-tls.mjs",
 	"runtime-contract.mjs",
 	"runtime-hooks.mjs",
 	"runtime-native.mjs",

@@ -425,7 +425,7 @@ export function printUsage(): void {
 		"  --skip-runtime    Turn off runtime analytics during install and remember the choice",
 		"  install --scope global --native-delegation  Offer optional pilot guidance for eligible native CLIs",
 		"  --native-context-status  Inspect local delivery counts and observed session activity",
-		"  --disable-native-context [--client <name>]  Stop native subagent context updates",
+		"  --disable-native-context [--client <name>]  Stop automatic design guidance and native subagent context updates",
 		"  --enable-native-context [--client <name>]   Enable native context updates on the next install",
 		"  --enable-native-context-preview [--client <name>]   Opt into new native context notices",
 		"  --disable-native-context-preview [--client <name>]  Leave the native context preview",

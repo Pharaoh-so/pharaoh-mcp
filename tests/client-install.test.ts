@@ -391,6 +391,12 @@ describe("registration ownership", () => {
 		const upgraded = { ...launch, args: [join(home, "runtime-next", "dist", "index.js")] };
 		expect(configure([code()], options, upgraded)[0].status).toBe("configured");
 		expect(readJson(code().path).mcpServers.pharaoh).toEqual(upgraded);
+		// `claude mcp add` writes an empty env; an env with variables in it stays the person's.
+		const added = { type: "stdio", ...old, env: {} };
+		writeJson(code().path, { mcpServers: { pharaoh: added } });
+		expect(legacyMigrations([code()], options)).toEqual([{ ...code(), launch: old }]);
+		writeJson(code().path, { mcpServers: { pharaoh: { ...added, env: { PHARAOH_X: "1" } } } });
+		expect(legacyMigrations([code()], options)).toEqual([]);
 	});
 
 	it("keeps project registrations and disabled choices while adding user scope", () => {

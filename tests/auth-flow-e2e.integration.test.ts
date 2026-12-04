@@ -588,6 +588,20 @@ describe("auth-flow E2E", () => {
 		isError: false,
 		_meta: { trace: "preserved" },
 	};
+	const rowAnswer: CallToolResult = {
+		...answer,
+		content: [
+			{
+				type: "text",
+				text: JSON.stringify({
+					version: 1,
+					rows: [{ uid: "src/a.ts:caller", file: "src/a.ts", depth: 1 }],
+				}),
+				_meta: { "so.pharaoh/format": "caller-rows-v1" },
+			},
+			...answer.content.slice(1),
+		],
+	};
 	// These cases exercise the hosted connection even in a Git checkout.
 	const blast = [
 		"get_blast_radius",
@@ -639,11 +653,18 @@ describe("auth-flow E2E", () => {
 			received: { repo: "r", entity: "f", entity_type: "function", scope: "hosted" },
 		},
 		{
-			name: "complete JSON result",
-			args: [...blast, "--json"],
+			name: "hosted row format passes through the CLI and preserves the complete JSON result",
+			args: [...blast, "--format", "rows", "--json"],
 			code: 0,
-			result: answer,
-			parsed: answer,
+			result: rowAnswer,
+			parsed: rowAnswer,
+			received: {
+				repo: "r",
+				entity: "f",
+				entity_type: "function",
+				scope: "hosted",
+				format: "rows",
+			},
 		},
 		{
 			name: "repeated, nested and overriding flags",
@@ -1058,6 +1079,8 @@ describe("auth-flow E2E", () => {
 				plugin: "absent",
 				memoryHooks: "unsupported",
 				instructions: { user: "missing", managed: "absent", project: "unknown" },
+				// This mock Pharaoh is on loopback, which stays exempt: never a hybrid hop.
+				tls: { openssl: process.versions.openssl, hybrid: false },
 			},
 		]);
 	}, 30_000);
@@ -1162,6 +1185,7 @@ describe("auth-flow E2E", () => {
 			memoryHooks:
 				process.platform === "win32" ? "unsupported" : automaticMemory ? "installed" : "absent",
 			instructions: { user: "missing", managed: "absent", project: "unknown" },
+			tls: { openssl: process.versions.openssl, hybrid: false },
 		};
 		harness = spawnProxy({
 			serverUrl: mockServer.url,
@@ -1422,6 +1446,8 @@ describe("auth-flow E2E", () => {
 				plugin: "absent",
 				memoryHooks: "unsupported",
 				instructions: { user: "missing", managed: "absent", project: "unknown" },
+				// This mock Pharaoh is on loopback, which stays exempt: never a hybrid hop.
+				tls: { openssl: process.versions.openssl, hybrid: false },
 			},
 		]);
 	});

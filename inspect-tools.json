@@ -42,7 +42,7 @@
     {
       "name": "pharaoh_recon",
       "title": "Codebase Recon",
-      "description": "Several Pharaoh queries in one call, run in parallel: codebase map, module profiles, function searches, blast radius and module dependency paths.\n\nCALL THIS WHEN:\n• Planning a change, reviewing a PR or assessing architecture, when the modules and functions to check are known\n\nRETURNS: Each requested section in one response, as the single-purpose tools return it. Per call: up to 5 modules, 3 searches, 3 blast radius targets, 3 dependency pairs.",
+      "description": "Pharaoh queries in one call, run in parallel: codebase map, module profiles, function searches, blast radius and dependency paths.\n\nCALL THIS WHEN:\n• Planning a change, reviewing a PR or assessing architecture, when the modules and functions to check are known\n\nRETURNS: Each requested section as its single-purpose tool returns it.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -52,7 +52,7 @@
             "description": "Repository name — one of your connected repos."
           },
           "include_map": {
-            "description": "Include the codebase map (default true)",
+            "description": "Default true",
             "type": "boolean"
           },
           "modules": {
@@ -80,7 +80,7 @@
               "properties": {
                 "entity": {
                   "type": "string",
-                  "description": "Function name or file:qualifiedName (e.g. src/auth.ts:Auth.check), file path, or module name"
+                  "description": "Function name or file:qualifiedName, file path, or module name"
                 },
                 "entity_type": {
                   "description": "Default: function",
@@ -89,6 +89,13 @@
                     "function",
                     "file",
                     "module"
+                  ]
+                },
+                "format": {
+                  "type": "string",
+                  "enum": [
+                    "text",
+                    "rows"
                   ]
                 }
               },
@@ -173,7 +180,7 @@
     {
       "name": "get_blast_radius",
       "title": "Blast Radius",
-      "description": "What a change to a function, file or module reaches.\n\nCALL THIS WHEN:\n• Changing a signature, refactoring or deleting code\n• Finding a change's callers or entry points\n\nRETURNS: Detected production callers (depth 1 is direct only). Hosted adds risk, endpoints, cron jobs and DB operations. Verified worktrees report saved-file callers and coverage.",
+      "description": "What a change to a function, file or module reaches.\n\nCALL THIS WHEN:\n• Changing a signature, refactoring or deleting code\n• Finding a change's callers or entry points\n• Comparing callers of several functions\n\nRETURNS: Detected production callers (depth 1 is direct only). Hosted adds risk, endpoints, cron jobs and DB operations. Verified worktrees report saved-file callers and coverage.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -192,11 +199,47 @@
               "function",
               "file",
               "module"
-            ],
-            "description": "Type of entity"
+            ]
+          },
+          "format": {
+            "description": "rows: JSON caller UIDs, files and hops, hosted functions only",
+            "type": "string",
+            "enum": [
+              "text",
+              "rows"
+            ]
+          },
+          "and_targets": {
+            "description": "More functions to compare (rows)",
+            "maxItems": 4,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "min_targets": {
+            "description": "Targets each caller must reach (default all)",
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "exclude": {
+            "description": "Drop callers reaching any of these (rows)",
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "exclude_paths": {
+            "description": "Drop callers under these path prefixes (rows)",
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "scope": {
-            "description": "Hosted queries the default branch. Local requires a verified worktree.",
             "type": "string",
             "enum": [
               "auto",
@@ -205,12 +248,12 @@
             ]
           },
           "local_context": {
-            "description": "Checkout reference from the active NPX hook. Omit without one.",
+            "description": "From the active NPX hook. Omit without one.",
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{43}$"
           },
           "depth": {
-            "description": "How many hops to trace (default: 3, range: 1–5)",
+            "description": "Hops to trace (default 3)",
             "type": "integer",
             "minimum": 1,
             "maximum": 5

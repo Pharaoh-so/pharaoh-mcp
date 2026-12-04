@@ -34,7 +34,7 @@ export interface LauncherInfo {
 }
 
 /** The launcher that started this process, or undefined when a registration ran this version directly. */
-function launcherInfo(): LauncherInfo | undefined {
+export function launcherInfo(): LauncherInfo | undefined {
 	const info = (globalThis as Record<symbol, unknown>)[Symbol.for("pharaoh.launcher")];
 	return info && typeof info === "object" ? (info as LauncherInfo) : undefined;
 }

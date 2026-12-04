@@ -13,7 +13,11 @@ import {
 	type RuntimeDeviceApproval,
 	type RuntimeEnrollmentIntent,
 } from "../runtime/runtime-client.mjs";
-import { syncLocalWorktreeHooks, syncUpdateNoticeHook } from "../runtime/runtime-hooks.mjs";
+import {
+	deadPharaohHooks,
+	syncLocalWorktreeHooks,
+	syncUpdateNoticeHook,
+} from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { copyUpdateNoticeHook } from "../runtime/update-notice.mjs";
 import {
@@ -446,6 +450,8 @@ interface InstallDependencies {
 	latest: typeof fetchLatestVersion;
 	updateNotice: typeof installUpdateNotice;
 	nativeFeedHooks: typeof syncNativeFeedHooks;
+	/** Pharaoh-marked hooks that can't run: their Node or script is gone. */
+	deadHooks: typeof deadPharaohHooks;
 	bootstrapFeed: typeof bootstrapLegacyFeedSignIn;
 	localAnalyzer: typeof installedLocalAnalyzer;
 	freshRuntimeClients: typeof freshRuntimeClients;
@@ -595,6 +601,7 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		latest: fetchLatestVersion,
 		updateNotice: installUpdateNotice,
 		nativeFeedHooks: syncNativeFeedHooks,
+		deadHooks: deadPharaohHooks,
 		bootstrapFeed: bootstrapLegacyFeedSignIn,
 		localAnalyzer: installedLocalAnalyzer,
 		freshRuntimeClients,
@@ -726,6 +733,7 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 	// Both clients publish through the same private runtime lock.
 	for (const { client } of runtimeInstallations) await activateRuntimeAnalytics(run, client);
 	await attachRuntimeAnalytics(run);
+	reportDeadHooks(run);
 
 	ui.progress.stop();
 	const connected = writeSummary(run);
@@ -1006,6 +1014,27 @@ function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): voi
 				`${CLIENT_LABELS[client]}: saved-worktree hooks could not be configured. Hosted queries remain available.`,
 			);
 		}
+	}
+}
+
+/**
+ * Add to each Claude Code and Codex summary line the Pharaoh hooks that still can't run because
+ * the Node or script they name is gone (Node moved, or the settings came from another
+ * machine). The hook writers above already replaced the ones this install manages, so what
+ * is left stays as it is and is named once, beside the client's registration outcome and
+ * its recovery. Unmarked hooks are never counted.
+ */
+function reportDeadHooks({ dependencies, scope, outcomes }: ConnectedInstall): void {
+	for (const [index, outcome] of outcomes.entries()) {
+		if (outcome.client === "claude-desktop") continue;
+		const dead = dependencies.deadHooks(outcome.client, { scope });
+		if (!dead.length) continue;
+		const hooks = dead.length === 1 ? "1 Pharaoh hook" : `${dead.length} Pharaoh hooks`;
+		const report = `${hooks} can't run: ${dead[0].missing} is missing.`;
+		outcomes[index] = {
+			...outcome,
+			detail: outcome.detail ? `${outcome.detail} ${report}` : report,
+		};
 	}
 }
 

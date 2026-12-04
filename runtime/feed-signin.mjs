@@ -44,12 +44,35 @@ function privateEntry(path, directory = false) {
 	return stat;
 }
 
-function read(path) {
+/**
+ * Read an opened regular file from offset 0, as one bounded read of `limit + 1` bytes would.
+ * @param fd Descriptor already checked with fstat.
+ * @param size The descriptor's fstat size, which sizes the buffer instead of the limit.
+ * @param limit Largest accepted length in bytes.
+ * @returns The bytes read, or null when the file holds more than `limit` bytes.
+ */
+export function readOpenedFile(fd, size, limit) {
+	let bytes = Buffer.allocUnsafe(Math.min(size, limit) + 1);
+	let length = readSync(fd, bytes, 0, bytes.length, 0);
+	// A full buffer means the file grew after fstat: finish reading up to the original bound.
+	if (length === bytes.length && length <= limit) {
+		const rest = Buffer.allocUnsafe(limit + 1);
+		bytes.copy(rest, 0, 0, length);
+		length += readSync(fd, rest, length, rest.length - length, length);
+		bytes = rest;
+	}
+	return length > limit ? null : bytes.subarray(0, length);
+}
+
+/** Read one marker. `checkedParents` skips the parent checks a read of a sibling marker just made. */
+function read(path, checkedParents = false) {
 	let fd;
 	try {
-		privateEntry(dirname(dirname(dirname(path))), true);
-		privateEntry(dirname(dirname(path)), true);
-		privateEntry(dirname(path), true);
+		if (!checkedParents) {
+			privateEntry(dirname(dirname(dirname(path))), true);
+			privateEntry(dirname(dirname(path)), true);
+			privateEntry(dirname(path), true);
+		}
 		const stat = privateEntry(path);
 		if (stat.size > LIMIT) return null;
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -61,10 +84,8 @@ function read(path) {
 			opened.size > LIMIT
 		)
 			return null;
-		const bytes = Buffer.alloc(LIMIT + 1);
-		const size = readSync(fd, bytes, 0, bytes.length, 0);
-		if (size > LIMIT) return null;
-		return JSON.parse(bytes.subarray(0, size).toString("utf8"));
+		const bytes = readOpenedFile(fd, opened.size, LIMIT);
+		return bytes && JSON.parse(bytes.toString("utf8"));
 	} catch {
 		return null;
 	} finally {
@@ -106,8 +127,10 @@ function write(root, name, value) {
 	try {
 		writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
 		renameSync(temporary, target);
-	} finally {
+	} catch (error) {
+		// A completed rename leaves no temporary file; only a failed write or rename can.
 		rmSync(temporary, { force: true });
+		throw error;
 	}
 }
 
@@ -125,10 +148,9 @@ function credentialGeneration(path) {
 			opened.size > 65_536
 		)
 			return null;
-		const bytes = Buffer.alloc(65_537);
-		const size = readSync(fd, bytes, 0, bytes.length, 0);
-		if (size > 65_536) return null;
-		const value = JSON.parse(bytes.subarray(0, size).toString("utf8"))?.native_feed_generation;
+		const bytes = readOpenedFile(fd, opened.size, 65_536);
+		if (!bytes) return null;
+		const value = JSON.parse(bytes.toString("utf8"))?.native_feed_generation;
 		return typeof value === "string" && UUID.test(value) ? value : null;
 	} catch {
 		return null;
@@ -141,17 +163,13 @@ function credentialGeneration(path) {
 export function readFeedSignIn(path) {
 	const file = credentialsFile(path);
 	const root = feedRootForCredentials(file);
-	try {
-		privateEntry(file);
-	} catch {
-		return null;
-	}
+	// credentialGeneration refuses a credentials file that is not owner-private.
 	const generation = credentialGeneration(file);
 	if (!generation) return null;
 	const marker = read(join(root, "signin.json"));
-	const state = read(join(root, "lifecycle.json"));
+	if (!marker) return null;
+	const state = read(join(root, "lifecycle.json"), true);
 	if (
-		!marker ||
 		!state ||
 		marker.version !== 1 ||
 		state.version !== 1 ||

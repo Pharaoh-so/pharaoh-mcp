@@ -36,6 +36,7 @@ export const MEMORY_RUNTIME_FILES = [
 	"change-review.mjs",
 	"change-review-proof.mjs",
 	"runtime/feed-signin.mjs",
+	"runtime/pharaoh-tls.mjs",
 	"client-settings.mjs",
 	"diagnostics-collector.mjs",
 	"diagnostics-sender.mjs",

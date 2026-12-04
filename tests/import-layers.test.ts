@@ -13,6 +13,8 @@
  * - runtime/ reaches a new built file by path, or one whose source is gone
  * - the hook reads an export or function the composition root doesn't provide
  *   (the hook swallows its errors, so it would stop answering silently)
+ * - a file reaches Pharaoh through the global fetch instead of the hybrid-only
+ *   transport (runtime/pharaoh-tls.mjs)
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
@@ -30,12 +32,13 @@ function source(from: string, specifier: string): string {
 	return path.endsWith(".js") && path.startsWith("src/") ? path.replace(/\.js$/, ".ts") : path;
 }
 
-/** What one file imports at run time, and the built files it loads by path. */
-function readFile(file: string): { imports: string[]; built: string[] } {
+/** What one file imports at run time, the built files it loads by path, and whether it uses the global fetch. */
+function readFile(file: string): { imports: string[]; built: string[]; fetches: boolean } {
 	const text = readFileSync(join(ROOT, file), "utf8");
 	const tree = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
 	const imports: string[] = [];
 	const built: string[] = [];
+	let fetches = false;
 	const literal = (node: ts.Node | undefined) =>
 		node && ts.isStringLiteral(node) ? node.text : undefined;
 	const visit = (node: ts.Node) => {
@@ -51,10 +54,13 @@ function readFile(file: string): { imports: string[]; built: string[] } {
 			if (path && BUILT.test(path)) built.push(source(file, path));
 		}
 		if (specifier?.startsWith(".")) imports.push(source(file, specifier));
+		// The global fetch as a value (a call, a default, a fallback), not a name or a type.
+		if (ts.isIdentifier(node) && node.text === "fetch" && !ts.isTypeQueryNode(node.parent))
+			fetches ||= !("name" in node.parent && node.parent.name === node);
 		ts.forEachChild(node, visit);
 	};
 	visit(tree);
-	return { imports, built };
+	return { imports, built, fetches };
 }
 
 const files = DIRECTORIES.flatMap((directory) =>
@@ -114,6 +120,18 @@ it("reaches the build by path only where runtime/ means to, and those sources ex
 	expect(built.filter((path) => !existsSync(join(ROOT, path)))).toEqual([]);
 });
 
+it("reaches Pharaoh only through the hybrid-only transport; npm and GitHub keep the global fetch", () => {
+	// update.ts and version.ts read registry.npmjs.org (TLS 1.2); design-wiring.ts raw.githubusercontent.com;
+	// release-evidence.mjs github.com's release downloads, whose authenticity is their signatures.
+	const global = [...read].filter(([, file]) => file.fetches).map(([file]) => file);
+	expect(global.sort()).toEqual([
+		"runtime/release-evidence.mjs",
+		"src/design-wiring.ts",
+		"src/update.ts",
+		"src/version.ts",
+	]);
+});
+
 it("finds every function the hook command reads in the module it loads", async () => {
 	const hook = "runtime/local-worktree-hook.mjs";
 	const text = readFileSync(join(ROOT, hook), "utf8");
@@ -137,7 +155,16 @@ it("finds every function the hook command reads in the module it loads", async (
 	};
 	visit(tree);
 	expect(exported).toBe("worktreeHookAnalysis");
-	expect(names).toHaveLength(6);
+	expect(names.sort()).toEqual([
+		"fingerprintLocalSources",
+		"installedLocalAnalyzer",
+		"isLocalSourcePath",
+		"listLocalCheckoutPaths",
+		"readFirstPromptDesign",
+		"resolveLocalCheckout",
+		"verifiedCodingClients",
+		"visualRequest",
+	]);
 	const analysis = (await import("../src/local-host.js"))[exported as "worktreeHookAnalysis"];
 	expect(names.filter((name) => typeof Reflect.get(analysis, name) !== "function")).toEqual([]);
 });

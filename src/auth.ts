@@ -4,6 +4,7 @@
  */
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
 
 /** Response from POST /device. */
@@ -75,7 +76,7 @@ export async function requestDeviceCode(
 	runtimeInstallations: readonly RuntimeEnrollmentIntent[] = [],
 	designScope?: "design:read" | "design:draft",
 ): Promise<DeviceCodeResponse> {
-	const res = await fetch(`${baseUrl}/device`, {
+	const res = await pharaohFetch(`${baseUrl}/device`, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify(
@@ -114,7 +115,7 @@ export async function pollOnce(baseUrl: string, deviceCode: string): Promise<Pol
 
 	let res: Response;
 	try {
-		res = await fetch(`${baseUrl}/device/token`, {
+		res = await pharaohFetch(`${baseUrl}/device/token`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ device_code: deviceCode, grant_type: grantType }),

@@ -1,20 +1,14 @@
 /** Native feed identity and compatibility lookup, restricted to bounded local filesystem reads. */
-import {
-	closeSync,
-	constants,
-	fstatSync,
-	lstatSync,
-	openSync,
-	readSync,
-	realpathSync,
-} from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { feedHash, feedRoot, readFeedJSON } from "./feed-io.mjs";
 import { classifyFeedProfile } from "./feed-profiles.mjs";
-import { readFeedSignIn } from "./feed-signin.mjs";
+import { readFeedSignIn, readOpenedFile } from "./feed-signin.mjs";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+// An optional Git file that does not exist, as distinct from one that failed a check.
+const MISSING = Symbol("missing");
 /** Read explicit per-client enrollment for feed features awaiting wider qualification. */
 export function nativeFeedPreviewEnabled(client, options = {}) {
 	if (client !== "codex" && client !== "claude-code") return false;
@@ -68,11 +62,8 @@ export function resolveFeedCheckout(cwd) {
 			fd = openSync(marker, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 			const opened = fstatSync(fd);
 			if (opened.ino !== stat.ino || opened.dev !== stat.dev || !opened.isFile()) return null;
-			const bytes = Buffer.alloc(4097);
-			const length = readSync(fd, bytes, 0, bytes.length, 0);
-			const match =
-				length <= 4096 &&
-				/^gitdir: ([^\r\n\0]+)\r?\n?$/.exec(bytes.subarray(0, length).toString("utf8"));
+			const bytes = readOpenedFile(fd, opened.size, 4096);
+			const match = bytes && /^gitdir: ([^\r\n\0]+)\r?\n?$/.exec(bytes.toString("utf8"));
 			if (!match || !lstatSync(realpathSync(resolve(current, match[1]))).isDirectory()) return null;
 			return current;
 		} catch (error) {
@@ -97,23 +88,19 @@ function sameMetadata(left, right) {
 	);
 }
 
-function readGitMetadata(path, limit = 4096) {
+function readGitMetadata(path, limit = 4096, optional = false) {
 	let fd;
 	try {
-		const before = lstatSync(path);
+		const before = lstatSync(path, { throwIfNoEntry: !optional });
+		if (!before) return MISSING;
 		if (!before.isFile() || before.size > limit) return;
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		const opened = fstatSync(fd);
 		if (!opened.isFile() || !sameMetadata(before, opened)) return;
-		const bytes = Buffer.alloc(limit + 1);
-		const length = readSync(fd, bytes, 0, bytes.length, 0);
-		if (
-			length > limit ||
-			!sameMetadata(opened, fstatSync(fd)) ||
-			!sameMetadata(opened, lstatSync(path))
-		)
+		const bytes = readOpenedFile(fd, opened.size, limit);
+		if (!bytes || !sameMetadata(opened, fstatSync(fd)) || !sameMetadata(opened, lstatSync(path)))
 			return;
-		return { text: bytes.subarray(0, length).toString("utf8"), stat: opened };
+		return { text: bytes.toString("utf8"), stat: opened };
 	} finally {
 		if (fd !== undefined) closeSync(fd);
 	}
@@ -140,10 +127,12 @@ export function feedCheckoutIdentity(checkout) {
 		let commonDir = gitDir;
 		let commonPointer = "";
 		try {
-			const common = readGitMetadata(join(gitDir, "commondir"));
-			if (!common || !/^[^\r\n\0]+\r?\n?$/.test(common.text)) return null;
-			commonPointer = common.text;
-			commonDir = realpathSync(resolve(gitDir, common.text.trim()));
+			const common = readGitMetadata(join(gitDir, "commondir"), 4096, true);
+			if (common !== MISSING) {
+				if (!common || !/^[^\r\n\0]+\r?\n?$/.test(common.text)) return null;
+				commonPointer = common.text;
+				commonDir = realpathSync(resolve(gitDir, common.text.trim()));
+			}
 		} catch (error) {
 			if (error.code !== "ENOENT") return null;
 		}
@@ -151,9 +140,11 @@ export function feedCheckoutIdentity(checkout) {
 		if (!common.isDirectory()) return null;
 		let config = "";
 		try {
-			const captured = readGitMetadata(join(commonDir, "config"), 65_536);
-			if (!captured) return null;
-			config = captured.text;
+			const captured = readGitMetadata(join(commonDir, "config"), 65_536, true);
+			if (captured !== MISSING) {
+				if (!captured) return null;
+				config = captured.text;
+			}
 		} catch (error) {
 			if (error.code !== "ENOENT") return null;
 		}
@@ -322,15 +313,17 @@ export function resolveFeedProfile(options) {
 		readFeedRegistration(options) !== options.registration
 	)
 		return unavailable;
-	const activeSignIn = readFeedSignInGeneration(options);
+	// The hook passes the sign-in it read for this same admission or staleness check.
+	const activeSignIn = options.checkedSignIn ?? readFeedSignInGeneration(options);
 	if (!activeSignIn) return unavailable;
 	const summary = readFeedJSON(join(feedRoot(options), "cohorts", `${options.cohort}.json`));
 	const now = options.now ?? Date.now();
 	const failurePath = join(feedRoot(options), `registry-failure-${options.cohort}.json`);
 	try {
-		lstatSync(failurePath);
-		const failure = readFeedJSON(failurePath, 1024);
-		if (!failure || !Number.isFinite(failure.until) || failure.until > now) return unavailable;
+		if (lstatSync(failurePath, { throwIfNoEntry: false })) {
+			const failure = readFeedJSON(failurePath, 1024);
+			if (!failure || !Number.isFinite(failure.until) || failure.until > now) return unavailable;
+		}
 	} catch (error) {
 		if (error.code !== "ENOENT") return unavailable;
 	}
@@ -359,7 +352,10 @@ export function resolveFeedProfile(options) {
 	const choicePath = join(feedRoot({ home: options.home }), `choice-${options.client}.json`);
 	const choice = readFeedJSON(choicePath, 1024);
 	try {
-		if (lstatSync(choicePath) && (!choice || choice.version !== 1 || choice.enabled !== true))
+		if (
+			lstatSync(choicePath, { throwIfNoEntry: false }) &&
+			(!choice || choice.version !== 1 || choice.enabled !== true)
+		)
 			return { ...unavailable, reason: "disabled" };
 	} catch (error) {
 		if (error.code !== "ENOENT") return unavailable;
@@ -383,6 +379,14 @@ export function resolveFeedProfile(options) {
 		admit: true,
 		basis: exact ? "exact" : "cohort",
 		exactVersion: exact?.clientVersion ?? "unknown",
+		// An unrepresented session must never borrow another process's negotiated version.
+		pilotHostVersion:
+			typeof options.hostInstance === "string" &&
+			/^[a-f0-9]{64}$/.test(options.hostInstance) &&
+			live.some((entry) => entry.hostInstance === options.hostInstance) &&
+			live.every((entry) => entry.clientVersion === live[0].clientVersion)
+				? live[0].clientVersion
+				: null,
 		contract: "additional-context-v1",
 		reason: "compatible",
 	};

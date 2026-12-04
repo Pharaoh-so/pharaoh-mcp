@@ -41,7 +41,8 @@ export const UPDATE_NOTICE_MARKER = "--pharaoh-update-notice-v1";
 export const UPDATE_NOTICE_HOOK = "update-notice-hook.mjs";
 const STATE = "update-notice.json";
 const SHOWN = "update-notice-shown";
-const UPDATE_COMMAND = "npx @pharaoh-so/mcp@latest install";
+/** The command that installs the newest release, and repairs a damaged one. */
+export const UPDATE_COMMAND = "npx @pharaoh-so/mcp@latest install";
 const LABELS = { "claude-code": "Claude Code", codex: "Codex" };
 const VERSION = /^(\d{1,4})\.(\d{1,4})\.(\d{1,6})$/;
 

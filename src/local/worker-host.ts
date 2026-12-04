@@ -1,9 +1,10 @@
 /** Starts the pinned analyzer with captured bytes and no checkout or credentials. */
 
 import { fork } from "node:child_process";
+import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { release } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	type DesignQuery,
@@ -13,6 +14,7 @@ import {
 } from "../../runtime/design-contract.mjs";
 import { safeFeedText } from "../../runtime/feed-store.mjs";
 import { setWindowsPrivatePathHelper } from "../../runtime/runtime-storage.mjs";
+import { UPDATE_COMMAND } from "../../runtime/update-notice.mjs";
 import type { BlastRoute } from "./dispatch.js";
 import type { LocalSnapshot } from "./snapshot.js";
 
@@ -207,8 +209,11 @@ function expectedAnalyzer(root = fileURLToPath(new URL("../../", import.meta.url
 		const version: unknown =
 			proxyManifest.optionalDependencies?.[ANALYZER] ?? proxyManifest.dependencies?.[ANALYZER];
 		if (typeof version !== "string" || !EXACT_VERSION.test(version)) return undefined;
+		// A pin without its hashes is a packaging fault a reinstall can't fix: never load, never repair.
+		const files = pinnedFiles(proxyManifest, version);
+		if (!files) return undefined;
 		if (process.platform === "linux" && !linuxReaderSupported()) return undefined;
-		return { proxyRoot, version };
+		return { proxyRoot, version, files };
 	} catch {
 		// No verified pin, so this install does not advertise local analysis.
 	}
@@ -249,7 +254,75 @@ function analyzerPackageRoot(candidate: string, proxyRoot: string, version: stri
 	if (root === expected && lstatSync(root).isDirectory()) return root;
 }
 
-function findInstalledAnalyzer(proxyRoot: string, version: string): LocalAnalyzer | undefined {
+/** One analyzer file and the SHA-256 the proxy pinned for it. */
+interface PinnedFile {
+	path: string;
+	sha256: string;
+}
+
+/** Analyzer roots whose pinned files hashed clean, keyed by root, version and each file's size and mtime. */
+const verifiedAnalyzers = new Set<string>();
+/** Roots already reported as refused, so the notice prints once. */
+const refusedAnalyzers = new Set<string>();
+
+/**
+ * The analyzer's per-file SHA-256 list from the proxy's own manifest (the trusted,
+ * provenance-signed package), never from the analyzer package it vouches for. The
+ * release reconciler writes it beside the pin (scripts/npx-release-metadata.mjs).
+ */
+function pinnedFiles(manifest: Record<string, unknown>, version: string): PinnedFile[] | undefined {
+	const pins = manifest.pharaohLocalAnalyzer;
+	if (!object(pins) || pins.version !== version || !Array.isArray(pins.files)) return undefined;
+	const files = pins.files as unknown[];
+	const valid = files.every(
+		(file) =>
+			object(file) &&
+			typeof file.path === "string" &&
+			file.path !== "" &&
+			!isAbsolute(file.path) &&
+			!file.path.split(/[\\/]/).includes("..") &&
+			typeof file.sha256 === "string" &&
+			SHA256.test(file.sha256),
+	);
+	return valid && files.length > 0 ? (files as PinnedFile[]) : undefined;
+}
+
+/**
+ * The first analyzer file that breaks the pins: a loaded file (manifest, entry,
+ * reader) the list leaves out, or a listed file that is missing, not a regular
+ * file, or not the pinned bytes. Null when every one matches. Hash pins need no
+ * signature, so there's nothing for a quantum computer to forge.
+ */
+function unpinnedAnalyzerFile(
+	root: string,
+	version: string,
+	files: PinnedFile[],
+	loaded: string[],
+): string | null {
+	const listed = new Set(files.map((file) => join(root, file.path)));
+	const unlisted = loaded.find((path) => !listed.has(path));
+	if (unlisted) return relative(root, unlisted);
+	const stats: string[] = [];
+	for (const file of files) {
+		const metadata = lstatSync(join(root, file.path), { throwIfNoEntry: false });
+		if (!metadata?.isFile()) return file.path;
+		stats.push(`${file.path}:${metadata.size}:${metadata.mtimeMs}`);
+	}
+	const key = JSON.stringify([root, version, stats]);
+	if (verifiedAnalyzers.has(key)) return null;
+	for (const file of files) {
+		const bytes = readFileSync(join(root, file.path));
+		if (createHash("sha256").update(bytes).digest("hex") !== file.sha256) return file.path;
+	}
+	verifiedAnalyzers.add(key);
+	return null;
+}
+
+function findInstalledAnalyzer(
+	proxyRoot: string,
+	version: string,
+	files: PinnedFile[],
+): LocalAnalyzer | undefined {
 	try {
 		// npm installs the pinned dependency next to the scoped proxy or below it.
 		for (const candidate of [
@@ -269,6 +342,14 @@ function findInstalledAnalyzer(proxyRoot: string, version: string): LocalAnalyze
 			);
 			if (![manifest, entry, reader].every((path) => regular(path) && realpathSync(path) === path))
 				continue;
+			// Every pinned file, before anything from the package is read or run.
+			const unpinned = unpinnedAnalyzerFile(root, version, files, [manifest, entry, reader]);
+			if (unpinned) {
+				const notice = `Pharaoh: local analyzer ${version} doesn't match the SHA-256 list this proxy ships (${unpinned}), so it won't run; answers stay hosted. Run ${UPDATE_COMMAND} to reinstall it.`;
+				if (!refusedAnalyzers.has(root)) process.stderr.write(`${notice}\n`);
+				refusedAnalyzers.add(root);
+				return undefined;
+			}
 			const installed = JSON.parse(readFileSync(manifest, "utf8"));
 			if (installed.name === ANALYZER && installed.version === version)
 				return {
@@ -299,7 +380,9 @@ export function localAnalyzerInstallStatus(
 ): "hosted-only" | "repair-needed" | "ready" {
 	const expected = expectedAnalyzer(proxyRoot);
 	if (!expected) return "hosted-only";
-	return findInstalledAnalyzer(expected.proxyRoot, expected.version) ? "ready" : "repair-needed";
+	return findInstalledAnalyzer(expected.proxyRoot, expected.version, expected.files)
+		? "ready"
+		: "repair-needed";
 }
 
 /**
@@ -310,7 +393,7 @@ export function localAnalyzerInstallStatus(
 export function installedLocalAnalyzer(proxyRoot?: string): LocalAnalyzer | undefined {
 	const expected = expectedAnalyzer(proxyRoot);
 	if (!expected) return undefined;
-	const analyzer = findInstalledAnalyzer(expected.proxyRoot, expected.version);
+	const analyzer = findInstalledAnalyzer(expected.proxyRoot, expected.version, expected.files);
 	if (analyzer && process.platform === "win32") setWindowsPrivatePathHelper(analyzer.reader);
 	return analyzer;
 }
