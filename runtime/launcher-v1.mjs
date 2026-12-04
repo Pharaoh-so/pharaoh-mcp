@@ -11,7 +11,10 @@
  * current version, or the previous one when current is unusable. Nothing from
  * a version directory runs before the launcher has validated that directory.
  * Hook mode, `node launcher-v1.mjs hook <family> [args]`: runs that hook of the
- * current version, never activates, and stays silent on any failure.
+ * current version (memory and update-notice: the files Pharaoh keeps in its home),
+ * never activates, and stays silent on any failure. `hook probe` prints the
+ * families it runs, as JSON. ~/.pharaoh/bin/pharaoh-hook calls this mode, so
+ * Claude Code settings synced between machines name no machine's paths.
  *
  * The runtime imports the same helpers from its own copy of this file
  * (src/update.ts, src/install.ts), so one lock and one pointer format serve both.
@@ -38,6 +41,52 @@ const PACKAGE_NAME = "@pharaoh-so/mcp";
 const HOOKS = {
 	"local-worktree": "runtime/local-worktree-hook.mjs",
 	"native-feed": "runtime/native-feed-hook.mjs",
+};
+const MEMORY_CLIENTS = ["claude-code", "codex"];
+
+/** A file (or directory) this user owns that no one else can read or write; never a link. */
+function ownerPrivate(path, directory, limit = Number.POSITIVE_INFINITY) {
+	try {
+		const stat = lstatSync(path);
+		return (
+			(directory ? stat.isDirectory() : stat.isFile()) &&
+			stat.uid === process.getuid?.() &&
+			(stat.mode & 0o077) === 0 &&
+			stat.size <= limit
+		);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Hook families whose script Pharaoh keeps in its home (~/.pharaoh), not in a version's
+ * package: the files today's absolute commands name, so a portable command runs the same
+ * one. Each gives the script for that home and the command's client, or null.
+ */
+const HOME_HOOKS = {
+	// The hook of the active project memory bundle, with the checks project memory's own
+	// readers apply (client-settings.mjs readActivePath, bundle.mjs privateMemoryPath).
+	memory: (home, client) => {
+		const memory = join(home, "project-memory-client");
+		const active = join(memory, "active.json");
+		if (!MEMORY_CLIENTS.includes(client) || !ownerPrivate(memory, true)) return null;
+		if (!ownerPrivate(active, false, 512)) return null;
+		let digest;
+		try {
+			digest = JSON.parse(readFileSync(active, "utf8"))?.[client];
+		} catch {
+			return null;
+		}
+		if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) return null;
+		const hook = join(memory, digest, "pharaoh-memory-hook.mjs");
+		return ownerPrivate(join(memory, digest), true) && ownerPrivate(hook, false) ? hook : null;
+	},
+	// The stable copy install keeps (update-notice.mjs copyUpdateNoticeHook).
+	"update-notice": (home) => {
+		const hook = join(home, "update-notice-hook.mjs");
+		return ownerPrivate(hook, false) ? hook : null;
+	},
 };
 const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/;
 const LOCK = ".activate-lock";
@@ -623,21 +672,35 @@ async function main() {
 	const root = dirname(launcher);
 	const [mode, family, ...rest] = process.argv.slice(2);
 	if (mode === "hook") {
-		// A hook never activates or logs: it runs whatever version is current, or nothing.
-		const selected = Object.hasOwn(HOOKS, family) ? selectVersion(root, { log: false }) : null;
-		if (!selected) return;
-		const target = join(packageRoot(root, selected.version), HOOKS[family]);
+		if (family === "probe") {
+			// Install's readiness check for a portable hook entry: the families this launcher runs.
+			const hooks = [...Object.keys(HOOKS), ...Object.keys(HOME_HOOKS)].sort();
+			process.stdout.write(`${JSON.stringify({ launcher: "v1", hooks })}\n`);
+			return;
+		}
+		let target = null;
+		// The parent of the runtimes directory (~/.pharaoh/runtimes/mcp) is Pharaoh's home.
+		if (Object.hasOwn(HOME_HOOKS, family))
+			target = HOME_HOOKS[family](dirname(dirname(root)), rest[0]);
+		else if (Object.hasOwn(HOOKS, family)) {
+			// A hook never activates or logs: it runs whatever version is current, or nothing.
+			const selected = selectVersion(root, { log: false });
+			if (selected) {
+				target = join(packageRoot(root, selected.version), HOOKS[family]);
+				// The hook names the launch it belongs to, as the proxy does (local-worktree-hook.mjs).
+				globalThis[Symbol.for("pharaoh.launcher")] = {
+					path: launcher,
+					root,
+					version: selected.version,
+				};
+			}
+		}
+		if (!target) return;
 		process.argv = [process.argv[0], target, ...rest];
-		// The hook names the launch it belongs to, as the proxy does (local-worktree-hook.mjs).
-		globalThis[Symbol.for("pharaoh.launcher")] = {
-			path: launcher,
-			root,
-			version: selected.version,
-		};
 		try {
 			await import(pathToFileURL(target).href);
 		} catch {
-			// A version without this hook (or a broken one) never fails the client's session.
+			// A missing hook (or a broken one) never fails the client's session.
 		}
 		return;
 	}

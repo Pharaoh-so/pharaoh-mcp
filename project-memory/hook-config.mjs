@@ -1,4 +1,8 @@
+/** Project memory's native hook entries, and the portable form synced Claude Code settings use. Bundle file: built-ins and bundle imports only. */
 import { createHash } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, sep } from "node:path";
 import { memoryInstallScope, memoryScopeKey } from "./install-scope.mjs";
 import { shellWord } from "./local.mjs";
 
@@ -9,6 +13,105 @@ const EVENTS = {
 const GLOBAL_MARKER = "# pharaoh-project-memory:user-v1";
 const LEGACY_MARKER = / # pharaoh-project-memory:[a-f0-9]{64}$/;
 const TOOL_EVENTS = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
+
+// Each machine writes its own entry; a machine without it drains the hook's input and exits 0.
+const PORTABLE_ENTRY = '"$HOME/.pharaoh/bin/pharaoh-hook"';
+const SKIP = "exec cat >/dev/null";
+const PORTABLE_PREFIX = `[ -x ${PORTABLE_ENTRY} ] || ${SKIP}; ${PORTABLE_ENTRY} `;
+const FOREIGN_GUARD = /^\[ -f '(?:[^']|'\\'')*' \] \|\| exec cat >\/dev\/null; /;
+const NODE_AND_SCRIPT = /^'((?:[^']|'\\'')*)' '((?:[^']|'\\'')*)'/;
+
+/** A portable command running `words` (family, client, mode) through this machine's entry, ending with `marker`. */
+export function portableHookCommand(words, marker) {
+	return `${PORTABLE_PREFIX}${words.map(shellWord).join(" ")} ${marker}`;
+}
+
+/** The portable command of one Global project memory hook mode. */
+export function portableUserHook(client, mode) {
+	return portableHookCommand(["memory", client, mode], GLOBAL_MARKER);
+}
+
+/** Whether a command is a portable entry. */
+export function portableHook(command) {
+	return command.startsWith(PORTABLE_PREFIX);
+}
+
+/** Whether a command is another machine's entry behind its guard. */
+export function guardedHook(command) {
+	return FOREIGN_GUARD.test(command);
+}
+
+/** This machine's hook entry. */
+export function portableHookPath(home = homedir()) {
+	return join(home, ".pharaoh", "bin", "pharaoh-hook");
+}
+
+function ownerPrivate(path, directory) {
+	const stat = lstatSync(path);
+	return (
+		(directory ? stat.isDirectory() : stat.isFile()) &&
+		stat.uid === process.getuid?.() &&
+		(stat.mode & 0o077) === 0
+	);
+}
+
+/** Whether the entry is an owner-private executable in an owner-private, unlinked bin. Reads only. */
+export function portableHookReady(home = homedir()) {
+	try {
+		const entry = portableHookPath(home);
+		return (
+			ownerPrivate(join(home, ".pharaoh", "bin"), true) &&
+			ownerPrivate(entry, false) &&
+			(lstatSync(entry).mode & 0o100) !== 0
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** The home whose entries become portable: only when asked, for Claude Code Global, off Windows. */
+export function portableHookHome(client, scope, { portable, home } = {}) {
+	return portable === true &&
+		client === "claude-code" &&
+		scope?.kind !== "local" &&
+		process.platform !== "win32"
+		? (home ?? homedir())
+		: undefined;
+}
+
+// Another machine's entry (absolute script outside <home>/.pharaoh/), guarded idempotently; null for ours.
+function foreignHookCommand(command, home) {
+	const bare = command.replace(FOREIGN_GUARD, "");
+	const script = NODE_AND_SCRIPT.exec(bare)?.[2].replaceAll("'\\''", "'");
+	if (!script || !isAbsolute(script)) return null;
+	const own = [home];
+	try {
+		own.push(realpathSync(home));
+	} catch {
+		// Compared as written.
+	}
+	if (own.some((root) => script.startsWith(join(root, ".pharaoh") + sep))) return null;
+	return `[ -f ${shellWord(script)} ] || ${SKIP}; ${bare}`;
+}
+
+/**
+ * Take Pharaoh's handlers (`owns`) out of a group. With `home` (a portable write), another
+ * machine's stay in place, guarded, so they keep running there and do nothing here.
+ * @returns {unknown[] | null} The handlers to keep, or null when nothing changed
+ */
+export function settleOwnedHandlers(handlers, owns, home) {
+	let changed = false;
+	const kept = handlers.flatMap((handler) => {
+		if (!owns(handler)) return [handler];
+		const command =
+			typeof handler?.command === "string" && !Array.isArray(handler.args) ? handler.command : "";
+		const guarded = home ? foreignHookCommand(command, home) : null;
+		if (guarded === command) return [handler];
+		changed = true;
+		return guarded ? [{ ...handler, command: guarded }] : [];
+	});
+	return changed ? kept : null;
+}
 
 function isObject(value) {
 	return value && typeof value === "object" && !Array.isArray(value);
@@ -34,13 +137,22 @@ function matchesUserHook(value, scope = memoryInstallScope()) {
 			value.endsWith(` # pharaoh-project-memory:local-v1:${memoryScopeKey(scope)}`)
 		);
 	return (
-		value.includes("pharaoh-memory-hook.mjs") &&
-		(value.endsWith(` ${GLOBAL_MARKER}`) || LEGACY_MARKER.test(value))
+		(value.includes("pharaoh-memory-hook.mjs") &&
+			(value.endsWith(` ${GLOBAL_MARKER}`) || LEGACY_MARKER.test(value))) ||
+		(value.startsWith(`${PORTABLE_PREFIX}'memory' `) && value.endsWith(` ${GLOBAL_MARKER}`))
 	);
 }
 
-/** Keep unrelated handlers even when they share an event group with ours. */
-function replaceHooks(config, events, matches, additions) {
+/** A user hook that runs here: ours, and not another machine's behind its guard. */
+function activeUserHook(scope) {
+	return (value) => !guardedHook(value) && matchesUserHook(value, scope);
+}
+
+/**
+ * Keep unrelated handlers even when they share an event group with ours. With `home`
+ * (portable entries), another machine's stay, guarded (settleOwnedHandlers).
+ */
+function replaceHooks(config, events, matches, additions, home) {
 	if (!isObject(config) || (config.hooks !== undefined && !isObject(config.hooks))) {
 		throw new Error("The existing hooks configuration is not a JSON object.");
 	}
@@ -57,8 +169,8 @@ function replaceHooks(config, events, matches, additions) {
 			throw new Error(`The existing ${event} configuration is invalid.`);
 		}
 		const kept = (current ?? []).flatMap((group) => {
-			const rest = group.hooks.filter((entry) => !matches(hookCommand(entry)));
-			if (rest.length === group.hooks.length) return [group];
+			const rest = settleOwnedHandlers(group.hooks, (entry) => matches(hookCommand(entry)), home);
+			if (!rest) return [group];
 			return rest.length ? [{ ...group, hooks: rest }] : [];
 		});
 		if (install) kept.push(...(Array.isArray(install) ? install : [install]));
@@ -87,6 +199,12 @@ export function updateHooks(config, client, target, remove, hookPath, node = pro
 	return replaceHooks(config, events, matchesLegacyHook(client, target.root), additions);
 }
 
+/**
+ * Set or remove Pharaoh's user-level memory hooks, keeping every unrelated handler.
+ * `options.portable` (with `options.home`) writes portable entries where they apply
+ * (portableHookHome); without it the commands name this machine's Node and hook.
+ * @returns The new settings object
+ */
 export function updateUserHooks(
 	config,
 	client,
@@ -98,7 +216,10 @@ export function updateUserHooks(
 	scope = memoryInstallScope(),
 	review = false,
 	preserve,
+	options,
 ) {
+	// Portable entries replace this machine's absolute ones and leave another machine's guarded.
+	const home = hookPath ? portableHookHome(client, scope, options) : undefined;
 	const additions = {};
 	const add = (event, entry) => {
 		additions[event] = additions[event] ? [additions[event], entry].flat() : entry;
@@ -109,7 +230,9 @@ export function updateUserHooks(
 				? `# pharaoh-project-memory:local-v1:${memoryScopeKey(scope)}`
 				: GLOBAL_MARKER;
 		const command = (mode) =>
-			`${[node, hookPath, client, mode, ...(scope?.kind === "local" ? ["--install-root", scope.root] : [])].map(shellWord).join(" ")} ${marker}`;
+			home
+				? portableUserHook(client, mode)
+				: `${[node, hookPath, client, mode, ...(scope?.kind === "local" ? ["--install-root", scope.root] : [])].map(shellWord).join(" ")} ${marker}`;
 		additions.UserPromptSubmit = group(command("--user"));
 		if (diagnostics) {
 			const diagnostic = command("--diagnostics");
@@ -162,6 +285,7 @@ export function updateUserHooks(
 		[...EVENTS[client], ...toolEvents],
 		(value) => matchesUserHook(value, scope),
 		additions,
+		home,
 	);
 }
 
@@ -182,10 +306,9 @@ export function hasLegacyHooks(config, client, root) {
 	return hasHooks(config, EVENTS[client], matchesLegacyHook(client, root));
 }
 
+/** Whether Pharaoh's user hooks run here: another machine's guarded entries don't count. */
 export function hasUserHooks(config, client, scope = memoryInstallScope()) {
-	return hasHooks(config, [...EVENTS[client], ...TOOL_EVENTS], (value) =>
-		matchesUserHook(value, scope),
-	);
+	return hasHooks(config, [...EVENTS[client], ...TOOL_EVENTS], activeUserHook(scope));
 }
 
 /** Whether Pharaoh's edit-time memory cue (a PostToolUse `--graph` entry) is installed. */
@@ -251,7 +374,7 @@ export function hasUserHookMode(config, events, mode, scope) {
 	return hasHooks(
 		config,
 		events,
-		(command) => matchesUserHook(command, scope) && command.includes(flag),
+		(command) => activeUserHook(scope)(command) && command.includes(flag),
 	);
 }
 
@@ -261,7 +384,7 @@ export function hasUserHookMode(config, events, mode, scope) {
  */
 export function hasStructuralCueHooks(config, client, scope) {
 	const cue = shellWord("--graph");
-	const graph = (command) => matchesUserHook(command, scope) && command.includes(cue);
+	const graph = (command) => activeUserHook(scope)(command) && command.includes(cue);
 	return (
 		hasUserHooks({ hooks: { PreToolUse: config?.hooks?.PreToolUse } }, client, scope) &&
 		Array.isArray(config?.hooks?.PostToolUse) &&

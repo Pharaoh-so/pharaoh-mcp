@@ -23,6 +23,7 @@ import {
 	hasStructuralCueHooks,
 	hasUserHookMode,
 	hasUserHooks,
+	portableHookReady,
 	updateHooks,
 	updateUserHooks,
 } from "./hook-config.mjs";
@@ -124,6 +125,7 @@ function syncUserHooks(
 	scope,
 	review,
 	preserveHandlers,
+	portable,
 ) {
 	let known = Boolean(alreadyActive);
 	try {
@@ -167,6 +169,7 @@ function syncUserHooks(
 					scope,
 					review,
 					preserve,
+					{ portable, home },
 				),
 				target ?? (scope?.kind === "local" ? { root: scope.root } : undefined),
 				checkoutHook,
@@ -466,6 +469,8 @@ export function ensureMemoryHooks(info, credentials, options = {}) {
 			graphClients: graph ? [client] : [],
 			diagnosticClients: missingDiagnostics ? [] : [client],
 			enable: true,
+			// Portable entries only once install has put this machine's entry in place; never written here.
+			portable: portableHookReady(home),
 		},
 		receiptNotices,
 	);
@@ -537,6 +542,8 @@ function syncHookInstallation(
 		packageRoot,
 		scope = memoryInstallScope(),
 		preserveHandlers = false,
+		// A caller that doesn't decide (change review, repair) keeps a ready entry's portable hooks.
+		portable = portableHookReady(home),
 	},
 	receiptNotices,
 ) {
@@ -612,6 +619,7 @@ function syncHookInstallation(
 					scope,
 					review,
 					preserveHandlers,
+					portable,
 				);
 			} catch (error) {
 				if (replacing) writeActivation(activePath, active);

@@ -19,7 +19,12 @@ import {
 	readHookPreferences,
 	readHookSettings,
 } from "./client-settings.mjs";
-import { hasUserHooks } from "./hook-config.mjs";
+import {
+	hasUserHooks,
+	portableHookHome,
+	portableHookReady,
+	portableUserHook,
+} from "./hook-config.mjs";
 import { memoryInstallScope, memoryScopeKey, memorySettingsPath } from "./install-scope.mjs";
 import { ANCHORED_MEMORY_FILE, atomicWrite, shellWord } from "./local.mjs";
 
@@ -222,6 +227,11 @@ export function memoryHookStateForClient(
 		const hook = join(runtime, "pharaoh-memory-hook.mjs");
 		privateMemoryPath(hook, false);
 		const invocation = [hook, client, "--user"].map(shellWord).join(" ");
+		// A portable entry runs the active digest's hook through this machine's entry, when it is in place.
+		const portable =
+			portableHookHome(client, scope, { portable: true, home }) && portableHookReady(home)
+				? portableUserHook(client, "--user")
+				: null;
 		return groups.some(
 			(group) =>
 				group?.enabled !== false &&
@@ -231,7 +241,7 @@ export function memoryHookStateForClient(
 						entry?.enabled !== false &&
 						entry?.type === "command" &&
 						typeof entry.command === "string" &&
-						entry.command.includes(invocation) &&
+						(entry.command.includes(invocation) || entry.command === portable) &&
 						hasUserHooks({ hooks: { UserPromptSubmit: [{ hooks: [entry] }] } }, client, scope),
 				),
 		)
