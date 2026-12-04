@@ -160,11 +160,27 @@ test("private PR evaluation, signature policy and optional native results stay b
 		NATIVE_MARKER: "",
 	};
 	await run("result", "gate", gate);
+	const verification = () => readFileSync(join(runner, "design-verification.log"), "utf8");
+	// Strict mode without independent pins: from Pharaoh-so/pharaoh#1852 the CLI refuses
+	// before verifying; the CLI promoted before it verified and failed.
+	const refusesWithoutPins = readFileSync(join(root, "src/design-projection.ts"), "utf8").includes(
+		"designVerificationPins",
+	);
 	await run("evaluate", "verify", { PHARAOH_DESIGN_REQUIRE_PQ: "1" }, 2);
 	assert.match(
-		readFileSync(join(runner, "design-verification.log"), "utf8"),
-		/Post-quantum design signature verification failed/,
+		verification(),
+		refusesWithoutPins
+			? /Configure independently trusted PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS/
+			: /Post-quantum design signature verification failed/,
 	);
+	// With a pin, strict mode verifies, and a policy no pinned ML-DSA-65 key signed fails.
+	await run(
+		"evaluate",
+		"verify",
+		{ PHARAOH_DESIGN_REQUIRE_PQ: "1", PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS: "A".repeat(43) },
+		2,
+	);
+	assert.match(verification(), /Post-quantum design signature verification failed/);
 	const rejected = await run(
 		"evaluate",
 		"classify",
