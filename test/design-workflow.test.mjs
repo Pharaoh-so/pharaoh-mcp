@@ -61,6 +61,9 @@ test("private PR evaluation, signature policy and optional native results stay b
 		GITHUB_REF: "refs/pull/1/merge",
 		CI: "true",
 		GITHUB_OUTPUT: output,
+		// What the reusable workflow's job env passes a caller that doesn't require post-quantum
+		// signatures. The CLI verifies ML-DSA-65 by default unless told 0.
+		PHARAOH_DESIGN_REQUIRE_PQ: "0",
 	};
 	const marker = `45:2:${sha}`;
 	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
