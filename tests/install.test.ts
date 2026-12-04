@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -17,7 +18,11 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setNativeFeedEnabled, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
-import { syncUpdateNoticeHook, updateRuntimeHooks } from "../runtime/runtime-hooks.mjs";
+import {
+	deadPharaohHooks,
+	syncUpdateNoticeHook,
+	updateRuntimeHooks,
+} from "../runtime/runtime-hooks.mjs";
 import {
 	copyUpdateNoticeHook,
 	readUpdateState,
@@ -52,6 +57,12 @@ import {
 } from "../src/setup.js";
 import { SETUP_TOOL_PROMPT } from "../src/setup-prompt.generated.js";
 import { getPackageVersion, PACKAGE_NAME } from "../src/version.js";
+
+// These tests answer for Pharaoh with a stubbed global fetch: send its transport there.
+vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
+	...(await load<object>()),
+	pharaohFetch: (...request: Parameters<typeof fetch>) => fetch(...request),
+}));
 
 const CREDENTIALS: Credentials = {
 	version: 2,
@@ -153,6 +164,8 @@ describe("NPX developer install", () => {
 				write: (...lines) => output.push(...lines),
 				latest: async () => null,
 				updateNotice: (clients, node) => installUpdateNotice(clients, node, { home, env: {} }),
+				// The fixture runtime has no hook files, so every hook it writes would read as dead.
+				deadHooks: () => [],
 				...overrides.dependencies,
 			},
 		};
@@ -183,11 +196,12 @@ describe("NPX developer install", () => {
 		return runCliWith({}, ...args);
 	}
 
-	function runCliWith(env: Record<string, string>, ...args: string[]) {
+	function runCliWith({ input, ...env }: Record<string, string>, ...args: string[]) {
 		const tsx = createRequire(import.meta.url).resolve("tsx/cli");
 		return spawnSync(process.execPath, [tsx, join(__dirname, "../src/index.ts"), ...args], {
 			encoding: "utf8",
 			timeout: 20_000,
+			input,
 			env: {
 				HOME: home,
 				PATH: dirname(process.execPath),
@@ -1200,6 +1214,72 @@ describe("NPX developer install", () => {
 		expect(sessionStart(codex)).toEqual(codexFeed);
 	});
 
+	/** Breaks when: an install leaves Pharaoh hooks whose Node or script is gone unnamed, counts a person's own hook, writes a client whose registration it kept, misses `claude mcp add`'s legacy pin, or keeps a dead path once that pin migrates. */
+	it("names Pharaoh hooks that can't run, and rewrites them once their client's legacy pin migrates", async () => {
+		// Seen 2026-12-03: settings from another machine, and the pin `claude mcp add` wrote.
+		writeJson(join(home, ".claude.json"), {
+			mcpServers: {
+				pharaoh: { type: "stdio", command: "npx", args: ["@pharaoh-so/mcp@0.3.50"], env: {} },
+			},
+		});
+		const gone = "/Users/elsewhere/.nvm/versions/node/v22.22.1/bin/node";
+		const group = (script: string, rest: string) => ({
+			hooks: [{ type: "command", command: `'${gone}' '${script}' ${rest}`, timeout: 3 }],
+		});
+		const own = group("/Users/elsewhere/own-hook.mjs", "'claude-code'");
+		const notice = group(
+			"/Users/elsewhere/.pharaoh/update-notice-hook.mjs",
+			"'claude-code' --pharaoh-update-notice-v1",
+		);
+		const memory = group(
+			`/Users/elsewhere/.pharaoh/project-memory-client/${"a".repeat(64)}/pharaoh-memory-hook.mjs`,
+			"'claude-code' '--user' # pharaoh-project-memory:user-v1",
+		);
+		const claude = join(home, ".claude", "settings.json");
+		writeJson(claude, { hooks: { SessionStart: [own, notice], UserPromptSubmit: [memory] } });
+		const before = readFileSync(claude, "utf8");
+		// The fixture's runtime has no feed hook file; the feed's own tests cover its writer.
+		const dependencies = {
+			nativeFeedHooks: () => {},
+			deadHooks: (client: "claude-code" | "codex", flags?: { scope?: InstallScope }) =>
+				deadPharaohHooks(client, { ...flags, home, env: {} }),
+		};
+
+		expect(await runFixture({ dependencies }, ["claude", "codex"])).toBe(0);
+		expect(readFileSync(claude, "utf8")).toBe(before);
+		expect(output).toContain(
+			`! Claude Code: The existing registration was kept. 2 Pharaoh hooks can't run: ${gone} is missing.`,
+		);
+		expect(output).toContain("  npx @pharaoh-so/mcp@latest install --migrate-legacy");
+
+		output.length = 0;
+		expect(await runFixture({ migrateLegacy: true, dependencies }, ["claude", "codex"])).toBe(0);
+		const { hooks } = readJson(claude);
+		const hook = join(home, ".pharaoh", "update-notice-hook.mjs");
+		expect(hooks.SessionStart[0]).toEqual(own);
+		expect(
+			hooks.SessionStart.filter((entry: typeof own) =>
+				entry.hooks[0].command.endsWith("--pharaoh-update-notice-v1"),
+			),
+		).toEqual([
+			{
+				hooks: [
+					{
+						type: "command",
+						command: `'${process.execPath}' '${hook}' 'claude-code' --pharaoh-update-notice-v1`,
+						timeout: 3,
+					},
+				],
+			},
+		]);
+		// No memory setup runs in this fixture, so its hook stays as it was and is named.
+		expect(hooks.UserPromptSubmit).toEqual([memory]);
+		expect(output).toContain(`! Claude Code: 1 Pharaoh hook can't run: ${gone} is missing.`);
+		expect(output.some((line) => line.startsWith("! Codex:") && line.includes("can't run"))).toBe(
+			false,
+		);
+	});
+
 	/** Breaks when: the notice shows the person more than one line a day, misses an install that is behind, speaks when current, or fails a session start. */
 	it("tells a behind install once a day and gives its agent the command at every session start", async () => {
 		const directory = join(home, ".pharaoh");
@@ -1508,6 +1588,70 @@ printActivationPrompt({ user_code: 'ABCD-1234', verification_uri: 'https://mcp.p
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain(message);
 		expect(result.stderr).not.toContain("selected installation removed");
+	});
+
+	/**
+	 * Breaks when: a runtime without OpenSSL 3.5 starts an install or writes a file, an MCP session
+	 * the launcher starts there exits instead of answering with the refusal or leaves no receipt,
+	 * or --logout stops clearing credentials there.
+	 */
+	it("refuses on a runtime without ML-KEM before any step, answering MCP sessions with why", () => {
+		const root = join(home, ".pharaoh", "runtimes", "mcp");
+		// Node 20's OpenSSL, reported by an otherwise current runtime; `code` runs before the CLI.
+		const old = (code = "") => {
+			const preload = `Object.defineProperty(process.versions,"openssl",{value:"3.0.15"});${code}`;
+			return { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(preload)}` };
+		};
+		const install = runCliWith(old(), "install", "--server", "https://127.0.0.1:1");
+		expect(install.status).toBe(1);
+		expect(install.stderr).toMatch(/Pharaoh needs Node 22\.20 or later.*OpenSSL 3\.0\.15/);
+		expect(readdirSync(home, { recursive: true }).sort()).toEqual([".claude", ".codex"]);
+
+		// An update the released updater activated on this Node: the launcher hands it the session.
+		mkdirSync(root, { recursive: true });
+		const launcher = { path: join(root, "launcher-v1.mjs"), root, version: "0.3.99" };
+		const handoff = `globalThis[Symbol.for("pharaoh.launcher")]=${JSON.stringify(launcher)};`;
+		const messages = [
+			{
+				id: 1,
+				method: "initialize",
+				params: {
+					protocolVersion: "2025-06-18",
+					capabilities: {},
+					clientInfo: { name: "t", version: "1" },
+				},
+			},
+			{ method: "notifications/initialized" },
+			{
+				id: 2,
+				method: "tools/call",
+				params: { name: "get_codebase_map", arguments: { repo: "x" } },
+			},
+		];
+		const input = messages.map((m) => `${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`).join("");
+		const session = runCliWith({ ...old(handoff), input });
+		const replies = session.stdout
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(replies.find((reply) => reply.id === 2)?.result).toMatchObject({
+			isError: true,
+			content: [{ text: expect.stringMatching(/^Pharaoh needs Node 22\.20 or later/) }],
+		});
+		const receipt = readFileSync(join(root, "update.log"), "utf8").trim().split("\n").at(-1);
+		expect(JSON.parse(receipt ?? "{}")).toMatchObject({
+			event: "refused",
+			version: "0.3.99",
+			openssl: "3.0.15",
+		});
+
+		const credentials = join(home, ".pharaoh", "credentials.json");
+		writeFileSync(credentials, "{}");
+		const logout = runCliWith(old(), "--logout");
+		expect([existsSync(credentials), logout.stderr]).toEqual([
+			false,
+			expect.stringContaining("credentials cleared"),
+		]);
 	});
 
 	it("routes install --help before the question-tool CLI without starting sign-in", () => {

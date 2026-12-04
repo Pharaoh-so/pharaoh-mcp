@@ -21,6 +21,8 @@ import {
 	configureChangeReview,
 	syncMemoryHooks,
 } from "../project-memory/setup.mjs";
+import { logUpdate } from "../runtime/launcher-v1.mjs";
+import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
 import { AuthRequiredBackend, createSseBackend } from "./backend.js";
 import { type Credentials, readCredentials, takeCredentialsForLogout } from "./credentials.js";
 import { createGateway } from "./gateway.js";
@@ -48,7 +50,7 @@ import { NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { type ProxyServer, startInAuthRequiredMode, startInSseMode } from "./proxy-server.js";
 import { loadAndRefresh } from "./refresh.js";
-import { getPackageVersion, runningEntry } from "./version.js";
+import { getPackageVersion, launcherInfo, runningEntry } from "./version.js";
 
 const BANNER = [
 	"",
@@ -289,8 +291,24 @@ function cleanupScope(
 	return { kind, root };
 }
 
+/** Commands that only inspect or remove local setup: not refused, so an old Node can still clean up. */
+const LOCAL_ONLY = new Set([
+	"--help",
+	"-h",
+	"--version",
+	"-v",
+	"--doctor",
+	"--clean",
+	"--logout",
+	"cleanup",
+]);
+
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
+	// Everything else reaches Pharaoh, or installs something that will: a runtime that
+	// can't make post-quantum connections stops here, before any request or install step.
+	const refusal = runtimeRefusal();
+	if (refusal && !args.some((arg) => LOCAL_ONLY.has(arg))) return refuseRuntime(args, refusal);
 	const explicitInstall = args[0] === "install";
 	if (explicitInstall) args.shift();
 	if (!explicitInstall && (await runSubcommand(args))) return;
@@ -304,6 +322,34 @@ async function main(): Promise<void> {
 	const isInteractive = explicitInstall || Boolean(process.stdin.isTTY);
 	if (isInteractive) return runInteractiveInstall(args, explicitInstall, server, serverArgv);
 	return runProxy(args, { server, serverArgv, feedClient, feedRegistration });
+}
+
+/**
+ * Stop on a runtime that can't make post-quantum connections. The MCP server a client starts
+ * (a pipe and no command, main's last branch) stays up and answers every tool call with the
+ * line, because a client shows a server that exits only in its log: an update the released
+ * updater activated on such a Node lands here. Under the launcher it's recorded in update.log.
+ * Every other command prints the line and exits 1.
+ */
+async function refuseRuntime(args: string[], refusal: string): Promise<void> {
+	printLines(refusal);
+	const command =
+		(args[0] && !args[0].startsWith("-")) || FLAG_COMMANDS.some((c) => c.applies(args));
+	if (process.stdin.isTTY || command) {
+		process.exitCode = 1;
+		return;
+	}
+	const launcher = launcherInfo();
+	if (launcher) {
+		const entry = {
+			event: "refused",
+			version: launcher.version,
+			openssl: process.versions.openssl,
+		};
+		logUpdate(launcher.root, entry);
+	}
+	const { runInspect } = await import("./inspect.js");
+	await runInspect(refusal);
 }
 
 /** Dispatch a named CLI command before interpreting flags for the interactive installer. */

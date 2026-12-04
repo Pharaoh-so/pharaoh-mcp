@@ -31,6 +31,7 @@ import {
 	type HostedFeedPublication,
 	safeFeedText,
 } from "../runtime/feed-store.mjs";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { readCredentials } from "./credentials.js";
 import type { VerifiedCheckout } from "./local/dispatch.js";
 import { fingerprintLocalSources, resolveLocalCheckout } from "./local/scope.js";
@@ -50,6 +51,9 @@ const MAX_JOB_BYTES = 16_384;
 const LEASE_MS = 5_000;
 const RUN_MS = 4_600;
 const PERSIST_RESERVE_MS = 400;
+// Native hooks hold a cohort's state lock for milliseconds; a busy lock is not a scope change.
+const LOCK_RETRIES = 10;
+const LOCK_RETRY_MS = 5;
 // A worker must leave time for one confined rehash and the two fixed Git reads.
 const REHASH_RESERVE_MS = 300;
 const PROVENANCE_RESERVE_MS = 300;
@@ -97,7 +101,7 @@ export interface FeedMaintenanceJob {
 
 /** Injectable IO boundaries for deterministic source-clean tests. */
 export interface FeedMaintenanceOptions {
-	/** HTTP transport; production uses fetch with redirects disabled. */
+	/** HTTP transport; production uses pharaohFetch (hybrid-only TLS) with redirects disabled. */
 	fetch?: typeof fetch;
 	/** Wall clock for leases and proof expiry. */
 	now?: () => number;
@@ -178,14 +182,11 @@ function transitionFinding(
 		cohort,
 		authorizationIdentity,
 		rootId: transition.rootId,
-		agentId: transition.agentId,
+		// Sampling establishes the bytes on disk, including when restoring an older queue.
+		agentId: "unknown",
 		kind: fact ? "fact" : "invalidation",
 		...(fact ? { previewOnly: true as const } : {}),
-		summary:
-			fact ??
-			(transition.agentId === "unknown"
-				? "Saved file changed. Author unknown."
-				: "Saved file changed."),
+		summary: fact ?? "Saved file changed. Author unknown.",
 		references: [transition.path],
 		provenance: {
 			head: transition.head,
@@ -462,7 +463,7 @@ async function refreshWatchedPublication(refresh: PublicationRefresh) {
 		if (!ready) return;
 		const request = requestSignal(options.signal, ready.timeout);
 		disposeRequest = request.dispose;
-		const response = await (options.fetch ?? fetch)(
+		const response = await (options.fetch ?? pharaohFetch)(
 			new URL("/api/local/v1/feed-publication", proof.issuer),
 			{
 				method: "POST",
@@ -1240,7 +1241,7 @@ function recordTransitions(
 		const edit = pass.pendingEdit(entry);
 		const next = inventories.get(entry.path);
 		if (entry.hash !== undefined ? entry.hash !== hash : Boolean(edit)) {
-			const queued = queueTransition(pass, entry, hash, edit, next);
+			const queued = queueTransition(pass, entry, hash, next);
 			if (queued !== "queued") pass.gap = true;
 			if (queued === "deferred") continue;
 		}
@@ -1263,14 +1264,13 @@ function queueTransition(
 	pass: ProducerPass,
 	entry: WatchedPath,
 	hash: string | null,
-	edit: FeedObservation | undefined,
 	next: LocalExportResult | undefined,
 ): "queued" | "gap" | "deferred" {
 	if (pass.pending.length >= MAX_WATCHED) return "deferred";
 	const transition: PendingTransition = {
 		id: randomUUID(),
 		rootId: entry.rootId,
-		agentId: edit?.agentId ?? "unknown",
+		agentId: "unknown",
 		path: entry.path,
 		hash,
 		head: pass.revision.head,
@@ -1631,6 +1631,19 @@ function priorRepoMoved(
 	return true;
 }
 
+/**
+ * Retry a store step that a hook's brief lock can refuse. Without this, a burst of worker
+ * boundaries right after connect drops the first proof for a full refresh interval.
+ */
+async function whenUnlocked<T>(step: () => T, deadline: number): Promise<T> {
+	for (let attempt = 0; ; attempt++) {
+		const result = step();
+		if (result || attempt >= LOCK_RETRIES || performance.now() + LOCK_RETRY_MS >= deadline)
+			return result;
+		await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+	}
+}
+
 /** Ask Pharaoh for fresh access proof. False when the run must stop. */
 async function refreshAccess(
 	run: MaintenanceRun,
@@ -1640,22 +1653,31 @@ async function refreshAccess(
 	request: { dispose?: () => void },
 ): Promise<boolean> {
 	const { cohort, current, deadline } = run;
-	const credentials = readCredentials(run.credentialsPath);
+	const readRevision = () => store.readScopeRevision({ cohort });
+	let credentials = readCredentials(run.credentialsPath);
 	if (!credentials || !current() || performance.now() >= deadline) return false;
-	const requestStartedAt = run.now();
-	const expectedRevision = store.readScopeRevision({ cohort });
+	// The first read stays synchronous, so an unlocked store starts the request at once.
+	let expectedRevision = readRevision();
+	if (!expectedRevision) {
+		expectedRevision = await whenUnlocked(readRevision, deadline);
+		// An opt-out, sign-out or token rotation can land during the wait: check again first.
+		credentials = readCredentials(run.credentialsPath);
+		if (!credentials || !current() || performance.now() >= deadline) return false;
+	}
 	if (!expectedRevision) return false;
+	const requestStartedAt = run.now();
 	const signalled = requestSignal(
 		run.options.signal,
 		Math.max(1, Math.min(2_000, Math.floor(deadline - performance.now()))),
 	);
 	request.dispose = signalled.dispose;
 	const response = await postFeedAccess(run, credentials.access_token, checkout, signalled.signal);
-	if (!current() || !leaseCurrent() || store.readScopeRevision({ cohort }) !== expectedRevision)
-		return false;
+	const revision = await whenUnlocked(readRevision, deadline);
+	if (!current() || !leaseCurrent() || revision !== expectedRevision) return false;
 	if ([401, 402, 403, 409, 410].includes(response.status)) {
 		void response.body?.cancel().catch(() => {});
-		store.clearFeedScope({ cohort, expectedRevision });
+		// A denial must clear the scope even if a hook holds the lock at that moment.
+		await whenUnlocked(() => store.clearFeedScope({ cohort, expectedRevision }), deadline);
 		return false;
 	}
 	if (response.status !== 200) {
@@ -1679,7 +1701,7 @@ function postFeedAccess(
 	checkout: VerifiedCheckout,
 	signal: AbortSignal,
 ) {
-	return (options.fetch ?? fetch)(new URL("/api/local/v1/feed-access", issuer), {
+	return (options.fetch ?? pharaohFetch)(new URL("/api/local/v1/feed-access", issuer), {
 		method: "POST",
 		headers: {
 			Authorization: `Bearer ${accessToken}`,
@@ -1705,22 +1727,22 @@ async function publishAccess(
 	const access = parseAccess(await boundedResponse(response), checkout.repoSlug);
 	if (!run.current() || !leaseCurrent() || !access || run.now() >= requestStartedAt + PROOF_MS)
 		return false;
-	return Boolean(
-		store.putAccessProof({
-			cohort: run.cohort,
-			expectedRevision,
-			proof: {
-				version: 1,
-				...access,
-				issuer: run.issuer,
-				signIn: run.signIn,
-				checkout: checkout.root,
-				checkoutIdentity: run.checkoutIdentity,
-				requestedAt: requestStartedAt,
-				expiresAt: requestStartedAt + PROOF_MS,
-			},
-		}),
-	);
+	const proof = {
+		version: 1 as const,
+		...access,
+		issuer: run.issuer,
+		signIn: run.signIn,
+		checkout: checkout.root,
+		checkoutIdentity: run.checkoutIdentity,
+		requestedAt: requestStartedAt,
+		expiresAt: requestStartedAt + PROOF_MS,
+	};
+	const saved = () =>
+		run.current() &&
+		leaseCurrent() &&
+		run.now() < proof.expiresAt &&
+		store.putAccessProof({ cohort: run.cohort, expectedRevision, proof });
+	return Boolean(await whenUnlocked(saved, run.deadline));
 }
 
 /** The proof and authorization this run produces under, or null when either no longer holds. */

@@ -48,6 +48,12 @@ import { updateMemoryHint } from "../src/memory-hint.js";
 import { loadAndRefresh, originBoundRefresh, refreshIfNeeded } from "../src/refresh.js";
 import { getPackageVersion } from "../src/version.js";
 
+// These tests answer for Pharaoh with a stubbed global fetch: send its transport there.
+vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
+	...(await load<object>()),
+	pharaohFetch: (...request: Parameters<typeof fetch>) => fetch(...request),
+}));
+
 interface TestServer {
 	url: string;
 	close: () => Promise<void>;
@@ -883,10 +889,15 @@ describe("updateMemoryHint", () => {
 			const stored = await updateMemoryHint("https://mcp.pharaoh.so", { force: true, path: process.argv[2], rounds: 3 });
 			console.log(stored ? "stored after " + calls : "nothing");`,
 		);
-		const out = execFileSync(process.execPath, ["--import", "tsx", script, path], {
-			encoding: "utf8",
-			timeout: 20_000,
-		});
+		const transport = new URL("fixtures/global-fetch-transport.mjs", import.meta.url).href;
+		const out = execFileSync(
+			process.execPath,
+			["--import", "tsx", "--import", transport, script, path],
+			{
+				encoding: "utf8",
+				timeout: 20_000,
+			},
+		);
 		expect(out.trim()).toBe("stored after 2");
 	});
 

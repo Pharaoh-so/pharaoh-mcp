@@ -13,6 +13,7 @@
  * refresh adopts the new credentials instead of refreshing again.
  */
 import { existsSync } from "node:fs";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import type { Credentials } from "./credentials.js";
 import {
 	acquireCredentialsLock,
@@ -181,7 +182,7 @@ async function requestRefresh(
 		// POST to /device/token-refresh — RFC 8628 device-flow refresh. Distinct
 		// from /token (browser OAuth) because device flow has no client_id —
 		// the refresh_token itself is the credential.
-		res = await fetch(`${server}/device/token-refresh`, {
+		res = await pharaohFetch(`${server}/device/token-refresh`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({

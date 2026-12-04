@@ -1,17 +1,17 @@
 /** Native feed regressions exercise private disk state and real scope/claim boundaries, without mocked IO. */
 import { randomUUID } from "node:crypto";
 import {
-	chmodSync,
+	appendFileSync,
+	closeSync,
 	existsSync,
+	fstatSync,
 	mkdirSync,
-	mkdtempSync,
+	openSync,
 	readFileSync,
-	realpathSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { setNativeFeedPreviewEnabled } from "../runtime/feed-hooks.mjs";
@@ -26,13 +26,24 @@ import {
 } from "../runtime/feed-identity.mjs";
 import { feedHash, feedRoot, writeFeedJSON } from "../runtime/feed-io.mjs";
 import { liveRecapRevision, summarizeFeedRuns } from "../runtime/feed-recap.mjs";
-import { beginFeedSignIn, commitFeedSignIn } from "../runtime/feed-signin.mjs";
+import { readOpenedFile } from "../runtime/feed-signin.mjs";
 import {
-	createFeedStore,
+	type createFeedStore,
 	type FeedAccessProof,
+	feedAuthorizationIdentity,
 	feedProofIdentity,
+	formatNativeSave,
 	type HostedFeedPublication,
+	summarizeNativeSaves,
 } from "../runtime/feed-store.mjs";
+
+import {
+	fixtureConnection,
+	fixtureProof,
+	nativeInstallation,
+	registration,
+	server,
+} from "./native-feed-test-support.js";
 
 let home: string;
 let credentialsPath: string;
@@ -41,25 +52,78 @@ let generation: string;
 let time: number;
 let cohort: string;
 let store: ReturnType<typeof createFeedStore>;
-const registration = "00000000-0000-4000-8000-000000000001";
-const server = "https://mcp.pharaoh.so";
+
 const rootId = "native-root";
 const options = () => ({ home, credentialsPath, now: () => time });
 const scope = (agentId: string) => ({ cohort, rootId, agentId });
+type Worker = string | ReturnType<typeof scope>;
+const workerScope = (worker: Worker) => (typeof worker === "string" ? scope(worker) : worker);
+type Finding = Parameters<typeof store.publishFinding>[0];
+function finding(
+	worker: Worker,
+	kind: Finding["kind"],
+	summary?: string,
+	references = ["src/shared.ts"],
+	extra: Partial<Finding> = {},
+) {
+	return store.publishFinding({ ...workerScope(worker), kind, references, summary, ...extra });
+}
+const observe = (actor: Worker, paths: string[], kind?: string) =>
+	store.recordObservation({ ...workerScope(actor), paths, kind });
+const watchModule = (actor: Worker, module: string, authorizationIdentity: string) =>
+	store.recordHostedModuleWatch({ ...workerScope(actor), module, authorizationIdentity });
+const workerBoundary = (
+	actor: Worker,
+	recapBoundary: NonNullable<Parameters<typeof store.registerRecipient>[0]["recapBoundary"]>,
+) => store.registerRecipient({ ...workerScope(actor), checkout, recapBoundary });
+const stateFile = () => join(feedRoot(options()), "state", `${cohort}.json`);
+const readState = () => JSON.parse(readFileSync(stateFile(), "utf8"));
+const writeState = (s: Record<string, unknown>) =>
+	writeFeedJSON(join(feedRoot(options()), "state"), `${cohort}.json`, s, 262144);
+/** Reproduce the state fields an older launcher rebinds, preserving unknown lanes verbatim. */
+function rotateLegacyProof(prior: FeedAccessProof, awareOfPreview: boolean) {
+	const snapshot = readState(),
+		next = { ...prior, actor: prior.actor + 1, scopeRevision: randomUUID() };
+	const proofIdentity = feedProofIdentity(next);
+	const previewScope = feedHash(JSON.stringify([proofIdentity, next.scopeRevision]));
+	const reset = awareOfPreview ? {} : { seeded: false, claimed: [], pendingClaims: [] };
+	writeState({
+		...snapshot,
+		proofIdentity,
+		revision: next.scopeRevision,
+		...(awareOfPreview
+			? { previewScope }
+			: { events: [], observations: [], receipts: [], producer: {} }),
+		recipients: snapshot.recipients.map((row: Record<string, unknown>) => ({
+			...row,
+			proofIdentity,
+			capability: null,
+			...reset,
+		})),
+	});
+	writeFeedJSON(join(feedRoot(options()), "proofs"), `${cohort}.json`, next, 4096);
+	return { next, previewScope };
+}
+function overlapInput(agent: string, observationId: string, path: string) {
+	return {
+		...scope(agent),
+		observationId,
+		path,
+		provenance: { head: "a".repeat(40), fingerprint: "b".repeat(64) },
+		authorizationIdentity: store.currentAuthorizationIdentity({ cohort })!,
+	};
+}
+function authorizedWorkers(...agents: string[]) {
+	const proof = authorize();
+	for (const id of agents) recipient(id);
+	return proof;
+}
 function authorize(epoch = 1): FeedAccessProof {
-	const proof: FeedAccessProof = {
-		version: 1,
-		issuer: server,
-		actor: 123,
+	const proof = fixtureProof(generation, checkout, time, {
 		owner: "tenant-1",
 		repo: "owner/repo",
 		epoch,
-		signIn: generation,
-		checkout,
-		checkoutIdentity: feedCheckoutIdentity(checkout)!,
-		requestedAt: time,
-		expiresAt: time + 60_000,
-	};
+	});
 	expect(
 		store.putAccessProof({ cohort, proof, expectedRevision: store.readScopeRevision({ cohort })! }),
 	).toBe(true);
@@ -79,49 +143,25 @@ const publication = (
 	time: `2026-11-19T00:0${index}:00Z`,
 	modules,
 });
-function connection(clientVersion = "0.166.0", state: "pending" | "initialized" = "initialized") {
-	const value = {
-		id: randomUUID(),
+const profile = () =>
+	resolveFeedProfile({
+		...options(),
 		cohort,
-		client: "codex" as const,
-		signIn: generation,
-		checkout,
-		state,
-		name: "codex-mcp-client",
-		clientVersion,
-	};
+		registration,
+		client: "codex",
+		event: "PostToolUse",
+		now: time,
+	});
+function connection(clientVersion = "0.166.0", state: "pending" | "initialized" = "initialized") {
+	const value = fixtureConnection(cohort, generation, checkout, { clientVersion, state });
 	expect(store.recordFeedConnection(value)).toBe(true);
 	return value;
 }
-beforeEach(() => {
-	home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-native-core-")));
-	chmodSync(home, 0o700);
-	mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-	credentialsPath = join(home, ".pharaoh", "credentials.json");
-	writeFileSync(credentialsPath, "{}", { mode: 0o600 });
-	const pending = beginFeedSignIn(server, credentialsPath);
-	writeFileSync(credentialsPath, JSON.stringify({ native_feed_generation: pending.generation }), {
-		mode: 0o600,
-	});
-	generation = commitFeedSignIn(pending, credentialsPath);
-	writeFeedJSON(feedRoot({ home }), "registration-codex.json", {
-		version: 1,
-		client: "codex",
-		registration,
-	});
-	checkout = join(home, "repo");
-	mkdirSync(checkout, { mode: 0o700 });
-	mkdirSync(join(checkout, ".git"), { mode: 0o700 });
+beforeEach(async () => {
 	time = Date.now();
-	cohort = deriveFeedCohortKey({
-		client: "codex",
-		registration,
-		server,
-		serverArgv: [],
-		signIn: generation,
-		checkout,
-	})!;
-	store = createFeedStore(options());
+	({ home, checkout, cohort, generation, credentialsPath, store } = await nativeInstallation(
+		() => time,
+	));
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
@@ -156,6 +196,33 @@ describe("native feed identity and compatibility", () => {
 		);
 		expect(resolveFeedCheckout(linked)).toBe(linked);
 		expect(resolveFeedCheckout(linked)).not.toBe(checkout);
+	});
+	it("hashes optional Git metadata whether absent or present and refuses oversized metadata", () => {
+		const git = join(checkout, ".git");
+		const bare = feedCheckoutIdentity(checkout);
+		expect(bare).toMatch(/^[a-f0-9]{64}$/);
+		writeFileSync(join(git, "config"), "[core]\n\tbare = false\n");
+		expect(feedCheckoutIdentity(checkout)).not.toBe(bare);
+		writeFileSync(join(git, "config"), "x".repeat(65_537));
+		expect(feedCheckoutIdentity(checkout)).toBeNull();
+		rmSync(join(git, "config"));
+		expect(feedCheckoutIdentity(checkout)).toBe(bare);
+		writeFileSync(join(git, "commondir"), "x".repeat(4097));
+		expect(feedCheckoutIdentity(checkout)).toBeNull();
+	});
+	it("sizes a bounded read to the file yet still refuses one that grew past the limit", () => {
+		const path = join(home, "growing.json");
+		writeFileSync(path, "0123456789");
+		const fd = openSync(path, "r");
+		try {
+			const size = fstatSync(fd).size;
+			appendFileSync(path, "abcdefghij");
+			expect(readOpenedFile(fd, size, 16)).toBeNull();
+			expect(readOpenedFile(fd, size, 32)?.toString()).toBe("0123456789abcdefghij");
+			expect(readOpenedFile(fd, 25, 32)?.toString()).toBe("0123456789abcdefghij");
+		} finally {
+			closeSync(fd);
+		}
 	});
 	it("reads only stable bounded branch metadata, including linked and detached worktrees", () => {
 		const head = join(checkout, ".git", "HEAD");
@@ -194,7 +261,9 @@ describe("native feed identity and compatibility", () => {
 	});
 	it("suppresses pending and unknown clients and expires dead connections at read time", () => {
 		connection();
-		const gate = () =>
+		const gate = profile;
+		expect(gate()).toMatchObject({ admit: true, basis: "cohort", exactVersion: "unknown" });
+		const checked = (checkedSignIn: string) =>
 			resolveFeedProfile({
 				...options(),
 				cohort,
@@ -202,8 +271,10 @@ describe("native feed identity and compatibility", () => {
 				client: "codex",
 				event: "PostToolUse",
 				now: time,
+				checkedSignIn,
 			});
-		expect(gate()).toMatchObject({ admit: true, basis: "cohort", exactVersion: "unknown" });
+		expect(checked(generation).admit).toBe(true);
+		expect(checked(randomUUID()).reason).toBe("incompatible");
 		const pending = connection("0.166.0", "pending");
 		expect(gate().admit).toBe(false);
 		expect(store.removeFeedConnection(pending.id)).toBe(true);
@@ -225,31 +296,13 @@ describe("native feed identity and compatibility", () => {
 			clientVersion: "0.166.0",
 		});
 		writeFeedJSON(dir, `${cohort}.json`, summary);
-		expect(
-			resolveFeedProfile({
-				...options(),
-				cohort,
-				registration,
-				client: "codex",
-				event: "PostToolUse",
-				now: time,
-			}).admit,
-		).toBe(false);
+		expect(profile().admit).toBe(false);
 	});
 	it("honors a saved native opt-out and fails closed on a malformed choice", () => {
 		connection();
 		for (const choice of [{ version: 1, enabled: false }, { broken: true }]) {
 			writeFeedJSON(feedRoot(options()), "choice-codex.json", choice);
-			expect(
-				resolveFeedProfile({
-					...options(),
-					cohort,
-					registration,
-					client: "codex",
-					event: "PostToolUse",
-					now: time,
-				}).admit,
-			).toBe(false);
+			expect(profile().admit).toBe(false);
 		}
 	});
 });
@@ -265,18 +318,9 @@ describe("native feed authorization and sibling claims", () => {
 		expect(store.drainRecipient(scope("cold-worker"))?.seedNeeded).toBe(false);
 	});
 	it("routes only relevant sibling events once and reports an interrupted claim as a gap", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
+		authorizedWorkers("worker-a", "worker-b");
 		recipient("worker-c", ["src/other.ts"]);
-		expect(
-			store.publishFinding({
-				...scope("worker-a"),
-				kind: "invalidation",
-				references: ["src/shared.ts"],
-				summary: "Saved file changed.",
-			}),
-		).not.toBeNull();
+		expect(finding("worker-a", "invalidation", "Saved file changed.")).not.toBeNull();
 		expect(store.drainRecipient(scope("worker-a"))?.events).toHaveLength(0);
 		expect(store.drainRecipient(scope("worker-c"))?.events).toHaveLength(0);
 		const first = store.drainRecipient({ ...scope("worker-b"), maxChars: 160 })!;
@@ -284,38 +328,21 @@ describe("native feed authorization and sibling claims", () => {
 		expect(store.drainRecipient(scope("worker-b"))).toMatchObject({ events: [], gap: true });
 	});
 	it("keeps preview notices outside the old v1 fallback's events and routes each proven author once", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
+		authorizedWorkers("worker-a", "worker-b");
 		setNativeFeedPreviewEnabled("codex", true, options());
 		const path = "src/shared.ts";
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		for (const agentId of ["worker-a", "worker-b", "worker-a"]) {
-			expect(store.recordObservation({ ...scope(agentId), paths: [path], kind: "read" })).toBe(
-				true,
-			);
+			expect(observe(agentId, [path], "read")).toBe(true);
 		}
 		for (const observation of store.readObservations({ cohort })) {
-			expect(
-				store.publishOverlap({
-					...scope(observation.agentId),
-					observationId: observation.id,
-					path,
-					provenance: { head: "a".repeat(40), fingerprint: "b".repeat(64) },
-					authorizationIdentity,
-				}),
-			).toBe("published");
+			expect(store.publishOverlap(overlapInput(observation.agentId, observation.id, path))).toBe(
+				"published",
+			);
 		}
-		const base = store.publishFinding({
-			...scope("worker-a"),
-			kind: "invalidation",
-			references: [path],
-			summary: "Saved file changed.",
-		});
+		const base = finding("worker-a", "invalidation", "Saved file changed.", [path]);
 		expect(base).not.toBeNull();
 		setNativeFeedPreviewEnabled("codex", false, options());
-		const wire = () =>
-			JSON.parse(readFileSync(join(feedRoot(options()), "state", `${cohort}.json`), "utf8"));
+		const wire = readState;
 		// The previous runtime's v1 reader enumerates state.events only.
 		expect(wire().events).toEqual([base]);
 		expect(wire().previewEvents).toMatchObject([{ agentId: "worker-a" }, { agentId: "worker-b" }]);
@@ -337,54 +364,14 @@ describe("native feed authorization and sibling claims", () => {
 	});
 
 	it("drops preview notices across a legacy proof rotation in the same epoch", () => {
-		const prior = authorize();
-		recipient("worker-a");
-		recipient("worker-b");
+		const prior = authorizedWorkers("worker-a", "worker-b");
 		const path = "src/shared.ts";
-		expect(store.recordObservation({ ...scope("worker-a"), paths: [path], kind: "read" })).toBe(
-			true,
-		);
+		expect(observe("worker-a", [path], "read")).toBe(true);
 		const [observation] = store.readObservations({ cohort });
-		expect(
-			store.publishOverlap({
-				...scope("worker-a"),
-				observationId: observation.id,
-				path,
-				provenance: { head: "a".repeat(40), fingerprint: "b".repeat(64) },
-				authorizationIdentity: store.currentAuthorizationIdentity({ cohort })!,
-			}),
-		).toBe("published");
-		const root = feedRoot(options());
-		const name = `${cohort}.json`;
-		const readState = () => JSON.parse(readFileSync(join(root, "state", name), "utf8"));
-		const state = readState();
-		expect(state.previewEvents).toHaveLength(1);
-		const next = { ...prior, actor: prior.actor + 1, scopeRevision: randomUUID() };
-		const identity = feedProofIdentity(next);
-		// The fallback rotates its known state fields and preserves the preview lane verbatim.
-		writeFeedJSON(
-			join(root, "state"),
-			name,
-			{
-				...state,
-				proofIdentity: identity,
-				revision: next.scopeRevision,
-				events: [],
-				observations: [],
-				receipts: [],
-				producer: {},
-				recipients: state.recipients.map((entry: Record<string, unknown>) => ({
-					...entry,
-					proofIdentity: identity,
-					seeded: false,
-					claimed: [],
-					pendingClaims: [],
-					capability: null,
-				})),
-			},
-			262_144,
-		);
-		writeFeedJSON(join(root, "proofs"), name, next, 4096);
+		expect(store.publishOverlap(overlapInput("worker-a", observation.id, path))).toBe("published");
+		expect(readState().previewEvents).toHaveLength(1);
+		const { next } = rotateLegacyProof(prior, false);
+
 		expect(store.readAccessProof({ cohort })).toMatchObject({
 			actor: next.actor,
 			epoch: prior.epoch,
@@ -395,42 +382,13 @@ describe("native feed authorization and sibling claims", () => {
 	});
 
 	it("drops hosted watch baselines when an overlap-only runtime rebinds the preview lane", () => {
-		const prior = authorize();
-		recipient("worker-a");
+		const prior = authorizedWorkers("worker-a");
 		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		expect(
-			store.recordHostedModuleWatch({
-				...scope("worker-a"),
-				module: "auth",
-				authorizationIdentity,
-			}),
-		).toBe(true);
+		expect(watchModule("worker-a", "auth", authorizationIdentity)).toBe(true);
 		expect(store.readHostedModuleWatches({ cohort, authorizationIdentity })).toEqual(["auth"]);
 
-		const root = feedRoot(options());
-		const name = `${cohort}.json`;
-		const state = JSON.parse(readFileSync(join(root, "state", name), "utf8"));
-		const next = { ...prior, actor: prior.actor + 1, scopeRevision: randomUUID() };
-		const proofIdentity = feedProofIdentity(next);
-		const previewScope = feedHash(JSON.stringify([proofIdentity, next.scopeRevision]));
-		// Overlap-only code knows the preview binding but preserves the older hosted binding.
-		writeFeedJSON(
-			join(root, "state"),
-			name,
-			{
-				...state,
-				proofIdentity,
-				revision: next.scopeRevision,
-				previewScope,
-				recipients: state.recipients.map((entry: Record<string, unknown>) => ({
-					...entry,
-					proofIdentity,
-					capability: null,
-				})),
-			},
-			262_144,
-		);
-		writeFeedJSON(join(root, "proofs"), name, next, 4096);
+		const { previewScope } = rotateLegacyProof(prior, true);
+
 		expect(store.currentAuthorizationIdentity({ cohort })).toBe(previewScope);
 		expect(store.readHostedModuleWatches({ cohort, authorizationIdentity: previewScope })).toEqual(
 			[],
@@ -441,10 +399,8 @@ describe("native feed authorization and sibling claims", () => {
 		"revocation",
 		"rotation",
 	])("retains dormant hosted watches through expiry until %s", (change) => {
-		authorize();
-		recipient("worker-a");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-		if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
+		authorizedWorkers("worker-a");
+		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		const access = { cohort, authorizationIdentity };
 		const input = { ...scope("worker-a"), module: "auth", authorizationIdentity };
 		const read = () => store.drainRecipient({ ...scope("worker-a"), preview: true });
@@ -484,11 +440,8 @@ describe("native feed authorization and sibling claims", () => {
 	});
 
 	it("keeps complete hosted evidence across same-stamp timeouts and invalidates incomplete advances", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-		if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
+		authorizedWorkers("worker-a", "worker-b");
+		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		const apply = (value: HostedFeedPublication) =>
 			expect(
 				store.applyHostedModulePublication({ cohort, authorizationIdentity, publication: value }),
@@ -509,9 +462,7 @@ describe("native feed authorization and sibling claims", () => {
 			["worker-a", "auth"],
 			["worker-b", "db"],
 		])
-			expect(
-				store.recordHostedModuleWatch({ ...scope(agentId), module, authorizationIdentity }),
-			).toBe(true);
+			expect(watchModule(agentId, module, authorizationIdentity)).toBe(true);
 
 		const missing = { module: "db", edges: null };
 		apply(publication(1, [{ module: "auth", edges: [] }, missing]));
@@ -555,11 +506,8 @@ describe("native feed authorization and sibling claims", () => {
 		"supersession",
 		"retirement",
 	])("reports a missed hosted notice only to its preview recipient after %s", (loss) => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-		if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
+		authorizedWorkers("worker-a", "worker-b");
+		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		const access = { cohort, authorizationIdentity };
 		const watcher = scope("worker-a");
 		const sibling = scope("worker-b");
@@ -568,9 +516,7 @@ describe("native feed authorization and sibling claims", () => {
 			if (!claimId) throw new Error("Fixture seed was not claimed");
 			expect(store.markEmitted({ ...initial, claimId })).toBe(true);
 		}
-		expect(
-			store.recordHostedModuleWatch({ ...watcher, module: "auth", authorizationIdentity }),
-		).toBe(true);
+		expect(watchModule(watcher, "auth", authorizationIdentity)).toBe(true);
 		const apply = (value: HostedFeedPublication) =>
 			expect(store.applyHostedModulePublication({ ...access, publication: value })).toBe(true);
 		const changed: HostedFeedPublication["modules"] = [{ module: "auth", edges: [["auth", "db"]] }];
@@ -594,9 +540,7 @@ describe("native feed authorization and sibling claims", () => {
 		expect(store.drainRecipient({ ...sibling, preview: true })).toMatchObject(quiet);
 		const preview = () => store.drainRecipient({ ...watcher, preview: true });
 		expect(preview()).toMatchObject({ ...quiet, hostedGap: true });
-		const wire = JSON.parse(
-			readFileSync(join(feedRoot(options()), "state", `${cohort}.json`), "utf8"),
-		);
+		const wire = readState();
 		expect(wire.recipients).toContainEqual(
 			expect.objectContaining({ agentId: watcher.agentId, pendingClaims: [] }),
 		);
@@ -613,25 +557,13 @@ describe("native feed authorization and sibling claims", () => {
 		false,
 		true,
 	])("counts only the hosted notice confirmed in a mixed batch (visible=%s)", (visible) => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-		if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
+		authorizedWorkers("worker-a", "worker-b");
+		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		const access = { cohort, authorizationIdentity };
 		const watcher = scope("worker-a");
 		const preview = () => store.drainRecipient({ ...watcher, preview: true });
-		expect(
-			store.recordHostedModuleWatch({ ...watcher, module: "auth", authorizationIdentity }),
-		).toBe(true);
-		expect(
-			store.publishFinding({
-				...scope("worker-b"),
-				kind: "invalidation",
-				summary: "Saved file changed.",
-				references: ["src/shared.ts"],
-			}),
-		).not.toBeNull();
+		expect(watchModule(watcher, "auth", authorizationIdentity)).toBe(true);
+		expect(finding("worker-b", "invalidation", "Saved file changed.")).not.toBeNull();
 		const first = publication(1, [{ module: "auth", edges: [] }]);
 		const changed = publication(2, [{ module: "auth", edges: [["auth", "db"]] }]);
 		expect(store.applyHostedModulePublication({ ...access, publication: first })).toBe(true);
@@ -660,16 +592,12 @@ describe("native feed authorization and sibling claims", () => {
 	});
 
 	it("keeps individually current hosted IDs when a selected batch is partly stale", () => {
-		authorize();
-		recipient("worker-a");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-		if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
+		authorizedWorkers("worker-a");
+		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		const watcher = scope("worker-a");
 		const access = { cohort, authorizationIdentity };
 		for (const module of ["auth", "db"])
-			expect(store.recordHostedModuleWatch({ ...watcher, module, authorizationIdentity })).toBe(
-				true,
-			);
+			expect(watchModule(watcher, module, authorizationIdentity)).toBe(true);
 		const first = publication(1, [
 			{ module: "auth", edges: [] },
 			{ module: "db", edges: [] },
@@ -695,20 +623,11 @@ describe("native feed authorization and sibling claims", () => {
 	});
 
 	it("distinguishes terminal overlap exclusions from temporary store contention", () => {
-		authorize();
-		recipient("worker-a");
+		authorizedWorkers("worker-a");
 		const path = "src/shared.ts";
-		expect(store.recordObservation({ ...scope("worker-a"), paths: [path], kind: "read" })).toBe(
-			true,
-		);
+		expect(observe("worker-a", [path], "read")).toBe(true);
 		const [observation] = store.readObservations({ cohort });
-		const input = {
-			...scope("worker-a"),
-			observationId: observation.id,
-			path,
-			provenance: { head: "a".repeat(40), fingerprint: "b".repeat(64) },
-			authorizationIdentity: store.currentAuthorizationIdentity({ cohort })!,
-		};
+		const input = overlapInput("worker-a", observation.id, path);
 		expect(store.publishOverlap(input)).toBe("irrelevant");
 		recipient("worker-b");
 		expect(
@@ -721,9 +640,7 @@ describe("native feed authorization and sibling claims", () => {
 		expect(store.publishOverlap(input)).toBe("published");
 	});
 	it("rejects undeliverable reports and defers a valid report until the seed fits", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
+		authorizedWorkers("worker-a", "worker-b");
 		const finding = {
 			...scope("worker-a"),
 			kind: "reported" as const,
@@ -744,6 +661,11 @@ describe("native feed authorization and sibling claims", () => {
 				authorizationIdentity: seed.authorizationIdentity,
 			}),
 		).toBe(true);
+		expect(store.drainRecipient({ ...scope("worker-b"), maxChars: 1 })).toMatchObject({
+			events: [],
+			gap: false,
+			claimId: null,
+		});
 		expect(
 			store
 				.drainRecipient({ ...scope("worker-b"), maxChars: 160 })
@@ -751,92 +673,68 @@ describe("native feed authorization and sibling claims", () => {
 		).toEqual(["Saved file changed."]);
 	});
 	it("replays retained events when a worker learns a path later, but never across roots", () => {
-		authorize();
-		recipient("worker-a");
+		authorizedWorkers("worker-a");
 		recipient("worker-b", []);
-		store.publishFinding({
-			...scope("worker-a"),
-			kind: "reported",
-			references: ["src/shared.ts"],
-			summary: "Shared contract discovered.",
-		});
+		finding("worker-a", "reported", "Shared contract discovered.");
 		expect(store.drainRecipient(scope("worker-b"))?.events).toHaveLength(0);
-		store.recordObservation({ ...scope("worker-b"), paths: ["src/shared.ts"] });
+		observe("worker-b", ["src/shared.ts"]);
 		expect(store.drainRecipient(scope("worker-b"))?.events).toHaveLength(1);
 		const other = { ...scope("worker-d"), rootId: "another-root" };
 		store.registerFeedRoot({ ...other, checkout });
 		store.registerRecipient({ ...other, checkout, interests: ["src/shared.ts"] });
 		expect(store.drainRecipient(other)?.events).toHaveLength(0);
 	});
-	it("does not claim a report that cannot fit the current packet", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
-		const seed = store.drainRecipient(scope("worker-b"))!;
-		store.markEmitted({
-			...scope("worker-b"),
-			claimId: seed.claimId!,
-			authorizationIdentity: seed.authorizationIdentity,
-		});
-		store.publishFinding({
+	it("checks a worker's root record under the lock that verifies its proof", () => {
+		authorizedWorkers("worker-a");
+		const packet = store.drainRecipient(scope("worker-a"))!;
+		const roots = join(feedRoot(options()), "roots", cohort);
+		const name = `${feedHash(rootId)}.json`;
+		const record = JSON.parse(readFileSync(join(roots, name), "utf8"));
+		writeFeedJSON(roots, name, { ...record, signIn: randomUUID() }, 4096);
+		const emitted = {
 			...scope("worker-a"),
-			kind: "reported",
-			references: ["src/shared.ts"],
-			summary: "A valid compact report.",
+			claimId: packet.claimId!,
+			authorizationIdentity: packet.authorizationIdentity,
+		};
+		expect(store.registerRecipient({ ...scope("worker-a"), checkout })).toBe(false);
+		expect(observe("worker-a", ["src/shared.ts"])).toBe(false);
+		expect(store.recipientCapability(scope("worker-a"))).toBeNull();
+		expect(store.drainRecipient(scope("worker-a"))).toBeNull();
+		expect(store.markEmitted(emitted)).toBe(false);
+		expect(store.registerFeedRoot({ cohort, rootId, checkout })).toBe(true);
+		expect(store.markEmitted(emitted)).toBe(true);
+	});
+	it("applies the full load's dormant-proof rule when a check reads only the scope", () => {
+		authorizedWorkers("worker-a");
+		const access = store.readAccessProof({ cohort });
+		const bound = store.currentAuthorizationIdentity({ cohort });
+		const state = readState();
+		writeState({ ...state, dormantHostedProof: access, hostedScope: "f".repeat(64) });
+		expect(store.readAccessProof({ cohort })).toEqual(access);
+		expect(store.readProducerState({ cohort })).toEqual({});
+		expect(store.currentScope({ cohort })).toEqual({ authorizationIdentity: bound, producer: {} });
+		expect(store.drainRecipient(scope("worker-a"))).not.toBeNull();
+		writeState({
+			...readState(),
+			dormantHostedProof: access,
+			hostedScope: bound,
+			hostedWatches: [],
 		});
-		expect(store.drainRecipient({ ...scope("worker-b"), maxChars: 1 })).toMatchObject({
-			events: [],
-			gap: false,
-			claimId: null,
-		});
-		expect(store.drainRecipient(scope("worker-b"))?.events).toHaveLength(1);
+		expect(store.readAccessProof({ cohort })).toBeNull();
+		expect(store.readProducerState({ cohort })).toBeNull();
+		expect(store.currentScope({ cohort })).toBeNull();
+		expect(store.drainRecipient(scope("worker-a"))).toBeNull();
 	});
 	it("withdraws expired access and clears retained data when the epoch changes", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
-		store.publishFinding({
-			...scope("worker-a"),
-			kind: "reported",
-			references: ["src/shared.ts"],
-			summary: "An old authorized report.",
-		});
+		authorizedWorkers("worker-a", "worker-b");
+		finding("worker-a", "reported", "An old authorized report.");
 		time += 60_001;
 		expect(store.drainRecipient(scope("worker-b"))).toBeNull();
 		authorize(2);
 		expect(store.drainRecipient(scope("worker-b"))?.events).toHaveLength(0);
 	});
-	it("consumes a local share receipt once and rejects accepted labels and path escapes", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
-		const recipientToken = store.recipientCapability(scope("worker-a"))!;
-		const receiptId = store.createShareReceipt({
-			cohort,
-			recipientToken,
-			finding: { kind: "reported", summary: "A bounded report.", references: ["src/shared.ts"] },
-		})!;
-		expect(store.consumeShareReceipt({ ...scope("worker-a"), receiptId })).not.toBeNull();
-		expect(store.consumeShareReceipt({ ...scope("worker-a"), receiptId })).toBeNull();
-		expect(
-			store.createShareReceipt({
-				cohort,
-				recipientToken,
-				finding: { kind: "accepted" as "reported", summary: "spoof", references: [] },
-			}),
-		).toBeNull();
-		expect(
-			store.publishFinding({
-				...scope("worker-a"),
-				kind: "reported",
-				summary: "escape",
-				references: ["../secret"],
-			}),
-		).toBeNull();
-	});
 	it("atomically fences targeted invalidation and stale proof or worker publication", () => {
-		const old = authorize();
-		recipient("worker-a");
+		const old = authorizedWorkers("worker-a");
 		const revision = store.readScopeRevision({ cohort })!,
 			authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		expect(store.clearFeedScope({ cohort, expectedRevision: revision })).toBe(true);
@@ -845,20 +743,13 @@ describe("native feed authorization and sibling claims", () => {
 		authorize(2);
 		recipient("worker-a");
 		expect(
-			store.publishFinding({
-				...scope("worker-a"),
-				kind: "reported",
-				summary: "Old report.",
-				references: ["src/shared.ts"],
-				authorizationIdentity,
-			}),
+			finding("worker-a", "reported", "Old report.", undefined, { authorizationIdentity }),
 		).toBeNull();
 		expect(store.clearFeedScope({ cohort, expectedRevision: revision })).toBe(false);
 		expect(store.readAccessProof({ cohort })).not.toBeNull();
 	});
 	it("rejects a claimed old proof at handoff and a retargeted checkout", () => {
-		authorize();
-		recipient("worker-a");
+		authorizedWorkers("worker-a");
 		const packet = store.drainRecipient(scope("worker-a"))!;
 		authorize(2);
 		expect(
@@ -875,26 +766,32 @@ describe("native feed authorization and sibling claims", () => {
 		expect(store.readAccessProof({ cohort })).toBeNull();
 	});
 	it("binds a share capability and receipt to one live child and one proof", () => {
-		authorize();
-		recipient("worker-a");
-		recipient("worker-b");
+		authorizedWorkers("worker-a", "worker-b");
 		const recipientToken = store.recipientCapability(scope("worker-a"))!;
-		const finding = {
+		const body = {
 			kind: "reported" as const,
 			summary: "A compact report.",
 			references: ["src/shared.ts"],
 		};
-		const receiptId = store.createShareReceipt({ cohort, recipientToken, finding })!;
+		const receiptId = store.createShareReceipt({ cohort, recipientToken, finding: body })!;
 		expect(store.consumeShareReceipt({ ...scope("worker-b"), receiptId })).toBeNull();
 		expect(store.consumeShareReceipt({ ...scope("worker-a"), receiptId })).not.toBeNull();
+		expect(store.consumeShareReceipt({ ...scope("worker-a"), receiptId })).toBeNull();
+		expect(
+			store.createShareReceipt({
+				cohort,
+				recipientToken,
+				finding: { kind: "accepted" as "reported", summary: "spoof", references: [] },
+			}),
+		).toBeNull();
+		expect(finding("worker-a", "reported", "escape", ["../secret"])).toBeNull();
 		authorize(2);
 		recipient("worker-a");
-		expect(store.createShareReceipt({ cohort, recipientToken, finding })).toBeNull();
+		expect(store.createShareReceipt({ cohort, recipientToken, finding: body })).toBeNull();
 		expect(store.recipientCapability(scope("worker-a"))).not.toBe(recipientToken);
 	});
 	it("refuses credential or source-shaped report content and references before persistence", () => {
-		authorize();
-		recipient("worker-a");
+		authorizedWorkers("worker-a");
 		const recipientToken = store.recipientCapability(scope("worker-a"))!;
 		for (const summary of [
 			"ghp_fixture_not_a_real_credential",
@@ -903,14 +800,7 @@ describe("native feed authorization and sibling claims", () => {
 			"const value = 1;",
 			"```code```",
 		]) {
-			expect(
-				store.publishFinding({
-					...scope("worker-a"),
-					kind: "reported",
-					summary,
-					references: ["src/shared.ts"],
-				}),
-			).toBeNull();
+			expect(finding("worker-a", "reported", summary)).toBeNull();
 			expect(
 				store.createShareReceipt({
 					cohort,
@@ -924,38 +814,23 @@ describe("native feed authorization and sibling claims", () => {
 			"src/key?api_key=fixture",
 			"src/secret=fixture.ts",
 		]) {
-			expect(
-				store.publishFinding({
-					...scope("worker-a"),
-					kind: "reported",
-					summary: "A report.",
-					references: [reference],
-				}),
-			).toBeNull();
-			expect(store.recordObservation({ ...scope("worker-a"), paths: [reference] })).toBe(false);
+			expect(finding("worker-a", "reported", "A report.", [reference])).toBeNull();
+			expect(observe("worker-a", [reference])).toBe(false);
 		}
 		expect(
 			readFileSync(join(feedRoot(options()), "state", `${cohort}.json`), "utf8"),
 		).not.toContain("fixture-only");
 	});
 	it("expires abandoned data on disk and never jams on byte-heavy observations", () => {
-		authorize();
-		recipient("worker-a");
+		authorizedWorkers("worker-a");
 		for (let i = 0; i < 40; i++)
 			expect(
-				store.recordObservation({
-					...scope("worker-a"),
-					paths: Array.from({ length: 16 }, (_, j) => `src/${i}-${j}-${"x".repeat(450)}.ts`),
-				}),
+				observe(
+					"worker-a",
+					Array.from({ length: 16 }, (_, j) => `src/${i}-${j}-${"x".repeat(450)}.ts`),
+				),
 			).toBe(true);
-		expect(
-			store.publishFinding({
-				...scope("worker-a"),
-				kind: "reported",
-				summary: "Still usable.",
-				references: ["src/shared.ts"],
-			}),
-		).not.toBeNull();
+		expect(finding("worker-a", "reported", "Still usable.")).not.toBeNull();
 		time += 30 * 60_000 + 1;
 		expect(store.pruneExpired({ limit: 64 })).toBeGreaterThan(0);
 		const base = feedRoot(options());
@@ -969,7 +844,7 @@ describe("native feed authorization and sibling claims", () => {
 			if (visited.has(file)) return;
 			visited.add(file);
 			const text = readFileSync(file, "utf8");
-			expect(text).not.toMatch(/from\s+["']node:(?:child_process|https?|net|tls)["']/);
+			expect(text).not.toMatch(/from\s+["']node:(?:child_process|https?|module|net|tls)["']/);
 			for (const match of text.matchAll(/from\s+["'](\.\.?\/[^"']+)["']/g))
 				visit(resolve(dirname(file), match[1]));
 		}
@@ -979,26 +854,17 @@ describe("native feed authorization and sibling claims", () => {
 });
 
 describe("authorized native session accounting", () => {
-	const state = () =>
-		JSON.parse(readFileSync(join(feedRoot(options()), "state", `${cohort}.json`), "utf8"));
+	const state = readState;
 	const revision = () => liveRecapRevision(store.readAccessProof({ cohort }));
 	const recap = () => summarizeFeedRuns(state(), time, revision());
 	function start(head = "ref: refs/heads/main\n") {
 		writeFileSync(join(checkout, ".git", "HEAD"), head, { mode: 0o600 });
-		authorize();
-		recipient("writer");
-		recipient("reader");
+		authorizedWorkers("writer", "reader");
 		expect(
 			store.recordRecapBoundary({ cohort, rootId, actor: "parent", event: "SessionStart" }),
 		).toBe(true);
 		for (const agent of ["writer", "reader"])
-			expect(
-				store.registerRecipient({
-					...scope(agent),
-					checkout,
-					recapBoundary: { actor: "worker", event: "SubagentStart" },
-				}),
-			).toBe(true);
+			expect(workerBoundary(agent, { actor: "worker", event: "SubagentStart" })).toBe(true);
 	}
 	it("accounts each approved share stage and only confirmed rendered rows, without storing their text or references in recap", () => {
 		start();
@@ -1017,11 +883,7 @@ describe("authorized native session accounting", () => {
 		expect(recap().runs[0]).toMatchObject({ workers: 2, acceptedShares: 1, publishedShares: 0 });
 		const shared = store.consumeShareReceipt({ ...writer, receiptId: receipt })!;
 		expect(store.consumeShareReceipt({ ...writer, receiptId: receipt })).toBeNull();
-		const change = store.publishFinding({
-			...writer,
-			kind: "invalidation",
-			references: ["src/shared.ts"],
-		})!;
+		const change = finding(writer, "invalidation")!;
 		const read = {
 			...reader,
 			kind: "read",
@@ -1083,9 +945,7 @@ describe("authorized native session accounting", () => {
 		const reader = scope("reader");
 		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
 		const access = { cohort, authorizationIdentity };
-		expect(
-			store.recordHostedModuleWatch({ ...reader, module: "auth", authorizationIdentity }),
-		).toBe(true);
+		expect(watchModule(reader, "auth", authorizationIdentity)).toBe(true);
 		const baseline = publication(1, [{ module: "auth", edges: [] }]);
 		const changed = publication(2, [{ module: "auth", edges: [["auth", "db"]] }]);
 		for (const published of [baseline, changed])
@@ -1097,7 +957,7 @@ describe("authorized native session accounting", () => {
 		if (mode === "missing") delete run.pending;
 		else if (mode === "previous claim") run.pending[0].id = randomUUID();
 		else if (mode === "malformed") run.pending[0].events = "bad";
-		writeFeedJSON(join(feedRoot(options()), "state"), `${cohort}.json`, snapshot, 262144);
+		writeState(snapshot);
 
 		const mark = {
 			...reader,
@@ -1128,11 +988,7 @@ describe("authorized native session accounting", () => {
 	it("supersedes a single outstanding claim with a gap and rejects acknowledgements for the old claim or its events", () => {
 		start();
 		const reader = scope("reader");
-		const row = store.publishFinding({
-			...scope("writer"),
-			kind: "invalidation",
-			references: ["src/shared.ts"],
-		})!;
+		const row = finding("writer", "invalidation")!;
 		const first = store.drainRecipient(reader)!;
 		expect(first.events.map((e) => e.id)).toEqual([row.id]);
 		const second = store.drainRecipient(reader)!;
@@ -1167,13 +1023,7 @@ describe("authorized native session accounting", () => {
 		expect(store.recordRecapBoundary(anchor)).toBe(true);
 		expect(store.recordRecapBoundary(anchor)).toBe(true);
 		for (const id of ["writer", "reader"])
-			expect(
-				store.registerRecipient({
-					...scope(id),
-					checkout,
-					recapBoundary: { ...anchor, actor: "worker" },
-				}),
-			).toBe(true);
+			expect(workerBoundary(id, { ...anchor, actor: "worker" })).toBe(true);
 		expect(store.recordRecapBoundary({ ...anchor, tool: "shell", toolUseId: undefined })).toBe(
 			true,
 		);
@@ -1215,15 +1065,11 @@ describe("authorized native session accounting", () => {
 		for (let n = 0; n < 2; n++) {
 			expect(store.recordRecapBoundary({ ...call, toolUseId: "call-extra" })).toBe(true);
 			expect(
-				store.registerRecipient({
-					...scope("reader"),
-					checkout,
-					recapBoundary: {
-						event: "PostToolUse",
-						actor: "worker",
-						tool: "Read",
-						toolUseId: "call-worker",
-					},
+				workerBoundary("reader", {
+					event: "PostToolUse",
+					actor: "worker",
+					tool: "Read",
+					toolUseId: "call-worker",
 				}),
 			).toBe(true);
 		}
@@ -1239,7 +1085,7 @@ describe("authorized native session accounting", () => {
 		["ref: refs/heads/main", "a".repeat(40)],
 		["a".repeat(40), "b".repeat(40)],
 	])("rejects old reads and writes immediately on a Git HEAD change from %s to %s", (before, after) => {
-		start(before + "\n");
+		start(`${before}\n`);
 		const previous = recap().runs[0].runRef;
 		const boundary = {
 			cohort,
@@ -1249,21 +1095,17 @@ describe("authorized native session accounting", () => {
 			tool: "shell",
 			toolUseId: "after-change",
 		};
-		writeFileSync(join(checkout, ".git", "HEAD"), after + "\n");
+		writeFileSync(join(checkout, ".git", "HEAD"), `${after}\n`);
 		expect(store.readAccessProof({ cohort })).not.toBeNull();
 		expect(recap()).toEqual({ coverage: "unknown", runs: [] });
 		expect(store.recordRecapBoundary(boundary)).toBe(false);
 		expect(state().recap).toBeUndefined();
 		expect(
-			store.registerRecipient({
-				...scope("reader"),
-				checkout,
-				recapBoundary: {
-					actor: "worker",
-					event: "PostToolUse",
-					tool: "Read",
-					toolUseId: "after-change",
-				},
+			workerBoundary("reader", {
+				actor: "worker",
+				event: "PostToolUse",
+				tool: "Read",
+				toolUseId: "after-change",
 			}),
 		).toBe(true);
 		expect(recap()).toEqual({ coverage: "unknown", runs: [] });
@@ -1303,16 +1145,10 @@ describe("authorized native session accounting", () => {
 		start();
 		const reader = scope("reader");
 		const writer = scope("writer");
-		const row = store.publishFinding({
-			...writer,
-			kind: "reported",
-			references: ["src/shared.ts"],
-		})!;
+		const row = finding(writer, "reported")!;
 		const claim = store.drainRecipient(reader)!;
 		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		expect(
-			store.recordHostedModuleWatch({ ...reader, module: "auth", authorizationIdentity }),
-		).toBe(true);
+		expect(watchModule(reader, "auth", authorizationIdentity)).toBe(true);
 		const snapshot = state();
 		const entry = snapshot.recipients.find(
 			(r: { agentId: string }) => r.agentId === reader.agentId,
@@ -1329,17 +1165,12 @@ describe("authorized native session accounting", () => {
 		// Simulate a prior loader's retained fields at the hard byte cap.
 		snapshot.padding = "";
 		snapshot.padding = "x".repeat(262144 - Buffer.byteLength(JSON.stringify(snapshot)) - 16);
-		writeFeedJSON(join(feedRoot(options()), "state"), `${cohort}.json`, snapshot, 262144);
-		const preview = store.publishFinding({
-			...writer,
-			kind: "fact",
-			previewOnly: true,
-			references: ["src/shared.ts"],
-		});
+		writeState(snapshot);
+		const preview = finding(writer, "fact", undefined, undefined, { previewOnly: true });
 		expect(preview).not.toBeNull();
 		const saved = state();
 		expect(saved.events.map((e: { id: string }) => e.id)).toEqual([row.id]);
-		expect(saved.previewEvents.map((e: { id: string }) => e.id)).toEqual([preview!.id]);
+		expect(saved.previewEvents.map((e: { id: string }) => e.id)).toEqual([preview?.id]);
 		expect(saved.hostedWatches).toHaveLength(1);
 		expect(saved.recipients).toHaveLength(snapshot.recipients.length);
 		expect(saved.previewEviction).toBe(snapshot.previewEviction);
@@ -1358,14 +1189,10 @@ describe("authorized native session accounting", () => {
 			"unknown",
 		);
 		expect(summarizeFeedRuns(st, time + 30 * 60_000, revision()).coverage).toBe("unknown");
-		const event = store.publishFinding({
-			...scope("writer"),
-			kind: "reported",
-			references: ["src/shared.ts"],
-		})!;
+		const event = finding("writer", "reported")!;
 		for (let i = 0; i < 10; i++) {
 			time++;
-			const id = "session-" + i;
+			const id = `session-${i}`;
 			expect(store.registerFeedRoot({ cohort, rootId: id, checkout })).toBe(true);
 			expect(
 				store.recordRecapBoundary({ cohort, rootId: id, actor: "parent", event: "SessionStart" }),
@@ -1376,5 +1203,318 @@ describe("authorized native session accounting", () => {
 		expect(store.drainRecipient(scope("reader"))?.events.map((e) => e.id)).toContain(event.id);
 		expect(store.clearFeedScope({ cohort })).toBe(true);
 		expect(recap().coverage).toBe("unknown");
+	});
+});
+
+describe("verified same-job sibling save pilot", () => {
+	function joinWorker(agentId: string, job = rootId, enabled = true) {
+		expect(store.registerFeedRoot({ cohort, rootId: job, checkout })).toBe(true);
+		expect(
+			store.registerRecipient({
+				cohort,
+				rootId: job,
+				agentId,
+				checkout,
+				savePilot: enabled,
+				saveStart: enabled,
+				recapBoundary: { actor: "worker", event: "SubagentStart" },
+			}),
+		).toBe(true);
+	}
+	function active(agentId: string, job = rootId) {
+		const proof = store.readAccessProof({ cohort });
+		return {
+			cohort,
+			rootId: job,
+			agentId,
+			authorizationIdentity: feedAuthorizationIdentity(proof)!,
+			revision: proof?.recapRevision ?? "",
+		};
+	}
+	function begin(toolUseId: string, writer = "writer") {
+		const saveAttempt = randomUUID(),
+			input = active(writer);
+		expect(
+			store.registerRecipient({
+				...input,
+				checkout,
+				savePilot: true,
+				saveAttempt,
+				recapBoundary: { actor: "worker", event: "PostToolUse", tool: "Edit", toolUseId },
+			}),
+		).toBe(true);
+		return { ...input, toolUseId, saveAttempt };
+	}
+	function save(id: string, paths = ["src/provider.ts"], writer = "writer") {
+		return store.recordNativeSave({ ...begin(id, writer), paths });
+	}
+
+	function pilotRuns() {
+		const state = readState();
+		return summarizeNativeSaves(state, time, liveRecapRevision(store.readAccessProof({ cohort })))
+			?.runs;
+	}
+	const receipt = (claimId: string, worker = active("reader")) => ({ ...worker, claimId });
+	const verifiedRead = (toolUseId: string, savePilot = true) =>
+		store.recordObservation({
+			...scope("reader"),
+			paths: ["src/provider.ts"],
+			savePilot,
+			kind: "read",
+			qualified: true,
+			toolUseId,
+		});
+	function claim(actor = "reader", budget = 300, job = rootId) {
+		return store.drainNativeSaves({ ...active(actor, job), maxBytes: budget });
+	}
+	beforeEach(() => {
+		writeFileSync(join(checkout, ".git", "HEAD"), "ref: refs/heads/main\n");
+		authorize();
+		joinWorker("writer");
+		joinWorker("reader");
+	});
+
+	it("snapshots existing enrolled siblings, including a child that has never seen the file", () => {
+		joinWorker("unrelated", "other-root");
+		joinWorker("off", rootId, false);
+		const firstBoundary = begin("edit-1");
+		joinWorker("late");
+		expect(store.recordNativeSave({ ...firstBoundary, paths: ["src/provider.ts"] })).toBe(true);
+		expect(observe("late", ["src/provider.ts"])).toBe(true);
+		expect(claim("late")).toBeNull();
+		expect(claim("writer")).toBeNull();
+		expect(claim("off")).toBeNull();
+		expect(claim("unrelated", 300, "other-root")).toBeNull();
+		expect(store.drainRecipient(scope("reader"))?.events).toEqual([]);
+		const first = claim()!;
+		expect(first.paths).toEqual(["src/provider.ts"]);
+		expect(claim()).toBeNull();
+		expect(save("edit-1")).toBe(false);
+		const delivered = receipt(first.claimId);
+		expect(store.isNativeSaveClaimCurrent(delivered)).toBe(true);
+		expect(store.markNativeSaveEmitted(delivered)).toBe(true);
+		expect(store.markNativeSaveEmitted(delivered)).toBe(false);
+		expect(verifiedRead("read-1")).toBe(true);
+		expect(verifiedRead("read-1")).toBe(true);
+		const runs = pilotRuns();
+		expect(runs?.find((r) => r.captured)).toMatchObject({
+			captured: 1,
+			paths: 1,
+			opportunities: 1,
+			claimed: 1,
+			emitted: 1,
+			followupReads: 1,
+			followupEdits: 0,
+		});
+		expect(JSON.stringify(runs)).not.toContain("provider.ts");
+	});
+
+	it.each([
+		9, 20,
+	])("delivers all %s verified paths over bounded packets and coalesces equal/repeated saves", (size) => {
+		const paths = Array.from({ length: size }, (_, i) => `src/p${i}.ts`);
+		expect(save("batch-a", paths)).toBe(true);
+		expect(save("batch-b", paths)).toBe(true);
+		expect(claim("reader", 4)).toBeNull();
+		const seen = [];
+		for (let i = 0; i < size; i++) {
+			const p = claim();
+			if (!p) break;
+			expect(p.paths.length).toBeLessThanOrEqual(8);
+			expect(
+				p.paths.reduce((n, path) => n + 1 + Buffer.byteLength(formatNativeSave(path)), 0),
+			).toBeLessThanOrEqual(300);
+			expect(store.markNativeSaveEmitted(receipt(p.claimId))).toBe(true);
+			seen.push(...p.paths);
+		}
+		expect(seen.sort()).toEqual([...paths].sort());
+		expect(pilotRuns()?.[0]).toMatchObject({
+			captured: 2,
+			paths: size * 2,
+			opportunities: size * 2,
+			claimed: size,
+			emitted: size,
+			coalesced: size,
+		});
+	});
+
+	it("preserves enrollment across unknown hosts without credit or new capture on those boundaries", () => {
+		const unknown = { ...active("reader"), checkout, saveAttempt: randomUUID() };
+		expect(store.registerRecipient({ ...unknown, agentId: "unproven", saveStart: true })).toBe(
+			true,
+		);
+		const recapBoundary = {
+			actor: "worker",
+			event: "PostToolUse",
+			tool: "Edit",
+			toolUseId: "unverified",
+		} as const;
+		expect(store.registerRecipient({ ...unknown, recapBoundary })).toBe(true);
+		expect(
+			store.recordNativeSave({ ...unknown, toolUseId: recapBoundary.toolUseId, paths: ["a.ts"] }),
+		).toBe(false);
+		expect(save("real")).toBe(true);
+		expect(claim("unproven")).toBeNull();
+		expect(store.markNativeSaveEmitted(receipt(claim()!.claimId))).toBe(true);
+		expect(verifiedRead("unknown-host", false)).toBe(true);
+		expect(pilotRuns()?.[0].followupReads).toBe(0);
+		expect(verifiedRead("proven-host")).toBe(true);
+		expect(pilotRuns()?.[0].followupReads).toBe(1);
+		expect(store.registerRecipient({ ...unknown, savePilot: false })).toBe(true);
+		expect(save("after-opt-out")).toBe(false);
+		expect(claim()).toBeNull();
+	});
+
+	it("releases a known pre-output failure, but an ambiguous write is never replayed", () => {
+		expect(save("a")).toBe(true);
+		const first = claim()!;
+		expect(store.releaseNativeSaveClaim(receipt(first.claimId))).toBe(true);
+		const retry = claim()!;
+		expect(retry.paths).toEqual(first.paths);
+		expect(claim()).toBeNull();
+		expect(save("b", ["src/second.ts"])).toBe(true);
+		const later = claim()!;
+		expect(later.paths).toEqual(["src/second.ts"]);
+		expect(store.isNativeSaveClaimCurrent(receipt(retry.claimId))).toBe(false);
+		expect(store.releaseNativeSaveClaim(receipt(retry.claimId))).toBe(false);
+		expect(store.markNativeSaveEmitted(receipt(later.claimId))).toBe(true);
+		expect(pilotRuns()?.[0]).toMatchObject({ claimed: 3, emitted: 1 });
+	});
+
+	it("renews the same scope without losing its audience, invalidates old claims on branch or epoch change, and requires a fresh join", () => {
+		expect(save("a")).toBe(true);
+		const oldReader = active("reader");
+		time += 1500;
+		authorize();
+		joinWorker("reader");
+		const p = claim()!;
+		expect(store.isNativeSaveClaimCurrent(receipt(p.claimId, oldReader))).toBe(true);
+		writeFileSync(join(checkout, ".git", "HEAD"), "ref: refs/heads/new\n");
+		expect(store.isNativeSaveClaimCurrent(receipt(p.claimId, oldReader))).toBe(false);
+		expect(pilotRuns()).toBeUndefined();
+		authorize(2);
+		expect(store.markNativeSaveEmitted(receipt(p.claimId, oldReader))).toBe(false);
+		expect(save("a")).toBe(false); // A delayed ordinary callback cannot bind to a new proof.
+		joinWorker("writer");
+		expect(save("b")).toBe(false);
+		joinWorker("reader");
+		expect(claim()).toBeNull();
+		expect(save("c")).toBe(true);
+		const q = claim()!;
+		expect(store.clearFeedScope({ cohort })).toBe(true);
+		expect(store.markNativeSaveEmitted(receipt(q.claimId, oldReader))).toBe(false);
+	});
+
+	it("keeps a burst of saves outside existing findings, preview events, and their packet budget", () => {
+		for (let i = 0; i < 13; i++) joinWorker(`worker-${i}`);
+		joinWorker("last");
+		joinWorker("seventeenth");
+		// The maximum active audience is 15 siblings. An overflow worker gets no path data.
+		expect(
+			store.registerRecipient({ ...scope("reader"), checkout, interests: ["src/existing.ts"] }),
+		).toBe(true);
+		for (const [kind, previewOnly] of [
+			["reported", false],
+			["invalidation", false],
+			["fact", true],
+		] as const)
+			expect(
+				store.publishFinding({
+					...scope("writer"),
+					kind,
+					...(previewOnly ? { previewOnly: true as const } : {}),
+					summary: "Existing event.",
+					references: ["src/existing.ts"],
+				}),
+			).toBeTruthy();
+		const paths = Array.from({ length: 20 }, (_, i) => `src/f${i}.ts`);
+		for (let i = 0; i < 3; i++) expect(save(`burst-${i}`, paths, `worker-${i}`)).toBe(true);
+		expect(save("overflow", paths)).toBe(false);
+		expect(claim("seventeenth")).toBeNull();
+		expect(claim("reader", 0)).toBeNull();
+		expect(
+			store.drainRecipient({ ...scope("reader"), preview: true })?.events.map((e) => e.kind),
+		).toEqual(["reported", "invalidation", "fact"]);
+		expect(pilotRuns()?.[0]).toMatchObject({ captured: 3, paths: 60, opportunities: 900 });
+		expect(pilotRuns()?.[0].capacityMisses).toBeGreaterThan(0);
+		const state = readState();
+		const all = Buffer.byteLength(JSON.stringify(state));
+		state.padding = "p".repeat(262144 - all - 30);
+		writeState(state);
+		expect(finding("writer", "reported", "Another saved fact.", ["src/existing.ts"])).toBeTruthy();
+		const after = readState();
+		expect(after.events).toHaveLength(3);
+		expect(after.previewEvents).toHaveLength(1);
+		expect(after.nativeSaves?.ops.length ?? 0).toBeLessThan(3);
+		expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThanOrEqual(262144);
+	});
+
+	it("does not turn the replay of an earlier native callback into a post-handoff follow-up", () => {
+		expect(verifiedRead("early")).toBe(true);
+		expect(save("save")).toBe(true);
+		const p = claim()!;
+		expect(store.markNativeSaveEmitted(receipt(p.claimId))).toBe(true);
+		expect(verifiedRead("early")).toBe(true);
+		expect(pilotRuns()?.[0].followupReads).toBe(0);
+		expect(verifiedRead("fresh")).toBe(true);
+		expect(pilotRuns()?.[0].followupReads).toBe(1);
+	});
+
+	it("drops pre-disable saves when a worker withdraws and rejoins", () => {
+		expect(save("a")).toBe(true);
+		const before = claim()!;
+		joinWorker("reader", rootId, false);
+		expect(store.isNativeSaveClaimCurrent(receipt(before.claimId))).toBe(false);
+		expect(save("while-off")).toBe(false);
+		joinWorker("reader");
+		expect(save("while-off")).toBe(false); // Empty original audience stays empty.
+		expect(claim()).toBeNull();
+		expect(save("after")).toBe(true);
+		expect(claim()?.paths).toEqual(["src/provider.ts"]);
+	});
+
+	it("closes a saturated producer and rejects retained identifiers with a non-string type", () => {
+		const snapshot = readState(),
+			r = snapshot.nativeSaves.runs[0],
+			revision = active("writer").revision;
+		r.key = [r.key];
+		expect(summarizeNativeSaves(snapshot, time, revision)).toBeNull();
+		r.key = r.key[0];
+		r.seen = Array.from({ length: 128 }, (_, i) => [i.toString(16).padStart(32, "0"), time - 1]);
+		writeState(snapshot);
+		expect(save("overflow")).toBe(false);
+		// Even if the quota becomes available, the untracked original ID cannot route to a new audience.
+		const released = readState();
+		released.nativeSaves.runs[0].seen = [];
+		writeState(released);
+		joinWorker("later");
+		expect(save("overflow")).toBe(false);
+		expect(claim("later")).toBeNull();
+	});
+
+	it("fails closed on stale captured scope, leaked capability, unsafe paths or missing invocation ID", () => {
+		const send = begin("late");
+		for (const paths of [
+			["../bad.ts"],
+			["src/./x.ts"],
+			["src//x.ts"],
+			[store.recipientCapability(scope("reader"))!],
+			Array.from({ length: 21 }, (_, i) => `p${i}`),
+		])
+			expect(save(randomUUID(), paths)).toBe(false);
+		expect(store.recordNativeSave({ ...send, paths: ["ok"], toolUseId: "" })).toBe(false);
+		expect(store.recordNativeSaveMiss({ ...begin("deadline"), reason: "deadline" })).toBe(true);
+		joinWorker("late");
+		expect(save("deadline")).toBe(false);
+		expect(save("late")).toBe(false); // Prior attempt ended without output.
+		expect(save("large", ["x".repeat(300)])).toBe(false);
+		expect(save("large", ["fits.ts"])).toBe(false);
+		expect(claim("late")).toBeNull();
+		expect(pilotRuns()?.[0]).toMatchObject({ deadlineMisses: 1, captured: 0 });
+		time += 60_001;
+		expect(store.recordNativeSave({ ...send, paths: ["ok"], toolUseId: "late" })).toBe(false);
+		authorize(9);
+		expect(store.recordNativeSave({ ...send, paths: ["ok"], toolUseId: "old" })).toBe(false);
+		expect(claim()).toBeNull();
 	});
 });

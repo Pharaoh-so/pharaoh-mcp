@@ -8,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { readUpdateState, writeUpdateState } from "../runtime/update-notice.mjs";
 import {
 	acquireCredentialsLock,
@@ -109,7 +110,7 @@ export async function updateMemoryHint(
 		const asksRelease = round === 1 && releaseDue;
 		try {
 			const query = asksRelease ? `?proxy=${encodeURIComponent(getPackageVersion())}` : "";
-			const res = await fetch(`${server}/device/project-memory${query}`, {
+			const res = await pharaohFetch(`${server}/device/project-memory${query}`, {
 				headers: { Authorization: `Bearer ${before.access_token}` },
 				redirect: "error",
 				signal: AbortSignal.timeout(TIMEOUT_MS),

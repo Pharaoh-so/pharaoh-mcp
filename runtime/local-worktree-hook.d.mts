@@ -13,6 +13,8 @@ export interface LocalMemoryBinding {
 
 /** Native managed runtime identity and trusted checkout resolver. */
 interface LocalWorktreeHookOptions {
+	/** Recheck this exact prompt epoch before sharing optional project history. */
+	onPrompt?(current: () => boolean): void;
 	/** Negotiated native client family. */
 	client: "claude-code" | "codex";
 	/** Local hash of the exact managed runtime and current sign-in. */
@@ -37,11 +39,47 @@ interface LocalWorktreeHookOptions {
 	now?: number;
 }
 
+/** Source references that the managed hook can use to match prior decisions on-device. */
+export interface FirstPromptDesign {
+	/** Local-only component, caller and token references. */
+	text: string;
+	/** Selected production file in the current checkout. */
+	target: string;
+	/** When true, require a corroborating symbol for every match. */
+	representative: boolean;
+	/** The cited symbols and whether each file is a verified dependency. */
+	references: Array<{ file: string; name: string; direct: boolean }>;
+}
+
+/** Read an eligible repository packet and return a consent-checked local matcher. */
+export function firstPromptMemory(
+	checkout: VerifiedCheckout,
+	options: {
+		client: "codex" | "claude-code";
+		home: string;
+		scope?: { kind: "global" } | { kind: "local"; root: string };
+		credentials: unknown;
+		currentTurn: () => boolean;
+		deadline: number;
+		signal: AbortSignal;
+		send?: (url: string, init: RequestInit) => Promise<Response>;
+	},
+): Promise<((design: FirstPromptDesign) => string) | undefined>;
+
 /**
  * The compiled analysis a hook command runs with. The hook loads it from this
  * package's build (dist/local-host.js), so runtime/ imports nothing from src/.
  */
 export interface LocalWorktreeAnalysis {
+	visualRequest(prompt: string): boolean;
+	/** Return checkout-local design evidence for an identifiable visual request. */
+	readFirstPromptDesign(
+		cwd: string,
+		prompt: string,
+		signal: AbortSignal,
+		deadline?: number,
+		prepare?: (checkout: VerifiedCheckout) => Promise<void>,
+	): Promise<FirstPromptDesign | undefined>;
 	resolveLocalCheckout(cwd: string): CheckoutEvidence;
 	fingerprintLocalSources(
 		checkout: VerifiedCheckout,
@@ -149,7 +187,10 @@ export function consumeLocalWorktreeContext(
 ): VerifiedCheckout | undefined;
 
 /** Check the diagnostic privacy prerequisites without writing a fence. */
-export function localWorktreeDiagnosticsReady(home?: string): boolean;
+export function localWorktreeDiagnosticsReady(
+	home?: string,
+	scope?: { kind: "global" } | { kind: "local"; root: string },
+): boolean;
 
 /** Require proof that automatic memory hooks are inactive before a local shell answer. */
 export function localWorktreeShellReady(root: string, home?: string): boolean;

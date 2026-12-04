@@ -19,8 +19,12 @@ const INSPECT_MSG =
 	"This is Pharaoh's inspection server for directory listings. " +
 	"Connect to https://mcp.pharaoh.so for actual usage.";
 
-/** Run the inspect server on stdio until the client disconnects. */
-export async function runInspect(): Promise<void> {
+/**
+ * Serve the bundled catalog on stdio until the client disconnects: for Glama inspection or,
+ * given `refusal`, on a runtime that can't reach Pharaoh, where every tool call answers with it.
+ * @param refusal - The error every tool call returns; inspection's notice when omitted
+ */
+export async function runInspect(refusal?: string): Promise<void> {
 	let catalog: BundledCatalog;
 	try {
 		catalog = loadBundledCatalog();
@@ -35,7 +39,8 @@ export async function runInspect(): Promise<void> {
 	);
 	server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: catalog.tools }));
 	server.setRequestHandler(CallToolRequestSchema, async () => ({
-		content: [{ type: "text" as const, text: INSPECT_MSG }],
+		content: [{ type: "text" as const, text: refusal ?? INSPECT_MSG }],
+		...(refusal && { isError: true }),
 	}));
 	registerTraceResource(server);
 

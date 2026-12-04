@@ -1,7 +1,15 @@
 /** Independently managed native hooks; memory and unrelated hook definitions are preserved. */
 
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import { RUNTIME_TOOL_NAMES, runtimeUuid } from "./runtime-native.mjs";
@@ -416,4 +424,58 @@ export function syncUpdateNoticeHook(client, hookPath, options = {}) {
 		process.platform === "win32",
 		options.scope,
 	);
+}
+
+/**
+ * Every hook Pharaoh writes carries its family's marker as a word of its command (or, on
+ * Windows, one of its args): `--pharaoh-<family>-v<n>` (runtime, local worktree, update
+ * notice, native feed; scope arguments may follow it), or a project-memory comment,
+ * `# pharaoh-project-memory:` then `user-v1`, `local-v1:<scope key>` or a legacy hash.
+ */
+const PHARAOH_MARK = /(?:^| )(?:--pharaoh-[a-z-]+-v\d+|# pharaoh-[a-z-]+:[\w:-]+)(?: |$)/;
+/** The first two single-quoted shell words of a command: the Node and the script it runs. */
+const NODE_AND_SCRIPT = /^'((?:[^']|'\\'')*)' '((?:[^']|'\\'')*)'/;
+
+/** The Node and script a Pharaoh-marked handler runs; nothing for any other handler. */
+function markedExecutables(handler) {
+	const command = String(handler?.command ?? "");
+	// Windows Claude Code handlers name Node as the command and pass the script and marker as args.
+	if (Array.isArray(handler?.args))
+		return handler.args.some((arg) => PHARAOH_MARK.test(String(arg)))
+			? [command, String(handler.args[0] ?? "")]
+			: [];
+	if (!PHARAOH_MARK.test(command)) return [];
+	const words = NODE_AND_SCRIPT.exec(command);
+	return words ? [words[1], words[2]].map((word) => word.replaceAll("'\\''", "'")) : [];
+}
+
+/**
+ * Pharaoh-marked hooks in a client's hook settings that can't run, because the absolute
+ * Node or script path they name is gone: Node moved, or the settings came from another
+ * machine. Read-only; unmarked hooks are never counted, and settings the hook writers
+ * would refuse to read (or any read failure) report nothing.
+ * @param {"claude-code" | "codex"} client
+ * @param {{ settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv, scope?: { kind: "global" } | { kind: "local", root: string } }} [options]
+ * @returns {Array<{ event: string, missing: string }>} One entry per such handler: its event and the first missing path
+ */
+export function deadPharaohHooks(client, options = {}) {
+	let hooks;
+	try {
+		// `local` reads Windows settings through the same privacy check the hook writers use.
+		const path = options.settingsPath ?? runtimeSettingsPath(client, options);
+		hooks = readHookSettings(client, path, undefined, true).config.hooks;
+	} catch {
+		return [];
+	}
+	if (!hooks || typeof hooks !== "object") return [];
+	const dead = [];
+	for (const [event, groups] of Object.entries(hooks))
+		for (const group of Array.isArray(groups) ? groups : [])
+			for (const handler of Array.isArray(group?.hooks) ? group.hooks : []) {
+				const missing = markedExecutables(handler).find(
+					(path) => isAbsolute(path) && !existsSync(path),
+				);
+				if (missing) dead.push({ event, missing });
+			}
+	return dead;
 }

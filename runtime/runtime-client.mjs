@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pharaohFetch } from "./pharaoh-tls.mjs";
 import {
 	parseRuntimeEvent,
 	RUNTIME_POLICY_VERSION,
@@ -551,7 +552,7 @@ async function request(server, path, body, options, runtimeCredential, stillActi
 	// OAuth lookup can yield. Recheck the local generation immediately
 	// before dispatch so a detached sender cannot resume after cleanup.
 	if (stillActive && !stillActive(credentials)) return null;
-	const response = await (options.fetchImpl ?? fetch)(new URL(path, server), {
+	const response = await (options.fetchImpl ?? pharaohFetch)(new URL(path, server), {
 		method: "POST",
 		redirect: "error",
 		headers: {

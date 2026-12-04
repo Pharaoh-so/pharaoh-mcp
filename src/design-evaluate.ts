@@ -4,12 +4,14 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { type DesignQuery, validDesignQuery } from "../runtime/design-contract.mjs";
+import { designFile, manualDesignEvidence } from "./design-coverage.js";
 import {
 	approvedProjection,
 	authorizedRequest,
 	type CiBinding,
 	DesignError,
 	digest,
+	NoApprovedDesignPolicy,
 	projectionResponseLimit,
 	verifyProjection,
 } from "./design-projection.js";
@@ -64,13 +66,23 @@ function checkedCheckout(checkout: VerifiedCheckout, analyzer: LocalAnalyzer) {
 	if (!sameLocalCheckout(checkout, analyzer.reader))
 		throw new DesignError(2, "The checkout changed during this run. Run again.");
 }
-async function vision(checkout: VerifiedCheckout, analyzer: LocalAnalyzer, signal: AbortSignal) {
+async function observedVision(
+	checkout: VerifiedCheckout,
+	analyzer: LocalAnalyzer,
+	signal: AbortSignal,
+) {
 	const result = await readDesignVision(checkout, analyzer.reader, signal);
 	if (result.status === "absent") return { candidate: "deleted", text: null };
 	if (result.status !== "present")
-		throw new DesignError(2, `Cannot evaluate VISION.md (${result.status}).`);
+		return { candidate: undefined, text: null, unavailable: result.status };
 	const bytes = Buffer.from(result.bytes);
 	return { candidate: digest(bytes), text: bytes.toString("utf8") };
+}
+async function vision(checkout: VerifiedCheckout, analyzer: LocalAnalyzer, signal: AbortSignal) {
+	const value = await observedVision(checkout, analyzer, signal);
+	if (!value.candidate)
+		throw new DesignError(2, `Cannot evaluate VISION.md (${value.unavailable}).`);
+	return { candidate: value.candidate, text: value.text };
 }
 function pending(origin: string, repoId: string, revision: number, candidate: string) {
 	return `${origin}/setup/design/${repoId}/pending/${revision}/${candidate}`;
@@ -86,9 +98,14 @@ export async function readDesignContext(
 	const query: DesignQuery = { kind: "context", target, ...(search && { search }) };
 	if (!validDesignQuery(query))
 		throw new DesignError(2, "Provide a valid checkout-relative UI target.");
-	const initial = await vision(checkout, analyzer, signal);
+	const initial = await observedVision(checkout, analyzer, signal);
 	const snapshot = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
-	const facts = await runDesignAnalysis(analyzer, snapshot, query, signal);
+	const facts = manualDesignEvidence(
+		target,
+		designFile.test(target)
+			? await runDesignAnalysis(analyzer, snapshot, query, signal)
+			: { kind: "context", facts: [], partial: true },
+	);
 	if (facts.kind !== "context") throw new DesignError(2, "Unexpected analyzer response.");
 	let policy: Awaited<ReturnType<typeof approvedProjection>> | undefined;
 	let access = "approved";
@@ -96,13 +113,18 @@ export async function readDesignContext(
 		policy = await approvedProjection(origin, checkout.repoSlug, signal);
 	} catch (e) {
 		signal.throwIfAborted();
-		access = e instanceof DesignError && e.code === 3 ? "sign-in-or-offline" : "unavailable";
+		access =
+			e instanceof NoApprovedDesignPolicy
+				? "no-approved-policy"
+				: e instanceof DesignError && e.code === 3
+					? "sign-in-or-offline"
+					: "unavailable";
 	}
 	const relevantRules = policy?.rules.filter((rule) => rule.file === target) ?? [];
 	let drift = relevantRules.length
 		? await runDesignAnalysis(analyzer, snapshot, { kind: "lint", rules: relevantRules }, signal)
 		: undefined;
-	const latest = await vision(checkout, analyzer, signal);
+	const latest = await observedVision(checkout, analyzer, signal);
 	let approvedCandidate = policy?.visionStatus === "deleted" ? "deleted" : policy?.visionDigest;
 	let approvedIntent: { vision: string | null; reason: string } | undefined;
 	if (policy && approvedCandidate !== latest.candidate) {
@@ -132,7 +154,7 @@ export async function readDesignContext(
 			access = "unavailable";
 		}
 	}
-	if (latest.candidate !== initial.candidate)
+	if (latest.candidate !== initial.candidate || latest.unavailable !== initial.unavailable)
 		throw new DesignError(2, "VISION.md changed during this run. Run again.");
 	const checked = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
 	if (checked.fingerprint !== snapshot.fingerprint)
@@ -146,16 +168,22 @@ export async function readDesignContext(
 		}),
 		repository: checkout.repoSlug,
 		vision: {
-			status: approvedCandidate === latest.candidate ? "approved" : "draft",
+			status: latest.unavailable
+				? "unreadable"
+				: approvedCandidate === latest.candidate
+					? "approved"
+					: "draft",
+			...(latest.unavailable && { observation: latest.unavailable }),
 			text: latest.text,
 		},
 		policyAccess: access,
 		...(policy && {
 			revision: policy.revision,
 			rules: policy.rules,
-			...(approvedCandidate !== latest.candidate && {
-				reviewUrl: pending(origin, policy.repoId, policy.revision, latest.candidate),
-			}),
+			...(latest.candidate &&
+				approvedCandidate !== latest.candidate && {
+					reviewUrl: pending(origin, policy.repoId, policy.revision, latest.candidate),
+				}),
 		}),
 	};
 }

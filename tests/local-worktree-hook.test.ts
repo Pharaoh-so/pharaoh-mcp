@@ -499,11 +499,14 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 
 	it("accepts one exact call after an ordinary delayed native approval", () => {
 		const { token, memoryBinding } = attach();
-		const args = { ...query, local_context: token };
+		const args = { ...query, local_context: token, format: "rows" };
 		expect(consumeLocalWorktreeContext(token, args, { ...options(), generation })).toBeUndefined();
 		expect(preTool(args, START + 500)).toBeUndefined();
 		expect(sessionLocalSensitivity(memoryBinding, { home })).toBe("local");
 		const delayed = { ...options(START + APPROVAL_MS), generation };
+		expect(
+			consumeLocalWorktreeContext(token, { ...args, format: "text" }, delayed),
+		).toBeUndefined();
 		expect(consumeLocalWorktreeContext(token, { ...args, depth: 1 }, delayed)).toBeUndefined();
 		expect(
 			consumeLocalWorktreeContext(token, args, { ...delayed, binding: "a".repeat(64) }),

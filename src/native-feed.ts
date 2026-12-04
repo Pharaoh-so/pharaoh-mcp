@@ -12,6 +12,7 @@ import {
 	resolveFeedCheckout,
 	resolveFeedProfile,
 } from "../runtime/feed-identity.mjs";
+import { nativeSaveHostInstance } from "../runtime/feed-native-host.mjs";
 import { readFeedSignIn } from "../runtime/feed-signin.mjs";
 import {
 	boundHostedModuleWatch,
@@ -68,6 +69,7 @@ export const NATIVE_SHARE_TOOL: Tool = {
 export class NativeFeedRuntime {
 	private readonly store;
 	private readonly id = randomUUID();
+	private readonly hostInstance: string | null;
 	private readonly checkout: string | null;
 	private readonly credentialsPath: string;
 	private connection: FeedConnection | null = null;
@@ -80,6 +82,7 @@ export class NativeFeedRuntime {
 
 	constructor(private readonly options: NativeFeedOptions) {
 		this.store = createFeedStore(options);
+		this.hostInstance = nativeSaveHostInstance(options.client);
 		this.credentialsPath =
 			options.credentialsPath ?? join(options.home ?? homedir(), ".pharaoh", "credentials.json");
 		this.checkout = resolveFeedCheckout(options.cwd ?? process.cwd());
@@ -139,6 +142,7 @@ export class NativeFeedRuntime {
 				this.store.removeFeedConnection(this.id);
 			this.connection = {
 				id: this.id,
+				...(this.hostInstance && { hostInstance: this.hostInstance }),
 				cohort,
 				client: this.options.client,
 				signIn,

@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { RECOVERED_CAPTURE_START } from "./capture.mjs";
 import { readActiveMemoryClients } from "./client-settings.mjs";
+import { safeRecap } from "./execute-turn.mjs";
 import { atomicWrite, gitRawBefore, REPO, shellWord, updateLocalState } from "./local.mjs";
 import { changeReviewEnabled } from "./preferences.mjs";
 import { localReviewHooksInstalled } from "./user-target.mjs";
@@ -533,8 +534,8 @@ export function reviewStop(input, options) {
 					`First freeze this exact pre-review candidate: ${command} snapshot ${args}. If it cannot snapshot, finish without claiming a catch.`,
 					`Then use one relevant tool on the configured Pharaoh server with the exact full repo argument "${state.repo}" (do not shorten it) and validate its relationship against current source. Choose a behavior introduced or changed by this draft and a pre-existing behavior it must interact with. Compare the actual assertions in existing tests, identify one combination they do not cover, and run one focused behavioral probe using the documented or dependency contract as its oracle. Prefer interactions in the changed behavior (such as precedence, state transitions or failure recovery), not already-covered or unchanged plumbing. Test counts and inspection alone do not prove coverage.`,
 					"If the probe passes and no grounded defect remains, finish normally. Remove useless temporary diagnostics; do not invent requirements or keep searching beyond this one review pass.",
-					"If a defect exists, add one behavioral regression test before repairing production code. It must describe an existing requirement, not invent a new feature. Keep the finding to one short user-visible wrong outcome; leave function names and causes in the test and proof.",
-					`Prove it on the saved candidate: ${command} before ${args} --test RELATIVE_TEST_FILE --name 'EXACT FULL TEST NAME' --finding 'USER-VISIBLE WRONG OUTCOME' --repair PRODUCTION_SOURCE_FILE [--fixture RELATIVE_FIXTURE] [--regression EXISTING_TEST_FILE]. Declare the one to three source files you will repair now; every other file will be frozen. A new test file needs an existing relevant regression file.`,
+					"If a defect exists, add one behavioral regression test before repairing production code. It must describe an existing requirement, not invent a new feature.",
+					`Prove it on the saved candidate: ${command} before ${args} --test RELATIVE_TEST_FILE --name 'EXACT FULL TEST NAME' --repair PRODUCTION_SOURCE_FILE [--fixture RELATIVE_FIXTURE] [--regression EXISTING_TEST_FILE]. Declare the one to three source files you will repair now; every other file will be frozen. A new test file needs an existing relevant regression file.`,
 					`Only after that command reports reproduced, repair the defect and run ${command} after ${args}. If proof is inconclusive, do not claim Pharaoh caught a mistake. Do not mutate code merely to make a failure.`,
 					"Keep changes within the user's task. The verifier uses local disposable copies, runs installed Vitest under your normal command permissions, and never uploads code. Do not rerun this review or block completion again.",
 				].join("\n");
@@ -804,13 +805,30 @@ function claimVerifiedReview(input, options, display) {
 			const proof = join(realpathSync(options.directory), `proof-${run.id}.json`);
 			// Old private records can still supply their existing capture check. Visible delivery
 			// requires the verified artifact written by this version to remain byte-identical.
-			if (
-				(display || run.receipt.proofHash) &&
-				(run.receipt.path !== proof || sha(privateBytes(proof, MAX_RUN)) !== run.receipt.proofHash)
-			)
-				return;
+			let bytes;
+			if (display || run.receipt.proofHash) {
+				if (run.receipt.path !== proof) return;
+				bytes = privateBytes(proof, MAX_RUN);
+				if (sha(bytes) !== run.receipt.proofHash) return;
+			}
 			if (display) {
-				const message = `Pharaoh caught: ${run.finding.replace(/[.!?]+$/, "")}. Test failed before the fix; passed after. Proof: ${proof}`;
+				const evidence = JSON.parse(bytes);
+				if (
+					evidence.version !== 1 ||
+					evidence.kind !== "caught_mistake" ||
+					evidence.reviewId !== run.id
+				)
+					return;
+				const file = evidence.test;
+				const location =
+					typeof file === "string" &&
+					file.length <= 120 &&
+					safeRecap(file) &&
+					!/[^A-Za-z0-9._/-]/.test(file) &&
+					file.split("/").every((part) => part && part !== "." && part !== "..")
+						? ` in ${file}`
+						: "";
+				const message = `Pharaoh reproduced a failing test${location}. The same test passed after the fix. Proof: ${proof}`;
 				return { state: { ...state, delivered: true }, context: { message } };
 			}
 			if (!run.receipt.command) return;

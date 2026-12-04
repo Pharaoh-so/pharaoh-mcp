@@ -110,6 +110,7 @@ async function readConfined(
 	checkout: VerifiedCheckout,
 	items: readonly Candidate[],
 	signal: AbortSignal,
+	maxBytes = MAX_BYTES,
 ): Promise<Buffer> {
 	if (!isAbsolute(reader)) throw new Error("Local reader unavailable");
 	signal.throwIfAborted();
@@ -136,7 +137,7 @@ async function readConfined(
 		child.stdout.on("data", (chunk: Buffer) => {
 			if (failed) return;
 			size += chunk.length;
-			if (size > MAX_BYTES + FRAME_BYTES * items.length) {
+			if (size > maxBytes + FRAME_BYTES * items.length) {
 				failed = true;
 				child.kill("SIGKILL");
 				return;
@@ -322,6 +323,22 @@ export async function captureLocalSnapshot(
 	);
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
 	return snapshot;
+}
+
+/** Capture the small, inventory-selected neighborhood for a native design cue.
+ * Omitted files deliberately make this evidence partial. The caller revalidates the
+ * same selection, worker result and checkout before emitting any evidence.
+ */
+export async function capturePromptDesignSnapshot(
+	checkout: VerifiedCheckout,
+	reader: string,
+	paths: readonly string[],
+	signal: AbortSignal,
+): Promise<LocalSnapshot> {
+	if (paths.length > 24) throw new Error("Design neighborhood too large");
+	const selected = candidates(paths, true);
+	const frame = await readConfined(reader, checkout, selected, signal, 2 * 1024 * 1024);
+	return { ...decode(frame, selected), incomplete: true };
 }
 
 /** Read the root vision through the same identity-bound no-follow handle as source capture. */

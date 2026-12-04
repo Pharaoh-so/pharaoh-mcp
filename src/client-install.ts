@@ -620,7 +620,12 @@ function legacy(value: unknown): value is LaunchConfig {
 		typeof value.args[0] === "string" &&
 		/^@pharaoh-so\/mcp@\d+\.\d+\.\d+$/.test(value.args[0]) &&
 		Object.keys(value).every(
-			(key) => key === "command" || key === "args" || (key === "type" && value.type === "stdio"),
+			(key) =>
+				key === "command" ||
+				key === "args" ||
+				(key === "type" && value.type === "stdio") ||
+				// `claude mcp add` writes an empty env; an env with variables in it stays the person's.
+				(key === "env" && object(value.env) && Object.keys(value.env).length === 0),
 		)
 	);
 }

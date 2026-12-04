@@ -28,7 +28,8 @@ vi.mock("../src/auth.js", async () => {
 
 interface Handler {
 	status: number;
-	body: Record<string, unknown>;
+	/** JSON to send, or a string sent as raw HTML. */
+	body: Record<string, unknown> | string;
 }
 
 interface FakeServer {
@@ -42,77 +43,63 @@ interface FakeServer {
 	refreshCallCount(): number;
 }
 
+const ROUTES = {
+	"/device": "device",
+	"/device/token": "token",
+	"/device/token-refresh": "refresh",
+};
+type Route = "device" | "token" | "refresh";
+
 /**
- * Start a local HTTP server that mimics the Pharaoh /device and /device/token
- * endpoints. Each route has an independently-settable handler and call counter.
+ * Start a local HTTP server that mimics the Pharaoh /device, /device/token and
+ * /device/token-refresh endpoints. Each route has an independently-settable handler
+ * and call counter; /device answers the canonical device code until a test sets it.
  */
 function startFakeServer(): Promise<FakeServer> {
-	let deviceHandler: Handler = { status: 500, body: { error: "device_handler_unset" } };
-	let tokenHandler: Handler = { status: 500, body: { error: "token_handler_unset" } };
-	let refreshHandler: Handler = { status: 500, body: { error: "refresh_handler_unset" } };
-	let deviceCount = 0;
-	let tokenCount = 0;
-	let refreshCount = 0;
+	const handlers: Partial<Record<Route, Handler>> = {};
+	const counts: Record<Route, number> = { device: 0, token: 0, refresh: 0 };
+	let url = "";
+	const server: Server = createServer((req, res) => {
+		req.resume().on("end", () => {
+			const route = ROUTES[req.url as keyof typeof ROUTES] as Route | undefined;
+			if (!route) {
+				res.statusCode = 404;
+				res.end();
+				return;
+			}
+			counts[route]++;
+			const unset = { status: 500, body: { error: `${route}_handler_unset` } };
+			const fallback = route === "device" ? { status: 200, body: defaultDeviceBody(url) } : unset;
+			const { status, body } = handlers[route] ?? fallback;
+			res.statusCode = status;
+			res.setHeader("Content-Type", typeof body === "string" ? "text/html" : "application/json");
+			res.end(typeof body === "string" ? body : JSON.stringify(body));
+		});
+	});
 	return new Promise((resolve, reject) => {
-		const server: Server = createServer((req, res) => {
-			let body = "";
-			req.on("data", (chunk) => {
-				body += chunk;
-			});
-			req.on("end", () => {
-				let handler: Handler;
-				if (req.url === "/device") {
-					deviceCount++;
-					handler = deviceHandler;
-				} else if (req.url === "/device/token") {
-					tokenCount++;
-					handler = tokenHandler;
-				} else if (req.url === "/device/token-refresh") {
-					refreshCount++;
-					handler = refreshHandler;
-				} else {
-					res.statusCode = 404;
-					res.end();
-					return;
-				}
-				res.statusCode = handler.status;
-				res.setHeader("Content-Type", "application/json");
-				res.end(JSON.stringify(handler.body));
-			});
-		});
-		server.listen(0, "127.0.0.1", () => {
-			const addr = server.address() as AddressInfo;
+		server.on("error", reject).listen(0, "127.0.0.1", () => {
+			url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 			resolve({
-				url: `http://127.0.0.1:${addr.port}`,
-				close: () =>
-					new Promise<void>((r) => {
-						server.close(() => r());
-					}),
-				setDeviceHandler: (h) => {
-					deviceHandler = h;
-				},
-				setTokenHandler: (h) => {
-					tokenHandler = h;
-				},
-				setRefreshHandler: (h) => {
-					refreshHandler = h;
-				},
-				deviceCallCount: () => deviceCount,
-				tokenCallCount: () => tokenCount,
-				refreshCallCount: () => refreshCount,
+				url,
+				close: () => new Promise<void>((r) => server.close(() => r())),
+				setDeviceHandler: (h) => (handlers.device = h),
+				setTokenHandler: (h) => (handlers.token = h),
+				setRefreshHandler: (h) => (handlers.refresh = h),
+				deviceCallCount: () => counts.device,
+				tokenCallCount: () => counts.token,
+				refreshCallCount: () => counts.refresh,
 			});
 		});
-		server.on("error", reject);
 	});
 }
 
 /** Canonical /device response used by most tests. */
-function defaultDeviceBody(server: FakeServer): Record<string, unknown> {
+function defaultDeviceBody(url: string): Record<string, unknown> {
 	return {
 		device_code: "dc_abc",
 		user_code: "WDJB-MJHT",
-		verification_uri: `${server.url}/activate`,
-		verification_uri_complete: `${server.url}/activate?code=WDJB-MJHT`,
+		verification_uri: `${url}/activate`,
+		verification_uri_complete: `${url}/activate?code=WDJB-MJHT`,
 		expires_in: 900,
 		interval: 5,
 	};
@@ -131,6 +118,9 @@ function tokenSuccessBody(sseUrl: string): Record<string, unknown> {
 		repos: ["acme/repo-1"],
 	};
 }
+
+/** The token endpoint's answer while the user hasn't approved yet. */
+const PENDING: Handler = { status: 400, body: { error: "authorization_pending" } };
 
 /** Shared noop — never open a real browser from tests. */
 const noopBrowser = (_url: string): void => {};
@@ -168,13 +158,20 @@ describe("gateway state machine (real HTTP)", () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
+	/** A gateway on the fake server with these options changed. */
+	function gatewayOn(options: Partial<Parameters<typeof createGateway>[0]> = {}) {
+		const defaults = { server: server.url, openBrowser: noopBrowser, credentialsPath: credsPath };
+		return createGateway({ ...defaults, ...options });
+	}
+
+	/** A gateway whose clock the test moves, starting at a fixed instant. */
+	function clockedGateway() {
+		const clock = { now: 1_700_000_000_000 };
+		return { gateway: gatewayOn({ now: () => clock.now }), clock };
+	}
+
 	it("first tool call requests a device code and returns auth URL in content and _meta", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		const gateway = createGateway({
-			server: server.url,
-			credentialsPath: credsPath,
-			openBrowser: noopBrowser,
-		});
+		const gateway = gatewayOn();
 
 		const response = await gateway.handleToolCall();
 
@@ -194,25 +191,15 @@ describe("gateway state machine (real HTTP)", () => {
 	});
 
 	it("second call inside interval window does NOT poll — cached response returned", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		server.setTokenHandler({
-			status: 400,
-			body: { error: "authorization_pending" },
-		});
+		server.setTokenHandler(PENDING);
 		// Freeze time so elapsed < interval (5s) on the second call.
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 
 		const first = await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(1);
 		expect(server.tokenCallCount()).toBe(0);
 
-		currentTime += 100; // 100ms — well under 5s interval
+		clock.now += 100; // 100ms — well under 5s interval
 		const second = await gateway.handleToolCall();
 
 		// No /token call issued because we're inside the interval window.
@@ -224,24 +211,14 @@ describe("gateway state machine (real HTTP)", () => {
 	});
 
 	it("second call after interval polls /token once — pending keeps same URL", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		server.setTokenHandler({
-			status: 400,
-			body: { error: "authorization_pending" },
-		});
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		server.setTokenHandler(PENDING);
+		const { gateway, clock } = clockedGateway();
 
 		const first = await gateway.handleToolCall();
 		expect(server.tokenCallCount()).toBe(0);
 
 		// Jump past the 5s interval.
-		currentTime += 6000;
+		clock.now += 6000;
 		const second = await gateway.handleToolCall();
 
 		// Exactly one /token call.
@@ -254,18 +231,11 @@ describe("gateway state machine (real HTTP)", () => {
 
 	it("poll returns authorized → writes creds (0600 perms) and returns null", async () => {
 		const sseUrl = `${server.url}/sse`;
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		server.setTokenHandler({ status: 200, body: tokenSuccessBody(sseUrl) });
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 
 		await gateway.handleToolCall();
-		currentTime += 6000; // Past interval
+		clock.now += 6000; // Past interval
 		const response = await gateway.handleToolCall();
 
 		expect(response).toBeNull();
@@ -286,23 +256,16 @@ describe("gateway state machine (real HTTP)", () => {
 	});
 
 	it("expired server code (408 + expired_token) triggers a fresh /device on next call", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		server.setTokenHandler({
 			status: 400,
 			body: { error: "expired_token" },
 		});
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 
 		await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(1);
 
-		currentTime += 6000; // past interval → will poll
+		clock.now += 6000; // past interval → will poll
 		// The poll returns expired, so state doesn't reset via the poll
 		// result (the expiry branch inside handleToolCall would — but the
 		// server code has its own notion of expiry independent of our
@@ -311,27 +274,20 @@ describe("gateway state machine (real HTTP)", () => {
 		await gateway.handleToolCall();
 		expect(server.tokenCallCount()).toBe(1);
 		// Jump past the full 900s expires_in window.
-		currentTime += 901 * 1000;
+		clock.now += 901 * 1000;
 		await gateway.handleToolCall();
 		// Fresh /device call — state was reset by the client-side expiry check.
 		expect(server.deviceCallCount()).toBe(2);
 	});
 
 	it("network failure during poll leaves state intact — next call returns same URL", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		// Close the underlying HTTP server mid-test to force a fetch failure.
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 
 		const first = await gateway.handleToolCall();
 		// Kill the server — next poll will fail.
 		await server.close();
-		currentTime += 6000;
+		clock.now += 6000;
 		const second = await gateway.handleToolCall();
 
 		expect(second).not.toBeNull();
@@ -343,18 +299,8 @@ describe("gateway state machine (real HTTP)", () => {
 	});
 
 	it("client-side expiry past expires_at forces a fresh /device without polling", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		server.setTokenHandler({
-			status: 400,
-			body: { error: "authorization_pending" },
-		});
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		server.setTokenHandler(PENDING);
+		const { gateway, clock } = clockedGateway();
 
 		await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(1);
@@ -362,7 +308,7 @@ describe("gateway state machine (real HTTP)", () => {
 
 		// Jump past expires_in (900s). Next call should skip polling and
 		// issue a new /device directly.
-		currentTime += 901 * 1000;
+		clock.now += 901 * 1000;
 		await gateway.handleToolCall();
 
 		expect(server.deviceCallCount()).toBe(2);
@@ -371,21 +317,14 @@ describe("gateway state machine (real HTTP)", () => {
 	});
 
 	it("authorization denied clears state — next call starts a fresh /device", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		server.setTokenHandler({
 			status: 400,
 			body: { error: "access_denied" },
 		});
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 
 		await gateway.handleToolCall();
-		currentTime += 6000;
+		clock.now += 6000;
 		const denied = await gateway.handleToolCall();
 
 		// Denied response surfaces the error text — agent and user can see it.
@@ -395,10 +334,7 @@ describe("gateway state machine (real HTTP)", () => {
 
 		// Switch to pending for the fresh attempt — we want to see that
 		// the next call starts a fresh /device (no lockout).
-		server.setTokenHandler({
-			status: 400,
-			body: { error: "authorization_pending" },
-		});
+		server.setTokenHandler(PENDING);
 		await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(2);
 	});
@@ -409,14 +345,7 @@ describe("gateway state machine (real HTTP)", () => {
 		// returned a non-JSON body (e.g. Cloudflare/Render 502 HTML page).
 		// That killed the device-flow cycle and surfaced "auth denied" to the
 		// user during a transient upstream hiccup.
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 
 		const first = await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(1);
@@ -427,7 +356,7 @@ describe("gateway state machine (real HTTP)", () => {
 		// RFC-8628 branch misses and we fall through to `denied`.
 		server.setTokenHandler({ status: 502, body: { not_an_error_field: "gateway timeout" } });
 
-		currentTime += 6000; // past interval → will poll
+		clock.now += 6000; // past interval → will poll
 		const second = await gateway.handleToolCall();
 
 		// After the fix: cycle stays alive. Response still carries the original
@@ -444,76 +373,29 @@ describe("gateway state machine (real HTTP)", () => {
 		// Companion to the previous test. Uses a raw non-JSON response to
 		// exercise the `res.json().catch(() => ({ error: "unknown" }))` path
 		// directly, which was the original trigger on the bug report.
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		// We need to send non-JSON text from the token endpoint. The default
-		// fake server always JSON.stringifies; use a raw server for this one.
-		const rawServer = await new Promise<{ url: string; close: () => Promise<void> }>(
-			(resolve, reject) => {
-				const s = createServer((req, res) => {
-					if (req.url === "/device") {
-						res.statusCode = 200;
-						res.setHeader("Content-Type", "application/json");
-						res.end(JSON.stringify(defaultDeviceBody(server)));
-						return;
-					}
-					if (req.url === "/device/token") {
-						res.statusCode = 503;
-						res.setHeader("Content-Type", "text/html");
-						res.end("<html><body>Service Unavailable</body></html>");
-						return;
-					}
-					res.statusCode = 404;
-					res.end();
-				});
-				s.listen(0, "127.0.0.1", () => {
-					const addr = s.address() as AddressInfo;
-					resolve({
-						url: `http://127.0.0.1:${addr.port}`,
-						close: () => new Promise<void>((r) => s.close(() => r())),
-					});
-				});
-				s.on("error", reject);
-			},
-		);
+		server.setTokenHandler({ status: 503, body: "<html><body>Service Unavailable</body></html>" });
+		const { gateway, clock } = clockedGateway();
 
-		try {
-			let currentTime = 1_700_000_000_000;
-			const gateway = createGateway({
-				server: rawServer.url,
-				openBrowser: noopBrowser,
-				credentialsPath: credsPath,
-				now: () => currentTime,
-			});
+		const first = await gateway.handleToolCall();
+		clock.now += 6000;
+		const second = await gateway.handleToolCall();
 
-			const first = await gateway.handleToolCall();
-			currentTime += 6000;
-			const second = await gateway.handleToolCall();
-
-			expect(second).not.toBeNull();
-			if (second === null || first === null) throw new Error("unreachable");
-			// Still pending, same URL, no denial.
-			expect(second.content[0].text).not.toMatch(/denied/i);
-			expect(second._meta.auth_url).toBe(first._meta.auth_url);
-		} finally {
-			await rawServer.close();
-		}
+		expect(second).not.toBeNull();
+		if (second === null || first === null) throw new Error("unreachable");
+		// Still pending, same URL, no denial.
+		expect(second.content[0].text).not.toMatch(/denied/i);
+		expect(second._meta.auth_url).toBe(first._meta.auth_url);
+		expect(server.tokenCallCount()).toBe(1);
 	});
 
 	it("hasValidCredentials reflects disk state after successful auth", async () => {
 		const sseUrl = `${server.url}/sse`;
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		server.setTokenHandler({ status: 200, body: tokenSuccessBody(sseUrl) });
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 
 		expect(gateway.hasValidCredentials()).toBe(false);
 		await gateway.handleToolCall();
-		currentTime += 6000;
+		clock.now += 6000;
 		await gateway.handleToolCall();
 		expect(gateway.hasValidCredentials()).toBe(true);
 	});
@@ -522,12 +404,7 @@ describe("gateway state machine (real HTTP)", () => {
 	// process wrote later (`npx @pharaoh-so/mcp` in a terminal, or a sibling
 	// proxy that finished device flow) instead of starting its own device flow.
 	it("uses credentials another process wrote instead of starting a device flow", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-		});
+		const gateway = gatewayOn();
 		writeCredentials(storedCreds({ access_token: "phat_from_terminal" }), credsPath);
 
 		const response = await gateway.handleToolCall();
@@ -538,7 +415,6 @@ describe("gateway state machine (real HTTP)", () => {
 	});
 
 	it("refreshes stored credentials whose access token expired instead of starting a device flow", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		server.setRefreshHandler({
 			status: 200,
 			body: {
@@ -548,11 +424,7 @@ describe("gateway state machine (real HTTP)", () => {
 				refresh_token_expires_in: 365 * 86_400,
 			},
 		});
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-		});
+		const gateway = gatewayOn();
 		writeCredentials(
 			storedCreds({ expires_at: new Date(Date.now() - 60_000).toISOString() }),
 			credsPath,
@@ -569,13 +441,8 @@ describe("gateway state machine (real HTTP)", () => {
 	// Breaks when a rejected refresh token is remembered in memory and sent again
 	// on every tool call, spending the per-IP limit the sign-in polls share.
 	it("sends a rejected refresh token once, then signs in", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		server.setRefreshHandler({ status: 400, body: { error: "invalid_grant" } });
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-		});
+		const gateway = gatewayOn();
 		writeCredentials(
 			storedCreds({ expires_at: new Date(Date.now() - 60_000).toISOString() }),
 			credsPath,
@@ -594,12 +461,7 @@ describe("gateway state machine (real HTTP)", () => {
 	// structure on denial, and the default `now` factory.
 
 	it('auth response carries MCP `type: "text"` content discriminator', async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		const gateway = createGateway({
-			server: server.url,
-			credentialsPath: credsPath,
-			openBrowser: noopBrowser,
-		});
+		const gateway = gatewayOn();
 		const response = await gateway.handleToolCall();
 		if (response === null) throw new Error("unreachable");
 		// `type` is a protocol discriminator MCP clients branch on, not UX copy.
@@ -607,17 +469,10 @@ describe("gateway state machine (real HTTP)", () => {
 	});
 
 	it("denied response pins isError:true + _meta structure + text discriminator", async () => {
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		server.setTokenHandler({ status: 400, body: { error: "access_denied" } });
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		const { gateway, clock } = clockedGateway();
 		await gateway.handleToolCall();
-		currentTime += 6000;
+		clock.now += 6000;
 		const denied = await gateway.handleToolCall();
 		if (denied === null) throw new Error("unreachable");
 		expect(denied.isError).toBe(true);
@@ -631,13 +486,8 @@ describe("gateway state machine (real HTTP)", () => {
 		// Kills BlockStatement mutation on the try/catch around openBrowserImpl.
 		// Without this assertion, mutating the try body to `{}` (never calls
 		// openBrowser) has no observable effect on the response shape.
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
 		const openBrowserSpy = vi.fn();
-		const gateway = createGateway({
-			server: server.url,
-			credentialsPath: credsPath,
-			openBrowser: openBrowserSpy,
-		});
+		const gateway = gatewayOn({ openBrowser: openBrowserSpy });
 		await gateway.handleToolCall();
 		expect(openBrowserSpy).toHaveBeenCalledTimes(1);
 		expect(openBrowserSpy).toHaveBeenCalledWith(`${server.url}/activate?code=WDJB-MJHT`);
@@ -648,14 +498,9 @@ describe("gateway state machine (real HTTP)", () => {
 		// If the default now() returns undefined (mutated), last_poll_at becomes
 		// undefined, shouldSkipPoll math produces NaN, NaN < interval_ms is false,
 		// and every tool call would re-poll /token.
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		server.setTokenHandler({ status: 400, body: { error: "authorization_pending" } });
-		const gateway = createGateway({
-			server: server.url,
-			credentialsPath: credsPath,
-			openBrowser: noopBrowser,
-			// NOTE: no `now` injected — exercises the default Date.now() factory.
-		});
+		server.setTokenHandler(PENDING);
+		// No `now` injected: exercises the default Date.now() factory.
+		const gateway = gatewayOn();
 		await gateway.handleToolCall();
 		await gateway.handleToolCall();
 		// Two rapid calls well under the 5s interval — second must skip polling.
@@ -667,18 +512,11 @@ describe("gateway state machine (real HTTP)", () => {
 		// At elapsed exactly equal to interval_ms:
 		//   original  `<`:  5000 < 5000 = false → don't skip → poll
 		//   mutated  `<=`: 5000 <= 5000 = true  → skip → no poll
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		server.setTokenHandler({ status: 400, body: { error: "authorization_pending" } });
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		server.setTokenHandler(PENDING);
+		const { gateway, clock } = clockedGateway();
 		await gateway.handleToolCall();
 		// Advance exactly the interval — expect the strict `<` to return false.
-		currentTime += 5000;
+		clock.now += 5000;
 		await gateway.handleToolCall();
 		expect(server.tokenCallCount()).toBe(1);
 	});
@@ -686,19 +524,12 @@ describe("gateway state machine (real HTTP)", () => {
 	it("expires_at boundary: now === expires_at starts a fresh /device", async () => {
 		// Kills EqualityOperator mutation on `now() >= pending.expires_at`.
 		// At exact boundary the client-side expiry check must fire.
-		server.setDeviceHandler({ status: 200, body: defaultDeviceBody(server) });
-		server.setTokenHandler({ status: 400, body: { error: "authorization_pending" } });
-		let currentTime = 1_700_000_000_000;
-		const gateway = createGateway({
-			server: server.url,
-			openBrowser: noopBrowser,
-			credentialsPath: credsPath,
-			now: () => currentTime,
-		});
+		server.setTokenHandler(PENDING);
+		const { gateway, clock } = clockedGateway();
 		await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(1);
 		// Jump to EXACTLY expires_at (default device body: expires_in = 900s).
-		currentTime += 900 * 1000;
+		clock.now += 900 * 1000;
 		await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(2);
 		// Zero token calls — expiry short-circuits before any poll.
@@ -727,22 +558,12 @@ describe("gateway state machine (real HTTP)", () => {
 		writeFileSync(credsPath, JSON.stringify(creds), { mode: 0o600 });
 
 		// At exact expiry, >= fires → expired → hasValidCredentials = false.
-		const atExpiry = createGateway({
-			server: server.url,
-			credentialsPath: credsPath,
-			openBrowser: noopBrowser,
-			now: () => now,
-		});
+		const atExpiry = gatewayOn({ now: () => now });
 		expect(atExpiry.hasValidCredentials()).toBe(false);
 
 		// One ms before expiry, still valid — positive path kills ConditionalExpression
 		// that flips the early-return body.
-		const beforeExpiry = createGateway({
-			server: server.url,
-			credentialsPath: credsPath,
-			openBrowser: noopBrowser,
-			now: () => now - 1,
-		});
+		const beforeExpiry = gatewayOn({ now: () => now - 1 });
 		expect(beforeExpiry.hasValidCredentials()).toBe(true);
 	});
 
@@ -765,11 +586,7 @@ describe("gateway state machine (real HTTP)", () => {
 		};
 		writeFileSync(credsPath, JSON.stringify(creds), { mode: 0o600 });
 
-		const gateway = createGateway({
-			server: server.url,
-			credentialsPath: credsPath,
-			openBrowser: noopBrowser,
-		});
+		const gateway = gatewayOn();
 		expect(gateway.hasValidCredentials()).toBe(false);
 	});
 });

@@ -4,6 +4,7 @@
  */
 import { homedir } from "node:os";
 import { runtimeStatus } from "../runtime/runtime-client.mjs";
+import { deadPharaohHooks } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { claudePluginState, instructionStates } from "./install-skills.js";
 import { getPackageVersion } from "./version.js";
@@ -20,6 +21,8 @@ interface LocalSetupDiagnosis {
 	instructions: ReturnType<typeof instructionStates>;
 	/** Offline consent and receipt coverage, without reading credential records. */
 	runtime: Array<{ client: string; status: ReturnType<typeof runtimeStatus> }>;
+	/** Pharaoh-marked user hooks whose Node or script is missing; a count, never the paths. */
+	deadHooks: Array<{ client: string; count: number }>;
 }
 
 /**
@@ -52,6 +55,10 @@ export function diagnoseLocalSetup(
 			client: name,
 			status: runtimeStatus(name, { home }),
 		})),
+		deadHooks: RUNTIME_CLIENTS.map((name) => ({
+			client: name,
+			count: deadPharaohHooks(name, { home, env }).length,
+		})),
 	};
 }
 
@@ -72,6 +79,11 @@ export function renderLocalSetupDiagnosis(diagnosis: LocalSetupDiagnosis): strin
 		...diagnosis.runtime.map(
 			({ client, status }) =>
 				`Runtime observations (${client}): ${status.consent}; receipt coverage ${status.receiptCoverage}; token coverage ${status.tokenCoverage}.`,
+		),
+		...diagnosis.deadHooks.map(({ client, count }) =>
+			count
+				? `Pharaoh hooks that can't run (${client}): ${count}; their Node or script is missing. npx @pharaoh-so/mcp@latest install rewrites the ones it manages.`
+				: `Pharaoh hooks that can't run (${client}): none.`,
 		),
 		"File presence does not establish instruction loading, skill use or compliance.",
 		"The configured package pin is not inspected. For a general instruction audit, use Claude Code's /doctor prompt-audit.",

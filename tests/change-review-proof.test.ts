@@ -1,5 +1,6 @@
 /** One real checkout exercises native review state and actual Vitest differential proofs. */
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -30,10 +31,11 @@ const testProgram = (title: string, assertion: string, skip = false) =>
 	`import { expect, it } from "vitest"; import { total } from "../src/total.js"; it${skip ? ".skip" : ""}(${JSON.stringify(title)}, () => { ${assertion} });\n`;
 const test = testProgram(name, "expect(total(100)).toBe(90)");
 const conditional = (suite: string) => suite.replace("it(", "if (total(100) === 99) it(");
+const overclaim = "all ignored source files are now recovered across every parser language";
 const beforeArgs = Object.entries({
 	test: testFile,
 	name,
-	finding: "incorrect discount",
+	finding: overclaim,
 	repair: source,
 	regression,
 }).flatMap(([key, value]) => [`--${key}`, value]);
@@ -412,6 +414,11 @@ it("retries through an aliased subdirectory and delivers one verified receipt", 
 	const result = await command("after", [], join(root, "src"));
 	expect(result.status).toBe("verified");
 	const proof = json(String(result.proof));
+	expect(result).not.toHaveProperty("finding");
+	expect(proof).not.toHaveProperty("finding");
+	expect([result, proof, run()].map((record) => JSON.stringify(record)).join("")).not.toContain(
+		overclaim,
+	);
 	expect(proof.before.failure).toBe(true);
 	expect(proof.after.pass).toBe(true);
 	expect(fs.existsSync(join(options.directory, `files-${runId}`))).toBe(false);
@@ -452,17 +459,35 @@ it("retries through an aliased subdirectory and delivers one verified receipt", 
 	put(source, "export const changed = true;");
 	expect(consume()).toBeUndefined();
 	put(source, good);
-	expect(consume()?.message).toContain("Pharaoh caught");
+	expect(consume()?.message).toBe(
+		`Pharaoh reproduced a failing test in ${testFile}. The same test passed after the fix. Proof: ${result.proof}`,
+	);
 	expect(consume()).toBeUndefined();
 });
-it("delivers one verified receipt after a lost recovery response using the original submission token", async () => {
+it.each([
+	"tests/discount (sale).test.ts",
+	`tests/ghp_${"a".repeat(18)}.test.ts`,
+])("delivers one receipt for an older proof after a lost recovery response, ignoring its finding and safely omitting %s", async (unusual) => {
 	const token = reserve(true);
 	expect(token).toBeTruthy();
 	expect(consumeByRetry(token)).toBeUndefined();
 	await command("snapshot");
 	graph();
-	put(testFile, test);
-	expect((await command("before", beforeArgs)).status).toBe("reproduced");
+	put(unusual, test);
+	expect(
+		(
+			await command("before", [
+				"--test",
+				unusual,
+				"--name",
+				name,
+				"--repair",
+				source,
+				"--regression",
+				regression,
+			])
+		).status,
+	).toBe("reproduced");
 	expect(consumeByRetry(token)).toBeUndefined();
 	put(source, good);
 	const verified = await command("after");
@@ -478,8 +503,21 @@ it("delivers one verified receipt after a lost recovery response using the origi
 		{ session_id: "another-session" },
 	])
 		expect(consumeByRetry(token, other)).toBeUndefined();
-	expect(consumeByRetry(token)?.message).toContain(
-		"Pharaoh caught: incorrect discount. Test failed before the fix; passed after.",
+	// Version 0.3.97 kept the editable headline in both the run and its byte-bound proof.
+	const oldRun = run();
+	const proofPath = String(verified.proof);
+	const oldProof = JSON.stringify({ ...json(proofPath), finding: overclaim });
+	fs.writeFileSync(proofPath, oldProof);
+	review.writeReviewRun(options.directory, {
+		...oldRun,
+		finding: overclaim,
+		receipt: {
+			...(oldRun.receipt as Record<string, unknown>),
+			proofHash: createHash("sha256").update(oldProof).digest("hex"),
+		},
+	});
+	expect(consumeByRetry(token)?.message).toBe(
+		`Pharaoh reproduced a failing test. The same test passed after the fix. Proof: ${proofPath}`,
 	);
 	expect(consumeByRetry(token)).toBeUndefined();
 	expect(

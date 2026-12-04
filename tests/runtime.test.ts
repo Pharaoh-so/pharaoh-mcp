@@ -2,8 +2,8 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readFileSync,
 	readdirSync,
+	readFileSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -17,13 +17,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as workerHost from "../src/local/worker-host.js";
 import {
 	ensureRuntime,
+	type RuntimeOptions,
+	type RuntimeRunner,
+	RuntimeSetupError,
 	refusedRemoteTarball,
 	resolveLaunchNode,
 	resolveNpmCli,
-	RuntimeSetupError,
-	type RuntimeOptions,
-	type RuntimeRunner,
 } from "../src/runtime.js";
+import { mlDsaKeys, releaseSigner } from "./fixtures/release-signer.js";
 
 const VERSION = "1.2.3";
 
@@ -91,7 +92,10 @@ describe("managed exact-version runtime", () => {
 			installs++;
 			const prefix = args[args.indexOf("--prefix") + 1];
 			expect(settings.cwd).toBe(prefix);
-			installedFixture(prefix, args[2].slice("@pharaoh-so/mcp@".length));
+			installedFixture(
+				prefix,
+				args[1] === "ci" ? VERSION : args[2].slice("@pharaoh-so/mcp@".length),
+			);
 			return "";
 		});
 		options = {
@@ -146,6 +150,37 @@ describe("managed exact-version runtime", () => {
 		expect(installs).toBe(1);
 		expect(onInstall).toHaveBeenCalledTimes(1);
 	});
+
+	/** Breaks when: with release keys pinned, install runs a release whose signatures fail, keeps an
+	 * unsigned runtime, or installs anything but the signed lockfile (npm ci). */
+	it.runIf(mlDsaKeys)(
+		"installs a pinned release only from its verified, signed lockfile",
+		async () => {
+			const signer = releaseSigner();
+			const integrity = `sha512-${"A".repeat(86)}==`;
+			const lock = Buffer.from(
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: { "": {}, "node_modules/@pharaoh-so/mcp": { version: VERSION, integrity } },
+				}),
+			);
+			const release = { version: VERSION, sourceRevision: "c".repeat(40), integrity, lock };
+			const github = (manifest: Buffer) =>
+				(async (url: string) =>
+					new Response(
+						String(url).endsWith(`pharaoh-release-${VERSION}.json`) ? manifest : lock,
+					)) as typeof fetch;
+			await ensureRuntime(options);
+			const signed = { ...options, releasePins: signer.pins };
+			await expect(
+				ensureRuntime({ ...signed, fetchImpl: github(releaseSigner().sign(release)) }),
+			).rejects.toThrow("signed release did not verify: Untrusted Ed25519 signing key");
+			expect(installs).toBe(1);
+			await ensureRuntime({ ...signed, fetchImpl: github(signer.sign(release)) });
+			expect(vi.mocked(run).mock.calls.filter(([, args]) => args[1] === "ci")).toHaveLength(1);
+			expect(readFileSync(join(runtimes(home), VERSION, "package-lock.json"))).toEqual(lock);
+		},
+	);
 
 	it("uses exact registry installation in neutral staging and suppresses lifecycle scripts", async () => {
 		write(

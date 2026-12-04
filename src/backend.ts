@@ -20,6 +20,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { CallToolResult, ClientCapabilities, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { MemoryHookState } from "../project-memory/preferences.mjs";
+import { pharaohFetch, pharaohHop } from "../runtime/pharaoh-tls.mjs";
 import type { RuntimeRequestMetadata } from "../runtime/runtime-client.mjs";
 import { RUNTIME_META } from "../runtime/runtime-native.mjs";
 import { loadBundledCatalog } from "./catalog.js";
@@ -50,6 +51,8 @@ export type DownstreamClient = {
 		managed: ManagedBlockState;
 		project: InstructionState;
 	};
+	/** The runtime's OpenSSL version and whether this proxy's hop to Pharaoh is hybrid post-quantum; the backend adds it. */
+	tls?: { openssl: string; hybrid: boolean };
 };
 
 type RequestOptions = {
@@ -170,16 +173,17 @@ const READINESS_TIMEOUT_MS = 15_000;
 /**
  * Build the SSEClientTransport with Bearer token auth. Injects the
  * Authorization header into both the SSE connection (via custom fetch) and
- * POST requests (via requestInit).
+ * POST requests (via requestInit). Both go over pharaohFetch's hybrid-only TLS.
  */
 function createSSETransport(sseUrl: string, token: string): SSEClientTransport {
 	const authHeader = `Bearer ${token}`;
 	return new SSEClientTransport(new URL(sseUrl), {
+		fetch: pharaohFetch,
 		eventSourceInit: {
 			fetch: (url, init) => {
 				const h = new Headers(init.headers as HeadersInit);
 				h.set("Authorization", authHeader);
-				return fetch(url, { ...init, headers: h } as RequestInit);
+				return pharaohFetch(url, { ...init, headers: h } as RequestInit);
 			},
 		},
 		requestInit: {
@@ -249,7 +253,10 @@ export class SseProxyBackend implements Backend {
 		const client = this.connectedClient;
 		if (!client || !this.downstream || this.reportsOff) return;
 		await client
-			.notification({ method: CLIENT_NOTIFICATION, params: this.downstream })
+			.notification({
+				method: CLIENT_NOTIFICATION,
+				params: { ...this.downstream, tls: pharaohHop(this.sseUrl) },
+			})
 			.catch((error: unknown) => {
 				// ALLOWED-CATCH: telemetry; reportsOff bounds the reconnect a failed POST triggers
 				this.reportsOff = true;

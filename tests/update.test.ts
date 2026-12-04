@@ -7,7 +7,7 @@
  * bundles. Every rejection must leave the current version running.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import {
 	cpSync,
 	existsSync,
@@ -22,14 +22,23 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activatePending, selectVersion } from "../runtime/launcher-v1.mjs";
+import {
+	activatePending,
+	selectVersion,
+	verifyMlDsa65,
+	verifyRelease,
+} from "../runtime/launcher-v1.mjs";
+import { registryLock, releaseAssets } from "../runtime/release-evidence.mjs";
 import { PUBLISHER, runUpdate, type UpdateOptions, verifySigstoreBundle } from "../src/update.js";
+import { mlDsaKeys, type ReleaseInput, releaseSigner } from "./fixtures/release-signer.js";
 
 const PACKAGE = new URL("../", import.meta.url).pathname;
 const CURRENT = "0.3.83";
 const NEXT = "0.3.90";
 const SLSA = "https://slsa.dev/provenance/v1";
 const PUBLISH = "https://github.com/npm/attestation/tree/main/specs/publish/v0.1";
+/** The public repo commit the stand-in provenance names as the release's source. */
+const SOURCE = "c".repeat(40);
 const WORKFLOW = {
 	repository: "https://github.com/Pharaoh-so/pharaoh-mcp",
 	path: ".github/workflows/publish-mcp-proxy.yml",
@@ -92,7 +101,12 @@ function statement(digest: Buffer, workflow = WORKFLOW) {
 	return Buffer.from(
 		JSON.stringify({
 			subject: [{ name: `pkg:npm/%40pharaoh-so/mcp@${NEXT}`, digest: { sha512 } }],
-			predicate: { buildDefinition: { externalParameters: { workflow } } },
+			predicate: {
+				buildDefinition: {
+					externalParameters: { workflow },
+					resolvedDependencies: [{ digest: { gitCommit: SOURCE } }],
+				},
+			},
 		}),
 	).toString("base64");
 }
@@ -457,14 +471,10 @@ it("accepts only the exact publisher identity on a provenance certificate", asyn
 		).rejects.toThrow("signed for another identity");
 });
 
-it("refuses on Windows, on an install without the launcher, and on a Node too old for Sigstore", async () => {
+it("refuses on Windows and on an install without the launcher", async () => {
 	expect(await runUpdate("tool", options({ platform: "win32" }))).toMatchObject({
 		status: "refused",
 		reason: "windows",
-	});
-	expect(await runUpdate("tool", options({ nodeVersion: "v18.16.0" }))).toMatchObject({
-		status: "refused",
-		reason: "node",
 	});
 	rmSync(join(root, "current.json"));
 	expect(await runUpdate("tool", options())).toMatchObject({
@@ -554,4 +564,134 @@ describe("the launcher", () => {
 			expect.objectContaining({ event: "fallback", version: CURRENT, from: NEXT }),
 		]);
 	});
+});
+
+describe.runIf(mlDsaKeys)("signed releases", () => {
+	const signer = mlDsaKeys ? releaseSigner() : (undefined as never);
+	let lock: Buffer;
+	// The lock as the publish job makes it: npm resolves the packed tarball's tree, then
+	// registryLock points the release at the registry (here the local one).
+	beforeAll(() => {
+		setRoutes();
+		const dir = mkdtempSync(join(work, "lock-"));
+		const dependencies = { "@pharaoh-so/mcp": `file:${join(work, "packed", "mcp.tgz")}` };
+		writeFileSync(join(dir, "package.json"), JSON.stringify({ private: true, dependencies }));
+		execFileSync(
+			"npm",
+			["install", "--package-lock-only", "--ignore-scripts", "--registry", registry],
+			{ cwd: dir, env: { PATH: process.env.PATH, HOME: dir } },
+		);
+		lock = registryLock(readFileSync(join(dir, "package-lock.json"), "utf8"), NEXT, registry);
+	});
+	const release = (change: Partial<ReleaseInput> = {}, by = signer) =>
+		by.sign({
+			version: NEXT,
+			sourceRevision: SOURCE,
+			integrity: integrity(tarballs["@pharaoh-so/mcp"]),
+			lock,
+			...change,
+		});
+	/** GitHub's release downloads serve `manifest` and `served`; everything else is the registry. */
+	const github = (manifest?: Buffer, served = lock) =>
+		(async (url: string | URL | Request, init?: RequestInit) => {
+			const href = String(url);
+			if (!href.startsWith("https://github.com/")) return fetch(url, init);
+			const body = href.endsWith(releaseAssets(NEXT).manifest) ? manifest : served;
+			return body ? new Response(body) : new Response("", { status: 404 });
+		}) as typeof fetch;
+	const signed = (manifest?: Buffer, served?: Buffer) =>
+		options({ releasePins: signer.pins, fetchImpl: github(manifest, served) });
+
+	/** Breaks when: a pinned release stages from anything but its signed lockfile, or the launcher skips re-verifying it. */
+	it("stages a dual-signed release from its signed lockfile, and the launcher re-verifies it", async () => {
+		const manifest = release();
+		expect(await runUpdate("terminal", signed(manifest))).toMatchObject({ status: "staged" });
+		expect(readFileSync(join(root, NEXT, "package-lock.json"))).toEqual(lock);
+		expect(
+			JSON.parse(readFileSync(join(root, NEXT, ".pharaoh-verified.json"), "utf8")),
+		).toMatchObject({ sourceRevision: SOURCE });
+		expect(() =>
+			verifyRelease(manifest, lock, {
+				version: NEXT,
+				pins: signer.pins,
+				revoked: signer.pins.mlDsa65,
+			}),
+		).toThrow("Revoked ML-DSA-65 signing key");
+		// A launcher whose pins don't include the signer refuses to activate it.
+		expect(await activatePending(root, { pins: releaseSigner().pins })).toBeNull();
+		expect(log().at(-1)).toMatchObject({ event: "discarded", reason: "release-unverified" });
+	});
+
+	/** Breaks when: either signature check is skipped, one pin alone suffices, or a genuine release can't activate. */
+	it("checks both signatures and both pins, and activates under its own pins", async () => {
+		const [a, b] = [release(), release({ sourceRevision: "e".repeat(40) })].map((m) =>
+			JSON.parse(String(m)),
+		);
+		const check = (evidence: object, pins = signer.pins) =>
+			verifyRelease(Buffer.from(JSON.stringify(evidence)), lock, { version: NEXT, pins });
+		expect(() => check({ ...a, proof: b.proof })).toThrow("Invalid ML-DSA-65 signature");
+		const [head, , signature] = a.token.split(".");
+		const token = `${head}.${b.token.split(".")[1]}.${signature}`;
+		expect(() => check({ ...a, token, proof: b.proof })).toThrow("Invalid Ed25519 signature");
+		const other = releaseSigner().pins;
+		expect(() => check(a, { ...signer.pins, mlDsa65: other.mlDsa65 })).toThrow(
+			"Untrusted ML-DSA-65",
+		);
+		expect(() => check(a, { ...signer.pins, ed25519: other.ed25519 })).toThrow("Untrusted Ed25519");
+		expect(await runUpdate("terminal", signed(release()))).toMatchObject({ status: "staged" });
+		expect(await activatePending(root, { pins: signer.pins })).toBe(NEXT);
+	});
+
+	/** Breaks when: the vendored verifier (Node 18–22's only path) disagrees with OpenSSL's ML-DSA. */
+	it("verifies OpenSSL's ML-DSA-65 signatures with the vendored verifier", () => {
+		const { privateKey, publicKey } = generateKeyPairSync("ml-dsa-65");
+		const pub = String(publicKey.export({ format: "jwk" }).pub);
+		const signature = sign(null, Buffer.from("claims"), privateKey);
+		for (const native of [true, false]) {
+			expect(verifyMlDsa65(pub, Buffer.from("claims"), signature, { native })).toBe(true);
+			expect(verifyMlDsa65(pub, Buffer.from("claimz"), signature, { native })).toBe(false);
+		}
+	});
+
+	/** Breaks when: any one of these reaches pending.json, or changes what runs. */
+	it.each([
+		["no signed manifest", () => [undefined], "no-release-signature"],
+		[
+			"a missing ML-DSA-65 proof",
+			() => {
+				const evidence = JSON.parse(String(release()));
+				return [Buffer.from(JSON.stringify({ ...evidence, proof: undefined }))];
+			},
+			"bad-release-signature",
+		],
+		["a substituted signing key", () => [release({}, releaseSigner())], "bad-release-signature"],
+		[
+			"a changed lockfile",
+			() => [release(), Buffer.concat([lock, Buffer.from(" ")])],
+			"bad-release-signature",
+		],
+		[
+			"another source commit",
+			() => [release({ sourceRevision: "d".repeat(40) })],
+			"source-mismatch",
+		],
+		["a tampered tarball", () => [release()], "install-failed"],
+	] as const)("refuses %s", async (name, evidence, reason) => {
+		if (name === "a tampered tarball") {
+			fault = "tampered";
+			setRoutes();
+		}
+		const [manifest, served] = evidence() as [Buffer | undefined, Buffer | undefined];
+		expect(await runUpdate("terminal", signed(manifest, served))).toMatchObject({
+			status: "rejected",
+			reason,
+		});
+		expect(existsSync(join(root, "pending.json"))).toBe(false);
+		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
+	});
+});
+
+/** Breaks when: CI runs a Node without ML-DSA keys, so every signing test above would silently skip. */
+it.skipIf(mlDsaKeys)("runs signing tests in CI, which has Node 24's ML-DSA keys", () => {
+	expect(process.env.CI).toBeFalsy();
 });

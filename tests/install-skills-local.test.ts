@@ -12,7 +12,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -53,6 +53,10 @@ describe("checkout-local skills and extras", () => {
 		home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-local-extras-")));
 		root = join(home, "Project With Spaces");
 		mkdirSync(root);
+		// The machine's global Git config and ignore file (Claude Code adds
+		// `**/.claude/settings.local.json` to it) would decide what Local install excludes.
+		vi.stubEnv("XDG_CONFIG_HOME", join(home, "xdg"));
+		vi.stubEnv("GIT_CONFIG_GLOBAL", devNull);
 		git("init", "--quiet");
 		scope = { kind: "local", root };
 		vi.stubEnv("CODEX_HOME", undefined);
@@ -178,6 +182,21 @@ describe("checkout-local skills and extras", () => {
 			syncLocalWorktreeHooks("claude-code", join(home, "hook.mjs"), { home, env: {}, scope }),
 		).toThrow();
 		expect(readFileSync(sharedSettings, "utf8")).toBe("{}");
+	});
+
+	/** Breaks when: a global ignore of settings.local.json (Claude Code adds one) fails Local permissions, or Pharaoh writes through a linked exclude file it doesn't need. */
+	it("relies on a global ignore of settings.local.json and leaves a linked exclude file alone", () => {
+		mkdirSync(join(home, "xdg", "git"), { recursive: true });
+		writeFileSync(join(home, "xdg", "git", "ignore"), "**/.claude/settings.local.json\n");
+		const outside = join(home, "exclude");
+		writeFileSync(outside, "keep\n");
+		const exclude = join(root, ".git", "info", "exclude");
+		rmSync(exclude, { force: true });
+		symlinkSync(outside, exclude);
+		expect(allowReadTools(home, { scope })).toBe("added");
+		expect(readFileSync(outside, "utf8")).toBe("keep\n");
+		const settings = JSON.parse(readFileSync(join(root, ".claude", "settings.local.json"), "utf8"));
+		expect(settings.permissions.allow).toContain(PHARAOH_ALLOW_RULES[0]);
 	});
 
 	it("scopes permission receipts and cleanup to one checkout", () => {

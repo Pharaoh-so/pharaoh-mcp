@@ -1,23 +1,10 @@
 /** Maintenance uses real private state while controlled transport and hashes prove its boundaries. */
 import { createHash } from "node:crypto";
-import {
-	chmodSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setNativeFeedEnabled, setNativeFeedPreviewEnabled } from "../runtime/feed-hooks.mjs";
-import {
-	deriveFeedCohortKey,
-	feedCheckoutIdentity,
-	readFeedSignInGeneration,
-} from "../runtime/feed-identity.mjs";
+import { deriveFeedCohortKey, feedCheckoutIdentity } from "../runtime/feed-identity.mjs";
 import { feedRoot, writeFeedJSON } from "../runtime/feed-io.mjs";
 import { createFeedStore, type HostedFeedPublication } from "../runtime/feed-store.mjs";
 import { readCredentials, saveAuthorizedCredentials } from "../src/credentials.js";
@@ -29,8 +16,14 @@ import {
 	runFeedMaintenance,
 } from "../src/native-feed-maintenance.js";
 
-const server = "https://mcp.pharaoh.so";
-const registration = "00000000-0000-4000-8000-000000000001";
+import {
+	fixtureConnection,
+	fixtureProof,
+	nativeInstallation,
+	registration,
+	server,
+} from "./native-feed-test-support.js";
+
 const connectionId = "00000000-0000-4000-8000-000000000002";
 const rootId = "native-root";
 let home: string;
@@ -41,13 +34,14 @@ let time: number;
 let signIn: string;
 let cohort: string;
 let store: ReturnType<typeof createFeedStore>;
-const response = () =>
+const response = (overrides: Record<string, unknown> = {}) =>
 	Response.json({
 		version: 1,
 		githubUserId: 123,
 		tenantId: "owner",
 		repoSlug: "owner/repo",
 		accessEpoch: 1,
+		...overrides,
 	});
 const options = () => {
 	store.renewFeedConnection(connectionId);
@@ -58,6 +52,8 @@ const options = () => {
 		provenance: () => ({ head: "d".repeat(40), branch: "main" }),
 	};
 };
+const maintain = (changes: FeedMaintenanceOptions, target = job) =>
+	runFeedMaintenance(target, { ...options(), ...changes });
 const scope = (agentId: string) => ({ cohort, rootId, agentId });
 
 function exportSamples(preview = true) {
@@ -105,16 +101,45 @@ function exportSamples(preview = true) {
 			}),
 	);
 	const run = (changes: FeedMaintenanceOptions = {}) =>
-		runFeedMaintenance(job, {
-			...options(),
-			fingerprint,
-			exportInventory,
-			fetch: async () => response(),
-			...changes,
-		});
+		maintain({ fingerprint, exportInventory, fetch: async () => response(), ...changes });
 	return { files, path, save, run, fingerprint, exportInventory };
 }
 
+async function baselineExports() {
+	const sample = exportSamples();
+	sample.save("// baseline", []);
+	observe(sample.path, "worker-b", "read");
+	await sample.run();
+	return sample;
+}
+function saveInterface(sample: ReturnType<typeof exportSamples>, name: string) {
+	sample.save(`export interface ${name} {}`, [{ name, kind: "interface" }]);
+}
+function editBaseline(sample: ReturnType<typeof exportSamples>) {
+	time += 5_001;
+	saveInterface(sample, "New");
+	observe(sample.path, "worker-a", "edit");
+}
+function watchModule(module: string, target = job, agentId = "worker-a") {
+	const authorizationIdentity = store.currentAuthorizationIdentity({ cohort: target.cohort })!;
+	expect(store.recordHostedModuleWatch({ ...target, agentId, module, authorizationIdentity })).toBe(
+		true,
+	);
+	return { cohort: target.cohort, authorizationIdentity };
+}
+function publicationMap(
+	commit: string,
+	minute: number,
+	modules: HostedFeedPublication["modules"],
+): HostedFeedPublication {
+	return {
+		commit: commit.repeat(40),
+		signature: "a".repeat(16),
+		generation: 7,
+		time: `2026-11-19T00:0${minute}:00Z`,
+		modules,
+	};
+}
 function observe(path: string, agentId: string, kind: "read" | "edit") {
 	return store.recordObservation({ ...scope(agentId), kind, paths: [path] });
 }
@@ -125,6 +150,11 @@ function facts() {
 	return result;
 }
 
+function expectBaseFallback() {
+	expect(facts()?.events).toMatchObject([{ kind: "invalidation" }]);
+	expect(store.readObservations({ cohort })).toEqual([]);
+	expect(JSON.stringify(store.readProducerState({ cohort }))).not.toContain('"inventory"');
+}
 function authorize() {
 	const expectedRevision = store.readScopeRevision({ cohort });
 	if (!expectedRevision) throw new Error("Fixture scope was not created.");
@@ -132,19 +162,11 @@ function authorize() {
 		store.putAccessProof({
 			cohort,
 			expectedRevision,
-			proof: {
-				version: 1,
-				actor: 123,
+			proof: fixtureProof(signIn, job.checkout, time, {
 				owner: "owner",
 				repo: "owner/repo",
 				epoch: 1,
-				signIn,
-				issuer: server,
-				checkout: job.checkout,
-				checkoutIdentity: feedCheckoutIdentity(job.checkout)!,
-				requestedAt: time,
-				expiresAt: time + 60_000,
-			},
+			}),
 		}),
 	).toBe(true);
 	store.registerFeedRoot({ cohort, rootId, checkout: job.checkout });
@@ -166,36 +188,12 @@ async function replaceSignIn() {
 }
 
 beforeEach(async () => {
-	home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-feed-maintenance-")));
-	chmodSync(home, 0o700);
-	credentialsPath = join(home, ".pharaoh", "credentials.json");
-	await saveAuthorizedCredentials(
-		{
-			version: 2,
-			access_token: "private-access",
-			refresh_token: "private-refresh",
-			expires_at: "2099-01-01T00:00:00.000Z",
-			refresh_expires_at: "2099-01-01T00:00:00.000Z",
-			expires_in: 3600,
-			sse_url: `${server}/sse`,
-			github_login: "person",
-			tenant_name: "owner",
-			repos: ["owner/repo"],
-		},
-		credentialsPath,
-	);
-	const generation = readFeedSignInGeneration({ home, credentialsPath });
-	if (!generation) throw new Error("Fixture sign-in was not committed.");
-	signIn = generation;
-	writeFeedJSON(feedRoot({ home }), "registration-codex.json", {
-		version: 1,
-		client: "codex",
-		registration,
-	});
-	const root = join(home, "repo");
-	mkdirSync(root, { mode: 0o700 });
-	mkdirSync(join(root, ".git"), { mode: 0o700 });
-	const base = {
+	time = Date.now();
+	const fixture = await nativeInstallation(() => time);
+	({ home, credentialsPath, cohort, generation: signIn, store } = fixture);
+	const root = fixture.checkout;
+	checkout = { root, repoSlug: "owner/repo", worktreeId: "device:inode", device: "1", inode: "1" };
+	job = {
 		client: "codex",
 		registration,
 		server,
@@ -205,23 +203,10 @@ beforeEach(async () => {
 		home,
 		credentialsPath,
 		signIn,
-	} as const;
-	checkout = { root, repoSlug: "owner/repo", worktreeId: "device:inode", device: "1", inode: "1" };
-	cohort = deriveFeedCohortKey({ ...base, serverArgv: [] })!;
-	job = { ...base, serverArgv: [], cohort };
-	time = Date.now();
-	store = createFeedStore({ home, credentialsPath, now: () => time });
+		cohort,
+	};
 	expect(
-		store.recordFeedConnection({
-			id: connectionId,
-			cohort,
-			client: "codex",
-			signIn,
-			checkout: root,
-			state: "initialized",
-			name: "codex-mcp-client",
-			clientVersion: "0.166.0",
-		}),
+		store.recordFeedConnection(fixtureConnection(cohort, signIn, root, { id: connectionId })),
 	).toBe(true);
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
@@ -236,12 +221,8 @@ it.each([
 ])("applies $outcome only to the current publication scope", async ({ outcome, revoked }) => {
 	authorize();
 	setNativeFeedPreviewEnabled("codex", true, { home });
-	const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-	if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
+	const { authorizationIdentity } = watchModule("auth", job, "worker-b");
 	const revision = store.readScopeRevision({ cohort });
-	expect(
-		store.recordHostedModuleWatch({ ...scope("worker-b"), module: "auth", authorizationIdentity }),
-	).toBe(true);
 	expect(
 		store.publishFinding({
 			...scope("worker-a"),
@@ -257,16 +238,14 @@ it.each([
 		if (outcome === "revoked") return new Response(null, { status: 403 });
 		if (outcome === "unpaid") return new Response(null, { status: 402 });
 		if (outcome === "publication conflict") return new Response(null, { status: 409 });
-		return Response.json({
-			version: 1,
-			githubUserId: 123,
+		return response({
 			tenantId: outcome === "replacement owner" ? "replacement" : "owner",
 			repoSlug: outcome === "unrelated repo" ? "owner/other" : "owner/repo",
 			accessEpoch: outcome === "new epoch" ? 2 : 1,
 			publication: null,
 		});
 	});
-	await runFeedMaintenance(job, { ...options(), fetch: transport });
+	await maintain({ fetch: transport });
 	expect(transport.mock.calls.some(([url]) => String(url).endsWith("/feed-publication"))).toBe(
 		true,
 	);
@@ -284,33 +263,10 @@ it.each([
 
 it("samples watched published dependencies behind a persistent minute budget and retires stale notices", async () => {
 	authorize();
-	const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-	if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
-	const access = { cohort, authorizationIdentity };
-	expect(
-		store.recordHostedModuleWatch({
-			...scope("worker-a"),
-			module: "auth",
-			authorizationIdentity,
-		}),
-	).toBe(true);
-	let map: HostedFeedPublication | null = {
-		commit: "a".repeat(40),
-		signature: "a".repeat(16),
-		generation: 7,
-		time: "2026-11-19T00:00:00Z",
-		modules: [{ module: "auth", edges: [] }],
-	};
-	const publication = vi.fn(() =>
-		Response.json({
-			version: 1,
-			githubUserId: 123,
-			tenantId: "owner",
-			repoSlug: "owner/repo",
-			accessEpoch: 1,
-			publication: map,
-		}),
-	);
+	const access = watchModule("auth");
+	const { authorizationIdentity } = access;
+	let map: HostedFeedPublication | null = publicationMap("a", 0, [{ module: "auth", edges: [] }]);
+	const publication = vi.fn(() => response({ publication: map }));
 	const transport = vi.fn<typeof fetch>(async (url, init) => {
 		if (String(url).endsWith("/feed-access")) return response();
 		expect(String(url)).toBe(`${server}/api/local/v1/feed-publication`);
@@ -321,7 +277,7 @@ it("samples watched published dependencies behind a persistent minute budget and
 		});
 		return publication();
 	});
-	const run = () => runFeedMaintenance(job, { ...options(), fetch: transport });
+	const run = () => maintain({ fetch: transport });
 	const preview = { ...scope("worker-a"), preview: true };
 	const next = () => {
 		time += 60_001;
@@ -338,12 +294,7 @@ it("samples watched published dependencies behind a persistent minute budget and
 	expect(publication).toHaveBeenCalledTimes(1);
 
 	next();
-	map = {
-		...map,
-		commit: "b".repeat(40),
-		time: "2026-11-19T00:01:00Z",
-		modules: [{ module: "auth", edges: [["auth", "db"]] }],
-	};
+	map = publicationMap("b", 1, [{ module: "auth", edges: [["auth", "db"]] }]);
 	await run();
 	expect(publication).toHaveBeenCalledTimes(2);
 	expect(store.drainRecipient({ ...scope("worker-b"), preview: true })?.events).toEqual([]);
@@ -354,19 +305,14 @@ it("samples watched published dependencies behind a persistent minute budget and
 	expect(store.currentHostedModuleNoticeIds({ ...access, ids })).toEqual(ids);
 
 	next();
-	map = {
-		...map,
-		commit: "c".repeat(40),
-		time: "2026-11-19T00:02:00Z",
-		modules: [{ module: "auth", edges: [] }],
-	};
+	map = publicationMap("c", 2, [{ module: "auth", edges: [] }]);
 	await run();
 	const removed = store.drainRecipient(preview)?.events ?? [];
 	expect(removed).toHaveLength(1);
 	expect(removed[0]).toMatchObject({ provenance: { head: "c".repeat(40) } });
 	expect(store.currentHostedModuleNoticeIds({ ...access, ids })).toEqual([]);
 	const path = "src/shared.ts";
-	expect(store.recordObservation({ ...scope("worker-b"), kind: "read", paths: [path] })).toBe(true);
+	expect(observe(path, "worker-b", "read")).toBe(true);
 	const [observation] = store.readObservations({ cohort });
 	expect(
 		store.publishOverlap({
@@ -410,16 +356,9 @@ it.each([
 	const initialProof = store.readAccessProof({ cohort });
 	if (!otherCohort || !physical || !initialProof) throw new Error("Missing second worktree scope");
 	const second = { ...job, cohort: otherCohort, checkout: otherCheckout, rootId: "other-root" };
-	const secondConnection = {
+	const secondConnection = fixtureConnection(otherCohort, signIn, otherCheckout, {
 		id: "00000000-0000-4000-8000-000000000003",
-		cohort: otherCohort,
-		client: "codex",
-		signIn,
-		checkout: otherCheckout,
-		state: "initialized",
-		name: "codex-mcp-client",
-		clientVersion: "0.166.0",
-	} as const;
+	});
 	expect(store.recordFeedConnection(secondConnection)).toBe(true);
 	expect(
 		store.putAccessProof({
@@ -432,37 +371,20 @@ it.each([
 	for (const [target, module] of [
 		[job, "auth"],
 		[second, "db"],
-	] as const) {
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort: target.cohort });
-		if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
-		expect(
-			store.recordHostedModuleWatch({
-				...target,
-				agentId: "worker-a",
-				module,
-				authorizationIdentity,
-			}),
-		).toBe(true);
-	}
+	] as const)
+		watchModule(module, target);
 
 	const sampled: string[][] = [];
 	const transport = vi.fn<typeof fetch>(async (url, init) => {
 		if (String(url).endsWith("/feed-access")) return response();
 		const request = JSON.parse(String(init?.body)) as { modules: string[] };
 		sampled.push(request.modules);
-		return Response.json({
-			version: 1,
-			githubUserId: 123,
-			tenantId: "owner",
-			repoSlug: "owner/repo",
-			accessEpoch: 1,
-			publication: {
-				commit: "a".repeat(40),
-				signature: "a".repeat(16),
-				time: "2026-11-19T00:00:00Z",
-				generation: 7,
-				modules: request.modules.map((module) => ({ module, edges: [] })),
-			},
+		return response({
+			publication: publicationMap(
+				"a",
+				0,
+				request.modules.map((module) => ({ module, edges: [] })),
+			),
 		});
 	});
 	const started = time;
@@ -470,11 +392,10 @@ it.each([
 		time = started + elapsed;
 		// A sibling registry rebuild can remove this expired connection between sparse polls.
 		if (target === second) expect(store.recordFeedConnection(secondConnection)).toBe(true);
-		await runFeedMaintenance(target, {
-			...options(),
-			resolveCheckout: () => ({ ...checkout, root: target.checkout }),
-			fetch: transport,
-		});
+		await maintain(
+			{ resolveCheckout: () => ({ ...checkout, root: target.checkout }), fetch: transport },
+			target,
+		);
 	};
 	await run(0);
 	await run(5_001, second);
@@ -505,30 +426,16 @@ it.each([
 
 it("finishes local exports before requesting a hosted snapshot and ignores results after lease expiry", async () => {
 	authorize();
-	const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-	if (!authorizationIdentity) throw new Error("Fixture feed access was unavailable");
-	const access = { cohort, authorizationIdentity };
 	const module = "auth";
-	expect(
-		store.recordHostedModuleWatch({ ...scope("worker-a"), module, authorizationIdentity }),
-	).toBe(true);
-	const baseline: HostedFeedPublication = {
-		commit: "a".repeat(40),
-		signature: "a".repeat(16),
-		generation: 7,
-		time: "2026-11-19T00:00:00Z",
-		modules: [{ module, edges: [] }],
-	};
-	const publication: HostedFeedPublication = {
-		...baseline,
-		commit: "b".repeat(40),
-		time: "2026-11-19T00:01:00Z",
-		modules: [{ module, edges: [["auth", "db"]] }],
-	};
+	const access = watchModule("auth");
+	const baseline: HostedFeedPublication = publicationMap("a", 0, [{ module, edges: [] }]);
+	const publication: HostedFeedPublication = publicationMap("b", 1, [
+		{ module, edges: [["auth", "db"]] },
+	]);
 	expect(store.applyHostedModulePublication({ ...access, publication: baseline })).toBe(true);
 
 	const sample = exportSamples();
-	sample.save("export interface Name {}", [{ name: "Name", kind: "interface" }]);
+	saveInterface(sample, "Name");
 	expect(observe(sample.path, "worker-b", "read")).toBe(true);
 	const sampleTime = time;
 	const requests: unknown[] = [];
@@ -539,14 +446,7 @@ it("finishes local exports before requesting a hosted snapshot and ignores resul
 			watched: store.readProducerState({ cohort })?.watched,
 		});
 		time += 5_001;
-		return Response.json({
-			version: 1,
-			githubUserId: 123,
-			tenantId: "owner",
-			repoSlug: "owner/repo",
-			accessEpoch: 1,
-			publication,
-		});
+		return response({ publication });
 	});
 	await expect(sample.run({ fetch: transport })).resolves.toBe(true);
 	expect(requests).toMatchObject([
@@ -577,7 +477,7 @@ it("publishes only strict remote scope and bounds expiry from the request start"
 		time += 500;
 		return response();
 	});
-	expect(await runFeedMaintenance(job, { ...options(), fetch: transport })).toBe(true);
+	expect(await maintain({ fetch: transport })).toBe(true);
 	expect(String(transport.mock.calls[0][0])).toBe(`${server}/api/local/v1/feed-access`);
 	expect(store.readAccessProof({ cohort })).toMatchObject({
 		version: 1,
@@ -597,6 +497,40 @@ it("publishes only strict remote scope and bounds expiry from the request start"
 	expect(saved).not.toContain("private-refresh");
 });
 
+// Breaks when a busy lock reads as a scope change: hooks bursting right after connect then
+// cost the first proof a whole refresh interval. Each retried step is refused once.
+it.each([
+	{ step: "readScopeRevision", refusal: null, optOut: false, saved: true },
+	{ step: "putAccessProof", refusal: false, optOut: false, saved: true },
+	{ step: "readScopeRevision", refusal: null, optOut: true, saved: false },
+] as const)("retries a hook-busy $step once (opt-out during the wait: $optOut)", async (c) => {
+	let refused = 0;
+	const busy = new Proxy(store, {
+		get: (target, key, receiver) =>
+			key === c.step && refused++ === 0
+				? () => {
+						if (c.optOut) setNativeFeedEnabled("codex", false, { home });
+						return c.refusal;
+					}
+				: Reflect.get(target, key, receiver),
+	});
+	const transport = vi.fn<typeof fetch>(async () => response());
+	await maintain({ fetch: transport, store: busy });
+	expect(refused).toBeGreaterThan(1);
+	expect(transport).toHaveBeenCalledTimes(c.optOut ? 0 : 1);
+	expect(Boolean(store.readAccessProof({ cohort }))).toBe(c.saved);
+});
+it("saves the first proof while a native hook holds the cohort lock as the response arrives", async () => {
+	const lock = join(feedRoot({ home }), "state", `${cohort}.lock`);
+	const transport = vi.fn<typeof fetch>(async () => {
+		mkdirSync(lock, { mode: 0o700 });
+		setTimeout(() => rmSync(lock, { recursive: true }), 20);
+		return response();
+	});
+	await maintain({ fetch: transport });
+	expect(store.readAccessProof({ cohort })).toMatchObject({ repo: "owner/repo", epoch: 1 });
+});
+
 it("admits one in-flight request and keeps refresh attempts thirty seconds apart", async () => {
 	let finish: (value: Response) => void = () => {};
 	const transport = vi.fn<typeof fetch>(
@@ -605,36 +539,27 @@ it("admits one in-flight request and keeps refresh attempts thirty seconds apart
 				finish = resolve;
 			}),
 	);
-	const first = runFeedMaintenance(job, { ...options(), fetch: transport });
-	expect(await runFeedMaintenance(job, { ...options(), fetch: transport })).toBe(false);
+	const first = maintain({ fetch: transport });
+	expect(await maintain({ fetch: transport })).toBe(false);
 	expect(transport).toHaveBeenCalledOnce();
 	finish(response());
 	await first;
 	time += 5_001;
-	await runFeedMaintenance(job, { ...options(), fetch: transport });
+	await maintain({ fetch: transport });
 	expect(transport).toHaveBeenCalledOnce();
 	time += 25_000;
-	const next = runFeedMaintenance(job, { ...options(), fetch: transport });
+	const next = maintain({ fetch: transport });
 	expect(transport).toHaveBeenCalledTimes(2);
 	finish(response());
 	await next;
 });
 
 it("rejects malformed scope and never restores a replaced sign-in from a late response", async () => {
-	const malformed = vi.fn<typeof fetch>(async () =>
-		Response.json({
-			version: 1,
-			githubUserId: 123,
-			tenantId: "owner",
-			repoSlug: "other/repo",
-			accessEpoch: 1,
-		}),
-	);
-	await runFeedMaintenance(job, { ...options(), fetch: malformed });
+	const malformed = vi.fn<typeof fetch>(async () => response({ repoSlug: "other/repo" }));
+	await maintain({ fetch: malformed });
 	expect(store.readAccessProof({ cohort })).toBeNull();
 	time += 30_001;
-	await runFeedMaintenance(job, {
-		...options(),
+	await maintain({
 		fetch: async () => {
 			await replaceSignIn();
 			return response();
@@ -645,30 +570,23 @@ it("rejects malformed scope and never restores a replaced sign-in from a late re
 
 it("rejects a queued job after sign-in replacement or a mismatched cohort", async () => {
 	const transport = vi.fn<typeof fetch>(async () => response());
-	expect(
-		await runFeedMaintenance(
-			{ ...job, cohort: "f".repeat(64) },
-			{ ...options(), fetch: transport },
-		),
-	).toBe(false);
+	expect(await maintain({ fetch: transport }, { ...job, cohort: "f".repeat(64) })).toBe(false);
 	await replaceSignIn();
-	expect(await runFeedMaintenance(job, { ...options(), fetch: transport })).toBe(false);
+	expect(await maintain({ fetch: transport })).toBe(false);
 	expect(transport).not.toHaveBeenCalled();
 });
 
 it("does not reuse another repository's proof or accept a config retarget during access refresh", async () => {
 	authorize();
 	const transport = vi.fn<typeof fetch>(async () => response());
-	await runFeedMaintenance(job, {
-		...options(),
+	await maintain({
 		resolveCheckout: () => ({ ...checkout, repoSlug: "other/repo" }),
 		fetch: transport,
 	});
 	expect(store.readAccessProof({ cohort })).toBeNull();
 	expect(transport).not.toHaveBeenCalled();
 	time += 30_001;
-	await runFeedMaintenance(job, {
-		...options(),
+	await maintain({
 		fetch: async () => {
 			writeFileSync(
 				join(job.checkout, ".git", "config"),
@@ -689,48 +607,46 @@ it.each([402, 403])("withdraws queued context on definitive HTTP %i denial", asy
 		summary: "Known finding.",
 	});
 	time += 31_000;
-	await runFeedMaintenance(job, {
-		...options(),
-		fetch: async () => new Response(null, { status }),
-	});
+	await maintain({ fetch: async () => new Response(null, { status }) });
 	expect(store.readAccessProof({ cohort })).toBeNull();
 	expect(store.drainRecipient(scope("worker-b"))).toBeNull();
 });
 
-it("establishes a baseline, relays repeat edits, and labels sampled authors as unknown", async () => {
+/** Sample the same file across revisions using the real persistence and publication path. */
+function sampledFile() {
 	authorize();
+	const path = "src/shared.ts";
+	observe(path, "worker-b", "read");
 	let hash = "a".repeat(64);
-	const fingerprint = () => new Map([["src/shared.ts", hash]]);
-	store.recordObservation({ ...scope("worker-b"), kind: "read", paths: ["src/shared.ts"] });
-	await runFeedMaintenance(job, { ...options(), fingerprint });
-	expect(store.drainRecipient(scope("worker-b"))?.events).toEqual([]);
+	return async (version?: string) => {
+		if (version) hash = version.repeat(64);
+		return maintain({ store, fingerprint: () => new Map([[path, hash]]) });
+	};
+}
+it("establishes a baseline, relays repeat edits, and labels sampled authors as unknown", async () => {
+	const sample = sampledFile(),
+		reader = scope("worker-b");
+	await sample();
+	expect(store.drainRecipient(reader)?.events).toEqual([]);
+	// The first sample follows a typed edit and the second has no attributed edit.
+	for (const version of ["b", "c"]) {
+		time += 5_001;
+		if (version === "b") observe("src/shared.ts", "worker-a", "edit");
+		await sample(version);
+		const batch = store.drainRecipient(reader)!;
+		expect(batch.events).toMatchObject([
+			{
+				kind: "invalidation",
+				agentId: "unknown",
+				references: ["src/shared.ts"],
+				provenance: { fingerprint: version.repeat(64) },
+			},
+		]);
+		expect(store.markEmitted({ ...reader, claimId: batch.claimId! })).toBe(true);
+	}
 	time += 5_001;
-	hash = "b".repeat(64);
-	store.recordObservation({ ...scope("worker-a"), kind: "edit", paths: ["src/shared.ts"] });
-	await runFeedMaintenance(job, { ...options(), fingerprint });
-	const edited = store.drainRecipient(scope("worker-b"))!;
-	expect(edited.events).toHaveLength(1);
-	expect(edited.events[0]).toMatchObject({
-		kind: "invalidation",
-		agentId: "worker-a",
-		references: ["src/shared.ts"],
-		provenance: { fingerprint: "b".repeat(64) },
-	});
-	store.markEmitted({ ...scope("worker-b"), claimId: edited.claimId! });
-	time += 5_001;
-	hash = "c".repeat(64);
-	await runFeedMaintenance(job, { ...options(), fingerprint });
-	const sampled = store.drainRecipient(scope("worker-b"))!;
-	expect(sampled.events).toHaveLength(1);
-	expect(sampled.events[0]).toMatchObject({
-		agentId: "unknown",
-		kind: "invalidation",
-		provenance: { fingerprint: "c".repeat(64) },
-	});
-	store.markEmitted({ ...scope("worker-b"), claimId: sampled.claimId! });
-	time += 5_001;
-	await runFeedMaintenance(job, { ...options(), fingerprint });
-	expect(store.drainRecipient(scope("worker-b"))?.events).toEqual([]);
+	await sample();
+	expect(store.drainRecipient(reader)?.events).toEqual([]);
 });
 
 it("relays one verified saved-file overlap to interested siblings in the same native root", async () => {
@@ -742,8 +658,8 @@ it("relays one verified saved-file overlap to interested siblings in the same na
 	store.registerFeedRoot({ cohort, rootId: other.rootId, checkout: job.checkout });
 	store.registerRecipient({ ...other, checkout: job.checkout, interests: [path] });
 	store.registerRecipient({ ...isolated, checkout: job.checkout, interests: ["assets/title.ts"] });
-	store.recordObservation({ ...scope("worker-a"), kind: "read", paths: [path] });
-	await runFeedMaintenance(job, { ...options(), fingerprint });
+	observe(path, "worker-a", "read");
+	await maintain({ fingerprint });
 	const initial = store.drainRecipient(scope("worker-b"));
 	if (!initial?.claimId) throw new Error("Expected an initial seed claim");
 	expect(initial.events).toEqual([]);
@@ -751,9 +667,9 @@ it("relays one verified saved-file overlap to interested siblings in the same na
 
 	time += 5_001;
 	setNativeFeedPreviewEnabled("codex", true, { home });
-	store.recordObservation({ ...scope("worker-a"), kind: "read", paths: [path] });
-	store.recordObservation({ ...scope("worker-b"), kind: "read", paths: [path] });
-	await runFeedMaintenance(job, { ...options(), fingerprint });
+	observe(path, "worker-a", "read");
+	observe(path, "worker-b", "read");
+	await maintain({ fingerprint });
 	expect(store.drainRecipient(scope("worker-b"))?.events).toEqual([]);
 	const overlap = store.drainRecipient({ ...scope("worker-b"), preview: true });
 	if (!overlap?.claimId) throw new Error("Expected a scoped overlap claim");
@@ -772,8 +688,8 @@ it("relays one verified saved-file overlap to interested siblings in the same na
 	store.markEmitted({ ...scope("worker-b"), claimId: overlap.claimId });
 
 	time += 5_001;
-	store.recordObservation({ ...scope("worker-a"), kind: "read", paths: [path] });
-	await runFeedMaintenance(job, { ...options(), fingerprint });
+	observe(path, "worker-a", "read");
+	await maintain({ fingerprint });
 	expect(store.drainRecipient({ ...scope("worker-b"), preview: true })?.events).toEqual([]);
 });
 
@@ -783,13 +699,11 @@ it("keeps bounded reads pending across a four-path rotation and a busy publisher
 	const paths = Array.from({ length: 7 }, (_, index) => `src/file${index}.ts`);
 	for (const agentId of ["worker-a", "worker-b"])
 		store.registerRecipient({ ...scope(agentId), checkout: job.checkout, interests: paths });
-	for (const path of paths)
-		store.recordObservation({ ...scope("worker-a"), kind: "read", paths: [path] });
+	for (const path of paths) observe(path, "worker-a", "read");
 	const fingerprint: NonNullable<FeedMaintenanceOptions["fingerprint"]> = (_checkout, sampled) =>
 		new Map(sampled.map((path) => [path, "a".repeat(64)]));
 	const publishOverlap = vi.fn(store.publishOverlap).mockReturnValueOnce("retry");
-	const run = () =>
-		runFeedMaintenance(job, { ...options(), fingerprint, store: { ...store, publishOverlap } });
+	const run = () => maintain({ fingerprint, store: { ...store, publishOverlap } });
 	await run();
 	expect(publishOverlap).toHaveBeenCalledTimes(4);
 	expect(store.readObservations({ cohort }).map((entry) => entry.paths[0])).toEqual([
@@ -803,42 +717,34 @@ it("keeps bounded reads pending across a four-path rotation and a busy publisher
 });
 
 it("retries a persisted invalidation after publication fails without losing its transition", async () => {
-	authorize();
-	let hash = "a".repeat(64);
-	const fingerprint = () => new Map([["src/shared.ts", hash]]);
-	store.recordObservation({ ...scope("worker-b"), kind: "read", paths: ["src/shared.ts"] });
-	await runFeedMaintenance(job, { ...options(), store, fingerprint });
+	const sample = sampledFile();
+	await sample();
 	const publish = vi.spyOn(store, "publishFinding").mockReturnValueOnce(null);
 	time += 5_001;
-	hash = "b".repeat(64);
-	await runFeedMaintenance(job, { ...options(), store, fingerprint });
+	await sample("b");
 	const pending = store.readProducerState({ cohort })?.pendingTransitions as Array<{ id: string }>;
 	expect(pending).toHaveLength(1);
 	expect(store.drainRecipient(scope("worker-b"))?.events).toEqual([]);
 	time += 5_001;
 	const update = store.updateProducerState.bind(store);
 	vi.spyOn(store, "updateProducerState").mockImplementationOnce(update).mockReturnValueOnce(false);
-	await runFeedMaintenance(job, { ...options(), store, fingerprint });
+	await sample();
 	expect(publish).toHaveBeenCalledTimes(2);
 	expect(store.readProducerState({ cohort })?.pendingTransitions).toHaveLength(1);
 	time += 5_001;
-	await runFeedMaintenance(job, { ...options(), store, fingerprint });
+	await sample();
 	expect(publish).toHaveBeenCalledTimes(3);
 	expect(store.readProducerState({ cohort })?.pendingTransitions).toEqual([]);
 	expect(store.drainRecipient(scope("worker-b"))?.events).toHaveLength(1);
 });
 
 it("keeps recurring A to B transitions distinct from retry deduplication", async () => {
-	authorize();
-	let hash = "a".repeat(64);
-	const fingerprint = () => new Map([["src/shared.ts", hash]]);
-	store.recordObservation({ ...scope("worker-b"), kind: "read", paths: ["src/shared.ts"] });
-	await runFeedMaintenance(job, { ...options(), fingerprint });
+	const sample = sampledFile();
+	await sample();
 	const ids: string[] = [];
 	for (const next of ["b", "a", "b"]) {
 		time += 5_001;
-		hash = next.repeat(64);
-		await runFeedMaintenance(job, { ...options(), fingerprint });
+		await sample(next);
 		const claimed = store.drainRecipient(scope("worker-b"))!;
 		expect(claimed.events).toHaveLength(1);
 		ids.push(claimed.events[0].id);
@@ -849,22 +755,17 @@ it("keeps recurring A to B transitions distinct from retry deduplication", async
 
 it("withdraws old context on a branch switch or a commit during a fingerprint batch", async () => {
 	authorize();
-	store.recordObservation({ ...scope("worker-b"), kind: "read", paths: ["src/shared.ts"] });
+	observe("src/shared.ts", "worker-b", "read");
 	const fingerprint = () => new Map([["src/shared.ts", "a".repeat(64)]]);
-	await runFeedMaintenance(job, { ...options(), fingerprint });
+	await maintain({ fingerprint });
 	time += 5_001;
-	await runFeedMaintenance(job, {
-		...options(),
-		fingerprint,
-		provenance: () => ({ head: "e".repeat(40), branch: "feature" }),
-	});
+	await maintain({ fingerprint, provenance: () => ({ head: "e".repeat(40), branch: "feature" }) });
 	expect(store.readAccessProof({ cohort })).toBeNull();
 	authorize();
-	store.recordObservation({ ...scope("worker-a"), kind: "edit", paths: ["src/shared.ts"] });
+	observe("src/shared.ts", "worker-a", "edit");
 	time += 5_001;
 	let reads = 0;
-	await runFeedMaintenance(job, {
-		...options(),
+	await maintain({
 		fingerprint,
 		provenance: () => ({ head: (++reads === 1 ? "a" : "b").repeat(40), branch: "main" }),
 	});
@@ -875,7 +776,7 @@ it("withdraws old context on a branch switch or a commit during a fingerprint ba
 it("sends only saved TypeScript sources to the export analyzer", async () => {
 	authorize();
 	const sample = exportSamples();
-	sample.save("export interface Current {}", [{ name: "Current", kind: "interface" }]);
+	saveInterface(sample, "Current");
 	sample.files.set("src/legacy.js", {
 		source: "export function legacy() {}",
 		status: "complete",
@@ -912,16 +813,16 @@ it("silently seeds saved exports, retains metadata only across processes, and re
 	const baseRecipient = scope("worker-c");
 	store.registerRecipient({ ...baseRecipient, checkout: job.checkout, interests: [sample.path] });
 	time += 5_001;
-	sample.save("export interface NewName {}", [{ name: "NewName", kind: "interface" }]);
+	saveInterface(sample, "NewName");
 	observe(sample.path, "worker-a", "edit");
 	await sample.run();
 	const fallback = store.drainRecipient(baseRecipient);
 	expect(fallback?.events).toMatchObject([
 		{
 			kind: "invalidation",
-			agentId: "worker-a",
+			agentId: "unknown",
 			references: [sample.path],
-			summary: "Saved file changed.",
+			summary: "Saved file changed. Author unknown.",
 		},
 	]);
 	expect(facts()?.events).toMatchObject([
@@ -930,7 +831,7 @@ it("silently seeds saved exports, retains metadata only across processes, and re
 			kind: "fact",
 			previewOnly: true,
 			dedupeKey: fallback?.events[0]?.dedupeKey,
-			agentId: "worker-a",
+			agentId: "unknown",
 			references: [sample.path],
 			summary: "Saved exports added NewName (interface), removed oldName (function).",
 		},
@@ -977,7 +878,7 @@ it("retains pending reads and newer same-HEAD edits when a sample races", async 
 	await sample.run();
 	const before = store.readProducerState({ cohort })?.watched;
 	time += 5_001;
-	sample.save("export interface Old {}", [{ name: "Old", kind: "interface" }]);
+	saveInterface(sample, "Old");
 	observe(sample.path, "worker-a", "edit");
 	observe(sample.path, "worker-b", "read");
 	const deadline = performance.now() + 3_000;
@@ -987,7 +888,7 @@ it("retains pending reads and newer same-HEAD edits when a sample races", async 
 		fingerprint,
 		exportInventory: async (inputs) => {
 			const captured = await sample.exportInventory(inputs, new AbortController().signal);
-			sample.save("export interface Latest {}", [{ name: "Latest", kind: "interface" }]);
+			saveInterface(sample, "Latest");
 			time++;
 			observe(sample.path, "worker-a", "edit");
 			return captured;
@@ -1016,7 +917,7 @@ it.each([
 ])("acknowledges read interests after bounding watches, preview=%s", async (preview) => {
 	authorize();
 	const sample = exportSamples(preview);
-	sample.save("export interface Current {}", [{ name: "Current", kind: "interface" }]);
+	saveInterface(sample, "Current");
 	sample.files.set("src/requested5.ts", {
 		source: "export interface Selected {}",
 		status: "complete",
@@ -1070,7 +971,7 @@ it("invalidates and rebaselines across HEAD while preserving frozen pending outp
 	await sample.run({ provenance });
 	head = "e".repeat(40);
 	time += 5_001;
-	sample.save("export interface AcrossHead {}", [{ name: "AcrossHead", kind: "interface" }]);
+	saveInterface(sample, "AcrossHead");
 	await sample.run({ provenance });
 	expect(facts()?.events[0]?.kind).toBe("invalidation");
 	const publishFinding = store.publishFinding.bind(store);
@@ -1079,7 +980,7 @@ it("invalidates and rebaselines across HEAD while preserving frozen pending outp
 		.mockImplementationOnce(publishFinding)
 		.mockReturnValueOnce(null);
 	time += 5_001;
-	sample.save("export interface First {}", [{ name: "First", kind: "interface" }]);
+	saveInterface(sample, "First");
 	await sample.run({ provenance, store });
 	expect(facts()?.events).toMatchObject([{ kind: "invalidation" }]);
 	const fallback = publish.mock.calls[0]?.[0];
@@ -1087,7 +988,7 @@ it("invalidates and rebaselines across HEAD while preserving frozen pending outp
 	expect(first).toMatchObject({ kind: "fact" });
 	expect(first?.dedupeKey).toBe(fallback?.dedupeKey);
 	time += 5_001;
-	sample.save("export interface Second {}", [{ name: "Second", kind: "interface" }]);
+	saveInterface(sample, "Second");
 	await sample.run({ provenance, store });
 	expect(publish.mock.calls[2]?.[0]).toEqual(fallback);
 	expect(publish.mock.calls[3]?.[0]).toEqual(first);
@@ -1123,10 +1024,7 @@ it("bounds retained inventories independently of the fingerprint watches", async
 
 it("downgrades a fact that exceeds the wire budget and backfills an expired unchanged receipt", async () => {
 	authorize();
-	const sample = exportSamples();
-	sample.save("// baseline", []);
-	observe(sample.path, "worker-b", "read");
-	await sample.run();
+	const sample = await baselineExports();
 	time += 5_001;
 	const first = "a".repeat(64);
 	const second = "b".repeat(64);
@@ -1151,7 +1049,7 @@ it("downgrades a fact that exceeds the wire budget and backfills an expired unch
 it("discards analysis completed after sign-in replacement or the startup-inclusive deadline", async () => {
 	authorize();
 	const sample = exportSamples();
-	sample.save("export interface Name {}", [{ name: "Name", kind: "interface" }]);
+	saveInterface(sample, "Name");
 	observe(sample.path, "worker-b", "read");
 	const deadline = performance.now() - 1;
 	await expect(sample.run({ deadline })).resolves.toBe(false);
@@ -1174,15 +1072,10 @@ it.each([
 	"connection",
 ] as const)("rechecks %s after a queued job captures the candidate and before analyzer dispatch", async (withdrawal) => {
 	authorize();
-	const sample = exportSamples();
-	sample.save("// baseline", []);
-	observe(sample.path, "worker-b", "read");
-	await sample.run();
+	const sample = await baselineExports();
 	expect(sample.exportInventory).toHaveBeenCalledTimes(1);
 	const before = store.readProducerState({ cohort });
-	time += 5_001;
-	sample.save("export interface New {}", [{ name: "New", kind: "interface" }]);
-	observe(sample.path, "worker-a", "edit");
+	editBaseline(sample);
 	const withdraw = {
 		base: () => setNativeFeedEnabled("codex", false, { home }),
 		preview: () => setNativeFeedPreviewEnabled("codex", false, { home }),
@@ -1203,9 +1096,7 @@ it.each([
 	});
 	expect(sample.exportInventory).toHaveBeenCalledTimes(1);
 	if (withdrawal === "preview") {
-		expect(facts()?.events).toMatchObject([{ kind: "invalidation" }]);
-		expect(store.readObservations({ cohort })).toEqual([]);
-		expect(JSON.stringify(store.readProducerState({ cohort }))).not.toContain('"inventory"');
+		expectBaseFallback();
 	} else {
 		expect(store.readProducerState({ cohort })).toEqual(before);
 		expect(store.readObservations({ cohort })).toHaveLength(1);
@@ -1215,13 +1106,8 @@ it.each([
 
 it("cancels a running worker when preview is withdrawn and still publishes the rechecked base change", async () => {
 	authorize();
-	const sample = exportSamples();
-	sample.save("// baseline", []);
-	observe(sample.path, "worker-b", "read");
-	await sample.run();
-	time += 5_001;
-	sample.save("export interface New {}", [{ name: "New", kind: "interface" }]);
-	observe(sample.path, "worker-a", "edit");
+	const sample = await baselineExports();
+	editBaseline(sample);
 	let aborted = false;
 	vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 	try {
@@ -1238,9 +1124,7 @@ it("cancels a running worker when preview is withdrawn and still publishes the r
 		vi.useRealTimers();
 	}
 	expect(aborted).toBe(true);
-	expect(facts()?.events).toMatchObject([{ kind: "invalidation" }]);
-	expect(store.readObservations({ cohort })).toEqual([]);
-	expect(JSON.stringify(store.readProducerState({ cohort }))).not.toContain('"inventory"');
+	expectBaseFallback();
 });
 
 it.each([
@@ -1248,14 +1132,9 @@ it.each([
 	true,
 ])("reserves provenance and persistence after a late worker and slow rehash, rehash expired=%s", async (rehashExpired) => {
 	authorize();
-	const sample = exportSamples();
-	sample.save("// baseline", []);
-	observe(sample.path, "worker-b", "read");
-	await sample.run();
+	const sample = await baselineExports();
 	const before = store.readProducerState({ cohort })?.watched;
-	time += 5_001;
-	sample.save("export interface New {}", [{ name: "New", kind: "interface" }]);
-	observe(sample.path, "worker-a", "edit");
+	editBaseline(sample);
 	let ticks = performance.now();
 	const deadline = ticks + 2_300;
 	const fingerprint = vi.fn<NonNullable<FeedMaintenanceOptions["fingerprint"]>>((...args) => {
@@ -1298,13 +1177,8 @@ it.each([
 
 it("skips the optional worker when its full budget would delay a verified base change", async () => {
 	authorize();
-	const sample = exportSamples();
-	sample.save("// baseline", []);
-	observe(sample.path, "worker-b", "read");
-	await sample.run();
-	time += 5_001;
-	sample.save("export interface New {}", [{ name: "New", kind: "interface" }]);
-	observe(sample.path, "worker-a", "edit");
+	const sample = await baselineExports();
+	editBaseline(sample);
 	await sample.run({ deadline: performance.now() + 1_500 });
 	expect(sample.exportInventory).toHaveBeenCalledTimes(1);
 	expect(facts()?.events).toMatchObject([{ kind: "invalidation" }]);

@@ -30,9 +30,19 @@ export function resolveFeedProfile(
 		client: string;
 		registration: string;
 		exactConnectionId?: string;
+		hostInstance?: string | null;
 		now?: number;
+		/** The active sign-in the caller read for this same check; omitted, it is read here. */
+		checkedSignIn?: string;
 	},
-): { admit: boolean; basis: string; exactVersion: string; reason: string; contract?: string };
+): {
+	admit: boolean;
+	basis: string;
+	exactVersion: string;
+	reason: string;
+	contract?: string;
+	pilotHostVersion?: string | null;
+};
 /** Read explicit per-client enrollment for feed features awaiting wider qualification. */
 export function nativeFeedPreviewEnabled(
 	client: "codex" | "claude-code",

@@ -23,12 +23,20 @@ import { promisify } from "node:util";
 import {
 	LAUNCHER_NAME,
 	newerVersion,
+	PINNED_SIGNERS,
+	RELEASE_MANIFEST,
 	readPointer,
+	releaseSigningRequired,
 	removePointer,
+	type SignerPins,
+	stagedReleaseVerified,
 	usableVersion,
+	verifyRelease,
 	withActivateLock,
 	writePointer,
 } from "../runtime/launcher-v1.mjs";
+import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
+import { fetchReleaseEvidence, stagePackageJson } from "../runtime/release-evidence.mjs";
 import type { LaunchConfig } from "./install-types.js";
 import { localAnalyzerInstallStatus } from "./local/worker-host.js";
 import { getPackageVersion, PACKAGE_NAME } from "./version.js";
@@ -95,6 +103,9 @@ export interface RuntimeOptions {
 	sourceCwd?: string;
 	/** Internal neutral directory used for npm's version probe. */
 	cwd?: string;
+	/** Fixtures: release keys to require instead of the pinned ones, and where evidence comes from. */
+	releasePins?: SignerPins;
+	fetchImpl?: typeof fetch;
 }
 
 function fail(message: string): never {
@@ -134,11 +145,13 @@ function temporaryPath(file: string): boolean {
 	return /(?:^|[/\\])(?:_npx|tmp|temp|\.tmp)(?:[/\\]|$)|[/\\]var[/\\]folders[/\\]/i.test(file);
 }
 
-/** Prefer a persistent PATH alias that resolves to the Node running this installer. */
+/**
+ * Prefer a persistent PATH alias that resolves to the Node running this installer. Registrations
+ * and hooks run this Node later, so one that can't make post-quantum connections is never pinned.
+ */
 export function resolveLaunchNode(options: RuntimeOptions = {}): string {
-	if (Number(process.versions.node.split(".")[0]) < 18) {
-		fail("Pharaoh requires Node.js 18 or later.");
-	}
+	const refusal = runtimeRefusal();
+	if (refusal) throw new RuntimeSetupError(refusal);
 	const executable = options.execPath ?? process.execPath;
 	if (!isAbsolute(executable) || !isFile(executable)) {
 		fail("Pharaoh could not find its Node.js executable.");
@@ -318,7 +331,9 @@ export async function resolveNpmCli(options: RuntimeOptions = {}): Promise<strin
 			// Continue to another validated npm installation, without exposing its output.
 		}
 	}
-	fail("Pharaoh could not find a working npm installation. Install Node.js 18 or later with npm.");
+	fail(
+		"Pharaoh could not find a working npm installation. Install Node.js 22.20 or later with npm.",
+	);
 }
 
 function privateDirectory(directory: string): void {
@@ -540,7 +555,11 @@ function removeAbandonedStages(root: string): void {
 	}
 }
 
-/** npm install of one exact version into a private prefix: no scripts, no audit, no global config. */
+/**
+ * npm args to install one exact version into a private prefix: no scripts, no audit, no
+ * global config. With a signed release lockfile in the prefix it is `npm ci`, which installs
+ * exactly that tree and checks every tarball against the lock's sha512.
+ */
 function installArgs(
 	npm: string,
 	version: string,
@@ -548,11 +567,11 @@ function installArgs(
 	extra: readonly string[],
 	npmrc: string,
 	emptyConfig: string,
+	fromLock = false,
 ): string[] {
 	return [
 		npm,
-		"install",
-		`${PACKAGE_NAME}@${version}`,
+		...(fromLock ? ["ci"] : ["install", `${PACKAGE_NAME}@${version}`]),
 		"--prefix",
 		staging,
 		"--global=false",
@@ -569,6 +588,38 @@ function installArgs(
 	];
 }
 
+/** Signed release evidence a stage installs from: the manifest and the lockfile it signs. */
+export interface ReleaseEvidence {
+	manifest: Buffer;
+	lock: Buffer;
+}
+
+/** Write the release's project, signed lockfile and manifest into a stage, for npm ci. */
+function writeEvidence(stage: string, version: string, evidence: ReleaseEvidence): void {
+	writeFileSync(join(stage, "package.json"), stagePackageJson(version), { mode: 0o600 });
+	writeFileSync(join(stage, "package-lock.json"), evidence.lock, { mode: 0o600 });
+	writeFileSync(join(stage, RELEASE_MANIFEST), evidence.manifest, { mode: 0o600 });
+}
+
+/**
+ * This release's evidence, verified under the pinned release keys, when they exist:
+ * an install then runs only bytes the signed lockfile names. Null before keys are pinned.
+ */
+async function installEvidence(
+	options: RuntimeOptions,
+	version: string,
+): Promise<ReleaseEvidence | null> {
+	const pins = options.releasePins ?? PINNED_SIGNERS.release;
+	if (!releaseSigningRequired(pins)) return null;
+	try {
+		const evidence = await fetchReleaseEvidence(version, { fetchImpl: options.fetchImpl });
+		verifyRelease(evidence.manifest, evidence.lock, { version, pins });
+		return evidence;
+	} catch (error) {
+		return fail(`Pharaoh ${version}'s signed release did not verify: ${(error as Error).message}.`);
+	}
+}
+
 async function prepareRuntime(options: RuntimeOptions, version: string): Promise<LaunchConfig> {
 	const root = runtimeRoot(options.home ?? homedir());
 	const command = resolveLaunchNode(options);
@@ -578,9 +629,12 @@ async function prepareRuntime(options: RuntimeOptions, version: string): Promise
 	try {
 		removeAbandonedStages(root);
 		const destination = join(root, version);
+		const pins = options.releasePins ?? PINNED_SIGNERS.release;
 		if (entryExists(destination)) {
 			try {
 				const entry = validateRuntime(destination, version);
+				if (releaseSigningRequired(pins) && !stagedReleaseVerified(root, version, pins))
+					fail("Pharaoh's installed runtime has no verified release signature.");
 				const launch = { command, args: [entry] };
 				if (localAnalyzerInstallStatus(dirname(dirname(entry))) !== "repair-needed") return launch;
 				// An optional fetch can fail without invalidating the hosted runtime.
@@ -596,7 +650,9 @@ async function prepareRuntime(options: RuntimeOptions, version: string): Promise
 		writeFileSync(join(staging, ".runtime-stage.json"), JSON.stringify({ pid: process.pid }), {
 			mode: 0o600,
 		});
-		writeFileSync(join(staging, "package.json"), '{"private":true}\n', { mode: 0o600 });
+		const evidence = await installEvidence(options, version);
+		if (evidence) writeEvidence(staging, version, evidence);
+		else writeFileSync(join(staging, "package.json"), '{"private":true}\n', { mode: 0o600 });
 		const npm = await resolveNpmCli({ ...options, cwd: staging });
 		const npmrc = join(staging, ".npmrc");
 		const emptyConfig = join(staging, ".empty-npmrc");
@@ -616,7 +672,16 @@ async function prepareRuntime(options: RuntimeOptions, version: string): Promise
 			runNpm(
 				options,
 				command,
-				installArgs(npm, version, prefix, ["--package-lock=false", ...extra], npmrc, emptyConfig),
+				evidence
+					? installArgs(npm, version, prefix, extra, npmrc, emptyConfig, true)
+					: installArgs(
+							npm,
+							version,
+							prefix,
+							["--package-lock=false", ...extra],
+							npmrc,
+							emptyConfig,
+						),
 				{ ...npmSettings(options), cwd: prefix, timeout: deadline - Date.now() },
 			);
 		let cached = false;
@@ -735,6 +800,8 @@ export interface VerifiedRuntimeOptions extends RuntimeOptions {
 	version: string;
 	registry?: string;
 	runAsync?: AsyncRuntimeRunner;
+	/** Verified release evidence: the stage installs exactly its lockfile (npm ci) and keeps its manifest. */
+	evidence?: ReleaseEvidence;
 }
 
 /**
@@ -778,7 +845,8 @@ export async function stageVerifiedRuntime(
 		writeFileSync(join(stage, ".runtime-stage.json"), JSON.stringify({ pid: process.pid }), {
 			mode: 0o600,
 		});
-		writeFileSync(join(stage, "package.json"), '{"private":true}\n', { mode: 0o600 });
+		if (options.evidence) writeEvidence(stage, version, options.evidence);
+		else writeFileSync(join(stage, "package.json"), '{"private":true}\n', { mode: 0o600 });
 		const settings = { ...options, cwd: stage, sourceCwd: options.sourceCwd ?? process.cwd() };
 		const npm = await resolveNpmCli(settings);
 		const npmrc = join(stage, ".npmrc");
@@ -802,14 +870,16 @@ export async function stageVerifiedRuntime(
 			await runNpm(
 				options,
 				command,
-				installArgs(
-					npm,
-					version,
-					stage,
-					["--package-lock=true", ...pinned, ...retries],
-					npmrc,
-					emptyConfig,
-				),
+				options.evidence
+					? installArgs(npm, version, stage, [...pinned, ...retries], npmrc, emptyConfig, true)
+					: installArgs(
+							npm,
+							version,
+							stage,
+							["--package-lock=true", ...pinned, ...retries],
+							npmrc,
+							emptyConfig,
+						),
 				npmEnv,
 			);
 		} catch (error) {

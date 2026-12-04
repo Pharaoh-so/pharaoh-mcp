@@ -41,7 +41,8 @@ export function matchingMemoryHint(target, hints) {
 	);
 }
 
-function hasMappedCommit(target, revision, deadline = Infinity) {
+/** Require the exact mapped commit to exist in this checkout before using hosted evidence. */
+export function hasMappedCommit(target, revision, deadline = Infinity) {
 	if (typeof revision !== "string" || !REVISION.test(revision)) return false;
 	try {
 		// An origin URL is editable. Require an actual GitHub-mapped commit

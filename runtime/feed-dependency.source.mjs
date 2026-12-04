@@ -1,0 +1,1251 @@
+/**
+ * Recipient-only dependency notices, bundled into the native hook only.
+ *
+ * A native worker that verifiably read a file in this checkout learns, at a later
+ * boundary of its own, that the file changed on disk. Nobody else is told. The writer
+ * is never asserted, and a change the worker may have made itself stays quiet.
+ * See docs/parallel-agent-feed/PROGRESS.md for the design and its evidence gates.
+ */
+import { createHash, randomUUID } from "node:crypto";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readdirSync,
+	readSync,
+	realpathSync,
+	rmSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { resolveFeedCheckout } from "./feed-identity.mjs";
+import {
+	ensureFeedDirectory,
+	ensureFeedRoot,
+	feedHash,
+	feedLock,
+	feedRoot,
+	privateFeedPath,
+	readFeedJSON,
+	removeFeedFile,
+	writeFeedJSON,
+} from "./feed-io.mjs";
+
+const DIRECTORY = "dependency-v1";
+const HEX = /^[a-f0-9]{64}$/;
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const TTL = 30 * 60_000;
+// A worker seen this recently in the same root and checkout counts as a live sibling.
+const LIVE_MS = 10 * 60_000;
+// A worker's own background shell can write at any time; its windows stay ambiguous.
+const BACKGROUND_MS = 10 * 60_000;
+// A claim older than this outlived its hook: its handoff is unknown and never replayed.
+const CLAIM_STALE_MS = 2_000;
+const FILE_BYTES = 65_536;
+const STATE_BYTES = 24_576;
+const MAX_BASELINES = 32;
+const MAX_PENDING = 8;
+const MAX_DELIVERED = 16;
+const MAX_BLOCKED = 4;
+const MAX_MARKS = 64;
+// One unconsumed mark already makes the next window ambiguous; more only bound a race.
+const MARKS_PER_RECIPIENT = 8;
+const MAX_SEEN = 32;
+const MAX_NOTICE_BYTES = 200;
+// File reads per boundary: two ordinary checks, more to pin down an ambiguous window.
+const CHECKS = 2;
+const AMBIGUOUS_CHECKS = 4;
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+const COUNTERS = Object.freeze([
+	"boundaries",
+	"ambiguousBoundaries",
+	"gapMarks",
+	"backgroundShells",
+	"reads",
+	"readsUncorroborated",
+	"readsIneligible",
+	"ownWrites",
+	"ownWritesQuarantined",
+	"fileChecks",
+	"deltas",
+	"deltasBeforeEdit",
+	"blocked",
+	"quarantined",
+	"reverted",
+	"cancelledByReread",
+	"noSibling",
+	"budgetMissed",
+	"claims",
+	"released",
+	"handoffs",
+	"handoffsUnknown",
+	"shadowHandoffs",
+	"delayBoundaries",
+	"delayMs",
+	"followupReads",
+	"followupEdits",
+	"shadowFollowupReads",
+	"shadowFollowupEdits",
+]);
+
+/**
+ * Off by default. An enrolled install (dependency-<client>.json) delivers or shadows; the
+ * PHARAOH_NATIVE_DEPENDENCY_FEED variable overrides per session: "1", "shadow" or "0".
+ */
+export function dependencyFeedMode(client, options = {}) {
+	if (process.platform === "win32" || (client !== "codex" && client !== "claude-code")) return null;
+	const value = options.dependencyFeed ?? process.env.PHARAOH_NATIVE_DEPENDENCY_FEED;
+	if (value === "1") return "deliver";
+	if (value === "shadow") return "shadow";
+	if (value !== undefined && value !== null) return null;
+	const choice = readFeedJSON(
+		join(feedRoot({ home: options.home }), `dependency-${client}.json`),
+		256,
+	);
+	return choice?.version === 1 && ["deliver", "shadow"].includes(choice.mode) ? choice.mode : null;
+}
+
+const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const failed = (response) =>
+	record(response) &&
+	(response.isError === true || response.is_error === true || response.success === false);
+const safePath = (path) =>
+	typeof path === "string" &&
+	path.length > 0 &&
+	path.length <= 240 &&
+	!/[\p{Cc}\p{Bidi_Control}\u2028\u2029"`\\]/u.test(path) &&
+	path.split("/").every((part) => part && part !== "." && part !== ".." && part !== ".git");
+
+/**
+ * A canonical absolute path in this checkout, as a checkout-relative reference. A file in
+ * a nested repository or worktree belongs to that checkout, not this one.
+ */
+function checkoutFile(checkout, absolute) {
+	if (typeof absolute !== "string" || !isAbsolute(absolute) || absolute.length > 4096) return null;
+	const candidate = relative(checkout, absolute);
+	if (!candidate || isAbsolute(candidate)) return null;
+	const path = candidate.split(sep).join("/");
+	if (!safePath(path)) return null;
+	try {
+		return realpathSync(absolute) === absolute &&
+			lstatSync(absolute).isFile() &&
+			resolveFeedCheckout(dirname(absolute)) === checkout
+			? path
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+// Claude Code tools the feed hook sees (its PostToolUse matcher) that never write files.
+const PHARAOH_WRITERS = new Set(["mcp__pharaoh__pharaoh_setup", "mcp__pharaoh__pharaoh_update"]);
+const READ_COMMANDS = new Set([
+	"basename",
+	"cat",
+	"cd",
+	"cmp",
+	"column",
+	"comm",
+	"cut",
+	"date",
+	"df",
+	"diff",
+	"dirname",
+	"du",
+	"echo",
+	"egrep",
+	"false",
+	"fgrep",
+	"find",
+	"git",
+	"grep",
+	"head",
+	"jq",
+	"ls",
+	"nl",
+	"printf",
+	"pwd",
+	"readlink",
+	"realpath",
+	"rg",
+	"sed",
+	"sort",
+	"stat",
+	"tail",
+	"test",
+	"tr",
+	"tree",
+	"true",
+	"wc",
+	"which",
+]);
+// Git subcommands that never touch working-tree files.
+const GIT_READS = new Set([
+	"blame",
+	"branch",
+	"cat-file",
+	"describe",
+	"diff",
+	"fetch",
+	"grep",
+	"log",
+	"ls-files",
+	"ls-tree",
+	"merge-base",
+	"reflog",
+	"remote",
+	"rev-parse",
+	"shortlog",
+	"show",
+	"status",
+	"tag",
+]);
+const NULL_SINKS = new Set(["/dev/null", "&1", "&2"]);
+
+/**
+ * Split a shell command into simple commands, refusing anything that could write a file:
+ * output redirection other than to /dev/null, substitution, background jobs or heredocs.
+ * Returns null when the command is not plainly composed of quoted words and operators.
+ */
+function shellCommands(command) {
+	if (typeof command !== "string" || command.length > 4000) return null;
+	const commands = [[]];
+	let word = null;
+	let quote = null;
+	const finish = () => {
+		if (word !== null) commands[commands.length - 1].push(word);
+		word = null;
+	};
+	for (let index = 0; index < command.length; index++) {
+		const char = command[index];
+		if (quote === "'") {
+			if (char === "'") quote = null;
+			else word += char;
+			continue;
+		}
+		if (char === "`" || (char === "$" && command[index + 1] === "(")) return null;
+		if (quote === '"') {
+			if (char === '"') quote = null;
+			else if (char === "\\" && index + 1 < command.length) word += command[++index];
+			else word += char;
+			continue;
+		}
+		if (char === "'" || char === '"') {
+			quote = char;
+			word ??= "";
+			continue;
+		}
+		if (char === "\\") {
+			if (command[index + 1] === "\n") index++;
+			else if (index + 1 < command.length) word = (word ?? "") + command[++index];
+			continue;
+		}
+		if (char === "#" && word === null) {
+			while (index + 1 < command.length && command[index + 1] !== "\n") index++;
+			continue;
+		}
+		if (char === " " || char === "\t") {
+			finish();
+			continue;
+		}
+		if (char === "\n" || char === ";" || char === "|" || char === "&") {
+			finish();
+			if (char === "&" && command[index + 1] === ">") {
+				const target = /^&>\s*([^\s;&|<>()]+)/.exec(command.slice(index));
+				if (!target || target[1] !== "/dev/null") return null;
+				index += target[0].length - 1;
+				continue;
+			}
+			if (char === "&" && command[index + 1] !== "&" && command[index - 1] !== ">") return null;
+			if ((char === "|" || char === "&") && command[index + 1] === char) index++;
+			commands.push([]);
+			continue;
+		}
+		if (char === ">" || char === "<") {
+			if (command[index + 1] === "(") return null;
+			if (char === "<") {
+				if (command[index + 1] === "<") return null;
+				finish();
+				const target = /^<\s*([^\s;&|<>()]+)/.exec(command.slice(index));
+				if (!target) return null;
+				index += target[0].length - 1;
+				continue;
+			}
+			// A file-descriptor digit directly before ">" belongs to the redirection.
+			if (word !== null && /^\d$/.test(word)) word = null;
+			else finish();
+			const target = /^>>?\s*(&[12]|[^\s;&|<>()]+)/.exec(command.slice(index));
+			if (!target || !NULL_SINKS.has(target[1])) return null;
+			index += target[0].length - 1;
+			continue;
+		}
+		word = (word ?? "") + char;
+	}
+	if (quote) return null;
+	finish();
+	return commands.filter((words) => words.length);
+}
+
+function readOnlyCommand(words) {
+	const [name, ...args] = words;
+	if (!READ_COMMANDS.has(name)) return false;
+	const has = (pattern) => args.some((arg) => pattern.test(arg));
+	switch (name) {
+		case "git": {
+			const at = args.findIndex((arg, index) => !arg.startsWith("-") && args[index - 1] !== "-C");
+			return (
+				at >= 0 &&
+				GIT_READS.has(args[at]) &&
+				!has(/^(?:-c|--config-env|--exec-path|--output|-O|--open-files-in-pager|--ext-diff)/)
+			);
+		}
+		case "sed":
+			return (
+				args.includes("-n") &&
+				!has(/^(?:-i|-I|--in-place|-e|-f|--expression|--file)/) &&
+				args.filter((arg) => !arg.startsWith("-")).length >= 1 &&
+				/^(?:\d+|\$)(?:,(?:\d+|\$))?p$/.test(args.find((arg) => !arg.startsWith("-")))
+			);
+		case "find":
+			return !has(/^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/);
+		// Short flags combine ("-ro"), so any cluster holding "o" names an output file.
+		case "sort":
+		case "tree":
+			return !has(/^(?:-[A-Za-z]*o|--output)/);
+		case "rg":
+			return !has(/^--pre/);
+		default:
+			return true;
+	}
+}
+
+/** Whether a shell command is plainly read-only for the working tree. Unknown means ambiguous. */
+export function readOnlyShell(command) {
+	const commands = shellCommands(command);
+	return Boolean(commands?.length) && commands.every(readOnlyCommand);
+}
+
+const SHELL_READERS = /^(?:cat|head|sed)$/;
+/** A plain single-file shell read: its file argument and the first line it prints. */
+function shellReadTarget(words) {
+	const [name, ...args] = words;
+	if (!SHELL_READERS.test(name ?? "")) return null;
+	if (name === "cat")
+		return args.length === 1 || (args.length === 2 && args[0] === "-n")
+			? { file: args.at(-1), start: 1 }
+			: null;
+	if (name === "head") {
+		const file = args.at(-1);
+		const flags = args.slice(0, -1).join(" ");
+		return /^(?:|-n \d+|-n\d+|-\d+)$/.test(flags) ? { file, start: 1 } : null;
+	}
+	const range = args.length === 3 && args[0] === "-n" && /^(\d+)(?:,(?:\d+|\$))?p$/.exec(args[1]);
+	return range ? { file: args[2], start: Number(range[1]) } : null;
+}
+
+/** A Claude shell read (`cat`, `head`, `sed -n`) of one checkout file, with its printed text. */
+function shellRead(payload, checkout) {
+	const response = payload.tool_response;
+	if (!record(response) || typeof response.stdout !== "string" || response.interrupted !== false)
+		return null;
+	const commands = shellCommands(payload.tool_input?.command);
+	if (!commands?.length || commands.length > 2) return null;
+	const cd = commands.length === 2 ? commands[0] : null;
+	// Only `cd DIR && read` runs the read in DIR; `||`, `;` or `|` may not.
+	const chained = /^\s*cd\s+(?:"[^"]*"|'[^']*'|[^\s;&|"']+)\s*&&[^;&|]*$/;
+	if (cd && (cd[0] !== "cd" || cd.length !== 2 || !chained.test(payload.tool_input.command)))
+		return null;
+	const target = shellReadTarget(commands.at(-1));
+	if (!target?.file || target.file.startsWith("-") || typeof payload.cwd !== "string") return null;
+	const directory = cd ? resolve(payload.cwd, cd[1]) : payload.cwd;
+	const path = checkoutFile(checkout, resolve(directory, target.file));
+	return path ? { kind: "read", path, content: response.stdout, startLine: target.start } : null;
+}
+
+/** Claude's verified own Write or Edit: path, preimage and expected postimage. */
+function ownWrite(payload, checkout) {
+	const response = payload.tool_response;
+	const input = payload.tool_input;
+	if (
+		!record(response) ||
+		!record(input) ||
+		failed(response) ||
+		response.userModified !== false ||
+		!Array.isArray(response.structuredPatch) ||
+		input.file_path !== response.filePath
+	)
+		return null;
+	let pre;
+	let post;
+	if (payload.tool_name === "Write") {
+		if (typeof input.content !== "string" || input.content !== response.content) return null;
+		if (response.type === "create" && response.originalFile === null) pre = null;
+		else if (response.type === "update" && typeof response.originalFile === "string")
+			pre = response.originalFile;
+		else return null;
+		post = input.content;
+	} else {
+		const { originalFile, oldString, newString, replaceAll } = response;
+		if (
+			typeof originalFile !== "string" ||
+			typeof oldString !== "string" ||
+			!oldString ||
+			typeof newString !== "string" ||
+			input.old_string !== oldString ||
+			input.new_string !== newString ||
+			typeof replaceAll !== "boolean" ||
+			(input.replace_all ?? false) !== replaceAll
+		)
+			return null;
+		pre = originalFile;
+		const at = originalFile.indexOf(oldString);
+		post =
+			at < 0
+				? null
+				: replaceAll
+					? originalFile.split(oldString).join(newString)
+					: originalFile.slice(0, at) + newString + originalFile.slice(at + oldString.length);
+	}
+	const path = checkoutFile(checkout, response.filePath);
+	return path ? { kind: "write", path, pre, post } : null;
+}
+
+/**
+ * Classify one native boundary from its payload alone, with no feed state.
+ * read: a corroborable Claude Read; write: a verified own Write/Edit; quiet: cannot
+ * write files; ambiguous: may have written anything (shell, unknown or unverified tools).
+ */
+export function dependencyCandidate(payload, client, checkout) {
+	const candidate = classifyBoundary(payload, client, checkout);
+	const id = payload?.tool_use_id;
+	if (candidate && typeof id === "string" && /^[\w.:-]{1,128}$/.test(id)) candidate.toolUseId = id;
+	return candidate;
+}
+function classifyBoundary(payload, client, checkout) {
+	if (!record(payload)) return null;
+	if (payload.hook_event_name === "SubagentStart") return { kind: "quiet" };
+	if (payload.hook_event_name !== "PostToolUse" || typeof payload.tool_name !== "string")
+		return null;
+	const tool = payload.tool_name;
+	const input = record(payload.tool_input) ? payload.tool_input : {};
+	if (tool === "Bash" || tool === "exec_command") {
+		const background = input.run_in_background === true;
+		const read = client === "claude-code" && !background && shellRead(payload, checkout);
+		if (read) return read;
+		return !background && readOnlyShell(input.command)
+			? { kind: "quiet" }
+			: { kind: "ambiguous", ...(background && { background }) };
+	}
+	if (client === "claude-code" && tool === "Read") {
+		const file = payload.tool_response?.file;
+		if (
+			failed(payload.tool_response) ||
+			payload.tool_response?.type !== "text" ||
+			!record(file) ||
+			typeof file.content !== "string" ||
+			input.file_path !== file.filePath
+		)
+			return { kind: "quiet" };
+		const path = checkoutFile(checkout, file.filePath);
+		return path
+			? {
+					kind: "read",
+					path,
+					content: file.content,
+					startLine: file.startLine,
+					numLines: file.numLines,
+				}
+			: { kind: "quiet" };
+	}
+	if (client === "claude-code" && (tool === "Write" || tool === "Edit"))
+		return ownWrite(payload, checkout) ?? { kind: "ambiguous" };
+	if (tool === "Grep" || tool === "Glob") return { kind: "quiet" };
+	if (tool.startsWith("mcp__pharaoh__") && !PHARAOH_WRITERS.has(tool)) return { kind: "quiet" };
+	// Codex patches have no executor identity; MultiEdit and unknown tools are unverified.
+	return { kind: "ambiguous" };
+}
+
+/**
+ * A failed call (Claude's PostToolUseFailure) never delivers context. Typed file tools
+ * write nothing when they fail; a shell command or unknown tool may have, so it marks.
+ */
+export function dependencyFailureCandidate(payload) {
+	const tool = payload?.tool_name;
+	if (typeof tool !== "string") return null;
+	const input = record(payload.tool_input) ? payload.tool_input : {};
+	if (tool === "Bash" || tool === "exec_command")
+		return input.run_in_background !== true && readOnlyShell(input.command)
+			? null
+			: { kind: "ambiguous" };
+	if (["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit"].includes(tool)) return null;
+	if (tool.startsWith("mcp__pharaoh__") && !PHARAOH_WRITERS.has(tool)) return null;
+	return { kind: "ambiguous" };
+}
+
+function lines(text) {
+	if (text === "") return [];
+	const parts = text.split("\n");
+	if (parts[parts.length - 1] === "") parts.pop();
+	return parts.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+}
+const digest = (list) => createHash("sha256").update(list.join("\n")).digest("hex").slice(0, 32);
+const identity = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+// Sentinels for a path that is gone or no longer a regular file.
+const MISSING = "missing";
+const REPLACED = "replaced";
+
+function absoluteFile(checkout, path) {
+	return join(checkout, ...path.split("/"));
+}
+
+/** Cheap metadata, or a sentinel. Undefined when the file system answer is inconclusive. */
+function statFile(checkout, path) {
+	try {
+		const stat = lstatSync(absoluteFile(checkout, path), { bigint: true });
+		return stat.isFile() ? { id: identity(stat), size: stat.size } : { sentinel: REPLACED };
+	} catch (error) {
+		return error?.code === "ENOENT" ? { sentinel: MISSING } : undefined;
+	}
+}
+
+/** Read a canonical checkout file once with stable identity across the read, or a sentinel. */
+function sampleFile(checkout, path) {
+	const absolute = absoluteFile(checkout, path);
+	let fd;
+	try {
+		const before = lstatSync(absolute, { bigint: true });
+		if (!before.isFile()) return { sentinel: REPLACED };
+		if (realpathSync(absolute) !== absolute) return { sentinel: REPLACED };
+		if (before.size > BigInt(FILE_BYTES)) return { large: true, id: identity(before) };
+		fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		const opened = fstatSync(fd, { bigint: true });
+		if (!opened.isFile() || identity(opened) !== identity(before)) return undefined;
+		const bytes = Buffer.alloc(Number(opened.size) + 1);
+		let length = 0;
+		while (length < bytes.length) {
+			const count = readSync(fd, bytes, length, bytes.length - length, length);
+			if (!count) break;
+			length += count;
+		}
+		const after = fstatSync(fd, { bigint: true });
+		const again = lstatSync(absolute, { bigint: true });
+		if (
+			length !== Number(opened.size) ||
+			identity(after) !== identity(opened) ||
+			identity(again) !== identity(opened)
+		)
+			return undefined;
+		return { id: identity(opened), lines: lines(bytes.subarray(0, length).toString("utf8")) };
+	} catch (error) {
+		if (error?.code === "ENOENT") return { sentinel: MISSING };
+		return error?.code === "ELOOP" ? { sentinel: REPLACED } : undefined;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/** The part of a file a baseline covers: all of it, or the exact line range read. */
+function view(baseline, fileLines) {
+	return baseline.w
+		? fileLines
+		: fileLines.slice(baseline.r[0] - 1, baseline.r[0] - 1 + baseline.r[1]);
+}
+
+const equalLines = (left, right) =>
+	left.length === right.length && left.every((line, index) => line === right[index]);
+
+/** Lines without a `cat -n` prefix, only when every line carries the expected number. */
+function unnumbered(returned, start) {
+	const stripped = [];
+	for (const [index, line] of returned.entries()) {
+		const match = /^ *(\d+)\t/.exec(line);
+		if (!match || Number(match[1]) !== start + index) return null;
+		stripped.push(line.slice(match[0].length));
+	}
+	return stripped;
+}
+
+/** A read baseline only when the returned text equals the same range on disk now. */
+function corroboratedRead(candidate, fileLines) {
+	let returned = lines(candidate.content);
+	const start =
+		Number.isSafeInteger(candidate.startLine) && candidate.startLine >= 1 ? candidate.startLine : 1;
+	if (Number.isSafeInteger(candidate.numLines) && candidate.numLines !== returned.length)
+		return null;
+	// An empty slice of a non-empty file says nothing about what this worker saw.
+	if (!returned.length && fileLines.length) return null;
+	const range = fileLines.slice(start - 1, start - 1 + returned.length);
+	if (!equalLines(range, returned)) returned = unnumbered(returned, start);
+	if (!returned || !equalLines(range, returned)) return null;
+	const whole = start === 1 && returned.length === fileLines.length;
+	return {
+		w: whole,
+		r: [start, returned.length],
+		h: digest(whole ? fileLines : range),
+		n: fileLines.length,
+	};
+}
+
+function counters(value) {
+	const result = {};
+	for (const name of COUNTERS)
+		result[name] = Number.isSafeInteger(value?.[name]) && value[name] >= 0 ? value[name] : 0;
+	return result;
+}
+
+function validBaseline(entry) {
+	return (
+		record(entry) &&
+		safePath(entry.p) &&
+		typeof entry.w === "boolean" &&
+		Array.isArray(entry.r) &&
+		entry.r.length === 2 &&
+		entry.r.every((value) => Number.isSafeInteger(value) && value >= 0) &&
+		typeof entry.h === "string" &&
+		entry.h.length <= 64 &&
+		Number.isSafeInteger(entry.n) &&
+		Array.isArray(entry.b) &&
+		entry.b.length <= MAX_BLOCKED &&
+		typeof entry.q === "boolean"
+	);
+}
+
+function validPending(entry) {
+	return (
+		record(entry) &&
+		UUID.test(entry.id ?? "") &&
+		safePath(entry.p) &&
+		["read", "edit", "own"].includes(entry.kind) &&
+		Number.isSafeInteger(entry.at) &&
+		Number.isSafeInteger(entry.seq)
+	);
+}
+
+function blankState(authorization, now) {
+	return {
+		version: 1,
+		auth: authorization,
+		seq: 0,
+		firstSeen: now,
+		lastSeen: now,
+		backgroundUntil: 0,
+		baselines: [],
+		pending: [],
+		claim: null,
+		delivered: [],
+		seen: [],
+		counts: counters(),
+	};
+}
+
+function loadState(file, authorization, now) {
+	const value = readFeedJSON(file, STATE_BYTES);
+	if (
+		!record(value) ||
+		value.version !== 1 ||
+		value.auth !== authorization ||
+		!Number.isSafeInteger(value.seq) ||
+		!Number.isSafeInteger(value.lastSeen) ||
+		value.lastSeen <= now - TTL ||
+		!Array.isArray(value.baselines) ||
+		!Array.isArray(value.pending) ||
+		!Array.isArray(value.delivered)
+	)
+		return blankState(authorization, now);
+	return {
+		...value,
+		backgroundUntil: Number.isSafeInteger(value.backgroundUntil) ? value.backgroundUntil : 0,
+		baselines: value.baselines.filter(validBaseline).slice(-MAX_BASELINES),
+		pending: value.pending.filter(validPending).slice(-MAX_PENDING),
+		claim:
+			record(value.claim) &&
+			UUID.test(value.claim.id ?? "") &&
+			Array.isArray(value.claim.items) &&
+			Number.isSafeInteger(value.claim.at)
+				? value.claim
+				: null,
+		delivered: value.delivered
+			.filter((entry) => record(entry) && safePath(entry.p) && entry.at > now - TTL)
+			.slice(-MAX_DELIVERED),
+		seen: Array.isArray(value.seen)
+			? value.seen.filter((id) => typeof id === "string" && id.length <= 128).slice(-MAX_SEEN)
+			: [],
+		counts: counters(value.counts),
+	};
+}
+
+function saveState(directory, name, state) {
+	while (Buffer.byteLength(JSON.stringify(state)) > STATE_BYTES) {
+		if (state.delivered.length) state.delivered.shift();
+		else if (state.baselines.length) state.baselines.shift();
+		else if (state.pending.length) state.pending.shift();
+		else return false;
+	}
+	writeFeedJSON(directory, name, state, STATE_BYTES);
+	return true;
+}
+
+/** Private directories for one native root; the recipient key is opaque. */
+function scopeDirectories(options, cohort, rootId, checkoutIdentity, create) {
+	if (!HEX.test(cohort ?? "") || !HEX.test(checkoutIdentity ?? "") || typeof rootId !== "string")
+		return null;
+	const rootKey = feedHash(JSON.stringify([DIRECTORY, cohort, rootId, checkoutIdentity]));
+	const base = join(create ? ensureFeedRoot(options) : feedRoot(options), DIRECTORY);
+	const cohortDir = join(base, cohort);
+	const rootDir = join(cohortDir, rootKey);
+	if (create) for (const path of [base, cohortDir, rootDir]) ensureFeedDirectory(path);
+	return { base, cohortDir, rootDir, rootKey };
+}
+const recipientName = (rootKey, agentId) => feedHash(JSON.stringify([rootKey, agentId]));
+
+function boundedEntries(directory, limit = 256) {
+	try {
+		privateFeedPath(directory, true);
+		return readdirSync(directory).slice(0, limit);
+	} catch {
+		return [];
+	}
+}
+
+/** Take one recipient's lock, retrying briefly; parallel tool calls share a recipient. */
+function withLock(directory, name, operation, now, late) {
+	for (let attempt = 0; attempt < 8; attempt++) {
+		const result = feedLock(directory, operation, `${name}.lock`, now());
+		if (result !== null) return result;
+		if (late()) return null;
+		Atomics.wait(SLEEP, 0, 0, 2);
+	}
+	return null;
+}
+
+/**
+ * Before any other work at a possibly-writing child boundary, leave a mark. If the hook
+ * stops early, the recipient's next completed boundary treats this window as ambiguous.
+ */
+export function markDependencyIntent({ options, cohort, rootId, agentId, checkoutIdentity, now }) {
+	try {
+		const dirs = scopeDirectories(options, cohort, rootId, checkoutIdentity, true);
+		if (!dirs) return null;
+		const name = recipientName(dirs.rootKey, agentId);
+		const pending = boundedEntries(dirs.rootDir, 512).filter(
+			(entry) => entry.startsWith(`${name}.`) && entry.endsWith(".mark"),
+		);
+		if (pending.length >= MARKS_PER_RECIPIENT) return null;
+		const mark = `${name}.${randomUUID()}.mark`;
+		writeFeedJSON(dirs.rootDir, mark, { version: 1, at: now() }, 256);
+		return mark;
+	} catch {
+		return null;
+	}
+}
+
+function removeOwned(path) {
+	try {
+		privateFeedPath(path, true);
+		rmSync(path, { recursive: true, force: true });
+	} catch {
+		/* Unsafe or vanished state is skipped. */
+	}
+}
+
+/** Expire dependency state while the feed is off: nothing new is written, old state goes. */
+export function pruneDependencyFeed(options, now) {
+	try {
+		const base = join(feedRoot(options), DIRECTORY);
+		lstatSync(base);
+		prune({ base, cohortDir: null, rootKey: null }, now);
+		if (!boundedEntries(base, 1).length) removeOwned(base);
+	} catch {
+		/* Absent or unsafe state is left alone. */
+	}
+}
+
+/** Bounded expiry of other native roots, including roots of replaced sign-ins and scopes. */
+function prune(dirs, now) {
+	for (const cohort of boundedEntries(dirs.base, 32)) {
+		if (!HEX.test(cohort)) continue;
+		const cohortDir = join(dirs.base, cohort);
+		for (const root of boundedEntries(cohortDir, 32)) {
+			if (!HEX.test(root) || root === dirs.rootKey) continue;
+			try {
+				if (lstatSync(join(cohortDir, root)).mtimeMs <= now - TTL)
+					removeOwned(join(cohortDir, root));
+			} catch {
+				/* Already removed. */
+			}
+		}
+		if (cohortDir !== dirs.cohortDir && !boundedEntries(cohortDir, 1).length)
+			removeOwned(cohortDir);
+	}
+}
+
+function recordBaseline(state, entry) {
+	state.baselines = [...state.baselines.filter((item) => item.p !== entry.p), entry].slice(
+		-MAX_BASELINES,
+	);
+}
+
+function dropPending(state, path) {
+	const before = state.pending.length;
+	state.pending = state.pending.filter((item) => item.p !== path);
+	return before - state.pending.length;
+}
+
+function noteFollowup(state, path, kind) {
+	const index = state.delivered.findIndex((entry) => entry.p === path);
+	if (index < 0) return;
+	const [entry] = state.delivered.splice(index, 1);
+	const prefix = entry.s ? "shadowFollowup" : "followup";
+	state.counts[`${prefix}${kind}`]++;
+}
+
+function addPending(state, baseline, change, kind, now) {
+	if (state.pending.length >= MAX_PENDING) {
+		baseline.q = true;
+		state.counts.quarantined++;
+		return;
+	}
+	state.pending.push({
+		id: randomUUID(),
+		p: baseline.p,
+		kind,
+		from: baseline.h,
+		to: change.h,
+		n0: baseline.n,
+		n1: change.n,
+		at: now,
+		seq: state.seq,
+	});
+	state.counts.deltas++;
+	if (kind === "edit") state.counts.deltasBeforeEdit++;
+}
+
+/** Decide one observed change against a baseline; the window says whether it may be our own. */
+function evaluate(state, baseline, change, ambiguous, now) {
+	if (change.id) baseline.id = change.id;
+	baseline.t = now;
+	if (change.h === baseline.h) {
+		const reverted = dropPending(state, baseline.p);
+		state.counts.reverted += reverted;
+		return;
+	}
+	if (baseline.b.includes(change.h)) return;
+	if (ambiguous) {
+		baseline.b = [...baseline.b, change.h].slice(-MAX_BLOCKED);
+		state.counts.blocked++;
+		return;
+	}
+	if (baseline.d) return;
+	const pending = state.pending.find((item) => item.p === baseline.p);
+	if (pending) {
+		pending.to = change.h;
+		pending.n1 = change.n;
+		return;
+	}
+	addPending(state, baseline, change, baseline.o ? "own" : "read", now);
+}
+
+/** A sample as a comparable change for one baseline, or null when inconclusive. */
+function changeFor(baseline, sample) {
+	if (!sample) return null;
+	if (sample.sentinel) return { h: sample.sentinel, n: null };
+	if (sample.large) return { h: `large:${sample.id}`, n: null, id: sample.id };
+	return { h: digest(view(baseline, sample.lines)), n: sample.lines.length, id: sample.id };
+}
+
+function covers(next, prior) {
+	if (next.w) return true;
+	if (prior.w) return false;
+	return next.r[0] <= prior.r[0] && next.r[0] + next.r[1] >= prior.r[0] + prior.r[1];
+}
+
+function applyRead(state, candidate, checkout, budget, now) {
+	budget.reads--;
+	const sample = sampleFile(checkout, candidate.path);
+	if (!sample?.lines) {
+		state.counts.readsIneligible++;
+		return false;
+	}
+	const baseline = corroboratedRead(candidate, sample.lines);
+	if (!baseline) {
+		// A stale callback or an incomparable result. Ordering is unknown, so abstain.
+		state.counts.readsUncorroborated++;
+		return false;
+	}
+	noteFollowup(state, candidate.path, "Reads");
+	// A narrower read than one the worker already made cannot stand in for it: the rest of
+	// what it saw may have changed. Keep the wider baseline and its pending notice.
+	const prior = state.baselines.find((entry) => entry.p === candidate.path);
+	if (prior && !prior.q && !covers(baseline, prior)) return false;
+	state.counts.cancelledByReread += dropPending(state, candidate.path);
+	recordBaseline(state, {
+		p: candidate.path,
+		...baseline,
+		id: sample.id,
+		t: now,
+		b: [],
+		q: false,
+		d: null,
+	});
+	state.counts.reads++;
+	return true;
+}
+
+function applyWrite(state, candidate, checkout, budget, ambiguous, now) {
+	const prior = state.baselines.find((entry) => entry.p === candidate.path);
+	if (prior && !prior.q && !prior.d && typeof candidate.pre === "string") {
+		const before = lines(candidate.pre);
+		const change = { h: digest(view(prior, before)), n: before.length };
+		const known =
+			change.h === prior.h ||
+			prior.b.includes(change.h) ||
+			state.pending.some((item) => item.p === prior.p);
+		// The file differed from what this worker read before its own edit: an earlier change.
+		if (!known && ambiguous) state.counts.blocked++;
+		else if (!known) addPending(state, prior, change, "edit", now);
+	}
+	noteFollowup(state, candidate.path, "Edits");
+	state.counts.ownWrites++;
+	budget.reads--;
+	const sample = candidate.post === null ? null : sampleFile(checkout, candidate.path);
+	const expected = candidate.post === null ? null : lines(candidate.post);
+	if (!sample?.lines || !expected || digest(sample.lines) !== digest(expected)) {
+		// Disk does not show exactly what this worker wrote: wait for a verified reread.
+		if (prior) prior.q = true;
+		state.counts.ownWritesQuarantined++;
+		return Boolean(prior);
+	}
+	// An earlier change still pending keeps its own notice against the old baseline.
+	recordBaseline(state, {
+		p: candidate.path,
+		w: true,
+		r: [1, expected.length],
+		h: digest(expected),
+		n: expected.length,
+		id: sample.id,
+		t: now,
+		b: [],
+		q: false,
+		d: null,
+		o: true,
+	});
+	return true;
+}
+
+/** Every changed baseline in an ambiguous window: block that exact delta, or quarantine. */
+function pinAmbiguous(state, checkout, budget, late, now, skip) {
+	for (const baseline of state.baselines) {
+		if (baseline.q || baseline.p === skip) continue;
+		const stat = statFile(checkout, baseline.p);
+		if (stat?.id === baseline.id) continue;
+		if (stat?.sentinel) {
+			evaluate(state, baseline, { h: stat.sentinel, n: null }, true, now);
+			continue;
+		}
+		let change = null;
+		if (stat && budget.reads > 0 && !late()) {
+			budget.reads--;
+			state.counts.fileChecks++;
+			change = changeFor(baseline, sampleFile(checkout, baseline.p));
+		}
+		if (change) evaluate(state, baseline, change, true, now);
+		else {
+			// The change cannot be pinned to exact bytes: stay quiet until a verified reread.
+			baseline.q = true;
+			state.counts.quarantined++;
+		}
+	}
+}
+
+/** Ordinary window: stat every baseline, hash changed ones first, then one in rotation. */
+function checkBaselines(state, checkout, budget, late, now, skip) {
+	const changed = [];
+	let rotation = null;
+	for (const baseline of state.baselines) {
+		if (baseline.q || baseline.p === skip) continue;
+		const stat = statFile(checkout, baseline.p);
+		if (!stat) continue;
+		if (stat.sentinel) evaluate(state, baseline, { h: stat.sentinel, n: null }, false, now);
+		else if (stat.id !== baseline.id) changed.push(baseline);
+		else if (!rotation || (baseline.t ?? 0) < (rotation.t ?? 0)) rotation = baseline;
+	}
+	if (rotation) changed.push(rotation);
+	for (const baseline of changed) {
+		if (budget.reads <= 0 || late()) break;
+		budget.reads--;
+		const change = changeFor(baseline, sampleFile(checkout, baseline.p));
+		state.counts.fileChecks++;
+		if (change) evaluate(state, baseline, change, false, now);
+	}
+}
+
+// Quiet until this worker rereads the file: a notice says it changed, not how often.
+// A notice about the preimage of an own edit leaves the newer own baseline alone.
+function quietUntilReread(state, item) {
+	const baseline = state.baselines.find((entry) => entry.p === item.p);
+	if (baseline && baseline.h === item.from) baseline.d = item.to;
+}
+
+function settleStaleClaim(state, now) {
+	if (!state.claim || now - state.claim.at <= CLAIM_STALE_MS) return;
+	// The hook that claimed these never confirmed stdout: the handoff is unknown, never replayed.
+	const items = new Set(state.claim.items);
+	for (const item of state.pending.filter((entry) => items.has(entry.id))) {
+		quietUntilReread(state, item);
+		state.counts.handoffsUnknown++;
+	}
+	state.pending = state.pending.filter((entry) => !items.has(entry.id));
+	state.claim = null;
+}
+
+function handOff(state, items, now, shadow) {
+	const ids = new Set(items);
+	for (const item of state.pending.filter((entry) => ids.has(entry.id))) {
+		quietUntilReread(state, item);
+		state.counts[shadow ? "shadowHandoffs" : "handoffs"]++;
+		state.counts.delayBoundaries += Math.max(0, state.seq - item.seq);
+		state.counts.delayMs += Math.max(0, now - item.at);
+		state.delivered = [
+			...state.delivered.filter((entry) => entry.p !== item.p),
+			{ p: item.p, at: now, ...(shadow && { s: true }) },
+		].slice(-MAX_DELIVERED);
+	}
+	state.pending = state.pending.filter((entry) => !ids.has(entry.id));
+}
+
+function encodedPath(path) {
+	return /^[\w./@+-]+$/.test(path) ? path : JSON.stringify(path);
+}
+
+/** Metadata-only notice text within the notice cap; a long path keeps its tail. */
+function formatDependencyNotice(item) {
+	const tail = item.p.split("/");
+	let text = noticeText(item, encodedPath(item.p));
+	while (Buffer.byteLength(text) > MAX_NOTICE_BYTES && tail.length > 1) {
+		tail.shift();
+		text = noticeText(item, encodedPath(`.../${tail.join("/")}`));
+	}
+	return text;
+}
+
+function noticeText(item, path) {
+	if (item.to === MISSING)
+		return `Pharaoh: ${path} was deleted after you read it (writer unknown).`;
+	if (item.to === REPLACED)
+		return `Pharaoh: ${path} was replaced after you read it (writer unknown).`;
+	const size = (n) => `${n} line${n === 1 ? "" : "s"}`;
+	const counts =
+		Number.isSafeInteger(item.n0) && Number.isSafeInteger(item.n1)
+			? `${item.n0 === item.n1 ? "" : `${item.n0}→`}${size(item.n1)}, `
+			: "";
+	if (item.kind === "edit")
+		return `Pharaoh: ${path} had changed on disk before your edit (${counts}writer unknown).`;
+	const since = item.kind === "own" ? "your last edit" : "you read it";
+	return `Pharaoh: ${path} changed on disk after ${since} (${counts}writer unknown).`;
+}
+
+function liveSibling(rootDir, own, authorization, now) {
+	for (const name of boundedEntries(rootDir, 256)) {
+		if (!/^[a-f0-9]{64}\.json$/.test(name) || name === `${own}.json`) continue;
+		const sibling = readFeedJSON(join(rootDir, name), STATE_BYTES);
+		if (sibling?.auth === authorization && sibling.lastSeen > now - LIVE_MS) return true;
+		// Unknown versions belong to another runtime; only expire what this version wrote.
+		if (sibling?.version === 1 && sibling.lastSeen <= now - TTL)
+			removeFeedFile(join(rootDir, name));
+	}
+	return false;
+}
+
+function deliver(state, context, now) {
+	if (!state.pending.length || state.claim) return [];
+	if (!liveSibling(context.rootDir, context.name, state.auth, now)) {
+		for (const item of state.pending)
+			if (!item.ns) {
+				item.ns = true;
+				state.counts.noSibling++;
+			}
+		return [];
+	}
+	const fragments = [];
+	const items = [];
+	let used = 0;
+	for (const item of state.pending) {
+		const text = formatDependencyNotice(item);
+		const bytes = Buffer.byteLength(text) + (fragments.length ? 1 : 0);
+		if (Buffer.byteLength(text) > MAX_NOTICE_BYTES || used + bytes > context.maxBytes) {
+			if (!item.m) {
+				// The first eligible boundary had no room: a missed first opportunity.
+				item.m = true;
+				state.counts.budgetMissed++;
+			}
+			continue;
+		}
+		fragments.push(text);
+		items.push(item.id);
+		used += bytes;
+	}
+	if (!items.length) return [];
+	if (context.mode === "shadow") {
+		handOff(state, items, now, true);
+		return [];
+	}
+	state.claim = { id: randomUUID(), items, at: now };
+	state.counts.claims++;
+	return fragments;
+}
+
+/**
+ * Apply one boundary for one recipient and claim the notices that fit.
+ * Called only after the legacy feed validated proof, branch and capability.
+ * @returns fragments to append and a claim to recheck and settle, or null when skipped.
+ */
+export function advanceDependencyFeed(input) {
+	const { options, cohort, rootId, agentId, checkout, checkoutIdentity, authorization } = input;
+	const { candidate, mode, maxBytes, late, now } = input;
+	if (!mode || !candidate || !HEX.test(authorization ?? "") || late()) return null;
+	try {
+		const dirs = scopeDirectories(options, cohort, rootId, checkoutIdentity, true);
+		if (!dirs) return null;
+		const name = recipientName(dirs.rootKey, agentId);
+		return withLock(
+			dirs.rootDir,
+			name,
+			() => {
+				const time = now();
+				const state = loadState(join(dirs.rootDir, `${name}.json`), authorization, time);
+				const marks = boundedEntries(dirs.rootDir, 512)
+					.filter((entry) => entry.startsWith(`${name}.`) && entry.endsWith(".mark"))
+					.slice(0, MAX_MARKS);
+				state.seq++;
+				state.lastSeen = time;
+				state.counts.boundaries++;
+				settleStaleClaim(state, time);
+				// A mark this boundary left for itself is not a gap; any other one is.
+				const gaps = marks.filter((mark) => mark !== input.mark);
+				state.counts.gapMarks += gaps.length;
+				if (candidate.background) {
+					state.backgroundUntil = time + BACKGROUND_MS;
+					state.counts.backgroundShells++;
+				}
+				const ambiguous =
+					candidate.kind === "ambiguous" || gaps.length > 0 || state.backgroundUntil > time;
+				if (ambiguous) state.counts.ambiguousBoundaries++;
+				const budget = { reads: ambiguous ? AMBIGUOUS_CHECKS : CHECKS };
+				// A replayed read or edit callback carries nothing new; applying it again could
+				// queue a false "before your edit" notice.
+				const replay = candidate.toolUseId && state.seen.includes(candidate.toolUseId);
+				if (candidate.toolUseId && !replay)
+					state.seen = [...state.seen, candidate.toolUseId].slice(-MAX_SEEN);
+				let applied = false;
+				if (candidate.kind === "read" && !replay)
+					applied = applyRead(state, candidate, checkout, budget, time);
+				if (candidate.kind === "write" && !replay)
+					applied = applyWrite(state, candidate, checkout, budget, ambiguous, time);
+				// Only a path this boundary just settled skips the check below.
+				const skip = applied ? candidate.path : undefined;
+				if (ambiguous) pinAmbiguous(state, checkout, budget, late, time, skip);
+				else checkBaselines(state, checkout, budget, late, time, skip);
+				const fragments = deliver(
+					state,
+					{ rootDir: dirs.rootDir, name, mode, maxBytes: Math.max(0, maxBytes) },
+					time,
+				);
+				if (!saveState(dirs.rootDir, `${name}.json`, state)) return false;
+				for (const mark of marks) removeFeedFile(join(dirs.rootDir, mark));
+				if (state.seq % 32 === 1) prune(dirs, time);
+				return {
+					fragments,
+					claim:
+						state.claim && fragments.length
+							? {
+									options,
+									rootDir: dirs.rootDir,
+									name,
+									id: state.claim.id,
+									authorization,
+									now,
+								}
+							: null,
+				};
+			},
+			now,
+			late,
+		);
+	} catch {
+		return null;
+	}
+}
+
+function claimMutation(claim, operation) {
+	if (!claim || !UUID.test(claim.id ?? "")) return false;
+	try {
+		return (
+			withLock(
+				claim.rootDir,
+				claim.name,
+				() => {
+					const file = join(claim.rootDir, `${claim.name}.json`);
+					const time = claim.now();
+					const state = loadState(file, claim.authorization, time);
+					if (state.claim?.id !== claim.id) return false;
+					const result = operation(state, time);
+					if (result === "read") return true;
+					return result && saveState(claim.rootDir, `${claim.name}.json`, state);
+				},
+				claim.now,
+				() => false,
+			) ?? false
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** Recheck a claim just before stdout: same scope, and every claimed notice still pending. */
+export function isDependencyClaimCurrent(claim) {
+	return claimMutation(claim, (state) => {
+		const pending = new Set(state.pending.map((item) => item.id));
+		return state.claim.items.every((id) => pending.has(id)) ? "read" : false;
+	});
+}
+
+/** Settle a claim: emitted after the stdout callback, or released when provably unwritten. */
+export function settleDependencyClaim(claim, emitted) {
+	return claimMutation(claim, (state, time) => {
+		if (emitted) handOff(state, state.claim.items, time, false);
+		else state.counts.released++;
+		state.claim = null;
+		return true;
+	});
+}
+
+/**
+ * Local, content-free counts for evaluation. Never includes paths or file contents.
+ * @returns one entry per native root with its worker count and summed counters.
+ */
+export function summarizeDependencyFeed(options = {}) {
+	const base = join(feedRoot(options), DIRECTORY);
+	const roots = [];
+	for (const cohort of boundedEntries(base, 64)) {
+		if (!HEX.test(cohort)) continue;
+		for (const root of boundedEntries(join(base, cohort), 64)) {
+			if (!HEX.test(root)) continue;
+			const directory = join(base, cohort, root);
+			const total = counters();
+			let workers = 0;
+			let consumers = 0;
+			for (const name of boundedEntries(directory, 256)) {
+				if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+				const state = readFeedJSON(join(directory, name), STATE_BYTES);
+				if (!record(state) || state.version !== 1) continue;
+				workers++;
+				if (Array.isArray(state.baselines) && state.baselines.length) consumers++;
+				const counts = counters(state.counts);
+				for (const key of COUNTERS) total[key] += counts[key];
+			}
+			roots.push({ workers, consumers, counts: total });
+		}
+	}
+	return { version: 1, roots };
+}

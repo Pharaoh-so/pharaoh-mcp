@@ -1,0 +1,480 @@
+/** Local UI evidence for an identifiable visual request in a managed client. */
+import { posix } from "node:path";
+import type { DesignFact } from "../runtime/design-contract.mjs";
+import type { FirstPromptDesign } from "../runtime/local-worktree-hook.mjs";
+import { designFile, nonProduction } from "./design-coverage.js";
+import type { VerifiedCheckout } from "./local/dispatch.js";
+import { listLocalCheckoutPaths, resolveLocalCheckout } from "./local/scope.js";
+import { capturePromptDesignSnapshot, type LocalSnapshot } from "./local/snapshot.js";
+import { installedLocalAnalyzer, runDesignAnalysis } from "./local/worker-host.js";
+
+const outputPath = /^(?:[\w@+()[\].-]+\/)*[\w@+()[\].-]+$/;
+const uiFile = /\.(?:jsx|tsx|css)$/i;
+const unsupportedView = /\.(?:html?|vue|svelte|swift|kt|dart|scss|less)$/i;
+const styleFile =
+	/(?:styles?|tokens?|theme|palette|globals?|layout|components?|shared|pages?|screens?|views?)/i;
+const surface =
+	/\b(?:ui|ux|css|themes?|layouts?|responsive|mobile|buttons?|ctas?|call[- ]to[- ]action|modals?|dialogs?|forms?|cards?|screens?|pages?|dashboard|navigation|sidebar|header|footer|toolbar|dropdown|avatars?|badges?|icons?|animations?|dark mode|light mode|look and feel)\b/i;
+const operational =
+	/\b(?:query|database|sql|authorization|authentication|backend|migration|telemetry|indexing|unit tests?|deploy|billing API)\b/i;
+const treatment =
+	/\b(?:visual(?:ly)?|styles?|styling|restyl(?:e|ing)|redesign|design|appearance|colou?rs?|contrast|layouts?|align(?:ment)?|spac(?:e|ing)|padding|margins?|typography|fonts?|backgrounds?|foregrounds?|borders?|shadows?|corners?|radius|round(?:ed|ing)?|cramped|cluttered|crowded|compact|spacious|prominen(?:t|ce)|emphasi[sz]e|emphasis|readab(?:le|ility)|legib(?:le|ility)|easier to (?:read|scan)|breathing room|stand out|white ?space|hierarchy|polish(?:ed)?|lighten|brighten|darken|bold(?:er)?|muted|scale|widen|enlarge|animate|animation)\b/i;
+
+/** A bounded, local intent screen shared by target selection and the native I/O fast path. */
+export function visualRequest(prompt: string) {
+	if (!prompt || prompt.length > 16_384) return false;
+	const styled = treatment.test(prompt);
+	return (
+		(styled || surface.test(prompt) || /\.(?:tsx|jsx|css)\b/i.test(prompt)) &&
+		(!operational.test(prompt) || styled)
+	);
+}
+const stop = new Set(
+	"add adjust all and as at be change file fix for from give in it make my new of on or our page please screen set show style styles the this to ui update use using visual with a an are less more easier scan cramped section sections view views readability compact corners".split(
+		" ",
+	),
+);
+
+function safeFile(path: string) {
+	return (
+		path.length < 220 &&
+		outputPath.test(path) &&
+		!path.split("/").some((p) => p.startsWith(".")) &&
+		!nonProduction.test(path)
+	);
+}
+function words(text: string): string[] {
+	return (
+		text
+			.replace(/([a-z])([A-Z])/g, "$1 $2")
+			.toLowerCase()
+			.match(/[a-z][a-z0-9]*/g) ?? []
+	).filter((w) => !stop.has(w));
+}
+function directoryDistance(file: string, target: string): number {
+	const a = posix.dirname(file).split("/"),
+		b = posix.dirname(target).split("/");
+	let n = 0;
+	while (n < a.length && n < b.length && a[n] === b[n]) n++;
+	return a.length + b.length - 2 * n;
+}
+function nearby(path: string, target: string) {
+	return posix.dirname(path) === posix.dirname(target) || directoryDistance(path, target) <= 1;
+}
+function wordScore(file: string, terms: Set<string>): number {
+	const base = words(posix.basename(file, posix.extname(file)));
+	// A request for design context or the reasons behind a decision often names
+	// non-visual API modules verbatim. Keep those terms for actual UI files.
+	const hit = base.filter(
+		(w) =>
+			terms.has(w) &&
+			(uiFile.test(file) ||
+				unsupportedView.test(file) ||
+				!/^(?:context|design|decisions?|reasons?|approvals?)$/.test(w)),
+	).length;
+	const routedEntry =
+		/^(?:page|screen|route|index|view)$/i.test(posix.basename(file, posix.extname(file))) &&
+		uiFile.test(file);
+	const folder = words(posix.basename(posix.dirname(file)));
+	const routeHit = routedEntry && folder.some((w) => terms.has(w));
+	if (!hit && !routeHit) return 0;
+	const uiArea = /(?:^|\/)(?:components?|views?|screens?|frontend|landing|ui)(?:\/|$)/i.test(file);
+	const uiObject = base.some((w) =>
+		/^(?:cards?|buttons?|sections?|headers?|modals?|panels?|layout|nav|screens?|views?|forms?)$/.test(
+			w,
+		),
+	);
+	return (
+		(base.length && hit === base.length ? 18 : 0) +
+		hit * 6 +
+		(routeHit ? 16 : 0) +
+		(uiArea ? 10 : 0) +
+		(uiObject ? 11 : 0) +
+		(uiFile.test(file) ? 4 : 0)
+	);
+}
+
+/** Choose by explicit target, then unique production filename, then a single representative screen. */
+function firstPromptTarget(prompt: string, inventory: readonly string[]) {
+	if (!visualRequest(prompt)) return;
+	if (/(?:^|[\s`"'(])(?:\/|~\/|[a-z]:[\\/])[^\s]+\.(?:[cm]?[jt]sx?|css|html?)\b/i.test(prompt))
+		return;
+	const mentioned = [
+		...prompt.matchAll(
+			/(?:^|[\s`"'(])((?:[.\w@+()[\]-]+[/\\])*[.\w@+()[\]-]+\.(?:css|[cm]?[jt]sx?|html?|vue|svelte|swift|kt|dart|scss|less))(?=[\s`"',:);.!?]|$)/gi,
+		),
+	].map((m) => m[1]);
+	const files = inventory.filter(
+		(f) => safeFile(f) && (designFile.test(f) || unsupportedView.test(f)),
+	);
+	if (mentioned.length) {
+		const targets = new Set<string>();
+		for (const raw of mentioned) {
+			const file = raw.startsWith("./") ? raw.slice(2) : raw;
+			if (!safeFile(file) || !designFile.test(file)) return;
+			const paths = file.includes("/") ? [file] : files.filter((p) => posix.basename(p) === file);
+			if (!paths.length && !file.includes("/") && files.some((p) => posix.dirname(p) === "."))
+				paths.push(file);
+			if (
+				paths.length !== 1 ||
+				(!files.includes(paths[0]) &&
+					!files.some((p) => posix.dirname(p) === posix.dirname(paths[0])))
+			)
+				return;
+			targets.add(paths[0]);
+		}
+		if (targets.size === 1) return { target: [...targets][0], representative: false };
+		return;
+	}
+	const terms = new Set(words(prompt));
+	let best = 0;
+	let tied: string[] = [];
+	for (const file of files) {
+		const score = wordScore(file, terms);
+		if (score > best) {
+			best = score;
+			tied = [file];
+		} else if (score && score === best) tied.push(file);
+	}
+	if (tied.length) {
+		const first = tied[0];
+		if (tied.length > 1) {
+			const stem = (file: string) =>
+				posix.join(posix.dirname(file), posix.basename(file, posix.extname(file))).toLowerCase();
+			const components = tied.filter((r) => /\.[jt]sx$/i.test(r));
+			if (
+				components.length === 1 &&
+				tied.every(
+					(r) => stem(r) === stem(components[0]) && (r === components[0] || /\.css$/i.test(r)),
+				)
+			)
+				return { target: components[0], representative: false };
+			return;
+		}
+		if (!designFile.test(first)) return;
+		// A URL-free request for a preview of an HTML view cannot be grounded in nearby unrelated tokens.
+		return { target: first, representative: false };
+	}
+	const entries = files.filter((p) =>
+		/^(?:app|index|page|screen|home)\.[jt]sx$/i.test(posix.basename(p)),
+	);
+	if (entries.length === 1) return { target: entries[0], representative: true };
+}
+
+function selection(target: string, inventory: readonly string[]) {
+	// Count/rank each candidate once. Prefer palette and component files over
+	// sibling server modules. Out-of-neighborhood UI imports are added separately.
+	const candidates = inventory.flatMap((file) => {
+		if (file === target || !safeFile(file) || !designFile.test(file)) return [];
+		const distance = directoryDistance(file, target);
+		if (distance > 1) return [];
+		const name = posix.basename(file);
+		const score =
+			(/(?:styles?|tokens?|theme|palette|globals?)/i.test(name) ? 18 : 0) +
+			(uiFile.test(name) ? 9 : 0) +
+			(styleFile.test(name) ? 6 : 0) -
+			2 * distance;
+		return [{ file, score }];
+	});
+	return [
+		...(inventory.includes(target) ? [target] : []),
+		...candidates
+			.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+			.slice(0, 5)
+			.map((c) => c.file),
+	];
+}
+
+/** Text matches only narrow the worker inputs. The analyzer proves every emitted declaration and caller. */
+function relativeDependencies(target: string, snapshot: LocalSnapshot, inventory: Set<string>) {
+	const source = Buffer.from(snapshot.sources.get(target) ?? []).toString("utf8");
+	const paths = new Set<string>();
+	const calls = new Set(
+		[...source.matchAll(/<([A-Z][\w$]*)\b|\b((?:render[A-Z]|[A-Z])[\w$]*)\s*\(/g)].map(
+			(m) => m[1] ?? m[2],
+		),
+	);
+	let aliases: Map<string, string | null> | undefined;
+	function consider(file: string, fromOffset: number) {
+		const name = posix.basename(file);
+		// Import syntax is only a shortlist. Require either a UI asset or a
+		// referenced component-like binding before scheduling another parser input.
+		const preceding = source.slice(Math.max(0, fromOffset - 600), fromOffset);
+		const binding = preceding.slice(preceding.lastIndexOf(";") + 1);
+		if (
+			uiFile.test(name) ||
+			styleFile.test(name) ||
+			(binding.match(/[a-zA-Z_$][\w$]*/g) ?? []).some((n) => calls.has(n))
+		)
+			paths.add(file);
+	}
+	for (const match of source.matchAll(
+		/(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|@import\s*)["']((?:\.{1,2}\/|@)[^"']{1,180})["']/g,
+	)) {
+		if (match[1].startsWith("@")) {
+			const basename = posix.basename(match[1], posix.extname(match[1])).toLowerCase();
+			if (!aliases) {
+				aliases = new Map();
+				for (const f of inventory) {
+					if (!safeFile(f) || !designFile.test(f)) continue;
+					const key = posix.basename(f, posix.extname(f)).toLowerCase();
+					aliases.set(key, aliases.has(key) ? null : f);
+				}
+			}
+			const found = aliases.get(basename);
+			if (found) consider(found, match.index);
+			if (paths.size >= 6) break;
+			continue;
+		}
+		const resolved = posix.normalize(posix.join(posix.dirname(target), match[1]));
+		const base = resolved.replace(/\.[cm]?jsx?$/, "");
+		for (const file of [
+			resolved,
+			...[
+				".tsx",
+				".ts",
+				".jsx",
+				".js",
+				".css",
+				"/index.tsx",
+				"/index.ts",
+				"/index.jsx",
+				"/index.js",
+			].map((ext) => base + ext),
+		]) {
+			if (safeFile(file) && designFile.test(file) && inventory.has(file)) {
+				consider(file, match.index);
+				break;
+			}
+		}
+		if (paths.size >= 6) break;
+	}
+	return [...paths];
+}
+
+/** Only inspect static imports in the component's leading import block. Stop
+ * at the first unfamiliar syntax, keeping CSS in comments, templates, later
+ * statements and unselected files outside prompt-time evidence.
+ */
+function importedStyles(target: string, snapshot: LocalSnapshot, inventory: Set<string>) {
+	const bytes = snapshot.sources.get(target);
+	if (!bytes || target.endsWith(".css")) return [];
+	const head = Buffer.from(bytes.subarray(0, 16_384)).toString("utf8");
+	if (!head.includes(".css")) return [];
+	const tokens =
+		/\s+|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|["']use (?:client|strict|server)["']\s*;?|import\s+(?:type\s+)?(?:[\w$*{},\s]{1,384}?\bfrom\s*)?(["'])([^"'\r\n]+)\1[\t ]*;?/gy;
+	const result = new Set<string>();
+	while (result.size < 6) {
+		const token = tokens.exec(head);
+		if (!token) break;
+		const spec = token[2];
+		if (!spec || !/^\.\.?\/[^?#]+\.css$/i.test(spec) || /^import\s+type\s/.test(token[0])) continue;
+		const path = posix.normalize(posix.join(posix.dirname(target), spec));
+		if (safeFile(path) && inventory.has(path)) result.add(path);
+	}
+	return [...result];
+}
+
+/** Render only evidence grounded in the requested surface. Identifiers and paths are bounded data. */
+function formatFirstPromptFacts(
+	target: string,
+	representative: boolean,
+	prompt: string,
+	facts: DesignFact[],
+	snapshot: LocalSnapshot,
+	styles: string[],
+) {
+	const terms = new Set(words(prompt));
+	const valid = facts.filter(
+		(f) => safeFile(f.file) && snapshot.sources.has(f.file) && /^[\w$-]{1,100}$/.test(f.name),
+	);
+	const targetSource = snapshot.sources.get(target);
+	const related = new Set(
+		valid.flatMap((f) =>
+			f.kind === "caller" && f.declaration && (f.file === target || f.declaration.file === target)
+				? [f.file, f.declaration.file]
+				: [],
+		),
+	);
+	const used = new Map<string, number>();
+	for (const file of [target, ...styles]) {
+		const source = snapshot.sources.get(file);
+		if (!source) continue;
+		for (const match of Buffer.from(source)
+			.toString("utf8")
+			.matchAll(/var\(\s*(--[\w-]+)/g))
+			used.set(match[1], 1 + (used.get(match[1]) ?? 0));
+	}
+	const reuse = new Set(
+		valid.flatMap((f) =>
+			f.kind === "caller" && f.file === target && f.declaration
+				? [`${f.declaration.file}:${f.declaration.name}`]
+				: [],
+		),
+	);
+	const relevant = valid.filter(
+		(f) =>
+			f.file === target ||
+			(f.kind === "caller" &&
+				(f.declaration?.file === target || (!targetSource && nearby(f.file, target)))) ||
+			(f.kind === "component" &&
+				(related.has(f.file) || (!targetSource && nearby(f.file, target)))) ||
+			(f.kind === "token" &&
+				(nearby(f.file, target) || styles.includes(f.file)) &&
+				(used.has(f.name) || (!targetSource && styleFile.test(f.file)))),
+	);
+	const targetTerms = new Set(words(posix.basename(target)));
+	const rank = (f: DesignFact) =>
+		1000 * Number(f.kind === "caller" && f.file === target && f.declaration?.file !== target) +
+		16 * Number(f.file === target) +
+		(f.kind === "token" && used.has(f.name) ? 24 + Math.min(25, used.get(f.name) ?? 0) : 0) +
+		1000 * Number(f.kind === "component" && reuse.has(`${f.file}:${f.name}`)) +
+		9 * Number(f.declaration?.file === target || related.has(f.file)) +
+		8 * words(f.name).filter((w) => terms.has(w)).length +
+		4 * words(f.name).filter((w) => targetTerms.has(w)).length;
+	const ranked = relevant
+		.map((f) => ({ f, score: rank(f) }))
+		.sort((a, b) => b.score - a.score || a.f.line - b.f.line || a.f.file.localeCompare(b.f.file))
+		.map((r) => r.f);
+	const selected: string[] = [];
+	const references: FirstPromptDesign["references"] = [];
+	for (const kind of ["component", "caller", "token"]) {
+		for (const f of ranked.filter((f) => f.kind === kind).slice(0, kind === "token" ? 3 : 2)) {
+			const declaration = f.declaration;
+			const ref =
+				declaration &&
+				safeFile(declaration.file) &&
+				snapshot.sources.has(declaration.file) &&
+				/^[\w$-]{1,100}$/.test(declaration.name)
+					? ` (uses ${declaration.name} in ${declaration.file})`
+					: "";
+			references.push({
+				file: f.file,
+				name: f.name,
+				direct: related.has(f.file) || styles.includes(f.file),
+			});
+			if (ref && declaration)
+				references.push({
+					file: declaration.file,
+					name: declaration.name,
+					direct: related.has(declaration.file),
+				});
+			selected.push(`- ${kind} ${f.name} at ${f.file}:${f.line}${ref}`);
+		}
+	}
+	if (!selected.length) return;
+	return {
+		text: `Pharaoh observed these ${representative ? "representative " : ""}local design references near ${target}. Partial checkout evidence.\n${selected.join("\n")}`,
+		target,
+		representative,
+		references,
+	};
+}
+
+/** Time kept for the final freshness check after waiting on hosted recall: at least this much, */
+const RECHECK_FLOOR_MS = 500;
+/** or this multiple of how long the first check took, whichever is larger. */
+const RECHECK_HEADROOM = 3;
+
+/** Analyze local facts and share only the verified checkout identity with the native hook callback. */
+export async function readFirstPromptDesign(
+	cwd: string,
+	prompt: string,
+	signal: AbortSignal,
+	deadline = performance.now() + 2100,
+	prepare?: (checkout: VerifiedCheckout) => Promise<void>,
+): Promise<FirstPromptDesign | undefined> {
+	if (signal.aborted || performance.now() >= deadline || !visualRequest(prompt)) return;
+	try {
+		const analyzer = installedLocalAnalyzer();
+		if (!analyzer?.designAnalysisV1) return;
+		const origin = resolveLocalCheckout(cwd, analyzer.reader, deadline);
+		if (origin.kind !== "checkout") return;
+		const { checkout } = origin;
+		const inventory = listLocalCheckoutPaths(checkout, analyzer.reader, deadline);
+		if (!inventory || performance.now() >= deadline) return;
+		const choice = firstPromptTarget(prompt, inventory);
+		if (!choice) return;
+		const { target, representative } = choice;
+		// The hook can start a bounded repo-only lookup while analysis runs. The target and prompt stay local.
+		let pending = Boolean(prepare);
+		const prepared =
+			prepare &&
+			Promise.resolve()
+				.then(() => prepare(checkout))
+				.catch(() => undefined)
+				.finally(() => {
+					pending = false;
+				});
+		const configPaths = inventory
+			.filter(
+				(f) =>
+					safeFile(f) &&
+					/(?:^|\/)(?:tsconfig|jsconfig)\.json$/.test(f) &&
+					(posix.dirname(f) === "." || target.startsWith(`${posix.dirname(f)}/`)),
+			)
+			.sort((a, b) => b.length - a.length)
+			.slice(0, 2);
+		const first = [...selection(target, inventory), ...configPaths];
+		const preliminary = await capturePromptDesignSnapshot(checkout, analyzer.reader, first, signal);
+		const available = new Set(inventory);
+		const styles = importedStyles(target, preliminary, available);
+		const all = [
+			...new Set([...first, ...styles, ...relativeDependencies(target, preliminary, available)]),
+		];
+		const snapshot =
+			all.length === first.length
+				? preliminary
+				: await capturePromptDesignSnapshot(checkout, analyzer.reader, all, signal);
+		const { facts } = await runDesignAnalysis(
+			analyzer,
+			snapshot,
+			{ kind: "context", target },
+			signal,
+		);
+		const result = formatFirstPromptFacts(target, representative, prompt, facts, snapshot, styles);
+		if (!result || signal.aborted || performance.now() >= deadline) return;
+		const stillCurrent = async () => {
+			const current = await capturePromptDesignSnapshot(checkout, analyzer.reader, all, signal);
+			if (current.fingerprint !== snapshot.fingerprint) return false;
+			const paths = listLocalCheckoutPaths(checkout, analyzer.reader, deadline);
+			if (!paths || paths.length !== inventory.length || paths.some((p, i) => p !== inventory[i]))
+				return false;
+			const end = resolveLocalCheckout(cwd, analyzer.reader, deadline);
+			return (
+				end.kind === "checkout" &&
+				end.checkout.worktreeId === checkout.worktreeId &&
+				end.checkout.repoSlug === checkout.repoSlug &&
+				!signal.aborted &&
+				performance.now() < deadline
+			);
+		};
+		// Complete local checks independently. While hosted recall is pending, wait only as long
+		// as leaves room to repeat the measured check (with headroom for a slower second run). The
+		// hosted read carries its own deadline, so the wait ends when it settles.
+		const start = performance.now();
+		if (!(await stillCurrent())) return;
+		const now = performance.now();
+		const reserve = Math.max(RECHECK_FLOOR_MS, RECHECK_HEADROOM * (now - start));
+		const grace = deadline - now - reserve;
+		if (pending && grace > 0) {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					prepared,
+					new Promise<void>((resolve) => {
+						timer = setTimeout(resolve, grace);
+					}),
+				]);
+			} finally {
+				clearTimeout(timer);
+			}
+			// A changed source, new competing target or switched checkout invalidates both cues.
+			if (!(await stillCurrent())) return;
+		}
+		return result;
+	} catch {
+		// A missing capability, failed capture or interrupted worker must never interrupt the user's request.
+		return;
+	}
+}

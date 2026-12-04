@@ -784,21 +784,17 @@ describe("AuthRequiredBackend onAuthorized error handling", () => {
 	});
 });
 
-// Breaks when proxy source uses an API newer than the Node versions the package
-// declares: `import.meta.dirname` is undefined before Node 20.11, and the
-// catalog loads on every start, so the proxy would crash on launch there.
-describe("proxy source runs on every Node it declares", () => {
-	it("uses no import.meta.dirname or import.meta.filename while engines allow Node 18", () => {
-		const pkgDir = join(import.meta.dirname, "..");
-		const engines = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf-8")).engines.node;
-		const srcDir = join(pkgDir, "src");
+// Breaks when proxy source uses an API newer than Node 18 at load time: index.ts loads every
+// src module before main() runs, and an old Node has to get that far to hear its refusal.
+// `import.meta.dirname` is undefined before Node 20.11, and the catalog serves the refusal.
+describe("proxy source loads on the Nodes it refuses", () => {
+	it("uses no import.meta.dirname or import.meta.filename", () => {
+		const srcDir = join(import.meta.dirname, "..", "src");
 		const offenders = readdirSync(srcDir)
 			.filter((f) => f.endsWith(".ts"))
 			.filter((f) =>
 				/import\.meta\.(dirname|filename)/.test(readFileSync(join(srcDir, f), "utf-8")),
 			);
-
-		expect(engines).toBe(">=18");
 		expect(offenders).toEqual([]);
 	});
 });

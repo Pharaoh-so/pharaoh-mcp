@@ -17,12 +17,16 @@
  *   lockfile is the one npm's publish attestation (signed with the registry's key)
  *   and the SLSA provenance name; the provenance is verified with Sigstore (TUF
  *   trust root, fail closed) and must be signed for exactly PUBLISHER;
- * - `npm audit signatures` passes for every installed package. Dependencies are
- *   checked by registry signature only: their versions resolve at update time
- *   within the package's ranges, as with `install`, and no provenance covers them.
+ * - `npm audit signatures` passes for every installed package;
+ * - once release keys are pinned (launcher-v1.mjs), the release's manifest verifies
+ *   under them (Ed25519 and ML-DSA-65), names npm's exact tarball and the
+ *   provenance's source commit, and the stage installs its signed lockfile with npm
+ *   ci, so every dependency's bytes are fixed by a post-quantum signature too.
+ *   Before keys are pinned, dependencies resolve at update time within the
+ *   package's ranges, as with `install`, checked by registry signature only.
  */
 import { execFile } from "node:child_process";
-import { randomUUID, X509Certificate } from "node:crypto";
+import { createHash, randomUUID, X509Certificate } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -31,17 +35,24 @@ import {
 	LAUNCHER_NAME,
 	logUpdate,
 	newerVersion,
+	PINNED_SIGNERS,
 	readPointer,
 	receiptDigest,
+	releaseSigningRequired,
+	type SignerPins,
+	stagedReleaseVerified,
 	usableVersion,
+	verifyRelease,
 	withActivateLock,
 	writePointer,
 } from "../runtime/launcher-v1.mjs";
+import { fetchReleaseEvidence } from "../runtime/release-evidence.mjs";
 import { CLIENT_LABELS, listClients, moveToLauncher } from "./client-install.js";
 import type { ClientInstallOptions, ClientOutcome } from "./install-types.js";
 import {
 	NPM_REGISTRY,
 	OffRegistryTarballError,
+	type ReleaseEvidence,
 	type RuntimeOptions,
 	RuntimeSetupError,
 	stageVerifiedRuntime,
@@ -94,13 +105,14 @@ export type BundleVerifier = (bundle: unknown, options: Record<string, unknown>)
 export interface UpdateOptions {
 	home?: string;
 	platform?: NodeJS.Platform;
-	nodeVersion?: string;
 	fetchImpl?: typeof fetch;
 	verifyBundle?: BundleVerifier;
 	/** Fixtures only: a local registry standing in for registry.npmjs.org. */
 	registry?: string;
 	/** Fixtures only: client discovery and commands for moving pinned registrations. */
 	clients?: ClientInstallOptions;
+	/** Fixtures only: release keys to require instead of the ones pinned in the launcher. */
+	releasePins?: SignerPins;
 	runtime?: RuntimeOptions & Pick<VerifiedRuntimeOptions, "runAsync">;
 }
 
@@ -187,12 +199,6 @@ function stagedIntact(root: string, pending: Record<string, unknown>): boolean {
 	);
 }
 
-/** Node versions sigstore 3 supports. */
-function supportedNode(version: string): boolean {
-	const [major, minor] = version.replace(/^v/, "").split(".").map(Number);
-	return (major === 18 && minor >= 17) || (major === 20 && minor >= 5) || major > 20;
-}
-
 /** The hex sha512 of an `sha512-<base64>` integrity value. */
 function sha512Hex(integrity: string): string {
 	return Buffer.from(integrity.slice("sha512-".length), "base64").toString("hex");
@@ -237,7 +243,10 @@ function checkSubject(attestation: Attestation, version: string, integrity: stri
 	let statement: {
 		subject?: Array<{ name?: string; digest?: { sha512?: string } }>;
 		predicate?: {
-			buildDefinition?: { externalParameters?: { workflow?: Record<string, unknown> } };
+			buildDefinition?: {
+				externalParameters?: { workflow?: Record<string, unknown> };
+				resolvedDependencies?: Array<{ digest?: { gitCommit?: string } }>;
+			};
 		};
 	};
 	try {
@@ -270,6 +279,7 @@ async function verifyStage(
 	registry: string,
 	options: UpdateOptions,
 	source: string,
+	signed: { sourceRevision: string; manifest: string } | null,
 ): Promise<void> {
 	const { version, dist } = manifest;
 	const integrity = checkLockfile(stage.staging, version, registry);
@@ -302,6 +312,12 @@ async function verifyStage(
 		throw new UpdateRejected(
 			"wrong-publisher",
 			"This release was not built by Pharaoh's workflow.",
+		);
+	const commit = statement.predicate?.buildDefinition?.resolvedDependencies?.[0]?.digest?.gitCommit;
+	if (signed && commit !== signed.sourceRevision)
+		throw new UpdateRejected(
+			"source-mismatch",
+			"The signed release and its build provenance name different source commits.",
 		);
 	const { keys } = (await getJson(`${registry}-/npm/v1/keys`, options)) as {
 		keys?: Array<{ keyid?: string; key?: string; expires?: unknown }>;
@@ -363,6 +379,7 @@ async function verifyStage(
 			tarball: dist.tarball,
 			integrity,
 			publisher: PUBLISHER,
+			...(signed && { sourceRevision: signed.sourceRevision, releaseManifest: signed.manifest }),
 			source,
 			verifiedAt: new Date().toISOString(),
 			id: randomUUID(),
@@ -386,12 +403,6 @@ export async function runUpdate(
 	const root = runtimesRoot(home);
 	if ((options.platform ?? process.platform) === "win32")
 		return { status: "refused", reason: "windows", message: `On Windows, update with ${MANUAL}.` };
-	if (!supportedNode(options.nodeVersion ?? process.version))
-		return {
-			status: "refused",
-			reason: "node",
-			message: `Verified updates need Node.js 18.17, 20.5 or later. Update with ${MANUAL}.`,
-		};
 	const current = readPointer(root, "current.json");
 	if (!usableVersion(root, current?.version))
 		return {
@@ -416,6 +427,40 @@ function movePinnedClients(root: string, home: string, options: UpdateOptions): 
 	}
 }
 
+/**
+ * Fetch and verify the release's signed evidence: both signatures from pinned keys,
+ * naming npm's exact tarball for this version. The source commit is checked against
+ * the build provenance once that has verified (verifyStage).
+ */
+async function signedRelease(
+	version: string,
+	manifest: Manifest,
+	pins: SignerPins,
+	options: UpdateOptions,
+): Promise<ReleaseEvidence & { sourceRevision: string }> {
+	let evidence: ReleaseEvidence;
+	try {
+		evidence = await fetchReleaseEvidence(version, { fetchImpl: options.fetchImpl });
+	} catch {
+		throw new UpdateRejected(
+			"no-release-signature",
+			"This release has no signed release manifest.",
+		);
+	}
+	let claims: { sourceRevision: string; integrity: string };
+	try {
+		claims = verifyRelease(evidence.manifest, evidence.lock, { version, pins });
+	} catch (error) {
+		throw new UpdateRejected(
+			"bad-release-signature",
+			`The release's Ed25519 and ML-DSA-65 signatures did not verify: ${(error as Error).message}.`,
+		);
+	}
+	if (claims.integrity !== manifest.dist.integrity)
+		throw new UpdateRejected("digest-mismatch", "npm lists other bytes than the signed release.");
+	return { ...evidence, sourceRevision: claims.sourceRevision };
+}
+
 /** Verify npm's newest release and stage it; `from` is the version current.json names. */
 async function stageNewest(
 	source: "tool" | "terminal",
@@ -436,12 +481,32 @@ async function stageNewest(
 		// A staged version that still checks out stands; a broken one is restaged below.
 		if (pending && !newerVersion(version, pending.version) && stagedIntact(root, pending))
 			return { status: "staged", version: pending.version as string, from };
+		const pins = options.releasePins ?? PINNED_SIGNERS.release;
+		const evidence = releaseSigningRequired(pins)
+			? await signedRelease(version, manifest, pins, options)
+			: null;
 		const existing = readPointer(join(root, version), ".pharaoh-verified.json");
-		if (usableVersion(root, version) && existing?.integrity === manifest.dist.integrity) {
+		if (
+			usableVersion(root, version) &&
+			existing?.integrity === manifest.dist.integrity &&
+			(!evidence || stagedReleaseVerified(root, version, pins))
+		) {
 			logUpdate(root, { event: "reused", version, source });
 		} else {
-			await stageVerifiedRuntime({ ...options.runtime, home, version, registry }, (stage) =>
-				verifyStage(stage, manifest, registry, options, source),
+			await stageVerifiedRuntime(
+				{ ...options.runtime, home, version, registry, ...(evidence && { evidence }) },
+				(stage) =>
+					verifyStage(
+						stage,
+						manifest,
+						registry,
+						options,
+						source,
+						evidence && {
+							sourceRevision: evidence.sourceRevision,
+							manifest: createHash("sha256").update(evidence.manifest).digest("hex"),
+						},
+					),
 			);
 		}
 		const digest = receiptDigest(root, version);
