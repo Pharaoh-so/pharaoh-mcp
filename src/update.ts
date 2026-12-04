@@ -39,6 +39,7 @@ import {
 	readPointer,
 	receiptDigest,
 	releaseSigningRequired,
+	removePointer,
 	type SignerPins,
 	stagedReleaseVerified,
 	usableVersion,
@@ -55,6 +56,7 @@ import {
 	type ReleaseEvidence,
 	type RuntimeOptions,
 	RuntimeSetupError,
+	refreshLauncher,
 	stageVerifiedRuntime,
 	type VerifiedRuntimeOptions,
 	type VerifiedStage,
@@ -113,6 +115,8 @@ export interface UpdateOptions {
 	clients?: ClientInstallOptions;
 	/** Fixtures only: release keys to require instead of the ones pinned in the launcher. */
 	releasePins?: SignerPins;
+	/** Fixtures only: the launcher bytes an update puts in place, instead of this package's own. */
+	launcher?: Uint8Array;
 	runtime?: RuntimeOptions & Pick<VerifiedRuntimeOptions, "runAsync">;
 }
 
@@ -191,11 +195,16 @@ async function getJson(url: string, options: UpdateOptions): Promise<unknown> {
 	return res.json();
 }
 
-/** Whether a staged update would still activate: its directory checks out and its receipt is the one recorded. */
-function stagedIntact(root: string, pending: Record<string, unknown>): boolean {
+/**
+ * Whether a staged update would still activate: its directory checks out, its receipt is the
+ * one recorded and, once release keys are pinned, it holds evidence that verifies under them.
+ * An older updater may have staged without evidence; such a pending is staged again.
+ */
+function stagedIntact(root: string, pending: Record<string, unknown>, pins: SignerPins): boolean {
 	return (
 		usableVersion(root, pending.version) !== null &&
-		receiptDigest(root, String(pending.version)) === pending.receiptDigest
+		receiptDigest(root, String(pending.version)) === pending.receiptDigest &&
+		(!releaseSigningRequired(pins) || stagedReleaseVerified(root, String(pending.version), pins))
 	);
 }
 
@@ -411,9 +420,43 @@ export async function runUpdate(
 			message: `Run ${MANUAL} once; from then on Pharaoh can update itself when you accept.`,
 		};
 	const result = await stageNewest(source, root, current?.version as string, options);
+	const pins = options.releasePins ?? PINNED_SIGNERS.release;
+	if (releaseSigningRequired(pins)) {
+		// A pending an older updater staged without evidence must not activate under an older
+		// launcher once releases are signed, whatever this run's outcome.
+		await discardUnverifiedPending(root, pins);
+		// An install that only ever self-updated still runs its first launcher. Once this run has
+		// staged a release with verified evidence, put this package's launcher in front of it, so
+		// activation re-checks it under these pins. Never before: a pinned launcher in front of an
+		// updater that stages without evidence would discard every update it stages.
+		if (result.status === "staged")
+			try {
+				refreshLauncher(root, current?.version as string, options.launcher);
+			} catch {
+				// The staged release still activates under the launcher there; the next update retries.
+			}
+	}
 	// Even with nothing newer, a client pinned to one version would never run a newer one.
 	const clients = movePinnedClients(root, home, options);
 	return clients.length ? { ...result, clients } : result;
+}
+
+/** Remove a pending whose release has no evidence that verifies under `pins`, under .activate-lock. */
+async function discardUnverifiedPending(root: string, pins: SignerPins): Promise<void> {
+	await withActivateLock(
+		root,
+		() => {
+			const pending = readPointer(root, "pending.json");
+			if (!pending || stagedReleaseVerified(root, String(pending.version), pins)) return;
+			removePointer(root, "pending.json");
+			logUpdate(root, {
+				event: "discarded",
+				version: pending.version,
+				reason: "release-unverified",
+			});
+		},
+		{ waitMs: 5_000 },
+	);
 }
 
 /** Move pinned registrations onto the launcher; a failure here never changes the update's outcome. */
@@ -470,6 +513,7 @@ async function stageNewest(
 ): Promise<UpdateResult> {
 	const home = options.home ?? homedir();
 	const registry = options.registry ?? NPM_REGISTRY;
+	const pins = options.releasePins ?? PINNED_SIGNERS.release;
 	let version: string | undefined;
 	try {
 		const manifest = (await getJson(`${registry}@pharaoh-so%2fmcp/latest`, options)) as Manifest;
@@ -479,9 +523,8 @@ async function stageNewest(
 		const pending = readPointer(root, "pending.json");
 		if (!newerVersion(version, from)) return { status: "current", version: from };
 		// A staged version that still checks out stands; a broken one is restaged below.
-		if (pending && !newerVersion(version, pending.version) && stagedIntact(root, pending))
+		if (pending && !newerVersion(version, pending.version) && stagedIntact(root, pending, pins))
 			return { status: "staged", version: pending.version as string, from };
-		const pins = options.releasePins ?? PINNED_SIGNERS.release;
 		const evidence = releaseSigningRequired(pins)
 			? await signedRelease(version, manifest, pins, options)
 			: null;
@@ -518,7 +561,7 @@ async function stageNewest(
 				const queued = readPointer(root, "pending.json");
 				if (!newerVersion(version, now?.version))
 					return { status: "current", version: String(now?.version) } as const;
-				if (queued && !newerVersion(version, queued.version) && stagedIntact(root, queued))
+				if (queued && !newerVersion(version, queued.version) && stagedIntact(root, queued, pins))
 					return { status: "staged", version: String(queued.version), from } as const;
 				writePointer(root, "pending.json", { version, receiptDigest: digest, source });
 				return null;

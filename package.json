@@ -1,7 +1,7 @@
 {
 	"name": "@pharaoh-so/mcp",
 	"mcpName": "so.pharaoh/pharaoh",
-	"version": "0.3.98",
+	"version": "0.3.99",
 	"description": "Pharaoh developer install for Claude Code, Codex and Claude Desktop: architecture tools, shell queries and agent workflows.",
 	"type": "module",
 	"main": "dist/index.js",
@@ -71,10 +71,10 @@
 		"smol-toml": "1.9.0"
 	},
 	"optionalDependencies": {
-		"@pharaoh-so/local-analyzer": "0.1.10"
+		"@pharaoh-so/local-analyzer": "0.1.11"
 	},
 	"pharaohLocalAnalyzer": {
-		"version": "0.1.10",
+		"version": "0.1.11",
 		"files": [
 			{
 				"path": "LICENSE",
@@ -86,7 +86,7 @@
 			},
 			{
 				"path": "dist/analyzer.mjs",
-				"sha256": "93b4e8d3692339e244a127cab0570d72d7742beb73e09ffa3ba8fae7b791b0d5"
+				"sha256": "1292ce01464c7995230afad576da96107cee904313d96fe6e7eaed73e1f779ac"
 			},
 			{
 				"path": "dist/bin/darwin-arm64/capture",
@@ -130,7 +130,7 @@
 			},
 			{
 				"path": "package.json",
-				"sha256": "19b009e6a49c8f2ffc4bb890e898133f4bb44b2b378a7c3d1897e20c82b9f192"
+				"sha256": "6a96fb34fdbb0af587bca832b479e353fccadce6b77da712ea14969f818e1c77"
 			}
 		]
 	},

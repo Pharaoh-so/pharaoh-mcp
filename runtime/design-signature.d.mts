@@ -12,6 +12,7 @@ interface DesignPqSigner {
 	jwk: DesignPqJwk;
 }
 export function designPqRequired(setting?: string): boolean;
+export function designPqTrustedThumbprints(setting?: string): string[];
 export function designPqPublicJwk(key: unknown): DesignPqJwk;
 export function designPqSigningKey(key: unknown): DesignPqSigner;
 export function signDesignPq(bundle: string, key: DesignPqSigner): string;

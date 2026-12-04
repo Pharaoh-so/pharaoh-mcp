@@ -28,7 +28,9 @@ import {
 	verifyRelease,
 } from "../runtime/launcher-v1.mjs";
 import { registryLock, releaseAssets } from "../runtime/release-evidence.mjs";
+import { refreshLauncher } from "../src/runtime.js";
 import { PUBLISHER, runUpdate, type UpdateOptions, verifySigstoreBundle } from "../src/update.js";
+import { getPackageVersion } from "../src/version.js";
 import {
 	mlDsaKeys,
 	type ReleaseInput,
@@ -290,6 +292,10 @@ function options(overrides: Partial<UpdateOptions> = {}): UpdateOptions {
 		registry,
 		verifyBundle: async () => {},
 		releasePins: UNPINNED,
+		// The launcher an update refreshes to: the fixture's unpinned one, unless a test ships the real one.
+		launcher: Buffer.from(
+			unpinnedLauncher(readFileSync(join(PACKAGE, "runtime/launcher-v1.mjs"), "utf8")),
+		),
 		runtime: {
 			home,
 			env: { PATH: process.env.PATH, HOME: home },
@@ -623,8 +629,11 @@ describe.runIf(mlDsaKeys)("signed releases", () => {
 			const body = href.endsWith(releaseAssets(NEXT).manifest) ? manifest : served;
 			return body ? new Response(body) : new Response("", { status: 404 });
 		}) as typeof fetch;
+	// The shipped launcher: an update that stages with evidence puts it in place.
 	const signed = (manifest?: Buffer, served?: Buffer) =>
-		options({ releasePins: signer.pins, fetchImpl: github(manifest, served) });
+		options({ releasePins: signer.pins, fetchImpl: github(manifest, served), launcher: undefined });
+	const shipped = () => readFileSync(join(PACKAGE, "runtime/launcher-v1.mjs"));
+	const installed = () => readFileSync(join(root, "launcher-v1.mjs"));
 
 	/** Breaks when: a pinned release stages from anything but its signed lockfile, or the launcher skips re-verifying it. */
 	it("stages a dual-signed release from its signed lockfile, and the launcher re-verifies it", async () => {
@@ -663,6 +672,40 @@ describe.runIf(mlDsaKeys)("signed releases", () => {
 		);
 		expect(() => check(a, { ...signer.pins, ed25519: other.ed25519 })).toThrow("Untrusted Ed25519");
 		expect(await runUpdate("terminal", signed(release()))).toMatchObject({ status: "staged" });
+		expect(await activatePending(root, { pins: signer.pins })).toBe(NEXT);
+	});
+
+	/** Breaks when: an update leaves an install's older launcher in place, so activation skips the re-check. */
+	it("refreshes an older launcher on update, so activation re-checks under the shipped pins", async () => {
+		expect(await runUpdate("terminal", signed(release()))).toMatchObject({ status: "staged" });
+		expect(installed()).toEqual(shipped());
+		// The active version's own update refreshes; an older package (a fallback) never rolls back.
+		expect(refreshLauncher(root, getPackageVersion(), shipped())).toBe(true);
+		expect(refreshLauncher(root, "99.0.0", Buffer.from("older"))).toBe(false);
+		expect(installed()).toEqual(shipped());
+		// Signed by a test key, not Pharaoh's: the refreshed launcher refuses it; the old one ran it.
+		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
+		expect(log().at(-1)).toMatchObject({ event: "discarded", reason: "release-unverified" });
+	});
+
+	/** Breaks when: an unsigned pending survives a refused signed update and the old launcher runs it. */
+	it("drops an unsigned pending when a signed update is refused", async () => {
+		expect(await runUpdate("tool", options())).toMatchObject({ status: "staged" });
+		expect(await runUpdate("terminal", signed(undefined))).toMatchObject({
+			status: "rejected",
+			reason: "no-release-signature",
+		});
+		expect(existsSync(join(root, "pending.json"))).toBe(false);
+		expect(log().at(-1)).toMatchObject({ event: "discarded", reason: "release-unverified" });
+		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
+	});
+
+	/** Breaks when: a pending an older updater staged without evidence stands, so it is discarded at every start. */
+	it("restages a pending that has no signed evidence", async () => {
+		expect(await runUpdate("tool", options())).toMatchObject({ status: "staged" });
+		expect(existsSync(join(root, NEXT, ".pharaoh-release.json"))).toBe(false);
+		expect(await runUpdate("terminal", signed(release()))).toMatchObject({ status: "staged" });
+		expect(existsSync(join(root, NEXT, ".pharaoh-release.json"))).toBe(true);
 		expect(await activatePending(root, { pins: signer.pins })).toBe(NEXT);
 	});
 
@@ -711,6 +754,8 @@ describe.runIf(mlDsaKeys)("signed releases", () => {
 			reason,
 		});
 		expect(existsSync(join(root, "pending.json"))).toBe(false);
+		// A refused update leaves the installed launcher as it was.
+		expect(installed()).not.toEqual(shipped());
 		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
 	});
 });

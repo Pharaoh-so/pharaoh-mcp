@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "d242fa5c65ef8ddf2a80f772c48bb11d1161ed05",
-  "payloadSha256": "77708124dea5e63b32ec2f7efc53f4ebf75ffc4bfd2f7b89e2af1c5ca1a4011b",
+  "commit": "d6342ec2a89c1c70aa1c98eba92e647ee5fa9683",
+  "payloadSha256": "821a8872a570b5e1f5b7e0b4c41ac5abee73117fa7e2f812a94b2e1513f2a52b",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -16,12 +16,12 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "b96ca88ef17c3d3520861f68ae1bce25c142c68448894f6cfde9038f663f054c",
+      "sha256": "f7818e92905f94fa2f069bc747155e8a176a65a92cabdaa98bc716baab5164b5",
       "mode": "100644"
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "2f216e658c470f849b121fa06309ad02e160efc49adbb8ba04f1358049317d2f",
+      "sha256": "016a457581820f776183ffb5392e3a88383e475125ee5c808ca5c781ba2b57a2",
       "mode": "100644"
     },
     {
@@ -106,7 +106,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "a19b21069dd5fd8d425da4dfc620bb16617019379fe5482c467f74c0b97e6178",
+      "sha256": "d5403587e6aed57484cb56f072c87eaad2e82e2911eb78814bed6064f5e765e2",
       "mode": "100644"
     },
     {
@@ -116,7 +116,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "bf5b4294795008b8595dd74a28a76891f35d4ab8fb4f28c35e3c88e555da9fcb",
+      "sha256": "f8107624db8b970255663dee6b3f613b549e472b5bc14ef0b3b6e28f9d82e2ad",
       "mode": "100644"
     },
     {
@@ -306,12 +306,12 @@
     },
     {
       "path": "runtime/design-signature.d.mts",
-      "sha256": "3a177ffe5a9995ba8783b9eb17bb5e5c7bac4232267260c62a222b1fde15737e",
+      "sha256": "da17ea8d12fed3b21a67a4f4da243e4bbdfcc991f3e5a7260be90d005c7f9333",
       "mode": "100644"
     },
     {
       "path": "runtime/design-signature.mjs",
-      "sha256": "1eab8a12f09cc3d66864f166e2ed19a2d52f2c8e5d75dfcb4411b59d27ee1ff9",
+      "sha256": "7c962651b60b8b91c1e50f4a224dc398fda13f73255db0ad26cccc901402dd49",
       "mode": "100644"
     },
     {
@@ -651,7 +651,7 @@
     },
     {
       "path": "src/design-cli.ts",
-      "sha256": "1e1856808a25b8a5d935e01d39d7a3c0bb50c3e03b2807ea17a9e50b90bb997c",
+      "sha256": "f6885bd40d73ef8239af72c6f2c07ea9780488645336ece600cc30539fb58200",
       "mode": "100644"
     },
     {
@@ -676,7 +676,7 @@
     },
     {
       "path": "src/design-projection.ts",
-      "sha256": "f6f7fdd05dfaf2498fd1b6bf169e50511fcfed8ce091beb30848a31a54bb6f34",
+      "sha256": "f9fe5a7074db975479264d4a303cc0eaff783da044745813aceb9233b24e7fbc",
       "mode": "100644"
     },
     {
@@ -821,7 +821,7 @@
     },
     {
       "path": "src/runtime.ts",
-      "sha256": "efd055fc278d453b5ed03324e400c9565f4b3cdf3d731e3aa23d6aacba43c8be",
+      "sha256": "007ba18503affd34e35cde96699e313c0e01685bf280e49fc41bb201b29a42bf",
       "mode": "100644"
     },
     {
@@ -841,7 +841,7 @@
     },
     {
       "path": "src/update.ts",
-      "sha256": "d038209eafd8cee0a5173bb6b48a5c538ba862b72c972cb861ba9b173ca5c1da",
+      "sha256": "a83e2de1cdd1f45875471ed2bd14d040e210e1dc4495b030b5d4002d8ce2b337",
       "mode": "100644"
     },
     {
@@ -881,7 +881,7 @@
     },
     {
       "path": "tests/design-lint.test.ts",
-      "sha256": "5a554a414eea1ce2426fa8e705fd652976c290a5ce0e940daa04842a4b8ff26d",
+      "sha256": "cf19ab09b215bc2937aa31134bb462f49d8b9bd02df12646b3d043ba56511bd4",
       "mode": "100644"
     },
     {
@@ -1066,7 +1066,7 @@
     },
     {
       "path": "tests/update.test.ts",
-      "sha256": "bd48dbcfb9e650649ee9fc105826ea65ddc09445ef46aa06ef8e7ad8b1575114",
+      "sha256": "60fe974712d069a6d176ea983aac88878091840a7c3778f5fddbc8b623b94ad1",
       "mode": "100644"
     },
     {

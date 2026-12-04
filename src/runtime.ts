@@ -931,6 +931,47 @@ export async function stageVerifiedRuntime(
 	}
 }
 
+/** This package's own launcher-v1.mjs. */
+function ownLauncher(): Buffer {
+	return readFileSync(new URL(`../runtime/${LAUNCHER_NAME}`, import.meta.url));
+}
+
+/** Write `source` as the launcher beside the version directories when it differs; atomic. */
+function placeLauncher(root: string, source: Uint8Array): string {
+	const launcher = join(root, LAUNCHER_NAME);
+	if (isFile(launcher) && readFileSync(launcher).equals(source)) return launcher;
+	const temporary = join(root, `.${LAUNCHER_NAME}.${randomUUID()}.tmp`);
+	try {
+		writeFileSync(temporary, source, { mode: 0o600, flag: "wx" });
+		renameSync(temporary, launcher);
+	} finally {
+		rmSync(temporary, { force: true });
+	}
+	return launcher;
+}
+
+/**
+ * Refresh the stable launcher during an update, so an install that has only ever
+ * self-updated gets this package's launcher: its release pins and its re-check of the
+ * signed evidence before activation. Skipped when this package is older than the
+ * active version (a fallback running), so the launcher never rolls back.
+ *
+ * @param root - The runtimes directory
+ * @param activeVersion - The version current.json names
+ * @param source - Fixtures only: the launcher bytes to place (default: this package's own)
+ * @returns Whether the launcher there is now this package's
+ */
+export function refreshLauncher(
+	root: string,
+	activeVersion: string,
+	source: Uint8Array = ownLauncher(),
+): boolean {
+	const running = getPackageVersion();
+	if (running !== activeVersion && !newerVersion(running, activeVersion)) return false;
+	placeLauncher(root, source);
+	return true;
+}
+
 /**
  * Put a managed runtime behind the stable launcher: copy this package's
  * launcher-v1.mjs beside the version directories (when it differs) and point
@@ -952,18 +993,8 @@ export async function adoptLauncher(
 	const root = dirname(versionDir);
 	const version = basename(versionDir);
 	if (basename(root) !== "mcp" || usableVersion(root, version) !== entry) return null;
-	const launcher = join(root, LAUNCHER_NAME);
 	// This package's own copy: install runs the version it installs, and older versions have none.
-	const source = readFileSync(new URL(`../runtime/${LAUNCHER_NAME}`, import.meta.url));
-	if (!isFile(launcher) || !readFileSync(launcher).equals(source)) {
-		const temporary = join(root, `.${LAUNCHER_NAME}.${randomUUID()}.tmp`);
-		try {
-			writeFileSync(temporary, source, { mode: 0o600, flag: "wx" });
-			renameSync(temporary, launcher);
-		} finally {
-			rmSync(temporary, { force: true });
-		}
-	}
+	const launcher = placeLauncher(root, ownLauncher());
 	const adopted = await withActivateLock(
 		root,
 		() => {

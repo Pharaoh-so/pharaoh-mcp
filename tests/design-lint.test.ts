@@ -16,7 +16,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { designPqSigningKey, signDesignPq } from "../runtime/design-signature.mjs";
+import {
+	designPqSigningKey,
+	designPqThumbprint,
+	signDesignPq,
+} from "../runtime/design-signature.mjs";
 import { runDesignCommand } from "../src/design-cli.js";
 import { designOrigin, digest, verifyProjection } from "../src/design-projection.js";
 import { callerWorkflow, wireDesignCheckout } from "../src/design-wiring.js";
@@ -91,14 +95,25 @@ describe("signed design evaluation boundary", () => {
 		await rejected(verify(token));
 	});
 	it("rejects an Ed25519-only projection when strict verification was requested", async () => {
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", Buffer.alloc(32).toString("base64url"));
 		keys();
 		await rejected(verify(signed(payload), undefined, undefined, true));
 	});
+	it.each([undefined, "", "invalid", `${"A".repeat(43)},${"A".repeat(43)}`])(
+		"rejects missing or malformed independent trust before contacting the key endpoint: %s",
+		async (pins) => {
+			vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", pins);
+			const fetch = keys();
+			await rejected(verify(signed(payload), undefined, undefined, true));
+			expect(fetch).not.toHaveBeenCalled();
+		},
+	);
 	it.runIf(Number(process.versions.node.split(".")[0]) >= 24)(
 		"verifies both signatures on identical payload bytes and rejects ambiguity or replacement",
 		async () => {
 			const jwk = generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" });
 			const signer = designPqSigningKey({ ...jwk, kid: "pq-current" });
+			vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", designPqThumbprint(signer.jwk));
 			const token = signed(payload);
 			const proof = signDesignPq(token, signer);
 			const verifyStrict = (t: string, p?: unknown) => verify(t, undefined, p, true);
@@ -113,6 +128,13 @@ describe("signed design evaluation boundary", () => {
 			await rejected(verifyStrict(token, proof));
 			keys([signer.jwk, signer.jwk]);
 			await rejected(verifyStrict(token, proof));
+			// A substituted JWKS and a valid new signature must not establish their own trust.
+			const replacement = designPqSigningKey({
+				...generateKeyPairSync("ml-dsa-65").privateKey.export({ format: "jwk" }),
+				kid: signer.jwk.kid,
+			});
+			keys([replacement.jwk]);
+			await rejected(verifyStrict(token, signDesignPq(token, replacement)));
 		},
 	);
 	it.each([
@@ -142,6 +164,14 @@ describe("signed design evaluation boundary", () => {
 	});
 });
 describe("design command arguments", () => {
+	it("rejects unprovisioned strict verification before checkout discovery or network access", async () => {
+		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", undefined);
+		const fetch = keys();
+		const err = vi.spyOn(console, "error").mockImplementation(() => {});
+		expect(await runDesignCommand(["lint", "--require-pq-signature"])).toBe(2);
+		expect(err.mock.calls.flat().join("\n")).toContain("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS");
+		expect(fetch).not.toHaveBeenCalled();
+	});
 	it.each([
 		[["--help"], 0, "log", "pharaoh-mcp design context --target"],
 		[[], 0, "log", "pharaoh-mcp design context --target"],

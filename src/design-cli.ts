@@ -24,6 +24,7 @@ import {
 	credentialPath,
 	DesignError,
 	designOrigin,
+	designVerificationPins,
 	resolveBinding,
 } from "./design-projection.js";
 import { verifyWorkflowRelease, wireDesignCheckout } from "./design-wiring.js";
@@ -98,6 +99,8 @@ export async function runDesignCommand(argv: string[]): Promise<number> {
 		const [action] = positionals;
 		if (values["require-pq-signature"] && !["lint", "verify-ci"].includes(action))
 			throw new DesignError(2, "Use --require-pq-signature with design lint or verify-ci.");
+		if (["lint", "verify-ci"].includes(action))
+			designVerificationPins(values["require-pq-signature"]);
 		const origin = designOrigin(values.server);
 		await ensureInteractiveLogin(action, origin, values);
 		const signal = AbortSignal.timeout(120000);
