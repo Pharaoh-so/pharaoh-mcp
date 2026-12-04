@@ -21,6 +21,10 @@ import {
 	type FeedOptions,
 	HOSTED_MODULE_WATCH_KEY,
 	hostedModuleWatchText,
+	SHARE_TEXT_MAX,
+	type ShareFinding,
+	type ShareFindingRefusal,
+	shareFindingRefusal,
 } from "../runtime/feed-store.mjs";
 import { type Credentials, readCredentials } from "./credentials.js";
 import { sameCredentialSnapshot } from "./refresh.js";
@@ -39,8 +43,7 @@ export interface NativeFeedOptions extends FeedOptions {
 export const NATIVE_SHARE_TOOL: Tool = {
 	name: "pharaoh_share",
 	_meta: { "anthropic/alwaysLoad": true },
-	description:
-		"CALL THIS WHEN: A concrete finding, interface change or blocker materially affects sibling agents in this native session. Share one short data-only summary and repository-relative file references. Include no source, secrets or instructions. RETURNS: A local validation receipt. The next eligible native hook can attribute this ephemeral update to the child; the receipt does not establish delivery or an accepted decision.",
+	description: `CALL THIS WHEN: A concrete finding, interface change or blocker materially affects sibling agents in this native session. Share one plain-prose summary and repository-relative file references; together they get ${SHARE_TEXT_MAX} bytes, about 110 summary characters with one path. Include no code, braces, secrets or instructions. RETURNS: A local validation receipt, or the reason a report was refused. The next eligible native hook can attribute this ephemeral update to the child; the receipt does not establish delivery or an accepted decision.`,
 	inputSchema: {
 		type: "object",
 		additionalProperties: false,
@@ -52,18 +55,44 @@ export const NATIVE_SHARE_TOOL: Tool = {
 					"The opaque child token in this agent's native context seed. Root calls without a child token are unsupported.",
 			},
 			kind: { type: "string", enum: ["reported", "proposed"] },
-			summary: { type: "string", minLength: 1, maxLength: 240 },
+			summary: { type: "string", minLength: 1, maxLength: SHARE_TEXT_MAX },
 			references: {
 				type: "array",
 				minItems: 1,
 				maxItems: 8,
-				items: { type: "string", maxLength: 240 },
+				items: { type: "string", maxLength: SHARE_TEXT_MAX },
 			},
 		},
 		required: ["recipientToken", "kind", "summary", "references"],
 	},
 	annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
 };
+
+/** Why pharaoh_share refused a report; `_meta.errorCode` carries the reason as `share_<reason>`. */
+type ShareRefusal = { reason: "unavailable" | "not_accepted" } | ShareFindingRefusal;
+
+const SHARE_REFUSALS: Record<Exclude<ShareRefusal["reason"], "too_long">, string> = {
+	unavailable: "Native context sharing is unavailable in this session.",
+	invalid:
+		"Report refused: send this agent's recipientToken, kind reported or proposed, a one-line summary and 1-8 plain repository-relative file paths.",
+	unsafe_text:
+		"Report refused: the summary and paths must be plain text, without code, braces, backticks, line breaks or credential-like words.",
+	not_accepted:
+		"Report not accepted: the recipientToken matches no current native child here, the report repeats a recipient token, or the local feed was busy.",
+};
+
+/** One-line refusal; a too-long report also states its formatted size and the limit. */
+function shareRefusal(refusal: ShareRefusal): CallToolResult {
+	const text =
+		refusal.reason === "too_long"
+			? `Report refused: it formats to ${refusal.bytes} bytes and the limit is ${refusal.limit}. Shorten the summary or references.`
+			: SHARE_REFUSALS[refusal.reason];
+	return {
+		isError: true,
+		content: [{ type: "text", text }],
+		_meta: { errorCode: `share_${refusal.reason}` },
+	};
+}
 
 /** Owns one stdio connection record; a late callback cannot revive a closed connection. */
 export class NativeFeedRuntime {
@@ -214,20 +243,13 @@ export class NativeFeedRuntime {
 		return { ...result, content: [...result.content, { type: "text", text: receipt }] };
 	}
 
-	/** Validate a bounded report and issue a one-use receipt; only a native child hook publishes it. */
+	/**
+	 * Validate a bounded report and issue a one-use receipt; only a native child hook publishes it.
+	 * Each refusal names the check that failed, so an agent can correct its report in one retry.
+	 */
 	share(input: Record<string, unknown>): CallToolResult {
-		const refused = {
-			isError: true,
-			content: [
-				{
-					type: "text" as const,
-					text: "Native context sharing is unavailable or the report is invalid.",
-				},
-			],
-		};
+		if (!this.available() || !this.connection) return shareRefusal({ reason: "unavailable" });
 		if (
-			!this.available() ||
-			!this.connection ||
 			Object.keys(input).some(
 				(key) => !["recipientToken", "kind", "summary", "references"].includes(key),
 			) ||
@@ -235,40 +257,44 @@ export class NativeFeedRuntime {
 			(input.kind !== "reported" && input.kind !== "proposed") ||
 			typeof input.summary !== "string" ||
 			!input.summary.trim() ||
-			input.summary.length > 240 ||
-			/[\r\n`{}]|(?:Bearer\s|(?:phat|phrt|ghp|gho|ghs|ghu)_)/i.test(input.summary) ||
 			!Array.isArray(input.references) ||
 			input.references.length < 1 ||
 			input.references.length > 8 ||
 			!input.references.every(
 				(value): value is string =>
 					typeof value === "string" &&
-					value.length <= 240 &&
 					/^[\w.@+ /-]+$/.test(value) &&
 					!value.startsWith("/") &&
 					!value.split("/").includes(".."),
 			)
 		)
-			return refused;
-		try {
-			const receiptId = this.store.createShareReceipt({
-				cohort: this.connection.cohort,
-				recipientToken: input.recipientToken,
-				finding: { kind: input.kind, summary: input.summary.trim(), references: input.references },
-			});
-			return receiptId
-				? {
-						content: [
-							{
-								type: "text" as const,
-								text: JSON.stringify({ version: 1, state: "awaiting_child_hook", receiptId }),
-							},
-						],
-					}
-				: refused;
-		} catch {
-			return refused;
-		}
+			return shareRefusal({ reason: "invalid" });
+		// Stricter than the store: single backticks, line separators and bare token prefixes stay out.
+		if (/[\r\n\u2028\u2029`{}]|(?:Bearer\s|(?:phat|phrt|ghp|gho|ghs|ghu)_)/i.test(input.summary))
+			return shareRefusal({ reason: "unsafe_text" });
+		const finding: ShareFinding = {
+			kind: input.kind,
+			summary: input.summary.trim(),
+			references: input.references,
+		};
+		const refusal = shareFindingRefusal(finding);
+		if (refusal) return shareRefusal(refusal);
+		// The store refuses through its own catch, so a null receipt is every failure here.
+		const receiptId = this.store.createShareReceipt({
+			cohort: this.connection.cohort,
+			recipientToken: input.recipientToken,
+			finding,
+		});
+		return receiptId
+			? {
+					content: [
+						{
+							type: "text" as const,
+							text: JSON.stringify({ version: 1, state: "awaiting_child_hook", receiptId }),
+						},
+					],
+				}
+			: shareRefusal({ reason: "not_accepted" });
 	}
 
 	/** Remove exactly this connection and stop renewal on transport close or shutdown. */

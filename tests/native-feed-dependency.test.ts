@@ -20,7 +20,7 @@ import {
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { setNativeFeedDependencyMode } from "../runtime/feed-hooks.mjs";
+import { setNativeFeedDependencyMode, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
 import {
 	confirmNativeFeedEmission,
@@ -66,7 +66,7 @@ async function feed(mode: string | null = "1", client: Client = "claude-code") {
 	const prove = () => store.putAccessProof({ cohort, proof: proof() });
 	expect(prove()).toBe(true);
 	const scope = { client, registration, server, serverArgv: [], home, credentialsPath, now };
-	const options = { ...scope, launch: () => {}, dependencyFeed: mode };
+	const options = { ...scope, launch: () => {}, dependencyFeed: mode, dependencyHooks: false };
 	const file = (path: string) => join(checkout, path);
 	const text = (path: string) => readFileSync(file(path), "utf8");
 	const put = (path: string, value: string) => {
@@ -85,8 +85,13 @@ async function feed(mode: string | null = "1", client: Client = "claude-code") {
 		const at = isAbsolute(path) ? path : file(path);
 		const all = readFileSync(at, "utf8").split("\n").slice(0, -1);
 		const lines = all.slice(startLine - 1, count && startLine - 1 + count);
-		const result = { filePath: at, content: lines.join("\n"), numLines: lines.length };
-		const shown = { ...result, startLine, totalLines: all.length };
+		// A whole file as Claude Code 2.1.334 returns it (recorded live): the final newline
+		// kept, and the empty segment after it counted. Partial reads count text lines.
+		const whole = startLine === 1 && !count;
+		const content = whole ? `${lines.join("\n")}\n` : lines.join("\n");
+		const numLines = whole ? lines.length + 1 : lines.length;
+		const result = { filePath: at, content, numLines };
+		const shown = { ...result, startLine, totalLines: whole ? numLines : all.length };
 		return tool(agent, "Read", { file_path: at }, { type: "text", file: shown });
 	};
 	const shell = (agent: string, command: string, stdout = "") =>
@@ -223,6 +228,7 @@ describe("dependency feed delivery", () => {
 			hook_event_name,
 		});
 		expect(recordOversizedNativeFeedBoundary(big("Grep"), f.options)).toBe(false);
+		expect(recordOversizedNativeFeedBoundary(big("ToolSearch"), f.options)).toBe(false);
 		expect(recordOversizedNativeFeedBoundary(big("Bash", "PostToolUseFailure"), f.options)).toBe(
 			true,
 		);
@@ -262,6 +268,19 @@ describe("dependency feed delivery", () => {
 		f.hook(f.read(C, "src/p.ts"));
 		f.put("src/p.ts", "1\ntwo\n3\n4\nFIVE\n");
 		expect(f.hook(f.shell(C, "head -n 1 src/p.ts", "1\n")).notices).toHaveLength(1);
+		// Older payloads count a trimmed whole file's text lines; a count matching neither is refused.
+		const shown = (content: string, numLines: number) => ({
+			type: "text",
+			file: { filePath: f.file("src/p.ts"), content, numLines, startLine: 1, totalLines: numLines },
+		});
+		const refused = f.counts().readsUncorroborated;
+		f.hook(f.tool(D, "Read", { file_path: f.file("src/p.ts") }, shown(f.text("src/p.ts"), 9)));
+		f.hook(
+			f.tool(D, "Read", { file_path: f.file("src/p.ts") }, shown(f.text("src/p.ts").trimEnd(), 5)),
+		);
+		expect(f.counts().readsUncorroborated).toBe(refused + 1);
+		f.put("src/p.ts", "one\ntwo\n3\n4\nFIVE\n");
+		expect(f.hook(f.bash(D, "pwd")).notices).toHaveLength(1);
 	});
 
 	it("cancels a claimed notice on reread and never replays a stale callback or an unknown handoff", async () => {
@@ -339,6 +358,22 @@ describe("dependency feed boundaries", () => {
 	];
 	it.each(readOnly)("classifies %j as read-only", (c) => expect(readOnlyShell(c)).toBe(true));
 	it.each(writing)("classifies %j as writing", (c) => expect(readOnlyShell(c)).toBe(false));
+	// Stage 1 (2026-12-04): a worker's only call between a sibling's change and its own reread
+	// was a ToolSearch, then outside the matcher; an unknown tool would block the delta.
+	it.each([
+		["ToolSearch", { query: "select:Monitor", max_results: 1 }, 1],
+		["SendMessage", { to: "main", message: "Row formatter done." }, 1],
+		// A stopped background process may write as it exits: heard, but ambiguous.
+		["TaskStop", { task_id: "b1" }, 0],
+	] as const)("hears a %s call and tells the reader only if it writes no files", async (name, input, told) => {
+		const f = await feed();
+		f.put("src/x.ts", "export const x = 1;\n");
+		f.start(A, B);
+		f.hook(f.read(A, "src/x.ts"));
+		f.put("src/x.ts", "export const x = 2;\n");
+		expect(f.hook(f.tool(A, name, input, {})).notices).toHaveLength(told);
+		expect(f.counts()).toMatchObject({ blocked: 1 - told, handoffs: told });
+	});
 	it("emits nothing when the final recheck outlasts the hook's deadline", async () => {
 		const f = await feed();
 		f.put("src/d.ts", "1\n");
@@ -408,7 +443,32 @@ describe("dependency feed boundaries", () => {
 		});
 	});
 
-	it("writes nothing when off, and stops after sign-out", async () => {
+	it("is on by default with its hooks registered, off when chosen, and stops after sign-out", async () => {
+		// Hooks registered (PHARAOH_DEPENDENCY_HOOKS=1); A read a file that then changed.
+		const notices = async (choose: (f: Feed) => void) => {
+			const f = await feed(null);
+			f.options.dependencyHooks = true;
+			choose(f);
+			f.put("src/o.ts", "1\n");
+			f.start(A, B);
+			f.hook(f.read(A, "src/o.ts"));
+			f.put("src/o.ts", "2\n");
+			return f.hook(f.bash(A, "pwd")).notices.length;
+		};
+		const saved = (f: Feed, text: string, mode: number) => {
+			mkdirSync(feedRoot({ home: f.home }), { recursive: true, mode: 0o700 });
+			writeFileSync(join(feedRoot({ home: f.home }), "dependency-claude-code.json"), text, {
+				mode,
+			});
+		};
+		const deliver = JSON.stringify({ version: 1, mode: "deliver" });
+		expect(await notices(() => {})).toBe(1);
+		expect(await notices((f) => setNativeFeedDependencyMode("claude-code", "off", f))).toBe(0);
+		expect(await notices((f) => Object.assign(f.options, { dependencyFeed: "0" }))).toBe(0);
+		// A malformed choice, or a choice others can write, turns it off rather than falling back.
+		expect(await notices((f) => saved(f, "{", 0o600))).toBe(0);
+		expect(await notices((f) => saved(f, deliver, 0o666))).toBe(0);
+		// Hooks that predate the signal, and no choice: nothing runs.
 		const off = await feed(null);
 		off.put("src/o.ts", "1\n");
 		off.start(A, B);
@@ -423,6 +483,49 @@ describe("dependency feed boundaries", () => {
 		f.put("src/o.ts", "2\n");
 		rmSync(join(f.home, ".pharaoh", "credentials.json"));
 		expect(f.hook(f.bash(A, "pwd")).output).toBeNull();
+	});
+
+	it("delivers by default through the command install registers, and not without its signal", async () => {
+		const run = async (signal: boolean) => {
+			const f = await feed(null);
+			const settingsPath = join(f.home, ".claude", "settings.json");
+			mkdirSync(dirname(settingsPath), { recursive: true });
+			const hookPath = join(import.meta.dirname, "../runtime/native-feed-hook.mjs");
+			syncNativeFeedHooks("claude-code", hookPath, { home: f.home, settingsPath, registration });
+			const { hooks } = JSON.parse(readFileSync(settingsPath, "utf8"));
+			const registered: string = hooks.PostToolUse.at(-1).hooks[0].command;
+			const command = signal ? registered : registered.replace(/^PHARAOH_DEPENDENCY_HOOKS=1 /, "");
+			const env: NodeJS.ProcessEnv = { ...process.env, HOME: f.home };
+			delete env.PHARAOH_NATIVE_DEPENDENCY_FEED;
+			delete env.PHARAOH_DEPENDENCY_HOOKS;
+			// Claude Code runs a hook command through a shell.
+			const fire = (payload: object) =>
+				spawnSync("/bin/sh", ["-c", command], {
+					input: JSON.stringify(payload),
+					env,
+					encoding: "utf8",
+				}).stdout;
+			f.put("src/x.ts", "1\n");
+			for (const agent_id of [A, B])
+				fire({ hook_event_name: "SubagentStart", session_id: ROOT, agent_id, cwd: f.file(".") });
+			fire(f.read(A, "src/x.ts"));
+			f.put("src/x.ts", "2\n");
+			// A busy machine may defer a boundary; the pending notice waits for the next one.
+			let out = "";
+			for (let i = 0; i < 5 && !out.includes("changed on disk"); i++)
+				out += fire(f.shell(A, "pwd"));
+			return {
+				registered,
+				out,
+				state: existsSync(join(feedRoot({ home: f.home }), "dependency-v1")),
+			};
+		};
+		const on = await run(true);
+		expect(on.registered.startsWith("PHARAOH_DEPENDENCY_HOOKS=1 ")).toBe(true);
+		expect(on.out).toContain("src/x.ts changed on disk after you read it");
+		const off = await run(false);
+		expect(off.out).not.toContain("changed on disk");
+		expect(off.state).toBe(false);
 	});
 
 	it("runs as the installed command through a symlinked path", async () => {

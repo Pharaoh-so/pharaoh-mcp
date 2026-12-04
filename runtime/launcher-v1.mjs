@@ -421,7 +421,7 @@ export const PINNED_SIGNERS = Object.freeze({
 			"1oVqnsHPVGu2Xh-QqnbVz5T22tL1VQnLtPa6MZS9YOw", // release-ml-dsa-65-standby-8da44c0e
 		]),
 	}),
-	// Read once design lint takes its pins from here (after #1852).
+	// Design lint's default ML-DSA-65 roots for strict verification (designVerificationPins).
 	design: Object.freeze({
 		ed25519: Object.freeze([
 			"w8tb4cePXM6ajlqmXT9Np78z5klf-R7qAv7Bj1swEnA", // design-ed25519-active-8da7b81d

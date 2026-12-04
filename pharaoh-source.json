@@ -1,12 +1,17 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "d9840755a3d5a9789e3ea532e1439ccd67074019",
-  "payloadSha256": "d7c3b155c8d6b5aa5b5c3adc0b975852f636cb8c4603d9a60c7530d2b7f4f215",
+  "commit": "983d9f46c8de68b2a90fc3a41e38b07216ea5579",
+  "payloadSha256": "8729e849ee76e46fe91f149c689e6f00e7fbb3b7c05ab576a9e4d034a332818d",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
       "sha256": "dba4c8a4f704e3c5cc4ad718822b1f98e79de26e07aedd7802d3692ed638921c",
+      "mode": "100644"
+    },
+    {
+      "path": ".cursor-plugin/marketplace.json",
+      "sha256": "1bbbf807fed6c88a3b876e920efbbbbbcc0c5bc7791969568e19a90f651fc8dc",
       "mode": "100644"
     },
     {
@@ -16,12 +21,12 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "f7818e92905f94fa2f069bc747155e8a176a65a92cabdaa98bc716baab5164b5",
+      "sha256": "279803f23b4e34bcead5c1f320b8654bc8dece3c31f8f8498ed86e34c3ee31df",
       "mode": "100644"
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "fd724860e5e494d507b602ef2f8f747255b3c206332809b6d01961a50a31214d",
+      "sha256": "651f95b22ac78087ef47c54a872e73025a60711909f1f678e65e4d04479921f8",
       "mode": "100644"
     },
     {
@@ -61,7 +66,7 @@
     },
     {
       "path": "inspect-tools.json",
-      "sha256": "016d8201e03ede42da86627f155759676b951062bc00f3cf66fdb6b456b2d798",
+      "sha256": "797de910f4a13bcc39c767d69e59cd44b2271006bbc46d50c342352a00150a70",
       "mode": "100644"
     },
     {
@@ -106,7 +111,52 @@
     },
     {
       "path": "package.json",
-      "sha256": "d5403587e6aed57484cb56f072c87eaad2e82e2911eb78814bed6064f5e765e2",
+      "sha256": "e64d9c3451db7332ce96092d3b6079f11f9bdfbd8e989ffd32c410b0fa63cd76",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/.cursor-plugin/plugin.json",
+      "sha256": "5419e8649ad63d35ebee53da8446fb6736f8e90cd74ae9ebe92eb954e43fc711",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/LICENSE",
+      "sha256": "b995a40275be8fa4c5373e1fbcf66eafc56261566385540e3175103b66d678f8",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/README.md",
+      "sha256": "db7edb153b1a2a8dc80f40e4df0790bf06799353bc8331e21a75bcf6a60e8d7c",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/assets/logo.png",
+      "sha256": "0c695308295f44c6429295e0e2f32198616cbd03fe7d0ef36f3dc9f10dccc1b2",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/mcp.json",
+      "sha256": "ded346355992217ee003909cc8825802f72db96270abf82bb3221e67a968474b",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/skills/pharaoh/SKILL.md",
+      "sha256": "21442889bc0335caf190dbbd303d9b4c4da10fe71dcb705611ad0caac642ff0c",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/skills/plan/SKILL.md",
+      "sha256": "5f9b53fa9395709b9518dee617b13e38566e803032556d7dcd46b2f58a8a2c61",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/skills/refactor/SKILL.md",
+      "sha256": "711eae29ac68bd1e4a7a329662a8572394c5d587dc49a8de4c2e9e9f8500755d",
+      "mode": "100644"
+    },
+    {
+      "path": "plugins/cursor/skills/review/SKILL.md",
+      "sha256": "fd14e4336d58b2348876c4e9961ff9e4be5ef4a1b1acfd40087a5da08b2c4391",
       "mode": "100644"
     },
     {
@@ -116,7 +166,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "f8107624db8b970255663dee6b3f613b549e472b5bc14ef0b3b6e28f9d82e2ad",
+      "sha256": "6049e4bfc4ea7317b36ff93c489f2382ab168be9b2b066cb02def08e2ab110ec",
       "mode": "100644"
     },
     {
@@ -136,22 +186,22 @@
     },
     {
       "path": "plugins/pharaoh/skills/pharaoh/SKILL.md",
-      "sha256": "b801ab54564df1c1e768ddf462977c04aca77be16eba33ab7db1d785db0253d0",
+      "sha256": "cfbcb008efff33a33125205b527ef5912105ff210a6aabe133580614650bc18e",
       "mode": "100644"
     },
     {
       "path": "plugins/pharaoh/skills/plan/SKILL.md",
-      "sha256": "dc6d3c199c1c02f0c8d203fd94f8f0999ebeb584829623ef8196c1a4542dfc3b",
+      "sha256": "5f9b53fa9395709b9518dee617b13e38566e803032556d7dcd46b2f58a8a2c61",
       "mode": "100644"
     },
     {
       "path": "plugins/pharaoh/skills/refactor/SKILL.md",
-      "sha256": "2dfc5899fd2a8efa9906feffbe1458fc8526e3619d192b87c498d19f394e63f9",
+      "sha256": "711eae29ac68bd1e4a7a329662a8572394c5d587dc49a8de4c2e9e9f8500755d",
       "mode": "100644"
     },
     {
       "path": "plugins/pharaoh/skills/review/SKILL.md",
-      "sha256": "fbc5b94eb4bdedb6a9b73b15260ebe814c7d97426af43e8e3c6c8500579744c6",
+      "sha256": "fd14e4336d58b2348876c4e9961ff9e4be5ef4a1b1acfd40087a5da08b2c4391",
       "mode": "100644"
     },
     {
@@ -306,27 +356,27 @@
     },
     {
       "path": "runtime/design-signature.d.mts",
-      "sha256": "da17ea8d12fed3b21a67a4f4da243e4bbdfcc991f3e5a7260be90d005c7f9333",
+      "sha256": "70d9edcf93c82ea3e86e2148675b4614863247f70e42b67ef1fc1866ca56841d",
       "mode": "100644"
     },
     {
       "path": "runtime/design-signature.mjs",
-      "sha256": "7c962651b60b8b91c1e50f4a224dc398fda13f73255db0ad26cccc901402dd49",
+      "sha256": "17400c3a9811208ac66f84da194eb71ad5d6ceaa21eb27d3c86f854ff8ef82ee",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-dependency.source.mjs",
-      "sha256": "1f616353dc4ab1f61b4434614cac167369f66859541556d4feb83970594ff8d0",
+      "sha256": "14c5781a876cd01cf1fb659866de2b8a90a8841d95787608b58f3a78b7c42fac",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-hooks.d.mts",
-      "sha256": "e29edce3251b484b9e5b5752b9891af0603c3f915e5326e4eab296adc506bfe9",
+      "sha256": "f3b472b4567c1db4a0b0e24190287b3e654796e35dc0ef4a27073d724cc380ad",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-hooks.mjs",
-      "sha256": "d83f6eda71eafbf5417c2c67a3ae08dbd389d9f332bef29797c0077538097ba8",
+      "sha256": "5fec2d7f70a47080ec174a8ce2ac6a6853c63e35151e3f3f95d92cad0cfc476e",
       "mode": "100644"
     },
     {
@@ -406,12 +456,12 @@
     },
     {
       "path": "runtime/feed-store.d.mts",
-      "sha256": "e35cc49e8177c38f40c8c274d4fbe13f2f24f12e14bf8bb58d69b0d610036533",
+      "sha256": "0b8e3cc550570b79f0195431b42891fd90cc8707e6cd80fc7f169d729dd4b15a",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-store.mjs",
-      "sha256": "6cdf0bc0130fc3e5e64814258410f6d0fe9d2222eeabc6d76cdd186a2b4adb89",
+      "sha256": "520157a9e6d3235ad7fbab82d4186616a15e0033a2760563e76cab6b71791111",
       "mode": "100644"
     },
     {
@@ -421,7 +471,7 @@
     },
     {
       "path": "runtime/launcher-v1.mjs",
-      "sha256": "da37e6685f92264ce9d1116d973239bfbcb09e5bd0f4d2f333e9c7ddf893630f",
+      "sha256": "5b3a58c97dedc2eb8f1c9530f128a59abae6f51a29210fc3a65eadcec901d75e",
       "mode": "100644"
     },
     {
@@ -436,17 +486,17 @@
     },
     {
       "path": "runtime/native-feed-hook.d.mts",
-      "sha256": "1136c41bab2effd54392a9ba536a9596ef50bba7d4036dbc7dd8c760fc2faf00",
+      "sha256": "9c1943188f514a55155ac19ad5f80897ff4c26144416512c6d64e157fed18b37",
       "mode": "100644"
     },
     {
       "path": "runtime/native-feed-hook.mjs",
-      "sha256": "8b4c0cacfe749e2c37bd20ca8ed9c4b4438e3f896ae6df44999d945cb4412bb7",
+      "sha256": "547dc806d60161a327ec8f2d89bdb19a0c1ea22b8ab6065963720dfbc5ab18e1",
       "mode": "100644"
     },
     {
       "path": "runtime/native-feed-hook.source.mjs",
-      "sha256": "525e0d9eedb5bb476df77f1fb001becd12020ba1be33718642cb0c75009f3ac6",
+      "sha256": "ebe6a43b835a64b9d27b77434cb117b2e176e69678e949564a2fac1c13e64e6f",
       "mode": "100644"
     },
     {
@@ -591,27 +641,27 @@
     },
     {
       "path": "skills/pharaoh/SKILL.md",
-      "sha256": "2a87a0790bf9fcd24176cdee7750c380ee8d76e135c9811a7bad0324ce47e6cb",
+      "sha256": "59d9fc15b9f4a27b1266e7e0d4d58cc14e504a4fba45049f904aeb6a451552f5",
       "mode": "100644"
     },
     {
       "path": "skills/plan/SKILL.md",
-      "sha256": "08d2c32f343fd0701d9ffe35e0ce103df24e370f33a6e418298d42485ac818b9",
+      "sha256": "afed675de1e53a191f0956b09c0d76dbe76228bf8171f4ff3b8b1f022df1f9a5",
       "mode": "100644"
     },
     {
       "path": "skills/refactor/SKILL.md",
-      "sha256": "4f3301f2852d3f3615953e8d0c6a1fb688890b12735e4c04c09207ee75dcf231",
+      "sha256": "9383c8948ca54bd92c8a64be51f238e652def62eef4deefa9f58828a4bb28101",
       "mode": "100644"
     },
     {
       "path": "skills/review/SKILL.md",
-      "sha256": "484c4d253c7ebdf3881e1fca3668b0346cf73cf4f80b72d881e3e4c0bead08ff",
+      "sha256": "6b6042a6e3162fa8a4e2a5e434fe722e9bd223d0b99e67e94ddcbb2a85ceb202",
       "mode": "100644"
     },
     {
       "path": "skills/tdd/SKILL.md",
-      "sha256": "297af00a5485dec33c761c06fc7e12a6ee3a9266f223b4b54fda796cfcd9f1cb",
+      "sha256": "a1902620608293fdf6393da6134d42aa939e6cf341e9f944969611a4e62bfcfa",
       "mode": "100644"
     },
     {
@@ -676,7 +726,7 @@
     },
     {
       "path": "src/design-projection.ts",
-      "sha256": "f9fe5a7074db975479264d4a303cc0eaff783da044745813aceb9233b24e7fbc",
+      "sha256": "9bb8abac10ab0c00062c1921503c874a790fbb26f46a2d15dd5ec259eefb52d9",
       "mode": "100644"
     },
     {
@@ -751,7 +801,7 @@
     },
     {
       "path": "src/local/dispatch.ts",
-      "sha256": "b8388b23961eeb41b093aeb1396360d92bdea2cf75b9fe541e04f34ef22415f9",
+      "sha256": "1f539226d95b992a3a699230ad5d83ffd43eb1a5d353b446d40426bf62ba084b",
       "mode": "100644"
     },
     {
@@ -796,7 +846,7 @@
     },
     {
       "path": "src/native-feed.ts",
-      "sha256": "85f4832565ae369c21ec495fe2a1977f37ad6a80fedaecbf0813839d4ff5eff0",
+      "sha256": "2542e0aed0698187a1c0c75d40b5d9fd6e2afcd2172a6385ea9b8851c185d005",
       "mode": "100644"
     },
     {
@@ -881,12 +931,12 @@
     },
     {
       "path": "tests/design-lint.test.ts",
-      "sha256": "cf19ab09b215bc2937aa31134bb462f49d8b9bd02df12646b3d043ba56511bd4",
+      "sha256": "16d9cca4b91f82223247314cf0a37ffb8b935656d258aacd97f80be235654e0d",
       "mode": "100644"
     },
     {
       "path": "tests/feed-install.test.ts",
-      "sha256": "dfe3f33f2a15c650695a82de2ae5dc24caea43738bfd77beeb8a354d253e4581",
+      "sha256": "308337c85f49bb6720043760da74c5c7820b83158d8aa8c6d65a536a146cf31b",
       "mode": "100644"
     },
     {
@@ -916,7 +966,7 @@
     },
     {
       "path": "tests/fixtures/native-feed/claude-code-2.1.334.json",
-      "sha256": "26472d5d01ed9bcb447ede9e19d32a38c4e2df54152ca96a8d7f4e63b79519f8",
+      "sha256": "2b00d1b5a951787d3aba82a8ebac60d42d1e45dbb9961ec33db25ad3af01d27a",
       "mode": "100644"
     },
     {
@@ -966,7 +1016,7 @@
     },
     {
       "path": "tests/local-dispatch.test.ts",
-      "sha256": "85f8a5f839409850eec99d1d363dd584b9415a7bcc47faf7d8e604b0b92df744",
+      "sha256": "d81415a6917d134f3dc9ddab182430f6ead466ef384f160d430094c83cb6a8e4",
       "mode": "100644"
     },
     {
@@ -986,12 +1036,12 @@
     },
     {
       "path": "tests/native-feed-dependency.test.ts",
-      "sha256": "f45f0339a07407da54f374a00615ba08fcc6e9baa62d3eb213913a7b65a87cf8",
+      "sha256": "150826fb35b44d7bcf25f289eef6c1001cbd1412866d800f8986f16152d41785",
       "mode": "100644"
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "540be56474043605b9a0782eec10882405a947eee0a29e41cf75eceb7125c478",
+      "sha256": "108045644e772c9f2f17af5b67f806910aa1cff8a43dad05e86eb1b5a7920412",
       "mode": "100644"
     },
     {

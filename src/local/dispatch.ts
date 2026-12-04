@@ -14,7 +14,8 @@ const LOCAL_KEYS = new Set([
 	"format",
 ]);
 
-const COMPOSITION_KEYS = ["and_targets", "min_targets", "exclude", "exclude_paths"];
+// Rows options: each reads only the hosted graph.
+const COMPOSITION_KEYS = ["and_targets", "min_targets", "exclude", "exclude_paths", "calls_only"];
 
 type Args = Readonly<Record<string, unknown>>;
 
@@ -158,7 +159,7 @@ export function selectBlastRoute(
 		if (!localIntent && typeof repo === "string" && SLUG.test(repo)) return { kind: "hosted" };
 		return { kind: "refused", code: "repo_mismatch" };
 	}
-	// Rows, and the caller-set options that compose them, read only the hosted graph.
+	// Rows, and the caller-set and calls_only options that shape them, read only the hosted graph.
 	if (args.format === "rows" || COMPOSITION_KEYS.some((key) => Object.hasOwn(args, key)))
 		return { kind: "refused", code: "rows_require_hosted" };
 	const query = parseQuery(args, evidence.checkout);

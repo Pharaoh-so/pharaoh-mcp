@@ -90,8 +90,12 @@ const COUNTERS = Object.freeze([
 ]);
 
 /**
- * Off by default. An enrolled install (dependency-<client>.json) delivers or shadows; the
- * PHARAOH_NATIVE_DEPENDENCY_FEED variable overrides per session: "1", "shadow" or "0".
+ * On by default for Claude Code (Dan, 2026-12-04), once its hooks are registered (the hook
+ * command sets PHARAOH_DEPENDENCY_HOOKS=1): an install whose hooks predate them would miss
+ * failed calls and report a worker's own failed write as someone else's change. A saved
+ * choice (dependency-<client>.json: "deliver", "shadow" or "off") wins over the default; the
+ * PHARAOH_NATIVE_DEPENDENCY_FEED variable ("1", "shadow" or "0") wins over both, per session.
+ * Codex stays off unless chosen: none of its reads qualify yet.
  */
 export function dependencyFeedMode(client, options = {}) {
 	if (process.platform === "win32" || (client !== "codex" && client !== "claude-code")) return null;
@@ -99,11 +103,19 @@ export function dependencyFeedMode(client, options = {}) {
 	if (value === "1") return "deliver";
 	if (value === "shadow") return "shadow";
 	if (value !== undefined && value !== null) return null;
-	const choice = readFeedJSON(
-		join(feedRoot({ home: options.home }), `dependency-${client}.json`),
-		256,
-	);
-	return choice?.version === 1 && ["deliver", "shadow"].includes(choice.mode) ? choice.mode : null;
+	const path = join(feedRoot({ home: options.home }), `dependency-${client}.json`);
+	const choice = readFeedJSON(path, 256);
+	if (choice?.version === 1 && ["deliver", "shadow", "off"].includes(choice.mode))
+		return choice.mode === "off" ? null : choice.mode;
+	if (choice !== null) return null;
+	try {
+		lstatSync(path);
+		return null; // present but unreadable or malformed: off
+	} catch (error) {
+		if (error.code !== "ENOENT") return null;
+	}
+	// Rollback lever for default-on: return null here. Keep the hook command and its parsing.
+	return client === "claude-code" && options.dependencyHooks === true ? "deliver" : null;
 }
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -139,6 +151,9 @@ function checkoutFile(checkout, absolute) {
 }
 
 // Claude Code tools the feed hook sees (its PostToolUse matcher) that never write files.
+// TaskStop is heard but stays ambiguous: a stopped background process can write as it exits.
+const QUIET_TOOLS = new Set(["Grep", "Glob", "ToolSearch", "SendMessage"]);
+// Pharaoh tools that write files (setup and update install hooks and skills).
 const PHARAOH_WRITERS = new Set(["mcp__pharaoh__pharaoh_setup", "mcp__pharaoh__pharaoh_update"]);
 const READ_COMMANDS = new Set([
 	"basename",
@@ -460,7 +475,7 @@ function classifyBoundary(payload, client, checkout) {
 	}
 	if (client === "claude-code" && (tool === "Write" || tool === "Edit"))
 		return ownWrite(payload, checkout) ?? { kind: "ambiguous" };
-	if (tool === "Grep" || tool === "Glob") return { kind: "quiet" };
+	if (QUIET_TOOLS.has(tool)) return { kind: "quiet" };
 	if (tool.startsWith("mcp__pharaoh__") && !PHARAOH_WRITERS.has(tool)) return { kind: "quiet" };
 	// Codex patches have no executor identity; MultiEdit and unknown tools are unverified.
 	return { kind: "ambiguous" };
@@ -478,7 +493,7 @@ export function dependencyFailureCandidate(payload) {
 		return input.run_in_background !== true && readOnlyShell(input.command)
 			? null
 			: { kind: "ambiguous" };
-	if (["Read", "Grep", "Glob", "Edit", "Write", "MultiEdit"].includes(tool)) return null;
+	if (QUIET_TOOLS.has(tool) || ["Read", "Edit", "Write", "MultiEdit"].includes(tool)) return null;
 	if (tool.startsWith("mcp__pharaoh__") && !PHARAOH_WRITERS.has(tool)) return null;
 	return { kind: "ambiguous" };
 }
@@ -571,7 +586,13 @@ function corroboratedRead(candidate, fileLines) {
 	let returned = lines(candidate.content);
 	const start =
 		Number.isSafeInteger(candidate.startLine) && candidate.startLine >= 1 ? candidate.startLine : 1;
-	if (Number.isSafeInteger(candidate.numLines) && candidate.numLines !== returned.length)
+	// Claude Code 2.1.334 keeps a whole file's final newline in `content` and counts the empty
+	// segment after it in `numLines` (recorded live); other results count text lines.
+	if (
+		Number.isSafeInteger(candidate.numLines) &&
+		candidate.numLines !== returned.length &&
+		candidate.numLines !== candidate.content.split("\n").length
+	)
 		return null;
 	// An empty slice of a non-empty file says nothing about what this worker saw.
 	if (!returned.length && fileLines.length) return null;

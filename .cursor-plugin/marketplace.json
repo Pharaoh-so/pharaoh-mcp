@@ -1,0 +1,13 @@
+{
+	"name": "pharaoh",
+	"owner": {
+		"name": "Pharaoh",
+		"email": "hello@pharaoh.so"
+	},
+	"plugins": [
+		{
+			"name": "pharaoh",
+			"source": "./plugins/cursor"
+		}
+	]
+}

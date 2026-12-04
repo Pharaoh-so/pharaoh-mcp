@@ -7,6 +7,7 @@ import {
 	designPqTrustedThumbprints,
 	verifyDesignPq,
 } from "../runtime/design-signature.mjs";
+import { PINNED_SIGNERS, REVOKED_SIGNERS, verifyMlDsa65 } from "../runtime/launcher-v1.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { originBoundRefresh } from "./refresh.js";
 
@@ -173,17 +174,38 @@ export async function resolveBinding(
 	};
 }
 const invalid = () => new DesignError(2, "Invalid, stale or mismatched signed design policy.");
-/** Resolve local verification policy before network access; strict verification requires independent roots. */
-export function designVerificationPins(requirePq = false): string | undefined {
-	const pins = process.env.PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS;
+/**
+ * Resolve local verification policy before network access. Verification is strict by
+ * default: every policy needs its ML-DSA-65 signature as well as Ed25519, unless
+ * PHARAOH_DESIGN_REQUIRE_PQ is exactly "0" and no thumbprints are configured. The check
+ * uses independent roots, never the key endpoint alone: the thumbprints in
+ * PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS when set, otherwise the design keys pinned in
+ * this package. Revoked keys never count, whichever source names them.
+ * @param requirePq - The caller asked for post-quantum verification (--require-pq-signature).
+ * @param trust - The package's pins and revocations; tests substitute their own.
+ * @returns Comma-separated thumbprints, or undefined when no ML-DSA-65 check applies.
+ */
+export function designVerificationPins(
+	requirePq = false,
+	trust: { pinned: readonly string[]; revoked: readonly string[] } = {
+		pinned: PINNED_SIGNERS.design.mlDsa65,
+		revoked: REVOKED_SIGNERS,
+	},
+): string | undefined {
+	const configured = process.env.PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS;
 	try {
-		if (!designPqRequired(process.env.PHARAOH_DESIGN_REQUIRE_PQ) && !requirePq && !pins)
-			return undefined;
-		return designPqTrustedThumbprints(pins).join(",");
+		const setting = process.env.PHARAOH_DESIGN_REQUIRE_PQ;
+		const strict = requirePq || !setting || designPqRequired(setting);
+		if (!strict && !configured) return undefined;
+		const pins = designPqTrustedThumbprints(configured || trust.pinned.join(",")).filter(
+			(pin) => !trust.revoked.includes(pin),
+		);
+		if (!pins.length) throw new Error("Every trusted design key is revoked");
+		return pins.join(",");
 	} catch (cause) {
 		throw new DesignError(
 			2,
-			"Configure independently trusted PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS before requiring post-quantum design signatures.",
+			"PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS must list 1 to 8 ML-DSA-65 key thumbprints, none of them revoked.",
 			{ cause },
 		);
 	}
@@ -230,7 +252,7 @@ export async function verifyProjection(
 	// cannot select legacy verification on behalf of a strict caller.
 	if (pins !== undefined) {
 		try {
-			verifyDesignPq(token, pqSignature, jwks.keys, pins);
+			verifyDesignPq(token, pqSignature, jwks.keys, pins, verifyMlDsa65);
 		} catch (cause) {
 			throw new DesignError(2, "Post-quantum design signature verification failed.", { cause });
 		}

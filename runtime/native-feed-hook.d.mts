@@ -14,6 +14,8 @@ export function runNativeFeedHook(
 		hostInstance?: string;
 		/** Trusted override of PHARAOH_NATIVE_DEPENDENCY_FEED: "1" delivers, "shadow" never emits. */
 		dependencyFeed?: string | null;
+		/** The registered command set PHARAOH_DEPENDENCY_HOOKS=1: the default may deliver. */
+		dependencyHooks?: boolean;
 		launch?: (job: Record<string, unknown>, now?: number) => unknown;
 	},
 ): { hookSpecificOutput: { hookEventName: string; additionalContext: string } } | null;

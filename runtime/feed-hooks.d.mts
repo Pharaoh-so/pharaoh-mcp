@@ -46,15 +46,15 @@ export function setNativeFeedPreviewEnabled(
 	options?: { home?: string },
 ): void;
 
-/** The dependency feed enrollment for one client: "deliver", "shadow", or null. */
+/** The dependency feed's mode: "deliver", "shadow", or null when off (on by default for Claude Code). */
 export function nativeFeedDependencyMode(
 	client: "claude-code" | "codex",
 	options?: { home?: string },
 ): "deliver" | "shadow" | null;
-/** Enroll a client in the dependency feed or withdraw with null; resync hooks afterwards. */
+/** Choose the dependency feed's mode, or null for the default; resync hooks afterwards. */
 export function setNativeFeedDependencyMode(
 	client: "claude-code" | "codex",
-	mode: "deliver" | "shadow" | null,
+	mode: "deliver" | "shadow" | "off" | null,
 	options?: { home?: string },
 ): void;
 

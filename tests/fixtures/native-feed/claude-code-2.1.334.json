@@ -21,6 +21,6 @@
     "cwd": "/fixture/repo",
     "tool_name": "Read",
     "tool_input": { "file_path": "/fixture/repo/src/example.ts" },
-    "tool_response": { "type": "text", "file": { "filePath": "/fixture/repo/src/example.ts", "content": "Fixture.", "numLines": 1, "startLine": 1, "totalLines": 1 } }
+    "tool_response": { "type": "text", "file": { "filePath": "/fixture/repo/src/example.ts", "content": "Fixture.\n", "numLines": 2, "startLine": 1, "totalLines": 2 } }
   }
 }
