@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "983d9f46c8de68b2a90fc3a41e38b07216ea5579",
-  "payloadSha256": "8729e849ee76e46fe91f149c689e6f00e7fbb3b7c05ab576a9e4d034a332818d",
+  "commit": "1270ed33a3ba8416337097da5cf7aa5e8dbddf05",
+  "payloadSha256": "ab7fcab156339fecc843a593b2b86fd4459fcf3554ff5f350fc916109311d771",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -21,7 +21,7 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "279803f23b4e34bcead5c1f320b8654bc8dece3c31f8f8498ed86e34c3ee31df",
+      "sha256": "6e0c36cb6569a253ac3e27c90b190eb6bd2c1238bf58f18a54f0cc80abd6223f",
       "mode": "100644"
     },
     {
@@ -111,7 +111,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "e64d9c3451db7332ce96092d3b6079f11f9bdfbd8e989ffd32c410b0fa63cd76",
+      "sha256": "e129dab89b6e1ef495acb392a3b3ce5865049c5e09c599ae9ea48762daa2c4ab",
       "mode": "100644"
     },
     {
@@ -166,7 +166,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "6049e4bfc4ea7317b36ff93c489f2382ab168be9b2b066cb02def08e2ab110ec",
+      "sha256": "eb6cbeea72972f7b373a52a10fa1281f48a04192a114866dc991ef35d01b5bac",
       "mode": "100644"
     },
     {
