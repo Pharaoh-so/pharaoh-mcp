@@ -9,7 +9,6 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import {
-	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -30,7 +29,13 @@ import {
 } from "../runtime/launcher-v1.mjs";
 import { registryLock, releaseAssets } from "../runtime/release-evidence.mjs";
 import { PUBLISHER, runUpdate, type UpdateOptions, verifySigstoreBundle } from "../src/update.js";
-import { mlDsaKeys, type ReleaseInput, releaseSigner } from "./fixtures/release-signer.js";
+import {
+	mlDsaKeys,
+	type ReleaseInput,
+	releaseSigner,
+	UNPINNED,
+	unpinnedLauncher,
+} from "./fixtures/release-signer.js";
 
 const PACKAGE = new URL("../", import.meta.url).pathname;
 const CURRENT = "0.3.83";
@@ -256,7 +261,11 @@ function installCurrent(): void {
 		join(root, CURRENT, ".pharaoh-runtime.json"),
 		JSON.stringify({ package: "@pharaoh-so/mcp", version: CURRENT }),
 	);
-	cpSync(join(PACKAGE, "runtime/launcher-v1.mjs"), join(root, "launcher-v1.mjs"));
+	// Unsigned fixture releases: the installed launcher, minus its release pins.
+	writeFileSync(
+		join(root, "launcher-v1.mjs"),
+		unpinnedLauncher(readFileSync(join(PACKAGE, "runtime/launcher-v1.mjs"), "utf8")),
+	);
 	write(join(root, "current.json"), JSON.stringify({ version: CURRENT }));
 }
 
@@ -280,6 +289,7 @@ function options(overrides: Partial<UpdateOptions> = {}): UpdateOptions {
 		home,
 		registry,
 		verifyBundle: async () => {},
+		releasePins: UNPINNED,
 		runtime: {
 			home,
 			env: { PATH: process.env.PATH, HOME: home },
@@ -553,6 +563,20 @@ describe("the launcher", () => {
 		});
 	});
 
+	/** Breaks when: the launcher's own pins stop gating activation, so an unsigned update would run. */
+	it("refuses to activate an unsigned release under the pins it ships with", async () => {
+		writeFileSync(
+			join(root, "launcher-v1.mjs"),
+			readFileSync(join(PACKAGE, "runtime/launcher-v1.mjs")),
+		);
+		write(
+			join(root, "pending.json"),
+			JSON.stringify({ version: NEXT, receiptDigest: publish(NEXT) }),
+		);
+		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
+		expect(log().at(-1)).toMatchObject({ event: "discarded", reason: "release-unverified" });
+	});
+
 	/** Breaks when: an unusable current version stops Pharaoh starting although the previous one is there (fix 3). */
 	it("runs the previous version when the current one's directory is gone", async () => {
 		publish(NEXT);
@@ -694,4 +718,16 @@ describe.runIf(mlDsaKeys)("signed releases", () => {
 /** Breaks when: CI runs a Node without ML-DSA keys, so every signing test above would silently skip. */
 it.skipIf(mlDsaKeys)("runs signing tests in CI, which has Node 24's ML-DSA keys", () => {
 	expect(process.env.CI).toBeFalsy();
+});
+
+/** Breaks when: the updater stops defaulting to the pins it ships with, so updates go unsigned. */
+it("refuses an update without signed evidence under the pins it ships with", async () => {
+	const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) =>
+		String(url).startsWith("https://github.com/")
+			? new Response("", { status: 404 })
+			: fetch(url, init)) as typeof fetch;
+	expect(await runUpdate("terminal", options({ releasePins: undefined, fetchImpl }))).toMatchObject(
+		{ status: "rejected", reason: "no-release-signature" },
+	);
+	expect(existsSync(join(root, "pending.json"))).toBe(false);
 });

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "d3be7d5b5a20db46ed80bfc495c23d8f3a079cde",
-  "payloadSha256": "8e50c0feeec166f1a984bfefe6e00c438998fe7435476218abf92edb8d36e595",
+  "commit": "d242fa5c65ef8ddf2a80f772c48bb11d1161ed05",
+  "payloadSha256": "77708124dea5e63b32ec2f7efc53f4ebf75ffc4bfd2f7b89e2af1c5ca1a4011b",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -21,7 +21,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "e51ad39c976dfc64ecd7a5d6bd879717d59b510108c6bb70c744e4f6bd929889",
+      "sha256": "2f216e658c470f849b121fa06309ad02e160efc49adbb8ba04f1358049317d2f",
       "mode": "100644"
     },
     {
@@ -421,7 +421,7 @@
     },
     {
       "path": "runtime/launcher-v1.mjs",
-      "sha256": "6c7e044df6939b92bee1e3e01467f13733f85eadd91e32e6ab4fc61139f30444",
+      "sha256": "da37e6685f92264ce9d1116d973239bfbcb09e5bd0f4d2f333e9c7ddf893630f",
       "mode": "100644"
     },
     {
@@ -921,7 +921,7 @@
     },
     {
       "path": "tests/fixtures/release-signer.ts",
-      "sha256": "484608da1a8e43c6dca3faaae8435f393fd99001c6f9875e3ea3c2280a97e8bc",
+      "sha256": "9b617cc69e702e60704cbd9db3b16834fafeac3cde9cd7fc3a85c2032dba5d53",
       "mode": "100644"
     },
     {
@@ -1051,7 +1051,7 @@
     },
     {
       "path": "tests/runtime.test.ts",
-      "sha256": "ef592e5148865fa03d1e4e450706a40b6de7268f29bea06069a2e751c254aa8d",
+      "sha256": "64981ea66090c59576be24b8cea6837e7ac29dfcc09ef9308fd1ee5816ec8037",
       "mode": "100644"
     },
     {
@@ -1066,7 +1066,7 @@
     },
     {
       "path": "tests/update.test.ts",
-      "sha256": "50a1e95baed363a0cb46f70b15dde1ae815bde16544e11e7c475aae696109a82",
+      "sha256": "bd48dbcfb9e650649ee9fc105826ea65ddc09445ef46aa06ef8e7ad8b1575114",
       "mode": "100644"
     },
     {
