@@ -119,9 +119,43 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  evidence:
+    name: Sign release evidence
+    needs: quality
+    if: needs.quality.outputs.should-publish == 'true' && github.repository == 'Pharaoh-so/pharaoh-mcp' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment: npm-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Attaches evidence to the release-evidence GitHub release: write access, but no npm OIDC.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.15.0
+      - name: Pin npm without project dependencies or lifecycle scripts
+        working-directory: ${{ runner.temp }}
+        run: npm install --global npm@12.2.0 --ignore-scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.quality.outputs.artifact-id }}
+          path: release
+          merge-multiple: true
+      - name: Sign the verified tarball's evidence (Ed25519 + ML-DSA-65) before npm publishes it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_MANIFEST_SHA256: ${{ needs.quality.outputs.manifest-sha256 }}
+          PHARAOH_RELEASE_SIGNING_JWK: ${{ secrets.PHARAOH_RELEASE_SIGNING_JWK }}
+          PHARAOH_RELEASE_PQ_SIGNING_JWK: ${{ secrets.PHARAOH_RELEASE_PQ_SIGNING_JWK }}
+        run: node scripts/sign-release.mjs release "$GITHUB_SHA" "$RELEASE_MANIFEST_SHA256"
+
   publish:
     name: Publish verified tarball
-    needs: quality
+    needs: [quality, evidence]
     if: needs.quality.outputs.should-publish == 'true' && github.repository == 'Pharaoh-so/pharaoh-mcp' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     environment: npm-publish
     runs-on: ubuntu-latest
