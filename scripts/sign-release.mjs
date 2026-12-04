@@ -24,7 +24,13 @@ import {
 	releaseAssets,
 	signRelease,
 } from "../runtime/release-evidence.mjs";
-import { PACKAGE, REPOSITORY, validateArtifact, verifySource } from "./release.mjs";
+import {
+	PACKAGE,
+	REPOSITORY,
+	registryPackument,
+	validateArtifact,
+	verifySource,
+} from "./release.mjs";
 
 /**
  * The release keys from the environment: both private JWKs, or null when neither is set.
@@ -51,6 +57,45 @@ export function signingPins(keys, pinned = PINNED_SIGNERS.release) {
 		return [jwkThumbprint(pub)];
 	};
 	return { ed25519: own(keys.ed25519), mlDsa65: own(keys.mlDsa65) };
+}
+
+/**
+ * What to do with a version's attached evidence. Before npm has the version, keep evidence
+ * only if it verifies for these bytes and names this commit, which is the commit npm's
+ * provenance will record; replace anything else. Once npm has the version, its evidence
+ * must already sign those bytes: re-signing can't change what npm recorded.
+ * @param {{ claims: { sourceRevision: string, integrity: string } | null } | null} existing - null: no assets
+ * @param {{ commit: string, integrity: string, published: boolean }} release
+ * @returns {"keep" | "replace" | "create"}
+ */
+export function evidenceDecision(existing, { commit, integrity, published }) {
+	const claims = existing?.claims;
+	if (published) {
+		assert.equal(
+			claims?.integrity,
+			integrity,
+			"npm already has this version, but no verifying evidence signs its bytes: repair it by hand",
+		);
+		return "keep";
+	}
+	if (claims?.integrity === integrity && claims.sourceRevision === commit) return "keep";
+	return existing ? "replace" : "create";
+}
+
+/**
+ * Every asset of a release: GitHub lists 100 per page, and the evidence release grows by two
+ * per version. A failed listing throws rather than reading as "no evidence".
+ * @param {(path: string) => Promise<unknown>} get
+ * @param {number} id
+ */
+export async function listAssets(get, id) {
+	const assets = [];
+	for (let page = 1; ; page++) {
+		const batch = await get(`/releases/${id}/assets?per_page=100&page=${page}`);
+		assert.ok(Array.isArray(batch), "Could not list the release-evidence assets");
+		assets.push(...batch);
+		if (batch.length < 100) return assets;
+	}
 }
 
 /** npm's lockfile for exactly this tarball's tree, resolved from the registry as clients will. */
@@ -138,19 +183,29 @@ async function main() {
 	const pins = signingPins(keys);
 	const names = releaseAssets(manifest.version);
 	const release = await evidenceRelease(commit);
-	const assets = (await github(`/releases/${release.id}/assets?per_page=100`)) ?? [];
+	const assets = await listAssets(github, release.id);
 	const found = (name) => assets.find((asset) => asset.name === name);
-	if (found(names.manifest) && found(names.lock)) {
-		// A rerun keeps evidence that still verifies for these exact bytes.
-		const claims = verifyRelease(
-			await download(found(names.manifest)),
-			await download(found(names.lock)),
-			{
-				version: manifest.version,
-				pins,
-			},
-		);
-		assert.equal(claims.integrity, manifest.integrity, "Existing evidence signs other bytes");
+	let existing = null;
+	if (found(names.manifest) || found(names.lock)) {
+		existing = { claims: null };
+		if (found(names.manifest) && found(names.lock))
+			try {
+				existing.claims = verifyRelease(
+					await download(found(names.manifest)),
+					await download(found(names.lock)),
+					{ version: manifest.version, pins },
+				);
+			} catch (error) {
+				console.log(`Attached evidence for ${manifest.version} does not verify: ${error.message}`);
+			}
+	}
+	const published = Boolean((await registryPackument()).versions?.[manifest.version]);
+	const decision = evidenceDecision(existing, {
+		commit,
+		integrity: manifest.integrity,
+		published,
+	});
+	if (decision === "keep") {
 		console.log(`Signed evidence for ${manifest.version} is already attached.`);
 		return;
 	}

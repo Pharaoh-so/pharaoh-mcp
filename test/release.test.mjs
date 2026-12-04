@@ -1140,3 +1140,27 @@ test("release signing takes both keys or none, and signs only under keys clients
 	const pinned = { ed25519: ["a".repeat(43)], mlDsa65: ["b".repeat(43)] };
 	assert.equal(signingPins(keys, pinned), pinned);
 });
+
+test("a rerun keeps evidence only for these bytes and this commit, and lists every asset page", async () => {
+	const { evidenceDecision, listAssets } = await import("../scripts/sign-release.mjs");
+	const integrity = `sha512-${"A".repeat(86)}==`;
+	const release = (published) => ({ commit: "c".repeat(40), integrity, published });
+	const claims = (change = {}) => ({
+		claims: { sourceRevision: "c".repeat(40), integrity, ...change },
+	});
+	assert.equal(evidenceDecision(null, release(false)), "create");
+	assert.equal(evidenceDecision(claims(), release(false)), "keep");
+	assert.equal(
+		evidenceDecision(claims({ sourceRevision: "d".repeat(40) }), release(false)),
+		"replace",
+	);
+	assert.equal(evidenceDecision({ claims: null }, release(false)), "replace");
+	assert.equal(evidenceDecision(claims({ sourceRevision: "d".repeat(40) }), release(true)), "keep");
+	assert.throws(() => evidenceDecision(null, release(true)), /repair it by hand/);
+	const pages = [Array.from({ length: 100 }, (_, i) => ({ id: i })), [{ id: 100 }, { id: 101 }]];
+	assert.equal((await listAssets(async () => pages.shift(), 7)).length, 102);
+	await assert.rejects(
+		listAssets(async () => null, 7),
+		/Could not list/,
+	);
+});
