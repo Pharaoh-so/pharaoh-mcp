@@ -19,6 +19,19 @@ export const mlDsaKeys = (() => {
 	}
 })();
 
+/** No release keys: the install and update path that requires no signed evidence. */
+export const UNPINNED: SignerPins = { ed25519: [], mlDsa65: [] };
+
+/**
+ * The launcher's source with its release pins removed, for fixtures that stage unsigned
+ * releases: Pharaoh's real keys can't sign test releases, and the launcher takes no override.
+ */
+export function unpinnedLauncher(source: string): string {
+	const unpinned = source.replace(/^\t+"[A-Za-z0-9_-]{43}", \/\/ release-[^\n]*\n/gm, "");
+	if (unpinned === source) throw new Error("No release pins found to remove");
+	return unpinned;
+}
+
 export function releaseSigner() {
 	const pair = (type: "ed25519" | "ml-dsa-65", kid: string) => {
 		const { privateKey } = generateKeyPairSync(type as "ed25519");

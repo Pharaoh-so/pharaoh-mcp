@@ -410,8 +410,28 @@ export function selectVersion(root, { log = true } = {}) {
  * algorithm. Keys a server or registry serves are only candidates; these decide.
  */
 export const PINNED_SIGNERS = Object.freeze({
-	release: Object.freeze({ ed25519: Object.freeze([]), mlDsa65: Object.freeze([]) }),
-	design: Object.freeze({ ed25519: Object.freeze([]), mlDsa65: Object.freeze([]) }),
+	// Provisioned 2026-12-03 (docs/pq-runbook.md § Signing keys): active, then the offline standby.
+	release: Object.freeze({
+		ed25519: Object.freeze([
+			"-5fcUGXgDrbtDa5cNJs9_C0RCF13uhk-Ji9cS1fm2uo", // release-ed25519-active-0673c137
+			"OyLpT6u6ZVkgpcu_u4NSBbAp2Jxlvo3rRa9DuB_Zj6Y", // release-ed25519-standby-8da44c0e
+		]),
+		mlDsa65: Object.freeze([
+			"BAnB_TbmdLnbh2j3YIHSw1lfBXuAvIyUxoap8sfFE8E", // release-ml-dsa-65-active-0673c137
+			"1oVqnsHPVGu2Xh-QqnbVz5T22tL1VQnLtPa6MZS9YOw", // release-ml-dsa-65-standby-8da44c0e
+		]),
+	}),
+	// Read once design lint takes its pins from here (after #1852).
+	design: Object.freeze({
+		ed25519: Object.freeze([
+			"w8tb4cePXM6ajlqmXT9Np78z5klf-R7qAv7Bj1swEnA", // design-ed25519-active-8da7b81d
+			"gSfkQwmUD8SL7Vekqynzrk4BK-DuW6afeG1bhMCp0u8", // design-ed25519-standby-651e8157
+		]),
+		mlDsa65: Object.freeze([
+			"YI8out3PKJe6budfrF6tk_uk-Vx4ZNhFj7fFm5ZWAZw", // design-ml-dsa-65-active-8da7b81d
+			"5zbFJTTtX_Q-GIeR3qEvC0xNAXzPgElX-j6YIK1_Y5c", // design-ml-dsa-65-standby-651e8157
+		]),
+	}),
 });
 /** Thumbprints of keys withdrawn after a leak: refused whatever pins or settings add them. */
 export const REVOKED_SIGNERS = Object.freeze([]);

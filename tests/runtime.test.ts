@@ -24,7 +24,7 @@ import {
 	resolveLaunchNode,
 	resolveNpmCli,
 } from "../src/runtime.js";
-import { mlDsaKeys, releaseSigner } from "./fixtures/release-signer.js";
+import { mlDsaKeys, releaseSigner, UNPINNED } from "./fixtures/release-signer.js";
 
 const VERSION = "1.2.3";
 
@@ -104,6 +104,8 @@ describe("managed exact-version runtime", () => {
 			env: { PATH: "", npm_execpath: npm },
 			version: VERSION,
 			run,
+			// Pharaoh's real release keys can't sign fixtures: these tests take the unsigned path.
+			releasePins: UNPINNED,
 		};
 	});
 
@@ -149,6 +151,15 @@ describe("managed exact-version runtime", () => {
 		expect(await ensureRuntime(options)).toEqual(launch);
 		expect(installs).toBe(1);
 		expect(onInstall).toHaveBeenCalledTimes(1);
+	});
+
+	/** Breaks when: install stops defaulting to the pins it ships with, so a fresh install goes unsigned. */
+	it("refuses to install without signed evidence under the pins it ships with", async () => {
+		const fetchImpl = (async () => new Response("", { status: 404 })) as typeof fetch;
+		await expect(ensureRuntime({ ...options, releasePins: undefined, fetchImpl })).rejects.toThrow(
+			"signed release did not verify",
+		);
+		expect(installs).toBe(0);
 	});
 
 	/** Breaks when: with release keys pinned, install runs a release whose signatures fail, keeps an
