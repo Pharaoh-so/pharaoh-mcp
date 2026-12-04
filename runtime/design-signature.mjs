@@ -25,6 +25,14 @@ export function designPqRequired(setting) {
 	if (setting === "1") return true;
 	throw Error("PHARAOH_DESIGN_REQUIRE_PQ must be 0 or 1");
 }
+/** Validate independently provisioned trust roots; a key fetched with its proof is not a root. */
+export function designPqTrustedThumbprints(setting) {
+	const pins = typeof setting === "string" ? setting.split(",") : [];
+	if (!pins.length || pins.length > 8 || new Set(pins).size !== pins.length ||
+		!pins.every((pin) => bounded64(pin, 32)))
+		throw Error("Configure PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS with independent ML-DSA-65 trust roots");
+	return pins;
+}
 export function designPqPublicJwk(k) {
 	if (!k || k.kty !== "AKP" || k.alg !== alg || !validKid(k.kid) ||
 		Object.hasOwn(k, "priv") || Object.hasOwn(k, "d") || !bounded64(k.pub, 1952) ||
@@ -52,6 +60,7 @@ export function designPqThumbprint(key) {
 	return createHash("sha256").update(JSON.stringify({ alg, kty, pub })).digest("base64url");
 }
 export function verifyDesignPq(bundle, proof, jwks, trustedThumbprints) {
+	const pins = designPqTrustedThumbprints(trustedThumbprints);
 	if (typeof proof !== "string" || proof.length > 4800 || !Array.isArray(jwks))
 		throw Error("Missing or malformed ML-DSA-65 design signature");
 	const parts = proof.split(".");
@@ -64,12 +73,8 @@ export function verifyDesignPq(bundle, proof, jwks, trustedThumbprints) {
 	const candidates = jwks.filter((k) => k?.kid === header.kid);
 	if (candidates.length !== 1) throw Error("Missing or ambiguous ML-DSA-65 design key");
 	const jwk = designPqPublicJwk(candidates[0]);
-	if (trustedThumbprints !== undefined && trustedThumbprints !== "") {
-		const pins = trustedThumbprints.split(",");
-		if (pins.length > 8 || !pins.every((p) => bounded64(p, 32)) ||
-			!pins.includes(designPqThumbprint(jwk)))
-			throw Error("Untrusted ML-DSA-65 design key thumbprint");
-	}
+	if (!pins.includes(designPqThumbprint(jwk)))
+		throw Error("Untrusted ML-DSA-65 design key thumbprint");
 	const key = createPublicKey({ key: jwk, format: "jwk" });
 	const input = Buffer.from(parts[0] + "." + payloadSegment(bundle), "ascii");
 	if (key.asymmetricKeyType !== "ml-dsa-65" || !verify(null, input, key, Buffer.from(parts[2], "base64url")))

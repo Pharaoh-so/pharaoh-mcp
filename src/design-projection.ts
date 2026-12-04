@@ -2,7 +2,11 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type DesignRule, validDesignRules } from "../runtime/design-contract.mjs";
-import { designPqRequired, verifyDesignPq } from "../runtime/design-signature.mjs";
+import {
+	designPqRequired,
+	designPqTrustedThumbprints,
+	verifyDesignPq,
+} from "../runtime/design-signature.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { originBoundRefresh } from "./refresh.js";
 
@@ -169,6 +173,21 @@ export async function resolveBinding(
 	};
 }
 const invalid = () => new DesignError(2, "Invalid, stale or mismatched signed design policy.");
+/** Resolve local verification policy before network access; strict verification requires independent roots. */
+export function designVerificationPins(requirePq = false): string | undefined {
+	const pins = process.env.PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS;
+	try {
+		if (!designPqRequired(process.env.PHARAOH_DESIGN_REQUIRE_PQ) && !requirePq && !pins)
+			return undefined;
+		return designPqTrustedThumbprints(pins).join(",");
+	} catch (cause) {
+		throw new DesignError(
+			2,
+			"Configure independently trusted PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS before requiring post-quantum design signatures.",
+			{ cause },
+		);
+	}
+}
 export async function verifyProjection(
 	origin: string,
 	token: unknown,
@@ -178,6 +197,7 @@ export async function verifyProjection(
 	pqSignature?: unknown,
 	requirePq = false,
 ): Promise<Projection> {
+	const pins = designVerificationPins(requirePq);
 	if (typeof token !== "string" || token.length > bundleLimit) throw invalid();
 	const parts = token.split(".");
 	if (parts.length !== 3 || !parts.every((p) => /^[a-zA-Z0-9_-]+$/.test(p))) throw invalid();
@@ -208,8 +228,7 @@ export async function verifyProjection(
 	// Only local verifier policy determines whether two signatures are required.
 	// A response from an old server, an old artifact, or an unsupported runtime
 	// cannot select legacy verification on behalf of a strict caller.
-	const pins = process.env.PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS;
-	if (designPqRequired(process.env.PHARAOH_DESIGN_REQUIRE_PQ) || requirePq || pins) {
+	if (pins !== undefined) {
 		try {
 			verifyDesignPq(token, pqSignature, jwks.keys, pins);
 		} catch (cause) {
@@ -258,6 +277,7 @@ export async function approvedProjection(
 	signal: AbortSignal,
 	requirePq = false,
 ) {
+	designVerificationPins(requirePq);
 	const binding = await resolveBinding(origin, slug, signal);
 	if (binding.governanceState !== "approved") throw new NoApprovedDesignPolicy();
 	const { bundle, pqSignature } = await authorizedRequest(
