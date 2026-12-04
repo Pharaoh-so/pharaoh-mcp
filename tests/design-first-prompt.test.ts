@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesignFact } from "../runtime/design-contract.mjs";
+import { firstPromptRequest } from "../runtime/local-worktree-hook.mjs";
 import { readFirstPromptDesign } from "../src/design-first-prompt.js";
 import * as scope from "../src/local/scope.js";
 import type { LocalSnapshot } from "../src/local/snapshot.js";
@@ -139,6 +140,7 @@ describe("before the first visual edit", () => {
 			"src/email/templates/map-ready.tsx",
 			"src/email/templates/account.tsx",
 			"src/email/templates/components/layout.tsx",
+			"src/landing/memory-section.ts",
 		];
 		const { ask } = nativeCheckout(app);
 		for (const prompt of [
@@ -146,8 +148,12 @@ describe("before the first visual edit", () => {
 			"Give the map-ready email a softer shadow.",
 			"Improve the readability of the map-ready email.",
 			"Emphasize the map-ready email call to action.",
+			// Opting out of memory skips the hook's hosted read only: "memory" must not tie with memory-section.ts.
+			"Make the heading in the map-ready email larger and bolder without project memory.",
+			"Skip memory and make the map-ready email heading bolder.",
+			"Don't use Pharaoh memory: make the map-ready email heading bolder.",
 		])
-			expect(await ask(prompt)).toContain(`near ${app[0]}`);
+			expect(await ask(firstPromptRequest(prompt).prompt)).toContain(`near ${app[0]}`);
 	});
 	it("withholds evidence from tied, unsupported, escaping and non-visual requests", async () => {
 		const { ask, analyze } = nativeCheckout([
@@ -309,8 +315,8 @@ describe("before the first visual edit", () => {
 
 describe("native hook deadline and final verification", () => {
 	it("prepares memory only for resolved targets and keeps local facts on optional failure", async () => {
-		const { repo, list } = nativeCheckout(files);
-		const prepare = vi.fn(async () => {
+		const { repo, list, bytes } = nativeCheckout(files);
+		const prepare = vi.fn(async (): Promise<string | undefined> => {
 			throw Error("Offline");
 		});
 		const ask = (prompt: string) =>
@@ -320,32 +326,84 @@ describe("native hook deadline and final verification", () => {
 		expect(prepare).not.toHaveBeenCalled();
 		const local = await ask("Make the checkout more compact");
 		expect(local?.target).toBe(files[0]);
-		expect(prepare).toHaveBeenCalledExactlyOnceWith(repo);
+		expect(local?.recall).toBeUndefined();
+		expect(prepare).toHaveBeenCalledExactlyOnceWith(repo, expect.any(AbortSignal));
+		// A hosted answer already in when the (slow) first check ends needs no second check.
+		const read = bytes.getMockImplementation();
+		bytes
+			.mockImplementationOnce(read)
+			.mockImplementationOnce(async (...args: Parameters<NonNullable<typeof read>>) => {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				return read?.(...args) as Promise<LocalSnapshot>;
+			});
+		prepare.mockImplementationOnce(async () => "history");
+		const captures = bytes.mock.calls.length;
+		expect(await ask("Make the checkout more compact")).toMatchObject({
+			target: files[0],
+			recall: "history",
+		});
+		expect(bytes.mock.calls.length - captures).toBe(2);
 		prepare.mockImplementationOnce(async () => {
 			list.mockReturnValue([]);
 			throw Error("Files changed");
 		});
 		expect(await ask("Make the checkout more compact")).toBeUndefined();
 	});
-	it("finishes local checks while hosted recall is pending and drops changed source", async () => {
+	it("keeps local checks when hosted recall or the final recheck runs out of time, and drops changed source", async () => {
 		const target = "ui/App.tsx";
 		const { repo, bytes } = nativeCheckout([target]);
-		const pending = vi.fn(() => new Promise<void>(() => {}));
+		// A hosted read that settles only as its window closes.
+		const late = vi.fn(
+			(_checkout: unknown, window: AbortSignal) =>
+				new Promise<string>((resolve) => window.addEventListener("abort", () => resolve("late"))),
+		);
 		const ask = () =>
 			readFirstPromptDesign(
 				repo.root,
 				"Restyle the app page",
 				new AbortController().signal,
 				performance.now() + 1200,
-				pending,
+				late,
 			);
+		const current = snap({ [target]: "App" });
+		let closedBeforeFinalCheck: boolean | undefined;
+		bytes
+			.mockResolvedValueOnce(current)
+			.mockResolvedValueOnce(current)
+			.mockImplementationOnce(async () => {
+				closedBeforeFinalCheck = late.mock.calls[0][1].aborted;
+				// The late answer lands while this check runs.
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				return current;
+			});
 		const local = await ask();
 		expect(local?.text).toContain("View at ui/App.tsx:1");
-		expect(pending).toHaveBeenCalledExactlyOnceWith(repo);
-		const current = snap({ [target]: "App" });
+		expect(late).toHaveBeenCalledExactlyOnceWith(repo, expect.any(AbortSignal));
+		// The window closes before the final check starts, and an answer that lands after that
+		// check began is never attached.
+		expect(closedBeforeFinalCheck).toBe(true);
+		expect(local?.recall).toBeUndefined();
 		bytes.mockResolvedValueOnce(current).mockResolvedValueOnce({ ...current, fingerprint: "new" });
 		expect(await ask()).toBeUndefined();
-	}, 2000);
+		// Under load the final recheck may not finish before the deadline. It proved nothing changed
+		// or not, so the local cue from the first check is returned on its own.
+		let reason: unknown;
+		bytes
+			.mockResolvedValueOnce(current)
+			.mockResolvedValueOnce(current)
+			.mockImplementationOnce(
+				(_checkout, _reader, _paths, signal) =>
+					new Promise((_resolve, reject) =>
+						signal.addEventListener("abort", () => {
+							reason = signal.reason;
+							reject(signal.reason);
+						}),
+					),
+			);
+		expect((await ask())?.text).toContain("View at ui/App.tsx:1");
+		// Its own bound ended it, ahead of the caller's deadline.
+		expect((reason as Error | undefined)?.name).toBe("TimeoutError");
+	}, 4000);
 	it("allows a fast host after independent validation and rechecks any files changed while waiting", async () => {
 		vi.useFakeTimers();
 		try {
@@ -357,13 +415,14 @@ describe("native hook deadline and final verification", () => {
 					"Restyle the app page",
 					new AbortController().signal,
 					performance.now() + 2400,
-					() => new Promise<void>((resolve) => setTimeout(resolve, delay)),
+					() => new Promise<string>((resolve) => setTimeout(() => resolve("history"), delay)),
 				);
 			const early = ask(400);
 			await vi.advanceTimersByTimeAsync(1);
 			expect(list).toHaveBeenCalledTimes(2);
 			await vi.advanceTimersByTimeAsync(399);
-			expect((await early)?.target).toBe(target);
+			// Hosted history comes back only with a recheck that covered its arrival.
+			expect(await early).toMatchObject({ target, recall: "history" });
 			expect(list).toHaveBeenCalledTimes(3);
 			const stale = ask(300);
 			await vi.advanceTimersByTimeAsync(1);
@@ -426,6 +485,29 @@ describe("native hook deadline and final verification", () => {
 				.mockReturnValueOnce({ kind: "checkout", checkout: repo })
 				.mockReturnValueOnce({ kind: "checkout", checkout: { ...repo, repoSlug: "other/repo" } });
 			expect(await call(2100)).toBeUndefined();
+			// A final check that ends past its bound proves nothing, unless what it saw is a definite change.
+			const waiting = () => {
+				elapsed = 0;
+				return readFirstPromptDesign(
+					repo.root,
+					"Make ui/App.tsx less cramped",
+					new AbortController().signal,
+					2100,
+					() => new Promise<undefined>(() => {}),
+				);
+			};
+			const lateEnd = (kind: "unverified" | "hosted-only") =>
+				identity
+					.mockReturnValueOnce({ kind: "checkout", checkout: repo })
+					.mockReturnValueOnce({ kind: "checkout", checkout: repo })
+					.mockImplementationOnce(() => {
+						elapsed = 2050;
+						return { kind };
+					});
+			lateEnd("unverified");
+			expect((await waiting())?.target).toBe(target);
+			lateEnd("hosted-only");
+			expect(await waiting()).toBeUndefined();
 		} finally {
 			clock.mockRestore();
 			vi.restoreAllMocks();

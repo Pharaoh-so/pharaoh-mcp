@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "3651ad106564fcdef3da6cfb17bf4129b7eb01c6",
-  "payloadSha256": "51c734597f9cd2119713fdbd69b276dee1e4b8d026b9c0928ad3ff974902ea20",
+  "commit": "d9840755a3d5a9789e3ea532e1439ccd67074019",
+  "payloadSha256": "d7c3b155c8d6b5aa5b5c3adc0b975852f636cb8c4603d9a60c7530d2b7f4f215",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -426,12 +426,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "072fb734c446b658ef5d81b1eca40e1a049aa70ff91c3132a423ceace45c5f84",
+      "sha256": "a183d24c3220def1e49edce06abc877c925fc8b5e24f18222507ea9ef090b95c",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "d5a891fee206b333fb2e845f082a261531e972c58487a6e7ea5751c5c8bd13ec",
+      "sha256": "f7393340e734cc2460befe5cdfbcc333f94330d5c280b171e7d01c18936d221e",
       "mode": "100644"
     },
     {
@@ -666,7 +666,7 @@
     },
     {
       "path": "src/design-first-prompt.ts",
-      "sha256": "39bd31b25409f30e87de35f287760e42c9ba97f858788b1574fb8cfaa7179988",
+      "sha256": "baa96418366fc6d8007b2b82b92fee343b2033392257af2e13544f1062715f42",
       "mode": "100644"
     },
     {
@@ -876,7 +876,7 @@
     },
     {
       "path": "tests/design-first-prompt.test.ts",
-      "sha256": "2f5496da48caed4e3b3dc4e3bd8479fa6936652f07e2bc9fbad98ea38041b0d7",
+      "sha256": "4e6dd814e02426dd0f4b924499f3ad91c2124b7b0569138841167c9e51386369",
       "mode": "100644"
     },
     {
@@ -1031,7 +1031,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "4a87ed346becdbae851ac7ad5c9aba985428307eacc73f279bf93357e5894ece",
+      "sha256": "c4f799a211bc29fec000c14f021cc0d954da5801c109261f59612a98305b031f",
       "mode": "100644"
     },
     {
