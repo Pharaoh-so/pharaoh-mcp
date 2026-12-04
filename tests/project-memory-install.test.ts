@@ -68,7 +68,11 @@ import {
 	syncMemoryHooks,
 } from "../project-memory/setup.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
-import { firstPromptMemory } from "../runtime/local-worktree-hook.mjs";
+import {
+	firstPromptMemory,
+	localWorktreeDiagnosticsReady,
+	memoryRuntimeStates,
+} from "../runtime/local-worktree-hook.mjs";
 import {
 	deadPharaohHooks,
 	guardedPharaohHooks,
@@ -81,6 +85,7 @@ import type { Backend, DownstreamClient } from "../src/backend.js";
 import { type Credentials, writeCredentials } from "../src/credentials.js";
 import { askYesNoInTerminal, tokenToCredentials } from "../src/helpers.js";
 import { ProxyServer } from "../src/proxy-server.js";
+import { activate, memoryRuntime, PACKAGE_MEMORY } from "./fixtures/memory-runtime.js";
 
 // These tests answer for Pharaoh with a stubbed global fetch: send its transport there.
 vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
@@ -2941,7 +2946,12 @@ it("installs portable Claude Code hooks over the mini's synced settings and runs
 			Stop: [{ hooks: [handler(mini.worktree), reviewGate] }],
 		},
 	});
+	// This machine's Claude Code runtime from an older release, which its synced hooks never refresh.
+	memoryRuntime(home, "6".repeat(64), PACKAGE_MEMORY, "local.mjs");
+	activate(home, { "claude-code": "6".repeat(64) });
+	expect(localWorktreeDiagnosticsReady(home)).toBe(false);
 	const launcher = installOn(home, env, true);
+	expect(memoryRuntimeStates(home).map(({ state }) => state)).toEqual(["current", "current"]);
 	const guardWorktree = `[ -f '${MINI}/runtimes/mcp/launcher-v1.mjs' ] || exec cat >/dev/null; ${mini.worktree}`;
 	expect(commands("SessionStart")).toEqual([
 		guardWorktree,

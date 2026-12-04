@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Managed Claude Code and Codex sessions can receive checkout-local component, caller and style references on visual requests. No design enrollment or lint policy is needed. The native-context switch controls delivery.
 
 ### Added
+- `--doctor` says when design guidance and first-prompt recall are off in every client because one client's project memory runtime doesn't match the Pharaoh version its hooks run. It names that client and the command that refreshes it, `npx @pharaoh-so/mcp@latest install`. `update` says the same when a client's runtime won't match and nothing will refresh it at its next session start, as when its hooks come from settings synced from another computer.
 - On visual requests, managed Claude Code and Codex can receive relevant Project Memory decisions and their recorded reasons before the first edit. A separate entry gives the reason for a matching design policy approval. The hook sends only the repository name with your sign-in and matches the evidence locally.
 - Design lint can require Ed25519 and ML-DSA-65 signatures on the same approved policy. Pass `--require-pq-signature` on a current Node 24 LTS installation. An older server or a missing signature makes the check fail.
 - `npx @pharaoh-so/mcp pharaoh_setup --repo <name>` runs Pharaoh's setup from a shell, like the six question tools. An agent that just ran `install` can't call Pharaoh's MCP tools until its next session, so it runs setup this way in the same one.

@@ -151,6 +151,27 @@ async function context(client: Client, file: string, withProof = true) {
 }
 
 type Context = Awaited<ReturnType<typeof context>>;
+/**
+ * Setup: seed a native child and require the handoff to be prepared and confirmed.
+ * The hook's quiet window runs on performance.now(), so a worker stall after the drain
+ * left the seed claim pending and the next boundary replayed seed + gap. Holding that
+ * clock still keeps setup out of the window; the boundaries under test keep the real one.
+ */
+function seedChild(ctx: Context, agentId = ctx.agentId) {
+	const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+	try {
+		const output = runNativeFeedHook(
+			{ ...ctx.start, agent_id: agentId },
+			{ ...ctx.options, startedAt: 0 },
+		);
+		if (!output) throw new Error("Setup start boundary assembled no seed");
+		expect(prepareNativeFeedOutput(output), "setup seed prepared").toBe(true);
+		expect(confirmNativeFeedEmission(output), "setup seed confirmed").toBe(true);
+		return output;
+	} finally {
+		clock.mockRestore();
+	}
+}
 function interest(ctx: Context, rootId = ctx.rootId, agentId = ctx.agentId) {
 	expect(ctx.store.registerFeedRoot({ cohort: ctx.cohort, rootId, checkout: ctx.checkout })).toBe(
 		true,
@@ -195,7 +216,7 @@ function singleRecap(ctx: Context) {
 describe("native session recap boundaries", () => {
 	it("separates attributed calls, unkeyed shell boundaries and unknown actors without retaining raw tool data", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		const shell = {
 			...ctx.checkpoint,
 			tool_input: { command: "cat private-customer-filename.ts" },
@@ -250,7 +271,7 @@ describe("native session recap boundaries", () => {
 			tool_response: { type: "text", file: { filePath: file } },
 			tool_use_id: "first-read",
 		};
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx, ctx.rootId, SIBLING);
 		expect(
 			ctx.store.publishFinding({
@@ -313,7 +334,7 @@ describe("native session recap boundaries", () => {
 		const nested = join(ctx.checkout, "src");
 		mkdirSync(nested);
 		writeFileSync(join(ctx.checkout, PATH), "fixture");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx);
 		publish(ctx);
 		expect(text(deliver(ctx.checkpoint, ctx.options))).toContain(PATH);
@@ -354,7 +375,7 @@ describe("native session recap boundaries", () => {
 describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 	it("seeds a native child, delivers a later sibling update, and does not repeat it", async () => {
 		const ctx = await context(client, file);
-		const seed = deliver(ctx.start, ctx.options);
+		const seed = seedChild(ctx);
 		expect(seed?.hookSpecificOutput.hookEventName).toBe("SubagentStart");
 		expect(text(seed)).toContain(REPO);
 		expect(text(seed).length).toBeLessThanOrEqual(1100);
@@ -370,7 +391,7 @@ describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 
 	it("keeps another native root and root-only events out of child delivery", async () => {
 		const ctx = await context(client, file);
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx);
 		publish(ctx);
 		const otherRoot = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
@@ -384,7 +405,7 @@ describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 
 	it("suppresses an unknown negotiated profile and a saved opt-out", async () => {
 		const ctx = await context(client, file);
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx);
 		publish(ctx);
 		expect(ctx.store.recordFeedConnection({ ...ctx.connection, clientVersion: "999.0.0" })).toBe(
@@ -400,7 +421,7 @@ describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 		const ctx = await context(client, file, false);
 		expect(text(deliver(ctx.start, ctx.options))).not.toContain(REPO);
 		expect(ctx.store.putAccessProof({ cohort: ctx.cohort, proof: ctx.proof() })).toBe(true);
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx);
 		publish(ctx);
 		ctx.advance(60_001);
@@ -418,7 +439,7 @@ describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 	it("issues a fresh capability if maintenance replaces the scope during a boundary", async () => {
 		const ctx = await context(client, file);
 		const capability = (seed: string) => seed.match(/recipientToken=([a-f0-9-]{36})/)?.[1];
-		const original = capability(text(deliver(ctx.start, ctx.options)));
+		const original = capability(text(seedChild(ctx)));
 		expect(original).toBeTruthy();
 		const priorScope = ctx.store.currentAuthorizationIdentity({ cohort: ctx.cohort });
 		ctx.launch.mockImplementationOnce(() => {
@@ -442,7 +463,7 @@ describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 describe("observed native payload contracts", () => {
 	it("keeps warmed compatibility and startup-inclusive delivery within their latency budgets", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx);
 		const lookup: number[] = [];
 		for (let index = 0; index < 60; index++) {
@@ -486,7 +507,7 @@ describe("observed native payload contracts", () => {
 		file,
 	}) => {
 		const ctx = await context(client, file);
-		const seed = deliver(ctx.start, ctx.options);
+		const seed = seedChild(ctx);
 		const recipientToken = /recipientToken=([a-f0-9-]{36})/.exec(text(seed))?.[1];
 		if (!recipientToken) throw new Error("Missing native child capability");
 		const credentials = readCredentials(ctx.options.credentialsPath);
@@ -523,7 +544,7 @@ describe("observed native payload contracts", () => {
 	});
 	it("withholds a prior repository after its Git configuration is retargeted", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx);
 		publish(ctx);
 		writeFileSync(
@@ -534,7 +555,7 @@ describe("observed native payload contracts", () => {
 	});
 	it("withholds prior-branch events before background maintenance catches up", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx);
 		publish(ctx);
 		const signIn = readFeedSignInGeneration(ctx.options);
@@ -552,7 +573,7 @@ describe("observed native payload contracts", () => {
 		expect(ctx.store.putAccessProof({ cohort: ctx.cohort, proof: { ...ctx.proof(), repo } })).toBe(
 			true,
 		);
-		const seed = deliver(ctx.start, ctx.options);
+		const seed = seedChild(ctx);
 		expect(text(seed)).toContain(repo);
 		expect(Buffer.byteLength(text(seed))).toBeLessThanOrEqual(300);
 		interest(ctx);
@@ -581,7 +602,7 @@ describe("observed native payload contracts", () => {
 	it("uses Codex's observed Bash payload without interpreting shell contents", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
 		expect(ctx.fixture.checkpoint.tool_name).toBe("Bash");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		publish(ctx);
 		expect(deliver(ctx.checkpoint, ctx.options)).toBeNull();
 		expect(ctx.store.readObservations({ cohort: ctx.cohort })).toEqual([]);
@@ -630,9 +651,34 @@ describe("observed native payload contracts", () => {
 		expect(observed()).toEqual([...earlier, ["edit", [PATH]]]);
 	});
 
+	it("keeps a late seed handoff pending, and seeds setup through a worker stall", async () => {
+		// Past the quiet window at the pre-stdout recheck, the drained seed is never confirmed.
+		const late = await context("codex", "codex-0.166.0.json");
+		const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+		try {
+			const output = runNativeFeedHook(late.start, { ...late.options, startedAt: 0 });
+			if (!output) throw new Error("Expected a start seed");
+			clock.mockReturnValue(1_000);
+			expect(prepareNativeFeedOutput(output)).toBe(false);
+		} finally {
+			clock.mockRestore();
+		}
+		const replay = text(deliver(late.checkpoint, late.options));
+		expect(replay).toContain(REPO);
+		expect(replay).toContain("Context gap");
+		// A 300 ms stall inside the start boundary would drop a plain delivery's seed.
+		const ctx = await context("codex", "codex-0.166.0.json");
+		ctx.launch.mockImplementationOnce(() =>
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300),
+		);
+		seedChild(ctx);
+		expect(ctx.launch).toHaveBeenCalledOnce();
+		expect(deliver(ctx.checkpoint, ctx.options)).toBeNull();
+	});
+
 	it("uses a verified repo's exact file search to deliver the base feed without preview", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		publish(ctx);
 		const search = {
 			...ctx.checkpoint,
@@ -650,7 +696,7 @@ describe("observed native payload contracts", () => {
 
 	it("uses structured Claude Read interest for late replay without storing returned file contents", async () => {
 		const ctx = await context("claude-code", "claude-code-2.1.328.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		publish(ctx);
 		const update = deliver(
 			{ ...ctx.checkpoint, tool_response: { content: "DO_NOT_PERSIST_FILE_BODY" } },
@@ -667,7 +713,7 @@ describe("observed native payload contracts", () => {
 
 	it("requires the current client preview choice to emit a preview notice", async () => {
 		const ctx = await context("claude-code", "claude-code-2.1.328.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx, ctx.rootId, SIBLING);
 		const queue = (summary: string) =>
 			ctx.store.publishFinding({
@@ -691,7 +737,7 @@ describe("observed native payload contracts", () => {
 
 	it("renders one saved-change notice per packet and keeps the base fallback after opt-out", async () => {
 		const ctx = await context("claude-code", "claude-code-2.1.328.json");
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		interest(ctx, ctx.rootId, SIBLING);
 		const queue = (dedupeKey: string, summary: string) => {
 			const transition = {
@@ -740,7 +786,7 @@ describe("observed native payload contracts", () => {
 			tool_input: { repo: REPO, module },
 			tool_response: { _meta: { "pharaoh/hosted-module-watch-v1": marker } },
 		};
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		deliver(valid, ctx.options);
 		expect(ctx.store.readHostedModuleWatches(current)).toEqual([]);
 		setNativeFeedPreviewEnabled("codex", true, { home: ctx.home });
@@ -807,7 +853,7 @@ describe("observed native payload contracts", () => {
 			tool_input: { repo: REPO, module: "auth" },
 			tool_response: [body, receipt],
 		};
-		deliver(ctx.start, ctx.options);
+		seedChild(ctx);
 		deliver(hook, ctx.options);
 		expect(watches()).toEqual([]);
 		setNativeFeedPreviewEnabled("claude-code", true, { home: ctx.home });
@@ -855,8 +901,8 @@ describe("opt-in sibling save hook", () => {
 		mkdirSync(join(ctx.checkout, "src"));
 		const path = join(ctx.checkout, PATH);
 		writeFileSync(path, "new");
-		deliver(ctx.start, ctx.options);
-		deliver({ ...ctx.start, agent_id: SIBLING }, ctx.options);
+		seedChild(ctx);
+		seedChild(ctx, SIBLING);
 		const checkpoint = {
 			...ctx.checkpoint,
 			agent_id: SIBLING,
