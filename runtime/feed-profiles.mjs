@@ -1,4 +1,7 @@
-/** Exact native event/output contracts established by isolated interactive release fixtures. */
+/**
+ * Exact native event/output contracts, each established by a release fixture: an isolated
+ * interactive check, or the mock-model release harness run against that exact build.
+ */
 const EVENTS = Object.freeze(["SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse"]);
 /** Eligible versions are exact: a future client release requires its own transport fixture. */
 export const TESTED_FEED_PROFILES = Object.freeze([
@@ -27,6 +30,27 @@ export const TESTED_FEED_PROFILES = Object.freeze([
 		client: "claude-code",
 		name: "claude-code",
 		version: "2.1.334",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.335",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.336",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.337",
 		contract: "additional-context-v1",
 		events: EVENTS,
 	}),

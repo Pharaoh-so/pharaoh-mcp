@@ -11,6 +11,19 @@ import { installedLocalAnalyzer, runDesignAnalysis } from "./local/worker-host.j
 const outputPath = /^(?:[\w@+()[\].-]+\/)*[\w@+()[\].-]+$/;
 const uiFile = /\.(?:jsx|tsx|css)$/i;
 const unsupportedView = /\.(?:html?|vue|svelte|swift|kt|dart|scss|less)$/i;
+/** Element tags, class attributes, custom properties, CSS lengths and DOM building: markup a script carries when it renders UI. */
+const markup =
+	/<(?:a|article|aside|b|body|button|details|dialog|div|em|fieldset|footer|form|h[1-6]|header|html|img|input|label|li|main|nav|ol|option|p|pre|section|select|small|span|strong|style|summary|svg|table|tbody|td|textarea|th|thead|tr|ul)[\s/>]|\bclass(?:Name)?=["'{]|var\(--[a-z]|--[a-z][\w-]{0,62}:[^;\n]{1,120};|\b[a-z][a-z-]{0,30}:\s?-?\d[\d.]{0,8}(?:px|r?em|vh|vw)\b|\.classList\.|\bcreateElement\(|\.innerHTML\s*\+?=/g;
+/** A script renders UI when its first MARKUP_BYTES carry UI_MARKUP markers. A route's one inline banner has two. */
+const MARKUP_BYTES = 128 * 1024;
+const UI_MARKUP = 4;
+/** Scripts read for markup before a target is chosen, and unread neighbour scripts read beside the analyzer's five. */
+const EVIDENCE_FILES = 6;
+const EXTRA_NEIGHBOURS = 3;
+/** Whether each script read so far renders UI. Unread scripts, and longer ones without markup in the scanned bytes, are unknown. */
+type Rendered = Map<string, boolean>;
+/** Theme, token and stylesheet modules: visual targets even when their values carry no markup. */
+const palette = /(?:styles?|tokens?|theme|palette|globals?)/i;
 const styleFile =
 	/(?:styles?|tokens?|theme|palette|globals?|layout|components?|shared|pages?|screens?|views?)/i;
 const surface =
@@ -61,20 +74,39 @@ function directoryDistance(file: string, target: string): number {
 function nearby(path: string, target: string) {
 	return posix.dirname(path) === posix.dirname(target) || directoryDistance(path, target) <= 1;
 }
-function wordScore(file: string, terms: Set<string>): number {
+/** A .ts or .js file: UI only when its content shows it, unlike a component or stylesheet. */
+function script(file: string) {
+	return designFile.test(file) && !uiFile.test(file);
+}
+/** Record which of these scripts render UI, from the leading bytes this snapshot holds. */
+function noteMarkup(rendered: Rendered, snapshot: LocalSnapshot, paths: readonly string[]) {
+	for (const file of paths) {
+		const bytes = snapshot.sources.get(file);
+		if (!script(file) || !bytes || rendered.has(file)) continue;
+		let count = 0;
+		for (const _ of Buffer.from(bytes.subarray(0, MARKUP_BYTES)).toString("utf8").matchAll(markup))
+			if (++count >= UI_MARKUP) break;
+		if (count >= UI_MARKUP || bytes.length <= MARKUP_BYTES) rendered.set(file, count >= UI_MARKUP);
+	}
+}
+/** UI by extension or by recorded markup. `unread` is what an unread script counts as. */
+function uiBy(rendered: Rendered, unread = false) {
+	return (file: string) => uiFile.test(file) || (rendered.get(file) ?? (script(file) && unread));
+}
+function wordScore(file: string, terms: Set<string>, ui: (file: string) => boolean): number {
 	const base = words(posix.basename(file, posix.extname(file)));
 	// A request for design context or the reasons behind a decision often names
 	// non-visual API modules verbatim. Keep those terms for actual UI files.
 	const hit = base.filter(
 		(w) =>
 			terms.has(w) &&
-			(uiFile.test(file) ||
+			(ui(file) ||
 				unsupportedView.test(file) ||
 				!/^(?:context|design|decisions?|reasons?|approvals?)$/.test(w)),
 	).length;
 	const routedEntry =
 		/^(?:page|screen|route|index|view)$/i.test(posix.basename(file, posix.extname(file))) &&
-		uiFile.test(file);
+		ui(file);
 	const folder = words(posix.basename(posix.dirname(file)));
 	const routeHit = routedEntry && folder.some((w) => terms.has(w));
 	if (!hit && !routeHit) return 0;
@@ -90,12 +122,21 @@ function wordScore(file: string, terms: Set<string>): number {
 		(routeHit ? 16 : 0) +
 		(uiArea ? 10 : 0) +
 		(uiObject ? 11 : 0) +
-		(uiFile.test(file) ? 4 : 0)
+		(ui(file) ? 4 : 0)
 	);
 }
 
-/** Choose by explicit target, then unique production filename, then a single representative screen. */
-function firstPromptTarget(prompt: string, inventory: readonly string[]) {
+/**
+ * Choose by explicit target, then unique production filename, then a single representative screen.
+ * A script counts as UI once `read` records its markup in `rendered`; only the few scripts that
+ * could take the target by name are read.
+ */
+async function firstPromptTarget(
+	prompt: string,
+	inventory: readonly string[],
+	rendered: Rendered,
+	read: (scripts: string[]) => Promise<void>,
+) {
 	if (!visualRequest(prompt)) return;
 	if (/(?:^|[\s`"'(])(?:\/|~\/|[a-z]:[\\/])[^\s]+\.(?:[cm]?[jt]sx?|css|html?)\b/i.test(prompt))
 		return;
@@ -127,10 +168,28 @@ function firstPromptTarget(prompt: string, inventory: readonly string[]) {
 		return;
 	}
 	const terms = new Set(words(prompt));
+	// Score every script as if it renders UI, then read the few that would tie or beat the best
+	// component or stylesheet. No file scores higher once its markup is known.
+	const unknownAsUi = uiBy(rendered, true);
+	const named = files.flatMap((file) => {
+		const score = wordScore(file, terms, unknownAsUi);
+		return score ? [{ file, score }] : [];
+	});
+	const floor = named.reduce((top, c) => (uiFile.test(c.file) ? Math.max(top, c.score) : top), 0);
+	const contenders = named
+		.filter((c) => script(c.file) && c.score >= floor)
+		.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+		.slice(0, EVIDENCE_FILES);
+	if (contenders.length) await read(contenders.map((c) => c.file));
+	const ui = uiBy(rendered);
+	const scored = named.map(({ file }) => ({ file, score: wordScore(file, terms, ui) }));
+	// A visual request targets UI: once any match renders it, scripts read without markup drop out,
+	// except theme and token modules.
+	const uiOnly = scored.some((c) => c.score && ui(c.file));
 	let best = 0;
 	let tied: string[] = [];
-	for (const file of files) {
-		const score = wordScore(file, terms);
+	for (const { file, score } of scored) {
+		if (uiOnly && rendered.get(file) === false && !palette.test(posix.basename(file))) continue;
 		if (score > best) {
 			best = score;
 			tied = [file];
@@ -141,14 +200,17 @@ function firstPromptTarget(prompt: string, inventory: readonly string[]) {
 		if (tied.length > 1) {
 			const stem = (file: string) =>
 				posix.join(posix.dirname(file), posix.basename(file, posix.extname(file))).toLowerCase();
-			const components = tied.filter((r) => /\.[jt]sx$/i.test(r));
-			if (
-				components.length === 1 &&
-				tied.every(
-					(r) => stem(r) === stem(components[0]) && (r === components[0] || /\.css$/i.test(r)),
-				)
-			)
-				return { target: components[0], representative: false };
+			// One component wins a tie with its companions: a stylesheet or a script rendering UI whose
+			// name is the component's, alone or with a suffix (Card.tsx with card.css or Card.styles.ts).
+			const companion = (file: string, lead: string) =>
+				(/\.css$/i.test(file) || rendered.get(file) === true) &&
+				(stem(file) === stem(lead) || stem(file).startsWith(`${stem(lead)}.`));
+			const leads = tied.filter(
+				(lead) =>
+					(/\.[jt]sx$/i.test(lead) || rendered.get(lead) === true) &&
+					tied.every((r) => r === lead || companion(r, lead)),
+			);
+			if (leads.length === 1) return { target: leads[0], representative: false };
 			return;
 		}
 		if (!designFile.test(first)) return;
@@ -161,7 +223,12 @@ function firstPromptTarget(prompt: string, inventory: readonly string[]) {
 	if (entries.length === 1) return { target: entries[0], representative: true };
 }
 
-function selection(target: string, inventory: readonly string[]) {
+function selection(
+	target: string,
+	inventory: readonly string[],
+	ui: (file: string) => boolean,
+	limit = 5,
+) {
 	// Count/rank each candidate once. Prefer palette and component files over
 	// sibling server modules. Out-of-neighborhood UI imports are added separately.
 	const candidates = inventory.flatMap((file) => {
@@ -171,7 +238,7 @@ function selection(target: string, inventory: readonly string[]) {
 		const name = posix.basename(file);
 		const score =
 			(/(?:styles?|tokens?|theme|palette|globals?)/i.test(name) ? 18 : 0) +
-			(uiFile.test(name) ? 9 : 0) +
+			(ui(file) ? 9 : 0) +
 			(styleFile.test(name) ? 6 : 0) -
 			2 * distance;
 		return [{ file, score }];
@@ -180,7 +247,7 @@ function selection(target: string, inventory: readonly string[]) {
 		...(inventory.includes(target) ? [target] : []),
 		...candidates
 			.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
-			.slice(0, 5)
+			.slice(0, limit)
 			.map((c) => c.file),
 	];
 }
@@ -403,8 +470,16 @@ export async function readFirstPromptDesign<T>(
 		const { checkout } = origin;
 		const inventory = listLocalCheckoutPaths(checkout, analyzer.reader, deadline);
 		if (!inventory || performance.now() >= deadline) return;
-		const choice = firstPromptTarget(prompt, inventory);
-		if (!choice) return;
+		const rendered: Rendered = new Map();
+		const choice = await firstPromptTarget(prompt, inventory, rendered, async (scripts) => {
+			try {
+				const view = await capturePromptDesignSnapshot(checkout, analyzer.reader, scripts, signal);
+				noteMarkup(rendered, view, scripts);
+			} catch {
+				// Scripts left unread keep their name score alone.
+			}
+		});
+		if (!choice || signal.aborted || performance.now() >= deadline) return;
 		const { target, representative } = choice;
 		// The hook can start a bounded repo-only lookup while analysis runs. The target and prompt stay local.
 		let recall: T | undefined;
@@ -431,15 +506,32 @@ export async function readFirstPromptDesign<T>(
 			)
 			.sort((a, b) => b.length - a.length)
 			.slice(0, 2);
-		const first = [...selection(target, inventory), ...configPaths];
-		const preliminary = await capturePromptDesignSnapshot(checkout, analyzer.reader, first, signal);
+		// Read the five neighbours known evidence ranks highest, plus the few unread scripts that would
+		// rank highest if they render UI. The five kept then rank scripts that render UI as UI and
+		// are never worse than the known five. If the larger read fails, read the known five alone.
+		const known = selection(target, inventory, uiBy(rendered));
+		const unread = selection(target, inventory, uiBy(rendered, true), Number.POSITIVE_INFINITY)
+			.filter((f) => script(f) && !rendered.has(f) && !known.includes(f))
+			.slice(0, EXTRA_NEIGHBOURS);
+		let pool = [...known, ...unread, ...configPaths];
+		let preliminary: LocalSnapshot;
+		try {
+			preliminary = await capturePromptDesignSnapshot(checkout, analyzer.reader, pool, signal);
+		} catch (error) {
+			if (signal.aborted || !unread.length) throw error;
+			pool = [...known, ...configPaths];
+			preliminary = await capturePromptDesignSnapshot(checkout, analyzer.reader, pool, signal);
+		}
+		noteMarkup(rendered, preliminary, pool);
+		const kept = new Set([...selection(target, pool, uiBy(rendered)), ...configPaths]);
+		const first = pool.filter((f) => kept.has(f));
 		const available = new Set(inventory);
 		const styles = importedStyles(target, preliminary, available);
 		const all = [
 			...new Set([...first, ...styles, ...relativeDependencies(target, preliminary, available)]),
 		];
 		const snapshot =
-			all.length === first.length
+			all.length === pool.length && all.every((f, i) => f === pool[i])
 				? preliminary
 				: await capturePromptDesignSnapshot(checkout, analyzer.reader, all, signal);
 		const { facts } = await runDesignAnalysis(

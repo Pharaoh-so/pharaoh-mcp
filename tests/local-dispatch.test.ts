@@ -17,8 +17,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
+import * as projection from "../src/design-projection.js";
 import { selectBlastRoute } from "../src/local/dispatch.js";
+import * as scope from "../src/local/scope.js";
+import * as capture from "../src/local/snapshot.js";
+import * as worker from "../src/local/worker-host.js";
 import {
 	installedLocalAnalyzer,
 	localAnalyzerInstallStatus,
@@ -441,6 +446,121 @@ process.once("message", ({ operation, files }) => {
 			expect(forwarded).toBe(0);
 		} finally {
 			await client.close().finally(() => proxy.stop());
+		}
+	});
+});
+
+describe("design_context in a desktop worktree session", () => {
+	/** The QA case: this server starts in the main checkout; the client's root is its worktree. */
+	async function designSession(installScope?: { kind: "local"; root: string }) {
+		const main = { ...checkout, root: "/main", worktreeId: "main" };
+		const tree = { ...checkout, root: "/work/tree", worktreeId: "tree" };
+		vi.spyOn(worker, "installedLocalAnalyzer").mockReturnValue({
+			root: "/package",
+			entry: "/package/worker",
+			reader: "/package/reader",
+			designAnalysisV1: true,
+		});
+		vi.spyOn(scope, "resolveLocalCheckout").mockImplementation((path) =>
+			path === "/work/tree"
+				? { kind: "checkout", checkout: tree }
+				: path === process.cwd()
+					? { kind: "checkout", checkout: main }
+					: hosted,
+		);
+		vi.spyOn(scope, "sameLocalCheckout").mockReturnValue(true);
+		vi.spyOn(capture, "readDesignVision").mockResolvedValue({ status: "absent" });
+		vi.spyOn(capture, "captureLocalSnapshot").mockResolvedValue({
+			sources: new Map([["src/cart/Cart.tsx", Buffer.from("")]]),
+			configFiles: new Map(),
+			capturedAt: 0,
+			fingerprint: "snapshot",
+			incomplete: false,
+		});
+		vi.spyOn(worker, "runDesignAnalysis").mockResolvedValue({
+			kind: "context",
+			partial: false,
+			facts: [
+				...Array.from({ length: 14 }, (_, i) => ({
+					kind: "component" as const,
+					name: `Shared${i}`,
+					file: "src/ui/shared.tsx",
+					line: i + 1,
+				})),
+				{ kind: "component" as const, name: "Cart", file: "src/cart/Cart.tsx", line: 3 },
+			],
+		});
+		vi.spyOn(projection, "approvedProjection").mockRejectedValue(
+			new projection.DesignError(3, "Sign in"),
+		);
+		const proxy = new ProxyServer(
+			{
+				name: "sse",
+				start: async () => {},
+				listTools: async () => [],
+				callTool: async () => {
+					throw new Error("design_context went upstream");
+				},
+			},
+			undefined,
+			undefined,
+			installScope,
+		);
+		const client = new Client(
+			{ name: "claude-code", version: "2.1.310" },
+			{ capabilities: { roots: {} } },
+		);
+		client.setRequestHandler(ListRootsRequestSchema, async () => ({
+			roots: [{ uri: "file:///work/tree" }],
+		}));
+		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+		await proxy.startWithTransport(serverTransport);
+		await client.connect(clientTransport);
+		return { client, proxy };
+	}
+
+	it("reads the client's worktree root, not the main checkout it was started in", async () => {
+		const { client, proxy } = await designSession();
+		try {
+			const result = await client.callTool({
+				name: "design_context",
+				arguments: { target: "src/cart/Cart.tsx" },
+			});
+			const answer = JSON.parse((result.content as { text: string }[])[0].text);
+			expect(answer.checkout).toBe("/work/tree");
+			expect(answer.facts).toHaveLength(12);
+			expect(answer.facts[0]).toEqual({
+				kind: "component",
+				name: "Cart",
+				file: "src/cart/Cart.tsx",
+				line: 3,
+			});
+			expect(answer).toMatchObject({ partial: true, omitted: { component: 3 } });
+			const unknown = await client.callTool({
+				name: "design_context",
+				arguments: { target: "src/cart/Cart.tsx", checkout: "/elsewhere" },
+			});
+			expect(unknown).toMatchObject({
+				isError: true,
+				_meta: { errorCode: "invalid_local_request" },
+			});
+		} finally {
+			await client.close().finally(() => proxy.stop());
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("refuses a client root outside a Local installation's checkout", async () => {
+		const { client, proxy } = await designSession({ kind: "local", root: "/other" });
+		try {
+			const result = await client.callTool({
+				name: "design_context",
+				arguments: { target: "src/cart/Cart.tsx" },
+			});
+			expect(result).toMatchObject({ isError: true, _meta: { errorCode: "unverified_worktree" } });
+		} finally {
+			await client.close().finally(() => proxy.stop());
+			vi.restoreAllMocks();
 		}
 	});
 });

@@ -1,4 +1,7 @@
-/** Native hook boundary tests use sanitized interactive profiles and real isolated feed state. */
+/**
+ * Native hook boundary tests use sanitized release profiles, each recorded by an interactive
+ * check or the mock-model release harness, and real isolated feed state.
+ */
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -27,6 +30,7 @@ import {
 	resolveFeedProfile,
 } from "../runtime/feed-identity.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
+import { TESTED_FEED_PROFILES } from "../runtime/feed-profiles.mjs";
 import { liveRecapRevision, summarizeFeedRuns } from "../runtime/feed-recap.mjs";
 import {
 	createFeedStore,
@@ -54,6 +58,9 @@ const profiles = [
 	{ client: "claude-code" as Client, file: "claude-code-2.1.328.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.327.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.334.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.335.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.336.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.337.json" },
 ];
 const homes: string[] = [];
 
@@ -461,6 +468,24 @@ describe.each(profiles)("native $file context delivery", ({ client, file }) => {
 });
 
 describe("observed native payload contracts", () => {
+	it("admits exactly the qualified releases, each with its own fixture", () => {
+		// Exact versions are a VISION rule: adding one must be a visible change here.
+		expect(TESTED_FEED_PROFILES.map(({ name, version }) => `${name}@${version}`)).toEqual([
+			"codex-mcp-client@0.166.0",
+			"claude-code@2.1.327",
+			"claude-code@2.1.328",
+			"claude-code@2.1.334",
+			"claude-code@2.1.335",
+			"claude-code@2.1.336",
+			"claude-code@2.1.337",
+		]);
+		expect(profiles.map(({ file }) => file).sort()).toEqual(
+			TESTED_FEED_PROFILES.map(({ client, version }) =>
+				client === "codex" ? `codex-${version}.json` : `claude-code-${version}.json`,
+			).sort(),
+		);
+	});
+
 	it("keeps warmed compatibility and startup-inclusive delivery within their latency budgets", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
 		seedChild(ctx);

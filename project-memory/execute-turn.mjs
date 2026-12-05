@@ -235,7 +235,7 @@ export async function executeTurn(
 		if (!session || !(Date.parse(credentials.expires_at) > Date.now()))
 			throw new PilotError("Reconnect to Pharaoh to save project memory.");
 		const dispatched = store.startCapture(token, target, session, (identity) =>
-			send({ ...draft, gitRev, refs, ...identity }, credentials),
+			send({ ...draft, gitRev, refs, ...identity, provenance: "agent_reported" }, credentials),
 		);
 		if (!dispatched)
 			throw new PilotError("This turn is stale, read-only, or has already attempted a capture.");

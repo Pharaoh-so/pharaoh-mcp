@@ -1256,6 +1256,10 @@ function recap(value, limit) {
 	return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
 
+/** A person approved the note on the setup page; only approved design policy is a rule. */
+const NOTE_LABEL =
+	"approved project-memory note (setup page) — recorded intent for its cited scope, not a design rule";
+
 function promptReasons(design, packet) {
 	const reasons = [];
 	for (const r of packet.records) {
@@ -1265,7 +1269,8 @@ function promptReasons(design, packet) {
 		const why = recap(r.detail, 420);
 		if (!decision || !why || decision === why) continue;
 		const rank = relevance(design, r.paths, [decision, why]);
-		if (rank) reasons.push({ rank, id: r.id, version: r.version, decision, why });
+		if (rank)
+			reasons.push({ rank, id: r.id, version: r.version, label: NOTE_LABEL, decision, why });
 	}
 	const approvals = [];
 	for (const a of packet.approvals) {
@@ -1285,6 +1290,7 @@ function promptReasons(design, packet) {
 		if (rank)
 			approvals.push({
 				rank,
+				label: `design policy approval, revision ${a.revision}`,
 				id: a.id,
 				proposalRecordVersion: a.version,
 				approvalRevision: a.revision,

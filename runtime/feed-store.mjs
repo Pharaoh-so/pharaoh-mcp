@@ -1698,6 +1698,12 @@ export function createFeedStore(options = {}) {
 					);
 					if (index < 0) return false;
 					const [receipt] = state.receipts.splice(index, 1);
+					// The author named these paths, so a sibling's report on them is relevant to it,
+					// even when it only read them through a command the hook does not observe.
+					recipient.interests = boundedInterests([
+						...recipient.interests,
+						...receipt.finding.references,
+					]);
 					const event = append(state, { ...receipt.finding, ...input });
 					if (event) noteFeedCounter(state, input.rootId, "publishedShares");
 					return event;
