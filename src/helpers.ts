@@ -11,6 +11,18 @@ import { isExpired } from "./credentials.js";
 
 export const DEFAULT_SERVER = "https://mcp.pharaoh.so";
 
+/**
+ * Build the remote MCP URL for a hosted server origin (or pass through an already-suffixed /mcp URL).
+ * @param server - `--server` value or {@link DEFAULT_SERVER}
+ */
+export function remoteMcpUrl(server = DEFAULT_SERVER): string {
+	const base = server.replace(/\/+$/, "");
+	return base.endsWith("/mcp") ? base : `${base}/mcp`;
+}
+
+/** Hosted Streamable HTTP MCP URL Cursor and other remote clients use (VISION.md § Two screens). */
+export const DEFAULT_MCP_URL = remoteMcpUrl();
+
 /** The npx command users run to set up Pharaoh. Single source of truth for all output. */
 export const NPX_COMMAND = "npx @pharaoh-so/mcp";
 

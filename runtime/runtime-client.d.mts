@@ -32,6 +32,11 @@ export interface RuntimeOptions {
 		server: string,
 	) => Promise<RuntimeOAuthCredentials | null> | RuntimeOAuthCredentials | null;
 	fetchImpl?: typeof fetch;
+	/** Installer's private-path guard for Local-scope settings writes. */
+	privatePaths?: (
+		scope: { kind: "local"; root: string },
+		paths: string[],
+	) => void;
 }
 export interface RuntimeIdentity {
 	installationId: string;

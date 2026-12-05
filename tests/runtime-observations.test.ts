@@ -892,7 +892,15 @@ describe.skipIf(typeof process.getuid !== "function")(
 			const root = join(home, name);
 			mkdirSync(root);
 			execFileSync("git", ["init", "-q", root], { stdio: "ignore" });
-			return { ...options, scope: { kind: "local", root }, cwd: root };
+			const { ensureLocalPrivatePaths } = require("../project-memory/install-scope.mjs") as {
+				ensureLocalPrivatePaths: RuntimeOptions["privatePaths"];
+			};
+			return {
+				...options,
+				scope: { kind: "local", root },
+				cwd: root,
+				privatePaths: ensureLocalPrivatePaths,
+			};
 		}
 
 		async function flushTarget(target: RuntimeOptions) {

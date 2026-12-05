@@ -4,7 +4,7 @@ export interface LaunchConfig {
 	args: string[];
 }
 
-export type ClientId = "claude-code" | "codex" | "claude-desktop";
+export type ClientId = "claude-code" | "codex" | "claude-desktop" | "cursor";
 
 /** The client activation boundary; shared credentials and binaries are independent of it. */
 export type InstallScope = { kind: "global" } | { kind: "local"; root: string };
@@ -66,6 +66,11 @@ export interface ClientCommandOptions {
 export interface ClientInstallOptions {
 	/** Add the ordinary managed native context registration to supported coding clients. */
 	nativeFeed?: boolean;
+	/**
+	 * Hosted Streamable HTTP URL written for Cursor (`~/.cursor/mcp.json`).
+	 * Defaults to Pharaoh production when omitted.
+	 */
+	remoteMcpUrl?: string;
 	home?: string;
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;

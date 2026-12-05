@@ -1,7 +1,7 @@
 /** Finite native model provenance; no prompts, transcripts or arbitrary model strings survive. */
 import { randomUUID } from "node:crypto";
 import { EXPLORATION_MODELS } from "./runtime-contract.mjs";
-import { updateRuntimeHooks } from "./runtime-hooks.mjs";
+import { updateRuntimeHooks } from "./runtime-hook-settings.mjs";
 import { EVENT_TTL_MS, runtimeRef } from "./runtime-native.mjs";
 
 /** Recognize exact registry candidates and anchored unknown families without retaining raw input. */

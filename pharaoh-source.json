@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "d98287e8d2337ddd8d45d1b35bb5ee1b8e0fc248",
-  "payloadSha256": "8398a2cf72be40090637e23e8335c1bfe7bccf9b7fca20fcba854d0812604361",
+  "commit": "dba8d13d2ab73621a69ffdf2f69352296db2f264",
+  "payloadSha256": "497f44534ec8b38eb5148d5a6927ae87f8ccd847d1eb88807759e761963dec9b",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "651f95b22ac78087ef47c54a872e73025a60711909f1f678e65e4d04479921f8",
+      "sha256": "7e74b4de157b7c4bb13d1cad7bdaf162bb5317257f63c725adf2cfbd22bee5d2",
       "mode": "100644"
     },
     {
@@ -111,7 +111,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "e129dab89b6e1ef495acb392a3b3ce5865049c5e09c599ae9ea48762daa2c4ab",
+      "sha256": "0c8d92b99ab07cb1e352ca14aca953586695207e62d3d6ef2c375f115cca8c68",
       "mode": "100644"
     },
     {
@@ -521,22 +521,22 @@
     },
     {
       "path": "runtime/runtime-bundle.d.mts",
-      "sha256": "c04ac696a8f3da7dd6811782362213963577c0f3885bf6a3c568cafd58833b7a",
+      "sha256": "ea485b564326b24a923bcac710446d2f8dadeeb8cab66791f97e445660aa06df",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-bundle.mjs",
-      "sha256": "45cc3a4bbc28a4614e48b82bc77f58e2002f149cbff99f97a80cfa1ff2fd4ded",
+      "sha256": "7635ff6158694b3a9181eacd98ee483a3adcd886f3cb081cfd38e63c5743533f",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-client.d.mts",
-      "sha256": "d7b59143598547ba36379a308ec4453bc63548285a34bd5c0cfc039adf5dbd88",
+      "sha256": "dc36efc54baacabeabd8ef91d973cdec7516230d14fe4e7f2336a507dd9bccbe",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-client.mjs",
-      "sha256": "f3544d03fac06cf8a3909166097616df8451b3b02c273519a39427f7d3cc8fa5",
+      "sha256": "b94f905de950de48064c96863f9b75c55153a0cd48398a4276402738eb19a365",
       "mode": "100644"
     },
     {
@@ -550,18 +550,28 @@
       "mode": "100644"
     },
     {
+      "path": "runtime/runtime-hook-settings.d.mts",
+      "sha256": "57fe5312036a4e20c0fb47afbd9f3e009d0a00416a8a0964aa889ab4c5d19988",
+      "mode": "100644"
+    },
+    {
+      "path": "runtime/runtime-hook-settings.mjs",
+      "sha256": "ad6b7ee6c9e8d9cf317fa0f396a455585729d9bfcd7dea78f015023a574891b0",
+      "mode": "100644"
+    },
+    {
       "path": "runtime/runtime-hook.mjs",
       "sha256": "db7a4cf5586d2cb309fd941a5a01a216ba28c79c958d58ae6b32a45940b16fce",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-hooks.d.mts",
-      "sha256": "e2a62ff69d55acb8e8fd4577885d2b506bd1fd9f908f274574804434d766129d",
+      "sha256": "92a7c0c3b1a1a3af093b935e09199e1b7a330a0a053f694003cc2f5d6062480f",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-hooks.mjs",
-      "sha256": "7f9ea77f224305e738c5591a36b2981221b1d1ca9cc4c4acd03fab90702678a7",
+      "sha256": "5b10c2b66970c3065c1b4e963b1c0d5a5cfcccf2418016a354961caa9a9b06a1",
       "mode": "100644"
     },
     {
@@ -571,7 +581,7 @@
     },
     {
       "path": "runtime/runtime-metadata.mjs",
-      "sha256": "6f061de3d8c77b19e65fe7e6fbc353023a27987d5e870ae537cf298734220975",
+      "sha256": "b932d787647930246206687b0f7239f02d39dab48a2f737bfe3dea42010cd903",
       "mode": "100644"
     },
     {
@@ -686,12 +696,12 @@
     },
     {
       "path": "src/cli.ts",
-      "sha256": "a59294753fef32a65a5930d3ec574946360ad76e36b6726673739857e0826070",
+      "sha256": "2534b08d484e1d5d5a74ce1f12dfb88181f32fd02622543d5ded482fc700cc0e",
       "mode": "100644"
     },
     {
       "path": "src/client-install.ts",
-      "sha256": "813adc6d138f933bcce12ae0c8603e21ffad546526553bf2204438d8391995c8",
+      "sha256": "00530eec5bb159b2ba8607db3228255568da2cba905c1892ff6970efee2336ab",
       "mode": "100644"
     },
     {
@@ -751,12 +761,12 @@
     },
     {
       "path": "src/helpers.ts",
-      "sha256": "6b94c6442d762828bcce20be2ae9706ad40620016880dc1ab8ed08d5d5b261be",
+      "sha256": "9e5f3bcd1d771079d61aef9f8782a74df7dec75ba9014f1a759cfb6ed7fedada",
       "mode": "100644"
     },
     {
       "path": "src/index.ts",
-      "sha256": "21d5f8f7a364947dc6b7bb2c87f55e2db80ecdb75cb3754527fa78aad3e50a40",
+      "sha256": "77daafc0a80af153d0fbfa16730e0a7bfa5f4e6bfeb2c36eaace1fa1a18b3f60",
       "mode": "100644"
     },
     {
@@ -776,12 +786,12 @@
     },
     {
       "path": "src/install-types.ts",
-      "sha256": "4943a0573a68358c07d8489d20f4e4b1e1b56e248def2980a4caad8c7afee342",
+      "sha256": "6136249d8eb17a1c846082f3fe4974d848e0137b48c0e27372bc78866b73c44e",
       "mode": "100644"
     },
     {
       "path": "src/install.ts",
-      "sha256": "41f3f03dd2c7745b711b9178e3096ff347ad37f49fa355d8d7c0db6b68771a55",
+      "sha256": "22232611e7f2a0eb967095ed44e1d5027acc5e0ee47c7c8c34ea8321ce72304f",
       "mode": "100644"
     },
     {
@@ -871,7 +881,7 @@
     },
     {
       "path": "src/runtime-command.ts",
-      "sha256": "d1c15ab81844842a0867888e6b2f40c4d5a3e9079d550dcf6b14fbe98797c876",
+      "sha256": "071fc5e1e987ff2ed1563018315ce1704211205386186f663bfa0ae911636e8b",
       "mode": "100644"
     },
     {
@@ -906,7 +916,7 @@
     },
     {
       "path": "tests/auth-flow-e2e.integration.test.ts",
-      "sha256": "b5ebaf2c447a05e36ac25008c1d29dca58f6afec39667624915111896321473e",
+      "sha256": "9093c7858fcb61928e8807ece2082774977653e98aac0696a7e5bf5280d51b8e",
       "mode": "100644"
     },
     {
@@ -926,7 +936,7 @@
     },
     {
       "path": "tests/client-install.test.ts",
-      "sha256": "685e921834615147b7802104be6f076e9fd6748dd4ad83ef47d6e5cec99c58fd",
+      "sha256": "691a940f312cb08b8433fff50ae22f3987550e0045e17842ebd2cb6082b24573",
       "mode": "100644"
     },
     {
@@ -1021,7 +1031,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "944404025af07585a8fc4bf2ac1fe5c743ae6b1449c5a044de247eb7dce57259",
+      "sha256": "2f05c867346f9eedd1dfbf7e7d359b6f21c653450cd0137a1c61fa7c30dbd472",
       "mode": "100644"
     },
     {
@@ -1120,8 +1130,13 @@
       "mode": "100644"
     },
     {
+      "path": "tests/runtime-bundle-closure.test.ts",
+      "sha256": "004e9d8fe0ebdaaa5ce6b3b588d39783de62f936256c59eb5a3e249792e5c048",
+      "mode": "100644"
+    },
+    {
       "path": "tests/runtime-observations.test.ts",
-      "sha256": "cef62fe18791e88b217a4145680823349b97580ee47e980cb08a2ab476b56dbb",
+      "sha256": "293512622a9de8eeb053aa48d3c598fdd24c604be7e43b6f4cec668a17d7872e",
       "mode": "100644"
     },
     {

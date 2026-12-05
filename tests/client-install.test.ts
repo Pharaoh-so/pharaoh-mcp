@@ -27,6 +27,7 @@ import {
 	scopeInstallTargets,
 	verifiedCodingClients,
 } from "../src/client-install.js";
+import { DEFAULT_MCP_URL } from "../src/helpers.js";
 import type { ClientInstallOptions, ClientTarget, LaunchConfig } from "../src/install-types.js";
 
 let home: string;
@@ -82,6 +83,10 @@ function chat(): ClientTarget {
 		client: "claude-desktop",
 		path: join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
 	};
+}
+
+function cursor(): ClientTarget {
+	return { client: "cursor", path: join(home, ".cursor", "mcp.json") };
 }
 
 /** Install's runtimes folder: the stable launcher, or one exact version's entry. */
@@ -1129,5 +1134,97 @@ describe("failures and cleanup", () => {
 		});
 		expect(outcomes[0].status).toBe("configured");
 		expect(readFileSync(codex().path, "utf8")).toBe('model = "retained"\n');
+	});
+});
+
+describe("Cursor remote MCP registration", () => {
+	it("discovers Cursor from ~/.cursor and writes the hosted MCP URL", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		const targets = discoverClients(options);
+		expect(targets).toEqual([cursor()]);
+		expect(configure(targets)[0].status).toBe("configured");
+		expect(readJson(cursor().path)).toEqual({
+			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL } },
+		});
+	});
+
+	it("discovers Cursor.app before ~/.cursor exists and creates mcp.json", () => {
+		mkdirSync(join(home, "Applications", "Cursor.app"), { recursive: true });
+		const targets = discoverClients(options);
+		expect(targets).toEqual([cursor()]);
+		expect(configure(targets)[0].status).toBe("configured");
+		expect(readJson(cursor().path)).toEqual({
+			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL } },
+		});
+	});
+
+	it("does not offer legacy NPX migration for a Cursor pin", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		writeJson(cursor().path, {
+			mcpServers: { pharaoh: { command: "npx", args: ["@pharaoh-so/mcp@0.3.80"] } },
+		});
+		expect(legacyMigrations([cursor()], options)).toEqual([]);
+		expect(configure([cursor()], { ...options, migrateLegacy: true })[0].status).toBe(
+			"preserved-custom",
+		);
+	});
+
+	it("keeps an existing matching remote URL as already configured", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		writeJson(cursor().path, {
+			mcpServers: { Pharaoh: { url: DEFAULT_MCP_URL }, other: { command: "keep" } },
+		});
+		const [outcome] = configure([cursor()]);
+		expect(outcome.status).toBe("already-configured");
+		expect(readJson(cursor().path)).toEqual({
+			mcpServers: { Pharaoh: { url: DEFAULT_MCP_URL }, other: { command: "keep" } },
+		});
+	});
+
+	it("preserves a custom Cursor Pharaoh entry", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		writeJson(cursor().path, {
+			mcpServers: { pharaoh: { command: "npx", args: ["@pharaoh-so/mcp"] } },
+		});
+		expect(configure([cursor()])[0].status).toBe("preserved-custom");
+		expect(readJson(cursor().path).mcpServers.pharaoh).toEqual({
+			command: "npx",
+			args: ["@pharaoh-so/mcp"],
+		});
+	});
+
+	it("preserves a disabled Cursor registration", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		writeJson(cursor().path, {
+			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL, disabled: true } },
+		});
+		expect(configure([cursor()])[0].status).toBe("preserved-disabled");
+	});
+
+	it("marks Cursor unavailable for checkout-local installation", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		const [target] = scopeInstallTargets(discoverClients(options), {
+			kind: "local",
+			root: join(home, "repo"),
+		});
+		expect(target.client).toBe("cursor");
+		expect(target.unavailableReason).toMatch(/checkout-local/);
+		expect(configure([target])[0].status).toBe("unavailable");
+	});
+
+	it("configures Cursor alone without a stdio launch", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		const [outcome] = configureClients([cursor()], { command: "relative", args: [] }, options);
+		expect(outcome.status).toBe("configured");
+		expect(readJson(cursor().path)).toEqual({
+			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL } },
+		});
+	});
+
+	it("removes a managed Cursor registration on cleanup", () => {
+		mkdirSync(join(home, ".cursor"), { recursive: true });
+		expect(configure([cursor()])[0].status).toBe("configured");
+		expect(cleanupManagedClients({ ...options, client: "cursor" })[0].status).toBe("configured");
+		expect(readJson(cursor().path).mcpServers?.pharaoh).toBeUndefined();
 	});
 });

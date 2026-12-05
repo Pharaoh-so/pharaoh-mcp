@@ -183,7 +183,8 @@ async function cleanupClientHooks(): Promise<boolean> {
 /** Remove one owned activation boundary without clearing sign-in or another checkout. */
 async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promise<boolean> {
 	const { cleanupManagedClients } = await import("./setup.js");
-	if (client === "claude-desktop") return cleanupDesktopScope(scope, cleanupManagedClients);
+	if (client === "claude-desktop" || client === "cursor")
+		return cleanupRegistrationOnly(scope, client, cleanupManagedClients);
 	const { cleanupInstallExtras } = await import("./install-skills.js");
 	const { detachRuntimeTarget } = await import("../runtime/runtime-client.mjs");
 	const { syncNativeFeedHooks } = await import("../runtime/feed-hooks.mjs");
@@ -220,14 +221,15 @@ async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promi
 	return runtimeCleaned && !notices.length;
 }
 
-/** Claude Desktop's part of a scoped cleanup: its registration only. */
-function cleanupDesktopScope(
+/** Remove only the MCP registration for clients without stdio hooks (Desktop, Cursor). */
+function cleanupRegistrationOnly(
 	scope: InstallScope,
+	client: "claude-desktop" | "cursor",
 	cleanupManagedClients: typeof import("./setup.js").cleanupManagedClients,
 ): boolean {
 	let outcomes: ReturnType<typeof cleanupManagedClients>;
 	try {
-		outcomes = cleanupManagedClients({ scope, client: "claude-desktop" });
+		outcomes = cleanupManagedClients({ scope, client });
 	} catch {
 		printLines(RECORD_UNREADABLE);
 		return false;
@@ -235,14 +237,15 @@ function cleanupDesktopScope(
 	const unresolved = outcomes.filter(
 		(outcome) => !["configured", "already-configured"].includes(outcome.status),
 	);
+	const label = client === "cursor" ? "Cursor" : "Desktop";
 	for (const outcome of unresolved)
-		printLines(outcome.detail ?? "Pharaoh: Desktop cleanup needs attention.");
+		printLines(outcome.detail ?? `Pharaoh: ${label} cleanup needs attention.`);
 	return unresolved.length === 0;
 }
 
 /** The scoped cleanup command's usage line, said for any argument it doesn't accept. */
 const CLEANUP_USAGE =
-	"Use cleanup --client claude-code|codex --scope global|local [--path <repo>].";
+	"Use cleanup --client claude-code|codex|claude-desktop|cursor --scope global|local [--path <repo>].";
 
 /** Validate the explicit scoped removal command before doing any filesystem work. */
 async function runScopedCleanup(args: string[]): Promise<void> {
@@ -274,9 +277,17 @@ function cleanupOptionsPaired(args: string[]): boolean {
 	return true;
 }
 
+/** Clients a scoped cleanup can target. */
+const CLEANUP_CLIENTS = [
+	"claude-code",
+	"codex",
+	"claude-desktop",
+	"cursor",
+] as const satisfies readonly ClientId[];
+
 /** Whether `client` names a client a cleanup can target. */
 function isClientId(client: string | undefined): client is ClientId {
-	return client === "claude-code" || client === "codex" || client === "claude-desktop";
+	return (CLEANUP_CLIENTS as readonly string[]).includes(client ?? "");
 }
 
 /** The scope a cleanup removes; a Local one needs a coding client and a Git checkout. */
@@ -287,7 +298,7 @@ function cleanupScope(
 ): InstallScope {
 	if (kind === "global") return { kind };
 	const root = gitWorktreeRoot(path ?? process.cwd());
-	if (client === "claude-desktop" || !root)
+	if (client === "claude-desktop" || client === "cursor" || !root)
 		throw new Error("Local cleanup needs a supported coding client and Git checkout.");
 	return { kind, root };
 }
@@ -620,7 +631,7 @@ async function runClean(): Promise<void> {
 /** --clean with Local installations (or an unreadable record): clean the Global scope only. */
 async function cleanGlobalOnly(scopeUnknown: boolean): Promise<void> {
 	let cleaned = true;
-	for (const client of ["claude-code", "codex", "claude-desktop"] as const)
+	for (const client of CLEANUP_CLIENTS)
 		cleaned = (await cleanupInstallScope({ kind: "global" }, client)) && cleaned;
 	if (scopeUnknown) {
 		const { cleanSlate, cleanCodexSetup } = await import("./setup.js");

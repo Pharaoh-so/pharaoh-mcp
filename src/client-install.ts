@@ -24,7 +24,7 @@ import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import { shellWord } from "../project-memory/local.mjs";
 import { nativeFeedRegistration, nativeFeedSettingsPath } from "../runtime/feed-hooks.mjs";
 import { LAUNCHER_NAME, readPointer, usableVersion } from "../runtime/launcher-v1.mjs";
-import { DEFAULT_SERVER } from "./helpers.js";
+import { DEFAULT_MCP_URL, DEFAULT_SERVER } from "./helpers.js";
 import { gitWorktreeRoot } from "./install-scope.js";
 import type {
 	ClientId,
@@ -77,7 +77,16 @@ export const CLIENT_LABELS: Record<ClientId, string> = {
 	"claude-code": "Claude Code",
 	codex: "Codex",
 	"claude-desktop": "Claude Desktop",
+	cursor: "Cursor",
 };
+
+/** Clients that take a local stdio proxy launch (not a hosted URL). */
+const STDIO_CLIENTS = new Set<ClientId>(["claude-code", "codex", "claude-desktop"]);
+
+/** Whether this client registers a local stdio proxy rather than a remote MCP URL. */
+function isStdioClient(client: ClientId): boolean {
+	return STDIO_CLIENTS.has(client);
+}
 
 /** "Claude Code, Codex and Claude Desktop": the clients' names as a summary line lists them. */
 export function listClients(outcomes: readonly { client: ClientId }[]): string {
@@ -438,6 +447,15 @@ export function discoverClients(options: ClientInstallOptions = {}): ClientTarge
 					: {}),
 		});
 	}
+	// ~/.cursor appears after first launch; the app alone is enough to offer Cursor.
+	const cursorInstalled =
+		platform === "darwin"
+			? macApp(home, "Cursor")
+			: platform === "win32"
+				? windowsApp(env, "Cursor")
+				: false;
+	if (existsSync(join(home, ".cursor")) || cursorInstalled)
+		targets.push({ client: "cursor", path: join(home, ".cursor", "mcp.json") });
 	return targets;
 }
 
@@ -501,7 +519,9 @@ function entries(document: Document, client: ClientId): Document {
 }
 
 function entry(document: Document, client: ClientId): unknown {
-	return entries(document, client).pharaoh;
+	const servers = entries(document, client);
+	const key = client === "cursor" ? pharaohServerKey(servers) : "pharaoh";
+	return key ? servers[key] : undefined;
 }
 
 /** The portion of Claude's shared JSON belonging to one explicitly selected checkout. */
@@ -579,35 +599,60 @@ function targetUnrelated(document: Document, target: ClientTarget): string {
 	return canonical(copy);
 }
 
+/** Why a client cannot activate in a Local checkout, if any. */
+function localUnavailableReason(target: ClientTarget): string | undefined {
+	if (target.client === "claude-desktop")
+		return "Claude Desktop does not support checkout-local installation.";
+	if (target.client === "cursor") return "Cursor does not support checkout-local installation.";
+	if (!target.cli) return "Local installation requires this client's CLI.";
+	if (
+		target.client === "codex" &&
+		(!target.version ||
+			(target.version !== "0.166.0" && !isNewerVersion(target.version, "0.166.0")))
+	)
+		return "Local installation requires Codex CLI 0.166.0 or newer for project hooks.";
+}
+
 /** Bind discovered clients to the selected checkout without changing shared client discovery. */
 export function scopeInstallTargets(
 	targets: readonly ClientTarget[],
 	scope: InstallScope,
 ): ClientTarget[] {
 	if (scope.kind === "global") return targets.map((target) => ({ ...target, scope }));
-	return targets.map((target) => ({
-		...target,
-		scope,
-		...(target.client === "codex" ? { path: join(scope.root, ".codex", "config.toml") } : {}),
-		...(target.client === "claude-desktop"
-			? { unavailableReason: "Claude Desktop does not support checkout-local installation." }
-			: !target.cli
-				? { unavailableReason: "Local installation requires this client's CLI." }
-				: target.client === "codex" &&
-						(!target.version ||
-							(target.version !== "0.166.0" && !isNewerVersion(target.version, "0.166.0")))
-					? {
-							unavailableReason:
-								"Local installation requires Codex CLI 0.166.0 or newer for project hooks.",
-						}
-					: {}),
-	}));
+	return targets.map((target) => {
+		const unavailableReason = localUnavailableReason(target);
+		return {
+			...target,
+			scope,
+			...(target.client === "codex" ? { path: join(scope.root, ".codex", "config.toml") } : {}),
+			...(unavailableReason ? { unavailableReason } : {}),
+		};
+	});
 }
 
 function disabled(document: Document, value: unknown): boolean {
+	const disabledNames = Array.isArray(document.disabledMcpServers)
+		? document.disabledMcpServers
+		: [];
 	return (
 		(object(value) && (value.enabled === false || value.disabled === true)) ||
-		(Array.isArray(document.disabledMcpServers) && document.disabledMcpServers.includes("pharaoh"))
+		disabledNames.includes("pharaoh") ||
+		disabledNames.includes("Pharaoh")
+	);
+}
+
+/** Cursor docs historically used `Pharaoh`; the Marketplace plugin and installer use `pharaoh`. */
+function pharaohServerKey(servers: Document): "pharaoh" | "Pharaoh" | undefined {
+	if ("pharaoh" in servers) return "pharaoh";
+	if ("Pharaoh" in servers) return "Pharaoh";
+	return undefined;
+}
+
+/** A Cursor-style remote entry: only a URL string (optional type), nothing else. */
+function remoteUrlEntry(value: unknown): value is { url: string } {
+	if (!object(value) || typeof value.url !== "string" || !value.url) return false;
+	return Object.keys(value).every(
+		(key) => key === "url" || (key === "type" && (value.type === "http" || value.type === "sse")),
 	);
 }
 
@@ -713,7 +758,8 @@ export function legacyMigrations(
 	_options: ClientInstallOptions = {},
 ): LegacyMigration[] {
 	return targets.flatMap((target) => {
-		if (target.ambiguousReason || target.unavailableReason) return [];
+		// Cursor uses a remote URL; an NPX pin there stays custom (configureCursor never migrates it).
+		if (target.client === "cursor" || target.ambiguousReason || target.unavailableReason) return [];
 		try {
 			const document = targetDocument(parse(target, snapshot(target.path).text), target);
 			const value = entry(document, target.client);
@@ -743,8 +789,8 @@ export function freshRuntimeClients(
 	return (options.scope ? scopeInstallTargets(targets, options.scope) : targets).flatMap(
 		(target) => {
 			const { client } = target;
-			if (client === "claude-desktop" || target.unavailableReason || target.ambiguousReason)
-				return [];
+			if (client !== "claude-code" && client !== "codex") return [];
+			if (target.unavailableReason || target.ambiguousReason) return [];
 			try {
 				const document = targetDocument(parse(target, snapshot(target.path).text), target);
 				if (
@@ -1005,6 +1051,7 @@ function unrelated(document: Document, client: ClientId): string {
 	const key = client === "codex" ? "mcp_servers" : "mcpServers";
 	if (object(copy[key])) {
 		delete copy[key].pharaoh;
+		if (client === "cursor") delete copy[key].Pharaoh;
 		if (!Object.keys(copy[key]).length) delete copy[key];
 	}
 	return canonical(copy);
@@ -1241,36 +1288,85 @@ function configureCodex(
 	return result(target, "configured", undefined, undefined, current === undefined);
 }
 
+/**
+ * Register Pharaoh's hosted MCP URL in Cursor's user mcp.json (remote HTTP, not stdio).
+ * Preserves custom and disabled entries; keeps an existing `Pharaoh` key name when present.
+ */
+function configureCursor(
+	target: ClientTarget,
+	options: ClientInstallOptions & { migrateLegacy?: boolean },
+): ClientOutcome {
+	const wanted = { url: options.remoteMcpUrl ?? DEFAULT_MCP_URL };
+	const before = snapshot(target.path);
+	const document = json(before.text);
+	const servers = entries(document, target.client);
+	const existingKey = pharaohServerKey(servers);
+	const current = existingKey ? servers[existingKey] : undefined;
+	if (disabled(document, current))
+		return result(target, "preserved-disabled", "The disabled registration was kept.");
+	const receipt = owned(target, current, readProvenance(options).data);
+	const matching = remoteUrlEntry(current) && current.url === wanted.url;
+	if (current !== undefined && !receipt) {
+		// Unowned: adopt a matching hand-written remote URL; leave anything else alone.
+		if (matching) {
+			remember(target, wanted, options);
+			return result(target, "already-configured");
+		}
+		return result(target, "preserved-custom", "The existing registration was kept.");
+	}
+	if (matching) return result(target, "already-configured");
+	const key = existingKey ?? "pharaoh";
+	servers[key] = wanted;
+	document.mcpServers = servers;
+	const next = `${JSON.stringify(document, null, "\t")}\n`;
+	const verified = json(next);
+	if (targetUnrelated(verified, target) !== targetUnrelated(parse(target, before.text), target))
+		throw new Error("The configuration update changed unrelated settings.");
+	remember(target, wanted, options);
+	atomicReplace(target.path, before, next);
+	return result(target, "configured", undefined, undefined, current === undefined);
+}
+
 /** Independently configure each discovered client, preserving custom and disabled entries. */
 export function configureClients(
 	targets: readonly ClientTarget[],
 	launch: LaunchConfig,
 	options: ClientInstallOptions & { migrateLegacy?: boolean } = {},
 ): ClientOutcome[] {
-	if (!isAbsolute(launch.command) || !launch.args.length || !isAbsolute(launch.args[0]))
+	const scoped = options.scope ? scopeInstallTargets(targets, options.scope) : targets;
+	const needsLaunch = scoped.some(
+		(target) =>
+			isStdioClient(target.client) && !target.unavailableReason && !target.ambiguousReason,
+	);
+	if (
+		needsLaunch &&
+		(!isAbsolute(launch.command) || !launch.args.length || !isAbsolute(launch.args[0]))
+	)
 		throw new Error("Client registration requires an absolute persistent runtime launch.");
-	return (options.scope ? scopeInstallTargets(targets, options.scope) : targets).map((target) => {
+	return scoped.map((target) => {
 		if (target.unavailableReason) return result(target, "unavailable", target.unavailableReason);
 		if (target.ambiguousReason) return result(target, "ambiguous", target.ambiguousReason);
 		try {
+			if (target.client === "cursor") return configureCursor(target, options);
 			let configured = launch;
 			let nativeFeed: ClientOutcome["nativeFeed"];
 			if (
 				options.nativeFeed &&
-				target.client !== "claude-desktop" &&
+				(target.client === "claude-code" || target.client === "codex") &&
 				settings(options).platform !== "win32"
 			) {
 				const { home } = settings(options);
 				const parsed = proxyLaunchOptions(launch.args);
 				if (!parsed) throw new Error("Invalid managed proxy arguments.");
+				const feedClient = target.client;
 				try {
-					const registration = nativeFeedRegistration(target.client, { home });
+					const registration = nativeFeedRegistration(feedClient, { home });
 					configured = {
 						...launch,
 						args: [
 							...parsed.baseArgs,
 							"--feed-client",
-							target.client,
+							feedClient,
 							"--feed-registration",
 							registration,
 						],
@@ -1280,7 +1376,7 @@ export function configureClients(
 						registration,
 						home,
 						serverArgv: parsed.serverArgv,
-						settingsPath: nativeFeedSettingsPath(target.client, settingsOptions),
+						settingsPath: nativeFeedSettingsPath(feedClient, settingsOptions),
 					};
 				} catch {
 					// Optional feed state must not prevent a normal hosted tool registration.
@@ -1580,17 +1676,18 @@ export function verifiedCodingClients(
 		});
 	}
 	return scopeInstallTargets(targets, options.scope ?? { kind: "global" }).flatMap((target) => {
-		if (target.client === "claude-desktop") return [];
+		if (target.client !== "claude-code" && target.client !== "codex") return [];
+		const client = target.client;
 		try {
 			const directory = lstatSync(dirname(target.path), { throwIfNoEntry: false });
 			if (!directory?.isDirectory() || directory.isSymbolicLink()) return [];
 			const document = targetDocument(parse(target, snapshot(target.path).text), target);
-			const value = entry(document, target.client);
+			const value = entry(document, client);
 			if (
 				disabled(document, value) ||
 				(target.scope?.kind !== "local" &&
 					options.rejectProjectOverrides &&
-					target.client === "claude-code" &&
+					client === "claude-code" &&
 					projectOverrides(document, options.projectRoot)) ||
 				!persistentLaunch(value) ||
 				!owned(target, value, data) ||
@@ -1599,11 +1696,11 @@ export function verifiedCodingClients(
 				(options.runningLaunch && !sameRunningRuntime(value, options.runningLaunch)) ||
 				(target.scope?.kind === "local" &&
 					options.runningLaunch &&
-					!sameLocalLaunch(value, options.runningLaunch, target.client)) ||
+					!sameLocalLaunch(value, options.runningLaunch, client)) ||
 				(options.requiredProxy && !supportsRegisteredProxy(value, home, options.requiredProxy))
 			)
 				return [];
-			return [target.client];
+			return [client];
 		} catch {
 			// Optional asset setup must preserve unreadable, malformed or changed choices.
 			return [];
@@ -1623,7 +1720,7 @@ export function cleanupManagedClients(options: ClientInstallOptions = {}): Clien
 			object(value) &&
 			typeof value.path === "string" &&
 			isAbsolute(value.path) &&
-			["claude-code", "codex", "claude-desktop"].includes(value.client)
+			["claude-code", "codex", "claude-desktop", "cursor"].includes(value.client)
 		) {
 			if (options.client && value.client !== options.client) continue;
 			const scope: InstallScope = value.scope ?? { kind: "global" };
@@ -1658,6 +1755,8 @@ export function cleanupManagedClients(options: ClientInstallOptions = {}): Clien
 	];
 	const desktop = requested.kind === "global" ? desktopPath(options) : null;
 	if (desktop) known.push({ client: "claude-desktop", path: desktop, scope: requested });
+	if (requested.kind === "global")
+		known.push({ client: "cursor", path: join(home, ".cursor", "mcp.json"), scope: requested });
 	for (const target of known) {
 		if (options.client && target.client !== options.client) continue;
 		if (targets.has(key(target))) continue;
@@ -1719,7 +1818,10 @@ export function cleanupManagedClients(options: ClientInstallOptions = {}): Clien
 						"The managed Codex registration needs its CLI for removal.",
 					);
 			} else {
-				delete entries(targetDocument(document, target), target.client).pharaoh;
+				const servers = entries(targetDocument(document, target), target.client);
+				delete servers[
+					target.client === "cursor" ? (pharaohServerKey(servers) ?? "pharaoh") : "pharaoh"
+				];
 				next = `${JSON.stringify(document, null, "\t")}\n`;
 			}
 			parse(target, next);

@@ -35,7 +35,7 @@ const CLI_TOOLS = [
 const CALL_TIMEOUT_MS = 5 * 60_000;
 // The bare command runs the installer, which signs in only where it finds a client to connect.
 const SIGN_IN = [
-	`Pharaoh: not signed in. Run ${NPX_COMMAND} in a terminal on a computer with Claude Code, Codex or Claude Desktop to sign in.`,
+	`Pharaoh: not signed in. Run ${NPX_COMMAND} in a terminal on a computer with Claude Code, Codex, Claude Desktop or Cursor to sign in.`,
 	OTHER_WAYS_TO_CONNECT,
 ];
 // Wire code from src/mcp/plan-wall.ts; the npm proxy ships independently.
