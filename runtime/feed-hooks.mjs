@@ -15,6 +15,7 @@ import {
 export const NATIVE_FEED_MARKER = "--pharaoh-native-feed-v1";
 /** Set to 1 in the hook command once the dependency feed's hooks are registered. */
 export const DEPENDENCY_HOOKS_ENV = "PHARAOH_DEPENDENCY_HOOKS";
+const DEPENDENCY_PREFIX = `${DEPENDENCY_HOOKS_ENV}=1 `;
 const CLIENTS = ["claude-code", "codex"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const word = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -140,8 +141,40 @@ function ownsFeedHandler(entry) {
 	return typeof entry?.command === "string" && entry.command.endsWith(` ${NATIVE_FEED_MARKER}`);
 }
 
-function desiredFeedHooks(client, hookPath, options) {
-	if (!isAbsolute(hookPath) || !UUID.test(options.registration))
+const fileIdentity = (stat) =>
+	`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+
+// The settings text and the file's identity when read, or null while it (or its directory)
+// doesn't exist. Refuses a link, another user's file or an oversized one.
+function readFeedSettings(path) {
+	try {
+		const directory = lstatSync(dirname(path));
+		if (!directory.isDirectory() || directory.uid !== process.getuid())
+			throw new Error("Unsafe native settings directory.");
+		const stat = lstatSync(path);
+		if (!stat.isFile() || stat.uid !== process.getuid() || stat.size > 262_144)
+			throw new Error("Unsafe native settings.");
+		return { before: fileIdentity(stat), source: readFileSync(path, "utf8") };
+	} catch (error) {
+		if (error.code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+const hookSettings = (config) =>
+	Boolean(config) &&
+	typeof config === "object" &&
+	!Array.isArray(config) &&
+	(config.hooks === undefined ||
+		(Boolean(config.hooks) && typeof config.hooks === "object" && !Array.isArray(config.hooks)));
+
+function desiredFeedHooks(
+	client,
+	hookPath,
+	options,
+	dependency = client === "claude-code" && nativeFeedDependencyMode(client, options) !== null,
+) {
+	if (typeof hookPath !== "string" || !isAbsolute(hookPath) || !UUID.test(options.registration))
 		throw new Error("Invalid native context registration.");
 	const serverArgv = options.serverArgv ?? [];
 	if (
@@ -157,13 +190,13 @@ function desiredFeedHooks(client, hookPath, options) {
 	// boundaries: in stage 1 a ToolSearch was a worker's only call between a sibling's change
 	// and its own reread. TaskStop adds an ambiguous one. DEPENDENCY_HOOKS_ENV tells the hook
 	// these are registered: only then does the default deliver, so an install whose hooks
-	// predate it stays quiet until install runs again. It is a leading environment
-	// assignment, not an argument: hook code from before it rejects any argument it doesn't
-	// know and then emits nothing at all, and that code can run this command after a
-	// launcher fallback, an older install or a revert. Claude Code runs hooks through a shell.
-	const dependency = client === "claude-code" && nativeFeedDependencyMode(client, options) !== null;
+	// predate it stays quiet until a session start refreshes them (refreshNativeFeedHooks).
+	// It is a leading environment assignment, not an argument: hook code from before it
+	// rejects any argument it doesn't know and then emits nothing at all, and that code can
+	// run this command after a launcher fallback, an older install or a revert. Claude Code
+	// runs hooks through a shell.
 	const command =
-		(dependency ? `${DEPENDENCY_HOOKS_ENV}=1 ` : "") +
+		(dependency ? DEPENDENCY_PREFIX : "") +
 		[
 			options.node ?? process.execPath,
 			hookPath,
@@ -236,18 +269,9 @@ export function nativeFeedHooksReady(client, hookPath, options = {}) {
 			registration.registration !== options.registration
 		)
 			return false;
-		const path = options.settingsPath ?? runtimeSettingsPath(client, options);
-		const directory = lstatSync(dirname(path));
-		const stat = lstatSync(path);
-		if (
-			!directory.isDirectory() ||
-			directory.uid !== process.getuid() ||
-			!stat.isFile() ||
-			stat.uid !== process.getuid() ||
-			stat.size > 262_144
-		)
-			return false;
-		const config = JSON.parse(readFileSync(path, "utf8"));
+		const found = readFeedSettings(options.settingsPath ?? runtimeSettingsPath(client, options));
+		if (!found) return false;
+		const config = JSON.parse(found.source);
 		const desired = desiredFeedHooks(client, hookPath, options);
 		if (!config || config.disableAllHooks === true || !matchingFeedHooks(config.hooks, desired))
 			return false;
@@ -272,46 +296,108 @@ export function syncNativeFeedHooks(client, hookPath, options = {}) {
 	if (hookPath && !nativeFeedEnabled(client, options)) hookPath = null;
 	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
 	if (!isAbsolute(path)) throw new Error("Native context settings path is invalid.");
-	const parent = dirname(path);
-	let config = {};
-	let before = null;
-	try {
-		const directory = lstatSync(parent);
-		if (!directory.isDirectory() || directory.uid !== process.getuid())
-			throw new Error("Unsafe native settings directory.");
-		const stat = lstatSync(path);
-		if (!stat.isFile() || stat.uid !== process.getuid() || stat.size > 262_144)
-			throw new Error("Unsafe native settings.");
-		before = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-		const source = readFileSync(path, "utf8");
-		// Removal never needs to parse an unrelated settings file, including malformed JSON.
-		if (!hookPath && !source.includes(NATIVE_FEED_MARKER)) return;
-		config = JSON.parse(source);
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
-	if (
-		!config ||
-		typeof config !== "object" ||
-		Array.isArray(config) ||
-		(config.hooks !== undefined &&
-			(!config.hooks || typeof config.hooks !== "object" || Array.isArray(config.hooks)))
-	)
-		throw new Error("Invalid native hook settings.");
+	const found = readFeedSettings(path);
+	// Removal never needs to parse an unrelated settings file, including malformed JSON.
+	if (!hookPath && !found?.source.includes(NATIVE_FEED_MARKER)) return;
+	const config = found ? JSON.parse(found.source) : {};
+	if (!hookSettings(config)) throw new Error("Invalid native hook settings.");
 	if (hookPath && config.disableAllHooks === true) throw new Error("Native hooks are disabled.");
 	const desired = hookPath ? desiredFeedHooks(client, hookPath, options) : null;
 	if (desired && matchingFeedHooks(config.hooks, desired)) return;
+	writeFeedHooks(path, config, found?.before ?? null, desired, options.scope);
+}
+
+// The installer's arguments, read back from a command desiredFeedHooks wrote. The caller writes
+// them again and compares, so a misread can only fail to match.
+function feedCommandArguments(command) {
+	const body = (
+		command.startsWith(DEPENDENCY_PREFIX) ? command.slice(DEPENDENCY_PREFIX.length) : command
+	).slice(0, -NATIVE_FEED_MARKER.length - 1);
+	const [node, hookPath, ...rest] = [...body.matchAll(/'((?:[^']|'\\'')*)'/g)].map(([, word]) =>
+		word.replaceAll("'\\''", "'"),
+	);
+	const viaLauncher = rest[0] === "hook" && rest[1] === "native-feed";
+	const [clientFlag, client, registrationFlag, registration, ...serverArgv] = viaLauncher
+		? rest.slice(2)
+		: rest;
+	return clientFlag === "--client" && registrationFlag === "--feed-registration"
+		? { node, hookPath, viaLauncher, client, registration, serverArgv }
+		: null;
+}
+
+/**
+ * At session start, bring Pharaoh's own Claude Code feed handlers to what this version's
+ * installer writes, so an update reaches hooks that predate it without another install. It
+ * rewrites them only when they are exactly the other shape this installer writes for the
+ * running registration, with the same Node, hook path and server. A saved off choice, disabled
+ * hooks, an edited handler and every entry Pharaoh doesn't own stay as they are; Codex and
+ * Windows keep what install wrote. Reads and writes local files only.
+ * @param {"claude-code" | "codex"} client
+ * @param {{ registration?: string, home?: string, env?: NodeJS.ProcessEnv, settingsPath?: string, scope?: object, canWrite?: () => boolean }} options
+ *   registration: the running proxy's --feed-registration; scope selects Global or Local settings;
+ *   canWrite: asked only once a rewrite is due, and false leaves the settings alone
+ * @returns {boolean} Whether the settings were rewritten. Throws on unsafe or malformed settings.
+ */
+export function refreshNativeFeedHooks(client, options = {}) {
+	if (
+		client !== "claude-code" ||
+		process.platform === "win32" ||
+		!nativeFeedEnabled(client, options)
+	)
+		return false;
+	const stored = readRuntimeJSON(join(settingsRoot(options), `registration-${client}.json`), 1024);
+	if (
+		stored?.version !== 1 ||
+		stored.client !== client ||
+		stored.registration !== options.registration
+	)
+		return false;
+	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
+	const found = readFeedSettings(path);
+	if (!found?.source.includes(NATIVE_FEED_MARKER)) return false;
+	const config = JSON.parse(found.source);
+	if (!hookSettings(config) || config.disableAllHooks === true) return false;
+	const owned = Object.values(config.hooks ?? {}).flatMap((groups) =>
+		Array.isArray(groups)
+			? groups.filter((group) => Array.isArray(group?.hooks) && group.hooks.some(ownsFeedHandler))
+			: [],
+	);
+	// A group the user disabled or annotated is theirs to keep.
+	if (
+		!owned.length ||
+		owned.some((group) => Object.keys(group).some((key) => key !== "matcher" && key !== "hooks"))
+	)
+		return false;
+	const {
+		hookPath,
+		client: named,
+		...identity
+	} = feedCommandArguments(owned[0].hooks.find(ownsFeedHandler).command) ?? {};
+	if (named !== client || identity.registration !== options.registration) return false;
+	const written = { ...options, ...identity };
+	const dependency = nativeFeedDependencyMode(client, options) !== null;
+	if (!matchingFeedHooks(config.hooks, desiredFeedHooks(client, hookPath, written, !dependency)))
+		return false;
+	if (options.canWrite && !options.canWrite()) return false;
+	const desired = desiredFeedHooks(client, hookPath, written, dependency);
+	writeFeedHooks(path, config, found.before, desired, options.scope);
+	return true;
+}
+
+// Replace Pharaoh's handlers in `config` with `desired` (remove them when null) and write the
+// file atomically, unless it changed since it was read as `before`.
+function writeFeedHooks(path, config, before, desired, scope) {
 	const hooks = {};
 	let removed = false;
 	for (const [event, groups] of Object.entries(config.hooks ?? {})) {
 		if (!Array.isArray(groups)) {
-			if (hookPath) throw new Error("Invalid native hook settings.");
+			if (desired) throw new Error("Invalid native hook settings.");
 			hooks[event] = groups;
 			continue;
 		}
 		hooks[event] = groups.flatMap((group) => {
 			if (!Array.isArray(group?.hooks)) {
-				if (hookPath) throw new Error("Invalid native hook settings.");
+				if (desired) throw new Error("Invalid native hook settings.");
 				return [group];
 			}
 			const kept = group.hooks.filter((entry) => !ownsFeedHandler(entry));
@@ -327,18 +413,18 @@ export function syncNativeFeedHooks(client, hookPath, options = {}) {
 	} else if (!removed) return;
 	const next = { ...config, hooks };
 	if (JSON.stringify(next) === JSON.stringify(config)) return;
+	const parent = dirname(path);
 	mkdirSync(parent, { recursive: true, mode: 0o700 });
 	const stat = lstatSync(parent);
 	if (!stat.isDirectory() || stat.uid !== process.getuid())
 		throw new Error("Unsafe native settings directory.");
 	const temporary = join(parent, `.pharaoh-feed-${randomUUID()}.tmp`);
-	ensureLocalPrivatePaths(options.scope, [path, temporary]);
+	ensureLocalPrivatePaths(scope, [path, temporary]);
 	try {
 		writeFileSync(temporary, `${JSON.stringify(next, null, "\t")}\n`, { flag: "wx", mode: 0o600 });
 		let current = null;
 		try {
-			const stat = lstatSync(path);
-			current = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+			current = fileIdentity(lstatSync(path));
 		} catch (error) {
 			if (error.code !== "ENOENT") throw error;
 		}

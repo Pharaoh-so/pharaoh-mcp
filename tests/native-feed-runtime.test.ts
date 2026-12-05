@@ -1,5 +1,5 @@
 /** Proxy lifecycle tests exercise real feed records with an isolated home and controlled clock. */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -7,9 +7,12 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	nativeFeedHooksReady,
 	nativeFeedRegistration,
+	setNativeFeedDependencyMode,
 	setNativeFeedEnabled,
 	setNativeFeedPreviewEnabled,
+	syncNativeFeedHooks,
 } from "../runtime/feed-hooks.mjs";
 import { deriveFeedCohortKey, readFeedSignInGeneration } from "../runtime/feed-identity.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
@@ -157,6 +160,46 @@ describe("native feed proxy lifecycle", () => {
 			await client.close();
 			await proxy.stop();
 		}
+	});
+
+	it("brings Claude Code feed hooks from before #1948 up to date at session start, without install", async () => {
+		vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, ".claude"));
+		const path = join(home, ".claude", "settings.json");
+		const hookPath = join(home, "launcher-v1.mjs");
+		const claude = nativeFeedRegistration("claude-code", { home });
+		const hook = { home, registration: claude, node: process.execPath, viaLauncher: true };
+		// Install wrote the shape without the dependency feed; this version's default delivers.
+		setNativeFeedDependencyMode("claude-code", "off", { home });
+		syncNativeFeedHooks("claude-code", hookPath, hook);
+		setNativeFeedDependencyMode("claude-code", null, { home });
+		expect(nativeFeedHooksReady("claude-code", hookPath, hook)).toBe(false);
+
+		const feed = new NativeFeedRuntime({ ...scope(), client: "claude-code", registration: claude });
+		runtimes.push(feed);
+		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+		const proxy = new ProxyServer(
+			{ name: "sse", listTools: async () => [], callTool: async () => ({ content: [] }) },
+			undefined,
+			undefined,
+			undefined,
+			() => ["claude-code"],
+			feed,
+		);
+		const client = new Client({ name: "claude-code", version: "2.1.337" });
+		try {
+			await proxy.startWithTransport(serverTransport);
+			await client.connect(clientTransport);
+			// Answered after the initialized notification, so the session start has run.
+			await client.listTools();
+		} finally {
+			await client.close();
+			await proxy.stop();
+			vi.unstubAllEnvs();
+		}
+		expect(nativeFeedHooksReady("claude-code", hookPath, { ...hook, settingsPath: path })).toBe(
+			true,
+		);
+		expect(JSON.parse(readFileSync(path, "utf8")).hooks.PostToolUseFailure).toHaveLength(1);
 	});
 
 	it("starts pending, preserves exact negotiated metadata, and renews only initialized connections", () => {

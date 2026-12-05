@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
+import { refreshNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import {
 	deriveFeedCohortKey,
 	feedServerOrigin,
@@ -27,6 +28,7 @@ import {
 	shareFindingRefusal,
 } from "../runtime/feed-store.mjs";
 import { type Credentials, readCredentials } from "./credentials.js";
+import type { InstallScope } from "./install-types.js";
 import { sameCredentialSnapshot } from "./refresh.js";
 
 /** The installed wrapper supplies these values; metadata never grants repository access. */
@@ -132,6 +134,33 @@ export class NativeFeedRuntime {
 		if (this.closed || !this.started || this.metadata) return;
 		this.metadata = { name: info?.name, version: info?.version };
 		this.publish();
+	}
+
+	/**
+	 * At session start, bring this registration's own hook entry to what this version's installer
+	 * writes (refreshNativeFeedHooks). update leaves hook settings alone and the launcher applies
+	 * the accepted version at the next start, so this is where an update reaches the hooks.
+	 * @param info - Negotiated client; only the launch's own client refreshes
+	 * @param managed - Clients with a verified managed launch here, asked only when a rewrite is due
+	 * @param scope - The launch's activation boundary, choosing Global or Local settings
+	 */
+	refreshHooks(
+		info: { name?: string } | undefined,
+		managed: () => readonly string[],
+		scope?: InstallScope,
+	): void {
+		const { client, home, registration } = this.options;
+		if (info?.name !== client) return;
+		try {
+			refreshNativeFeedHooks(client, {
+				home,
+				registration,
+				scope,
+				canWrite: () => managed().includes(client),
+			});
+		} catch {
+			// ALLOWED-CATCH: unsafe, malformed or concurrently edited settings keep their hooks.
+		}
 	}
 
 	/** Adopt identity only after the caller has successfully installed the authenticated backend. */

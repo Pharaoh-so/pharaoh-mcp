@@ -1,5 +1,6 @@
 /** Native feed installation and credential lifecycle use real isolated files, without native clients. */
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -17,6 +18,7 @@ import {
 	nativeFeedDependencyMode,
 	nativeFeedHooksReady,
 	nativeFeedRegistration,
+	refreshNativeFeedHooks,
 	setNativeFeedDependencyMode,
 	setNativeFeedEnabled,
 	syncNativeFeedHooks,
@@ -350,6 +352,70 @@ describe("managed native feed registration", () => {
 				registration,
 			}),
 		).toThrow("disabled");
+	});
+
+	it("refreshes only Pharaoh's own feed handlers, and only from another shape install writes", () => {
+		const path = join(home, "settings.json");
+		const registration = nativeFeedRegistration("claude-code", { home });
+		const user = { matcher: "Read", hooks: [{ type: "command", command: "user-hook" }] };
+		writeFileSync(path, JSON.stringify({ hooks: { PostToolUse: [user] } }));
+		// What install wrote before the dependency feed was on by default (#1948): no
+		// PHARAOH_DEPENDENCY_HOOKS=1, the narrow matcher, no PostToolUseFailure.
+		const hookPath = join(home, "launcher-v1.mjs");
+		const installed = {
+			home,
+			settingsPath: path,
+			registration,
+			node: "/usr/local/bin/node",
+			viaLauncher: true,
+			serverArgv: ["--server", "https://pharaoh.example.test/it's"],
+		};
+		setNativeFeedDependencyMode("claude-code", "off", { home });
+		syncNativeFeedHooks("claude-code", hookPath, installed);
+		const legacy = readFileSync(path, "utf8");
+		const refresh = (options = {}) =>
+			refreshNativeFeedHooks("claude-code", { home, settingsPath: path, registration, ...options });
+
+		// A saved off choice is what install writes, so the handlers stay.
+		expect(refresh()).toBe(false);
+		setNativeFeedDependencyMode("claude-code", null, { home });
+		setNativeFeedEnabled("claude-code", false, { home });
+		expect(refresh()).toBe(false);
+		setNativeFeedEnabled("claude-code", true, { home });
+		expect(refresh({ registration: randomUUID() })).toBe(false);
+		expect(refresh({ canWrite: () => false })).toBe(false);
+		expect(refreshNativeFeedHooks("codex", { home, settingsPath: path, registration })).toBe(false);
+		expect(readFileSync(path, "utf8")).toBe(legacy);
+		// A handler or group the user changed is theirs.
+		for (const edit of [
+			(hooks: Record<string, { matcher?: string }[]>) => {
+				hooks.PostToolUse[1].matcher = "^(?:Read)$";
+			},
+			(hooks: Record<string, { disabled?: boolean }[]>) => {
+				hooks.SessionStart[0].disabled = true;
+			},
+		]) {
+			const config = JSON.parse(legacy);
+			edit(config.hooks);
+			writeFileSync(path, JSON.stringify(config));
+			expect(refresh()).toBe(false);
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(config);
+		}
+
+		writeFileSync(path, legacy);
+		expect(refresh()).toBe(true);
+		expect(nativeFeedHooksReady("claude-code", hookPath, installed)).toBe(true);
+		const { hooks } = JSON.parse(readFileSync(path, "utf8"));
+		expect(hooks.PostToolUse[0]).toEqual(user);
+		expect(hooks.PostToolUseFailure).toHaveLength(1);
+		expect(hooks.SessionStart[0].hooks[0].command).toMatch(
+			/^PHARAOH_DEPENDENCY_HOOKS=1 '\/usr\/local\/bin\/node' /,
+		);
+		expect(refresh()).toBe(false);
+		// Saving off afterwards brings back exactly what install writes for it.
+		setNativeFeedDependencyMode("claude-code", "off", { home });
+		expect(refresh()).toBe(true);
+		expect(readFileSync(path, "utf8")).toBe(legacy);
 	});
 
 	it("leaves absent client settings absent during cleanup, including unsupported Windows", () => {

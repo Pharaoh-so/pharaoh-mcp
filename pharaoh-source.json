@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "a82b4ebd839c2ca5a8ec91a7931d80f1ac269ca2",
-  "payloadSha256": "9fddd55b2ef6768d24157623a9498047189daffd68bbcd7741f81f9f45e606b7",
+  "commit": "8af19622c04667b9ddcbeb590c7b4712e216e204",
+  "payloadSha256": "e94b10ba6dc008debc0bda621efcb51df605361dc44979d9e7e3af3570b54038",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -371,12 +371,12 @@
     },
     {
       "path": "runtime/feed-hooks.d.mts",
-      "sha256": "f3b472b4567c1db4a0b0e24190287b3e654796e35dc0ef4a27073d724cc380ad",
+      "sha256": "a9bc7cc758ddf06be9a94545f01039b5fd0e26ac8496b212a28e3efa100ce43b",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-hooks.mjs",
-      "sha256": "5fec2d7f70a47080ec174a8ce2ac6a6853c63e35151e3f3f95d92cad0cfc476e",
+      "sha256": "787e01f9e6ac04a1b32a797605e0badcb00898937d477c77e3f176043777e6d0",
       "mode": "100644"
     },
     {
@@ -851,12 +851,12 @@
     },
     {
       "path": "src/native-feed.ts",
-      "sha256": "2542e0aed0698187a1c0c75d40b5d9fd6e2afcd2172a6385ea9b8851c185d005",
+      "sha256": "38009aa5606574cf7cb7f5dadeea3acf08e536c43c734b9429d3678f8c02d232",
       "mode": "100644"
     },
     {
       "path": "src/proxy-server.ts",
-      "sha256": "540118370471031d79a2deb2dcd18ba3c6b8dd9e6b6b30616f4f2750d20bbf0a",
+      "sha256": "af26e283f3d214b4402d380c28537578de477e3677da4e71483926414fe3fbf3",
       "mode": "100644"
     },
     {
@@ -941,7 +941,7 @@
     },
     {
       "path": "tests/feed-install.test.ts",
-      "sha256": "308337c85f49bb6720043760da74c5c7820b83158d8aa8c6d65a536a146cf31b",
+      "sha256": "c7a0d7845a4d3e543c4979e85cbe2578370310762806cda855292597ee6ce4d9",
       "mode": "100644"
     },
     {
@@ -1076,7 +1076,7 @@
     },
     {
       "path": "tests/native-feed-runtime.test.ts",
-      "sha256": "e5cc90e143e001cd1c51f0caa7c90ad166effd32dc9ac908dd08a7982e208a94",
+      "sha256": "8b9bcf596bc41fa7d72f8c6f0ee842504e53f51827da245c683ae7700acf39b8",
       "mode": "100644"
     },
     {

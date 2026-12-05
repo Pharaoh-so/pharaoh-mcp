@@ -22,6 +22,23 @@ export function syncNativeFeedHooks(
 		scope?: NativeFeedHookScope;
 	},
 ): void;
+/**
+ * At session start, rewrite Pharaoh's own Claude Code feed handlers when they are exactly the
+ * other shape this version's installer writes for `options.registration`; leaves everything else.
+ * @returns Whether the settings were rewritten.
+ */
+export function refreshNativeFeedHooks(
+	client: "claude-code" | "codex",
+	options: {
+		registration: string;
+		settingsPath?: string;
+		home?: string;
+		env?: NodeJS.ProcessEnv;
+		scope?: NativeFeedHookScope;
+		/** Asked only once a rewrite is due; false leaves the settings alone. */
+		canWrite?: () => boolean;
+	},
+): boolean;
 /** Read-only proof of an unchanged managed registration with enabled hook handlers. */
 export function nativeFeedHooksReady(
 	client: "claude-code" | "codex",
