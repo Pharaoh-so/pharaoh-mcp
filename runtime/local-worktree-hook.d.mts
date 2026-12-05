@@ -87,6 +87,30 @@ export function firstPromptRequest(
 	) => Promise<((design: FirstPromptDesign) => string) | undefined>;
 };
 
+/** What the first prompt's recorded history may carry. */
+export interface FirstPromptHistoryOptions {
+	/** True only while automatic capture runs for this client: the commit-message consent is offered. */
+	offerRecord: boolean;
+	/** The capture pattern filter every quoted commit text must pass. */
+	safe(text: string): boolean;
+}
+
+/** Read the capture opt-out for the first prompt's recorded history. */
+export function firstPromptHistory(
+	client: "claude-code" | "codex",
+	home: string,
+	scope?: { kind: "global" } | { kind: "local"; root: string },
+): FirstPromptHistoryOptions;
+
+/** Add a first-prompt cue to the prompt's hook result, hosted history only while `managed()`. */
+export function renderFirstPromptCue<
+	R extends { hookSpecificOutput: { additionalContext?: string } },
+>(
+	result: R,
+	cue: FirstPromptDesign & { recall?: (design: FirstPromptDesign) => string },
+	managed: () => boolean,
+): R;
+
 /**
  * The compiled analysis a hook command runs with. The hook loads it from this
  * package's build (dist/local-host.js), so runtime/ imports nothing from src/.
@@ -96,7 +120,8 @@ export interface LocalWorktreeAnalysis {
 	/**
 	 * Return checkout-local design evidence for an identifiable visual request. `prepare` starts
 	 * an optional hosted read whose signal aborts when only the final recheck's reserve remains;
-	 * `recall` is its value when a completed recheck covered its arrival.
+	 * `recall` is its value when a completed recheck covered its arrival. With `history`, reasons
+	 * recorded in the target's default-branch commits are appended once confirmed current.
 	 */
 	readFirstPromptDesign<T>(
 		cwd: string,
@@ -104,6 +129,7 @@ export interface LocalWorktreeAnalysis {
 		signal: AbortSignal,
 		deadline?: number,
 		prepare?: (checkout: VerifiedCheckout, signal: AbortSignal) => Promise<T | undefined>,
+		history?: FirstPromptHistoryOptions,
 	): Promise<(FirstPromptDesign & { recall?: T }) | undefined>;
 	resolveLocalCheckout(cwd: string): CheckoutEvidence;
 	fingerprintLocalSources(

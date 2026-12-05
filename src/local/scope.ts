@@ -953,6 +953,181 @@ function posixInventory(
 	}
 }
 
+/** Newest commits read for one path, merges excluded. */
+const HISTORY_COMMITS = 30;
+/** Git's own default capture (8 KiB) holds a few messages; thirty fit here or the read fails. */
+const MAX_HISTORY_OUTPUT = 256 * 1_024;
+const MAX_REF_BYTES = 1_024 * 1_024;
+/** The default branch, in order: the remote's HEAD, then main, then master. */
+const DEFAULT_REFS = ["refs/remotes/origin/HEAD", "refs/heads/main", "refs/heads/master"];
+const OBJECT_NAME = /^([0-9a-f]{40}|[0-9a-f]{64})\n?$/;
+const REF_NAME = /^refs\/(?:heads|remotes\/origin)(?:\/[\w-][\w.-]{0,99}){1,8}$/;
+
+/** One default-branch commit that touched the requested path. */
+interface LocalCommit {
+	/** Full object name. */
+	sha: string;
+	/** Committer date, YYYY-MM-DD. */
+	date: string;
+	/** The message as committed: subject paragraph, then body. Unverified author text. */
+	message: string;
+}
+
+/** Recent default-branch history for one path, read from the checkout's object store. */
+export interface LocalHistory {
+	/** The branch read, e.g. "origin/main". */
+	ref: string;
+	/** Its commit when read. A later `localHistoryHead` that differs means the branch moved. */
+	head: string;
+	/** Newest first. */
+	commits: LocalCommit[];
+}
+
+/**
+ * Resolve the default branch from refs the native reader returns. A shallow clone, a reference
+ * it cannot read, or a symbolic ref outside the branch namespaces resolves to nothing.
+ */
+function defaultBranch(checkout: VerifiedCheckout, reader: string, deadline: number) {
+	// POSIX only, like the first-prompt hook that reads it.
+	if (process.platform === "win32") return;
+	const layout = posixLayout(checkout.root, reader, deadline);
+	if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+	const read = (paths: string[]) =>
+		confinedMetadata(
+			reader,
+			layout.commonDir,
+			layout.commonIdentity,
+			paths,
+			deadline,
+			MAX_REF_BYTES * 2,
+		);
+	const refs = read(["shallow", "packed-refs", ...DEFAULT_REFS]);
+	const packedFile = refs?.get("packed-refs");
+	if (refs?.get("shallow")?.status !== 1 || !packedFile || packedFile.status > 1) return;
+	const packed = new Map<string, string>();
+	for (const line of packedFile.bytes.toString("utf8").split("\n")) {
+		const match = /^([0-9a-f]{40}|[0-9a-f]{64}) (refs\/\S+)$/.exec(line);
+		if (match) packed.set(match[2], match[1]);
+	}
+	const objects = join(layout.commonDir, "objects");
+	if (/[\r\n]/.test(objects)) return;
+	const branch = (name: string, sha: string) => ({
+		ref: name.replace(/^refs\/(?:heads|remotes)\//, ""),
+		head: sha,
+		objects,
+	});
+	for (const name of DEFAULT_REFS) {
+		const loose = refs.get(name);
+		if (!loose || loose.status > 1) return;
+		if (loose.status === 1) {
+			const sha = packed.get(name);
+			if (sha) return branch(name, sha);
+			continue;
+		}
+		const text = loose.bytes.toString("utf8");
+		const sha = OBJECT_NAME.exec(text)?.[1];
+		if (sha) return branch(name, sha);
+		const target = /^ref: (\S+)\n?$/.exec(text)?.[1];
+		if (!target || !REF_NAME.test(target) || target.endsWith("/HEAD")) return;
+		const pointed = read([target])?.get(target);
+		if (!pointed || pointed.status > 1) return;
+		const resolved =
+			pointed.status === 0
+				? OBJECT_NAME.exec(pointed.bytes.toString("utf8"))?.[1]
+				: packed.get(target);
+		if (resolved) return branch(target, resolved);
+	}
+}
+
+/**
+ * The default branch's current commit, for checking that history read earlier is still current.
+ * @returns The commit, or undefined when it cannot be resolved by `deadline`
+ */
+export function localHistoryHead(
+	checkout: VerifiedCheckout,
+	reader: string,
+	deadline: number,
+): string | undefined {
+	try {
+		return performance.now() < deadline
+			? defaultBranch(checkout, reader, deadline)?.head
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Read the newest default-branch commits that touched `path`. Git runs against a private
+ * scaffold whose only link to the checkout is its object store, so no repository config,
+ * hook, replacement or lazy fetch applies.
+ * @param checkout - Current verified checkout
+ * @param reader - Verified packed reader supplied by the snapshot coordinator
+ * @param path - Repository-relative path, matched literally
+ * @param deadline - The read ends by this time or yields nothing
+ * @returns Newest first, or undefined for a shallow clone, missing branch, timeout or oversized output
+ */
+export function readLocalHistory(
+	checkout: VerifiedCheckout,
+	reader: string,
+	path: string,
+	deadline: number,
+): LocalHistory | undefined {
+	const executable = GIT_LOCATIONS.find(existsSync);
+	if (!executable || performance.now() >= deadline || /[\0\r\n]/.test(path)) return;
+	let scratch: string | undefined;
+	try {
+		const branch = defaultBranch(checkout, reader, deadline);
+		if (!branch) return;
+		scratch = mkdtempSync(join(realpathSync(tmpdir()), "pharaoh-local-history-"));
+		const gitDir = join(scratch, "git");
+		mkdirSync(join(gitDir, "objects", "info"), { recursive: true, mode: 0o700 });
+		mkdirSync(join(gitDir, "refs"), { mode: 0o700 });
+		const write = (name: string, contents: string) =>
+			writeFileSync(join(gitDir, name), contents, { flag: "wx", mode: 0o600 });
+		const sha256 = branch.head.length === 64;
+		write("HEAD", "ref: refs/heads/history\n");
+		write(
+			"config",
+			`[core]\nrepositoryformatversion=${sha256 ? 1 : 0}\nbare=true\n${sha256 ? "[extensions]\nobjectformat=sha256\n" : ""}`,
+		);
+		write(join("objects", "info", "alternates"), `${branch.objects}\n`);
+		const result = posixGit(
+			executable,
+			scratch,
+			[
+				`--git-dir=${gitDir}`,
+				"--literal-pathspecs",
+				"log",
+				"--no-merges",
+				`-n${HISTORY_COMMITS}`,
+				"-z",
+				"--format=%H%x1f%cs%x1f%B",
+				branch.head,
+				"--",
+				path,
+			],
+			MAX_HISTORY_OUTPUT,
+			deadline,
+		);
+		if (result.error || result.status !== 0 || performance.now() >= deadline) return;
+		const commits: LocalCommit[] = [];
+		for (const record of result.stdout.split("\0")) {
+			if (!record) continue;
+			// Git's own fields come first; the message is the remainder, separators and all.
+			const [sha, date] = record.split("\x1f", 2);
+			if (!OBJECT_NAME.test(sha) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+			commits.push({ sha, date, message: record.slice(sha.length + date.length + 2) });
+		}
+		return { ref: branch.ref, head: branch.head, commits };
+	} catch {
+		// Missing objects, a partial clone or a failed scaffold leave no history, never a guess.
+		return undefined;
+	} finally {
+		if (scratch) rmSync(scratch, { force: true, recursive: true });
+	}
+}
+
 /**
  * List saved worktree candidates without checking out files or invoking Git filters.
  * @param checkout - Current verified checkout

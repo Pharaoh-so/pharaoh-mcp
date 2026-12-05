@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "b0045213dde172eb6ae75d0fe12e39c022f211cb",
-  "payloadSha256": "11e5c1b670802a82f8cc3bbcfa62a49d3b77f8e59258c47ce0fcf3709520838e",
+  "commit": "a82b4ebd839c2ca5a8ec91a7931d80f1ac269ca2",
+  "payloadSha256": "9fddd55b2ef6768d24157623a9498047189daffd68bbcd7741f81f9f45e606b7",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -476,12 +476,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "a183d24c3220def1e49edce06abc877c925fc8b5e24f18222507ea9ef090b95c",
+      "sha256": "6ce67afd8a4dac1e304f26e29bbc5ebcb62fbf561965f8ba5f9edc1bb0857258",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "0a1b3f37cce2806b6794e20634d645ed324c64e02c37de465fbe72bcf9c5b150",
+      "sha256": "977befc9085d700ba1810b2baa2ef169d5d3382609e041224a2e64c3bf15a564",
       "mode": "100644"
     },
     {
@@ -716,7 +716,12 @@
     },
     {
       "path": "src/design-first-prompt.ts",
-      "sha256": "efb5ec9946a58c9fbc26346d978a53b15f03cc167b294fc3afef9ccd1107a9a8",
+      "sha256": "84bf8f6bebe2b7f606028440b3d9b228ca243d0b29a1c1b992049943eb7c6dd2",
+      "mode": "100644"
+    },
+    {
+      "path": "src/design-history.ts",
+      "sha256": "52d7e750db5548396ddb116950b9943739efb778f1ca9dd34811084641f8cc51",
       "mode": "100644"
     },
     {
@@ -816,7 +821,7 @@
     },
     {
       "path": "src/local/scope.ts",
-      "sha256": "e4905dad0310610a045d8413e6bf24640a36bf5c5aaf8ad337ae1dc6b26c3172",
+      "sha256": "2604042f47024159b459f1981f6b89ffabeffeac41b8971b96b7210bb5d4fff8",
       "mode": "100644"
     },
     {
@@ -926,7 +931,7 @@
     },
     {
       "path": "tests/design-first-prompt.test.ts",
-      "sha256": "640150291e02760a7669619fc265db27a283f832ea8ebce1462bdcaab8524807",
+      "sha256": "4a378ecf04cd13500cdb4c852eac125be5bfba8cf78c33cf41ef042d54762c0a",
       "mode": "100644"
     },
     {
@@ -1096,7 +1101,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "2a6f3652b9cf4642675a8fc745c0f32d794430d758872bc9c40b122e5eedd426",
+      "sha256": "565580c9cbce8cc55ea5c2576bd56449ed4e8e4ad21b6723612d62bf2e4c38b6",
       "mode": "100644"
     },
     {

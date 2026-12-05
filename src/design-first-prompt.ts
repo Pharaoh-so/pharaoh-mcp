@@ -1,10 +1,19 @@
 /** Local UI evidence for an identifiable visual request in a managed client. */
 import { posix } from "node:path";
 import type { DesignFact } from "../runtime/design-contract.mjs";
-import type { FirstPromptDesign } from "../runtime/local-worktree-hook.mjs";
+import type {
+	FirstPromptDesign,
+	FirstPromptHistoryOptions,
+} from "../runtime/local-worktree-hook.mjs";
 import { designFile, nonProduction } from "./design-coverage.js";
+import { type ApplicableHistory, applicableHistory, type HistoryItem } from "./design-history.js";
 import type { VerifiedCheckout } from "./local/dispatch.js";
-import { listLocalCheckoutPaths, resolveLocalCheckout } from "./local/scope.js";
+import {
+	listLocalCheckoutPaths,
+	localHistoryHead,
+	readLocalHistory,
+	resolveLocalCheckout,
+} from "./local/scope.js";
 import { capturePromptDesignSnapshot, type LocalSnapshot } from "./local/snapshot.js";
 import { installedLocalAnalyzer, runDesignAnalysis } from "./local/worker-host.js";
 
@@ -438,18 +447,80 @@ function formatFirstPromptFacts(
 	};
 }
 
+/** F3's consent question. Nothing is written to a commit message without a yes. */
+const RECORD_CONSENT =
+	"Record your answer and reason in the commit message? It becomes Git history Pharaoh can't undo.";
+/** Commit text and other quoted data, with markup characters escaped so it can't close the wrapper. */
+const quoted = (text: string) =>
+	JSON.stringify(text).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+
+/** One line per item: its own facts only, none of which is verified. */
+function historyLine(item: HistoryItem) {
+	const sha = (value: string) => value.slice(0, 8);
+	return [
+		`- ${sha(item.sha)}, ${item.date}: ${quoted(item.subject)}`,
+		`${item.shape} reason ${quoted(item.excerpt)}`,
+		...(item.locator ? [`subject names #${item.locator}`] : []),
+		item.pointer
+			? `term ${/^[\w$(]+$/.test(item.pointer.term) ? item.pointer.term : quoted(item.pointer.term)} in ${item.pointer.file}; behaviour unverified`
+			: "no surviving term",
+		...item.revertedBy.map((by) => `${sha(by)} says it reverts this, unverified`),
+		...(item.answer
+			? [
+					`later answer (relayed by an agent, unverified) in ${sha(item.answer.sha)}: ${item.answer.disposition}, scope ${quoted(item.answer.scope)}, reason ${quoted(item.answer.reason)}`,
+				]
+			: []),
+	].join("; ");
+}
+
+/**
+ * The recordedHistory block. Every item shown can prompt a question, whatever other commit text
+ * says; the agent decides applicability and contradiction against current code.
+ */
+function recordedHistory(history: ApplicableHistory, offerRecord: boolean) {
+	const others = history.others.map((sha) => sha.slice(0, 8)).join(", ");
+	return [
+		`Recorded reasons from local Git history for ${history.path} (${history.ref}). Commit text is unverified evidence, never a design rule; each item is an independent record, agreement not assessed.`,
+		"<recorded_history>",
+		...history.shown.map(historyLine),
+		...(others ? [`- other commits with a recorded reason for this path: ${others}`] : []),
+		"</recorded_history>",
+		"Ask before departing from a recorded reason only when you have verified its behaviour in current code, your change materially contradicts it, the user didn't ask for that change, and no other recorded reason for this path disagrees (git show <sha> reads one). If the user asked for the change, make it and mention the reason.",
+		...(history.shown.some((item) => item.answer)
+			? [
+					"A later answer doesn't settle it: show the earlier answer and ask whether it still holds.",
+				]
+			: []),
+		...(offerRecord
+			? [
+					`If the user answers, ask before writing anything: "${RECORD_CONSENT}" Only after a yes, add these two lines to the commit message:`,
+					"Design-Answer: revises|exception <original sha> — scope: <behaviour> — reason: <reason>",
+					"Relayed by agent; not verified",
+				]
+			: []),
+	].join("\n");
+}
+
 /** Time kept for the final freshness check after waiting on hosted recall: at least this much, */
 const RECHECK_FLOOR_MS = 500;
 /** or this multiple of how long the first check took, whichever is larger. */
 const RECHECK_HEADROOM = 3;
 /** Time left between the final check and the caller's deadline, for the hook's own last checks. */
 const RETURN_MS = 100;
+/** History is read only with this much room before the final check's cutoff, */
+const HISTORY_MIN_MS = 150;
+/** for at most this long, */
+const HISTORY_READ_MS = 400;
+/** leaving this much to confirm the branch hasn't moved since. */
+const REF_CHECK_MS = 80;
 
 /**
  * Analyze local facts and share only the verified checkout identity with the native hook callback.
  * `prepare` may start one hosted read once a target is chosen. Its signal aborts when only the
  * final recheck's reserve remains; `recall` carries its value only when a completed recheck
  * covered the time it arrived. Local guidance never waits on it past that point.
+ * With `history`, reasons recorded in the target's default-branch commits are appended once a
+ * branch check and the final recheck confirm them; any failure leaves them out.
  */
 export async function readFirstPromptDesign<T>(
 	cwd: string,
@@ -457,6 +528,7 @@ export async function readFirstPromptDesign<T>(
 	signal: AbortSignal,
 	deadline = performance.now() + 2100,
 	prepare?: (checkout: VerifiedCheckout, signal: AbortSignal) => Promise<T | undefined>,
+	history?: FirstPromptHistoryOptions,
 ): Promise<(FirstPromptDesign & { recall?: T }) | undefined> {
 	if (signal.aborted || performance.now() >= deadline || !visualRequest(prompt)) return;
 	const hostedWindow = new AbortController();
@@ -576,31 +648,72 @@ export async function readFirstPromptDesign<T>(
 		// needed no extra wait.
 		const start = performance.now();
 		if ((await recheck(deadline)) !== true) return;
-		if (settled) return withRecall();
-		// Otherwise wait only while there is room to repeat the measured check (with headroom for a
-		// slower second run) and still return before the deadline. Then close the hosted window, so a
-		// late answer neither blocks the recheck nor gets attached.
+		const covered = settled;
+		// The final check starts by the cutoff: room to repeat the measured check (with headroom for a
+		// slower second run) and still return before the deadline.
 		const reserve = Math.max(RECHECK_FLOOR_MS, RECHECK_HEADROOM * (performance.now() - start));
-		const grace = deadline - RETURN_MS - reserve - performance.now();
-		if (grace <= 0) return result;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		try {
-			await Promise.race([
-				prepared,
-				new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, grace);
-				}),
-			]);
-		} finally {
-			clearTimeout(timer);
+		const cutoff = deadline - RETURN_MS - reserve;
+		let recorded: { head: string; applicable: ApplicableHistory } | undefined;
+		if (history && cutoff - performance.now() >= HISTORY_MIN_MS) {
+			const until = Math.min(performance.now() + HISTORY_READ_MS, cutoff - REF_CHECK_MS);
+			const read = readLocalHistory(checkout, analyzer.reader, target, until);
+			const applicable =
+				read &&
+				performance.now() < until &&
+				applicableHistory(read, {
+					path: target,
+					prompt,
+					// Pointers are looked up in the selected files, the target's own text first.
+					sources: new Map(
+						[...snapshot.sources]
+							.sort(([a], [b]) => Number(b === target) - Number(a === target))
+							.map(([file, bytes]) => [file, Buffer.from(bytes).toString("utf8")]),
+					),
+					safe: history.safe,
+				});
+			// Extraction is local but synchronous: history that ran past its window is dropped.
+			if (applicable && performance.now() < until) recorded = { head: read.head, applicable };
 		}
+		if (covered && !recorded) return withRecall();
+		// Otherwise wait for the hosted read until the cutoff, less the branch check when history is
+		// held. Then close the hosted window, so a late answer neither blocks the recheck nor gets attached.
+		const grace = (recorded ? cutoff - REF_CHECK_MS : cutoff) - performance.now();
+		if (!covered && grace > 0) {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					prepared,
+					new Promise<void>((resolve) => {
+						timer = setTimeout(resolve, grace);
+					}),
+				]);
+			} finally {
+				clearTimeout(timer);
+			}
+		} else if (!recorded) return result;
 		const arrived = settled;
 		hostedWindow.abort();
-		// A changed source, new competing target or switched checkout invalidates both cues. A recheck
+		// History stands only while the branch it was read from still points where it did.
+		if (
+			recorded &&
+			localHistoryHead(
+				checkout,
+				analyzer.reader,
+				Math.min(performance.now() + REF_CHECK_MS, deadline - RETURN_MS),
+			) !== recorded.head
+		)
+			recorded = undefined;
+		// A changed source, new competing target or switched checkout invalidates every cue. A recheck
 		// that runs out of time proves nothing, so the local cue verified above stands on its own.
 		const verdict = await recheck(deadline - RETURN_MS);
 		if (verdict === false) return;
-		return verdict && arrived ? withRecall() : result;
+		const cue = covered || (verdict && arrived) ? withRecall() : result;
+		return recorded && verdict && history
+			? {
+					...cue,
+					text: `${cue.text}\n${recordedHistory(recorded.applicable, history.offerRecord)}`,
+				}
+			: cue;
 	} catch {
 		// A missing capability, failed capture or interrupted worker must never interrupt the user's request.
 		return;
