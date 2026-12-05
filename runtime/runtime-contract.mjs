@@ -1,5 +1,19 @@
 /** Shared content-free wire contract for server intake and bundled native hooks. */
 export const RUNTIME_POLICY_VERSION = "runtime-v1";
+/** One native session's dependency-feed counts: integers only, each capped so none can carry detail. */
+export const FEED_COUNT_FIELDS = Object.freeze([
+	"workers",
+	"reads",
+	"deltas",
+	"blocked",
+	"budgetMissed",
+	"noSibling",
+	"notices",
+	"followupReads",
+	"followupEdits",
+]);
+export const FEED_COUNT_MAX = 10_000;
+export const FEED_WORKERS_MAX = 64;
 export const RUNTIME_MODELS = [
 	"unknown",
 	"claude-opus-5-5",
@@ -44,6 +58,7 @@ const FIELDS = {
 	tool_call: ["receipt", "nativeCallRef", "outcome"],
 	model_request: ["nativeCallRef", "outcome", "tokens"],
 	session_state: ["invalidateGeneration", "invalidateAll", "lifecycle"],
+	feed_counts: FEED_COUNT_FIELDS,
 };
 const ENUMS = {
 	ancestry: ["root", "child", "unknown"],
@@ -84,6 +99,7 @@ const REQUIRED = {
 	tool_call: ["outcome"],
 	model_request: ["outcome", "tokens"],
 	session_state: ["exploration", "lifecycle"],
+	feed_counts: FEED_COUNT_FIELDS,
 };
 
 function parseExploration(value) {
@@ -159,6 +175,14 @@ export function parseRuntimeEvent(raw) {
 		(raw.receipt !== undefined && (!matches(UUID, raw.receipt) || raw.nativeCallRef === undefined))
 	)
 		throw new Error("invalid_runtime_event");
+	for (const field of FEED_COUNT_FIELDS)
+		if (
+			raw[field] !== undefined &&
+			(!Number.isSafeInteger(raw[field]) ||
+				raw[field] < 0 ||
+				raw[field] > (field === "workers" ? FEED_WORKERS_MAX : FEED_COUNT_MAX))
+		)
+			throw new Error("invalid_runtime_event");
 	for (const field of ["clientBuild", "proxyBuild"])
 		if (raw[field] !== undefined && (typeof raw[field] !== "string" || !BUILD.test(raw[field])))
 			throw new Error("invalid_runtime_event");

@@ -1,6 +1,6 @@
 /** Local enrollment, profile selection and bounded native event transport. */
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -16,41 +16,55 @@ import {
 	syncRuntimeHooks,
 	updateRuntimeHooks,
 } from "./runtime-hooks.mjs";
+import { nativeRegistration, updateNativeSessionState } from "./runtime-metadata.mjs";
 import {
 	EVENT_TTL_MS,
 	extractRuntimeReceipt,
 	nativeIdentifier,
 	nativeObservation,
-	RUNTIME_CLIENTS,
 	runtimeBuild,
 	runtimeClient,
 	runtimeRef,
 	runtimeUuid,
 } from "./runtime-native.mjs";
-import { nativeRegistration, updateNativeSessionState } from "./runtime-metadata.mjs";
-import {
-	ensureRuntimeRoot,
-	privatePath,
-	readRuntimeJSON,
-	runtimeLock,
-	runtimeRoot,
-	writeRuntimeJSON,
-} from "./runtime-storage.mjs";
 import {
 	runtimeProfileId,
 	runtimeProfilePath,
 	runtimeScope,
 	runtimeScopeMatches,
-	runtimeTargetId,
 } from "./runtime-scope.mjs";
+import {
+	activation,
+	choiceName,
+	clientDirectory,
+	ensureRuntimeRoot,
+	MAX_QUEUE,
+	MAX_QUEUE_BYTES,
+	matchesSignIn,
+	pathExists,
+	pendingName,
+	privatePath,
+	QUEUE,
+	REF,
+	readChoice,
+	readEnrollment,
+	readOAuthCredentials,
+	readOwnedEnrollment,
+	readRuntimeJSON,
+	runtimeLock,
+	runtimeRoot,
+	STATE,
+	serverOrigin,
+	targetDescriptor,
+	targetId,
+	validClient,
+	validIdentity,
+	writeRuntimeJSON,
+} from "./runtime-storage.mjs";
 
-const STATE = "state.json";
 const STATUS = "status.json";
-const QUEUE = "queue.json";
 const LEASE = "delivery.json";
-const MAX_QUEUE = 256;
 const MAX_INVALIDATIONS = 16;
-const MAX_QUEUE_BYTES = 1_048_576;
 const MAX_SESSIONS = 32;
 const BATCH_SIZE = 20;
 const BATCH_BYTES = 12_000;
@@ -59,55 +73,11 @@ const APPROVAL_TTL = 600_000;
 const APPROVAL_POLL = 2_000;
 const DELIVERY_RETRY_MS = [1_000, 3_000, 8_000];
 const SECRET = /^[A-Za-z0-9_-]{32,256}$/;
-const KEY = /^[a-f0-9]{64}$/;
-const REF = /^[a-f0-9]{64}$/;
 const time = (options) => options.now ?? Date.now();
 const root = (options) => runtimeRoot(options.home);
-const clientDirectory = (client, options) => {
-	const base = join(root(options), client);
-	const profile = runtimeProfileId(client, options);
-	if (!profile) return base;
-	const legacy = readRuntimeJSON(join(base, STATE), 65_536);
-	return legacy?.settingsPath === runtimeProfilePath(client, options)
-		? base
-		: join(root(options), "profiles", `${client}-${profile}`);
-};
-const validClient = (client) => RUNTIME_CLIENTS.includes(client);
-function pendingName(client, options) {
-	const profile = runtimeProfileId(client, options);
-	const name = `revoke-${client}${profile ? `-${profile}` : ""}.json`;
-	const legacy = `revoke-${client}.json`;
-	return profile &&
-		!pathExists(join(root(options), name)) &&
-		pathExists(join(root(options), legacy))
-		? legacy
-		: name;
-}
-function choiceName(client, options) {
-	const profile = runtimeProfileId(client, options);
-	const name = `choice-${client}${profile ? `-${profile}` : ""}.json`;
-	const legacy = `choice-${client}.json`;
-	return profile &&
-		!pathExists(join(root(options), name)) &&
-		readRuntimeJSON(join(root(options), legacy), 256)?.disabled === true
-		? legacy
-		: name;
-}
 const iso = (value) => new Date(value).toISOString();
 const wait = (ms, options) => (options.wait ?? sleep)(ms);
 const MAX_TARGETS = 64;
-
-function targetId(client, options) {
-	return options.targetId ?? runtimeTargetId(client, options);
-}
-
-function targetDescriptor(client, options) {
-	return {
-		id: runtimeTargetId(client, options),
-		scope: runtimeScope(options),
-		settingsPath: runtimeSettingsPath(client, options),
-	};
-}
 
 function targetStateName(id) {
 	return `target-${id}.json`;
@@ -117,36 +87,6 @@ function statusName(client, options) {
 	return runtimeScope(options).kind === "local" || options.targetId
 		? `status-${targetId(client, options)}.json`
 		: STATUS;
-}
-
-function activation(base, client, options) {
-	const id = targetId(client, options);
-	if (typeof id !== "string" || !REF.test(id)) return null;
-	const targets = base.targets;
-	const legacy =
-		!targets && id === runtimeTargetId(client, { ...options, scope: { kind: "global" } });
-	const descriptor = legacy
-		? targetDescriptor(client, { ...options, scope: { kind: "global" } })
-		: targets?.[id];
-	if (
-		!descriptor ||
-		descriptor.id !== id ||
-		descriptor.committed === false ||
-		!["global", "local"].includes(descriptor.scope?.kind)
-	)
-		return null;
-	if (
-		descriptor.scope.kind === "local" &&
-		(typeof descriptor.scope.root !== "string" || !isAbsolute(descriptor.scope.root))
-	)
-		return null;
-	if (
-		runtimeTargetId(client, { ...options, scope: descriptor.scope }) !== id ||
-		runtimeSettingsPath(client, { ...options, scope: descriptor.scope }) !== descriptor.settingsPath
-	)
-		return null;
-	if (options.scope && runtimeTargetId(client, options) !== id) return null;
-	return descriptor;
 }
 
 function writeState(directory, state) {
@@ -321,63 +261,6 @@ export async function attachRuntimeTarget(client, hookPath, options = {}) {
 	}
 }
 
-function serverOrigin(value) {
-	try {
-		const url = new URL(value);
-		const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-		return !url.username &&
-			!url.password &&
-			(url.protocol === "https:" || (local && url.protocol === "http:"))
-			? url.origin
-			: null;
-	} catch {
-		return null;
-	}
-}
-
-function validIdentity(value) {
-	return (
-		value &&
-		runtimeUuid(value.installationId) &&
-		runtimeUuid(value.generation) &&
-		validClient(value.client) &&
-		serverOrigin(value.server) === value.server
-	);
-}
-
-function readOAuthCredentials(options) {
-	return options.readOAuthCredentials
-		? options.readOAuthCredentials()
-		: readRuntimeJSON(join(options.home ?? homedir(), ".pharaoh", "credentials.json"), 65_536);
-}
-
-function matchesSignIn(state, credentials) {
-	return (
-		runtimeUuid(credentials?.runtime_session) &&
-		serverOrigin(credentials.sse_url) === state.server &&
-		runtimeRef(state.hashKey, "sign-in", credentials.runtime_session) === state.signInRef
-	);
-}
-
-function pathExists(path) {
-	try {
-		lstatSync(path);
-		return true;
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-		return false;
-	}
-}
-
-function readChoice(client, options) {
-	const path = join(root(options), choiceName(client, options));
-	if (!pathExists(path)) return null;
-	const choice = readRuntimeJSON(path, 256);
-	if (!runtimeUuid(choice?.revision) || typeof choice.disabled !== "boolean")
-		throw new Error("Unsafe runtime choice.");
-	return choice;
-}
-
 /** Hold the choice lock only for synchronous local transitions, never for HTTP. */
 async function withChoiceLock(client, options, operation) {
 	for (let attempt = 0; attempt < 4; attempt++) {
@@ -418,50 +301,6 @@ export function automaticRuntimeIntent(client, options = {}) {
 		return automaticRuntimeAvailable(client, options)
 			? control({ client, installationId: randomUUID(), generation: randomUUID() })
 			: null;
-	} catch {
-		return null;
-	}
-}
-
-// Cleanup needs ownership even after the enrollment can no longer collect.
-function readOwnedEnrollment(client, options) {
-	if (!validClient(client)) return null;
-	try {
-		privatePath(join(options.home ?? homedir(), ".pharaoh"), true);
-		privatePath(root(options), true);
-		const directory = clientDirectory(client, options);
-		privatePath(directory, true);
-		const value = readRuntimeJSON(join(directory, STATE), 65_536);
-		return validIdentity(value) &&
-			value.client === client &&
-			(options.generation === undefined || options.generation === value.generation) &&
-			(value.profileSettingsPath ?? value.settingsPath) === runtimeProfilePath(client, options)
-			? value
-			: null;
-	} catch {
-		return null;
-	}
-}
-
-function readEnrollment(client, options) {
-	try {
-		const value = readOwnedEnrollment(client, options);
-		if (
-			!value ||
-			readChoice(client, options)?.disabled ||
-			value.policyVersion !== RUNTIME_POLICY_VERSION ||
-			typeof value.credential !== "string" ||
-			!SECRET.test(value.credential) ||
-			typeof value.hashKey !== "string" ||
-			!KEY.test(value.hashKey) ||
-			!matchesSignIn(value, readOAuthCredentials(options)) ||
-			!Number.isFinite(Date.parse(value.activatedAt)) ||
-			(value.expiresAt !== null && !(Date.parse(value.expiresAt) > time(options)))
-		)
-			return null;
-		if (options.generation !== undefined && options.generation !== value.generation) return null;
-		const pending = readRuntimeJSON(join(root(options), pendingName(client, options)));
-		return pending?.generation === value.generation ? null : value;
 	} catch {
 		return null;
 	}

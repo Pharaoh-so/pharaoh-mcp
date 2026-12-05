@@ -15,6 +15,7 @@ import {
 	rmSync,
 	symlinkSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
@@ -31,6 +32,13 @@ import {
 	summarizeDependencyFeed,
 } from "../runtime/native-feed-hook.mjs";
 import {
+	claimRuntimeDelivery,
+	enableRuntime,
+	flushRuntimeQueue,
+	recordRuntimeHook,
+	revokeRuntime,
+} from "../runtime/runtime-client.mjs";
+import {
 	fixtureConnection,
 	fixtureProof,
 	nativeInstallation,
@@ -40,6 +48,10 @@ import {
 
 type Client = "claude-code" | "codex";
 const ROOT = "11111111-1111-4111-8111-111111111111";
+const [ROOT2, ROOT3] = [
+	"22222222-2222-4222-8222-222222222222",
+	"33333333-3333-4333-8333-333333333333",
+];
 const REPO = "fixture/dependency";
 const [A, B, C, D] = [
 	"a1111111111111111",
@@ -66,7 +78,11 @@ async function feed(mode: string | null = "1", client: Client = "claude-code") {
 	const prove = () => store.putAccessProof({ cohort, proof: proof() });
 	expect(prove()).toBe(true);
 	const scope = { client, registration, server, serverArgv: [], home, credentialsPath, now };
-	const options = { ...scope, launch: () => {}, dependencyFeed: mode, dependencyHooks: false };
+	// A fixed native profile: the default one, whatever this test process runs under.
+	const options = {
+		...{ ...scope, env: {} as Record<string, string> },
+		...{ launch: () => {}, dependencyFeed: mode, dependencyHooks: false },
+	};
 	const file = (path: string) => join(checkout, path);
 	const text = (path: string) => readFileSync(file(path), "utf8");
 	const put = (path: string, value: string) => {
@@ -132,7 +148,7 @@ async function feed(mode: string | null = "1", client: Client = "claude-code") {
 	const stateDir = (base = join(feedRoot({ home }), "dependency-v1")) =>
 		join(base, readdirSync(base)[0], readdirSync(join(base, readdirSync(base)[0]))[0]);
 	const files = { home, options, file, text, put, read, shell, bash, edit, write };
-	return { ...files, hook, start, counts, prove, tool, advance, stateDir };
+	return { ...files, base, hook, start, counts, prove, tool, advance, stateDir, now };
 }
 
 type Feed = Awaited<ReturnType<typeof feed>>;
@@ -604,5 +620,212 @@ describe("dependency feed latency", () => {
 		expect(p95(on), report).toBeLessThanOrEqual(150);
 		// Deadlines run from process start, as installed; a loaded machine defers some notices.
 		expect(delivered, report).toBeGreaterThanOrEqual(12);
+	});
+});
+
+/** A real runtime analytics enrollment in the fixture home; the fake server keeps uploads. */
+/** Enrolls the default profile, activated at the feed's clock unless told otherwise. */
+async function runtimeAnalytics(f: Feed, activated = f.now()) {
+	let activatedAt = new Date(activated).toISOString();
+	const signIn = {
+		access_token: "fixture-access",
+		expires_at: "2999-01-01T00:00:00.000Z",
+		sse_url: `${server}/sse`,
+		runtime_session: randomUUID(),
+	};
+	const batches: Array<{ policyVersion: string; events: Array<Record<string, unknown>> }> = [];
+	const approvalId = "a".repeat(64);
+	const options = {
+		home: f.home,
+		env: {},
+		clientBuild: "2.1.334",
+		proxyBuild: "0.3.99",
+		readOAuthCredentials: () => signIn,
+		onApproval: () => {},
+		wait: async () => {},
+		fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
+			const path = new URL(String(input)).pathname;
+			const body = JSON.parse(String(init?.body));
+			if (path.endsWith("/approvals"))
+				return Response.json(
+					{
+						approvalId,
+						verificationUrl: `${server}/setup/runtime-approval?code=${approvalId}`,
+						expiresAt: new Date(Date.now() + 120_000).toISOString(),
+					},
+					{ status: 201 },
+				);
+			const answer = { installationId: body.installationId, generation: body.generation };
+			if (path.endsWith("/installations"))
+				return Response.json(
+					body.enabled
+						? {
+								...answer,
+								credential: "fixture-runtime-credential-0123456789abcdef",
+								policyVersion: body.policyVersion,
+								metadataVersion: 1,
+								activatedAt,
+								expiresAt: null,
+							}
+						: { ...answer, revoked: true, policyVersion: body.policyVersion },
+				);
+			batches.push(body);
+			const ids = body.events.map((event: { eventId: string }) => event.eventId);
+			return Response.json({ acceptedEventIds: ids, rejectedEventIds: [], pendingEventIds: [] });
+		},
+	};
+	const hookPath = join(f.home, "pinned", "hook.mjs");
+	/** Enroll (again, after a revoke: a new generation), activated at the given feed time. */
+	const enable = async (at: number) => {
+		activatedAt = new Date(at).toISOString();
+		expect(await enableRuntime("claude-code", server, hookPath, options)).toBe(true);
+	};
+	await enable(activated);
+	Object.assign(f.options, { readOAuthCredentials: () => signIn });
+	const queue = join(f.home, ".pharaoh", "runtime-observations", "claude-code", "queue.json");
+	return {
+		batches,
+		queued: () => (existsSync(queue) ? JSON.parse(readFileSync(queue, "utf8")) : []),
+		enable,
+		revoke: () => revokeRuntime("claude-code", options),
+		hook: (input: Record<string, unknown>) => recordRuntimeHook("claude-code", input, options),
+		/** Send whatever is queued, as the runtime hook's detached sender does. */
+		upload: async () => {
+			const lease = claimRuntimeDelivery("claude-code", options);
+			if (lease) await flushRuntimeQueue("claude-code", lease, options);
+			return batches.flatMap((batch) => batch.events);
+		},
+	};
+}
+
+/** Two workers: a read, a sibling's edit, one notice and the reader's reread. */
+function session(f: Feed) {
+	f.put("src/api.ts", "export type Order = { id: string };\n");
+	f.put("src/other.ts", "export const other = 1;\n");
+	f.start(A, B);
+	f.hook(f.read(A, "src/api.ts"));
+	f.hook(f.read(B, "src/api.ts"));
+	f.hook(f.edit(B, "src/api.ts", "id: string", "id: number"));
+	f.hook(f.read(A, "src/other.ts"));
+	f.hook(f.read(A, "src/api.ts"));
+}
+
+/** Age the only session's state past its 30-minute TTL; prune reads the directory's mtime. */
+function expire(f: Feed) {
+	const past = new Date(Date.now() - 31 * 60_000);
+	utimesSync(f.stateDir(), past, past);
+}
+
+/** A new session's first boundary, which prunes other sessions' expired state. */
+const prune = (f: Feed, root: string) => f.hook({ ...f.read(C, "src/other.ts"), session_id: root });
+
+// Breaks when an expired session's counts leave as anything but one bounded event with no
+// string that could hold a path, or when counts queue while runtime is revoked or the feed is off.
+describe("dependency feed counts upload", () => {
+	it("queues one bounded feed_counts event in the standard envelope per expired session", async () => {
+		const f = await feed();
+		const runtime = await runtimeAnalytics(f);
+		session(f);
+		expect(runtime.queued()).toEqual([]);
+		expire(f);
+		prune(f, ROOT2);
+		const events = await runtime.upload();
+		expect(events).toHaveLength(1);
+		const [event] = events;
+		expect(Object.keys(event).sort()).toEqual(
+			[
+				...["eventId", "observedAt", "sessionRef", "episodeRef", "kind", "ancestry"],
+				...["clientBuild", "proxyBuild", "workers", "reads", "deltas", "blocked"],
+				...["budgetMissed", "noSibling", "notices", "followupReads", "followupEdits"],
+			].sort(),
+		);
+		const counts = {
+			workers: 2,
+			reads: 4,
+			deltas: 1,
+			blocked: 0,
+			budgetMissed: 0,
+			noSibling: 0,
+			notices: 1,
+			followupReads: 1,
+			followupEdits: 0,
+		};
+		expect(event).toMatchObject({ ...counts, kind: "feed_counts", ancestry: "root" });
+		for (const field of Object.keys(counts)) {
+			expect(Number.isSafeInteger(event[field])).toBe(true);
+			expect(event[field]).toBeLessThanOrEqual(field === "workers" ? 64 : 10_000);
+		}
+		const uploaded = JSON.stringify(runtime.batches);
+		for (const secret of ["api.ts", "src/", A, B, ROOT, f.home])
+			expect(uploaded).not.toContain(secret);
+		// The session is referenced exactly as the runtime hook references it, never by its id.
+		runtime.hook({ hook_event_name: "UserPromptSubmit", session_id: ROOT, cwd: f.home });
+		const [prompt] = (await runtime.upload()).slice(1);
+		expect(prompt.sessionRef).toBe(event.sessionRef);
+		expect(event.episodeRef).not.toBe(prompt.episodeRef);
+		// The session's state is gone with its report: a later prune sends nothing more.
+		prune(f, ROOT3);
+		expect((await runtime.upload()).filter((sent) => sent.kind === "feed_counts")).toHaveLength(1);
+	});
+
+	it("queues nothing for a shadow session, which delivers no notices", async () => {
+		const f = await feed("shadow");
+		const runtime = await runtimeAnalytics(f);
+		session(f);
+		expire(f);
+		prune(f, ROOT2);
+		expect(runtime.queued()).toEqual([]);
+		expect(f.counts()).toMatchObject({ reads: 1 });
+	});
+
+	// Consent belongs to the session: each case leaves an enrollment that may collect now, so
+	// only the observation-time and profile checks keep the session's counts local.
+	it.each([
+		[
+			"began before runtime analytics was enabled",
+			async (f: Feed) => {
+				session(f);
+				return runtimeAnalytics(f, f.now() + 1);
+			},
+		],
+		[
+			"ran while runtime analytics was revoked, before a re-enable",
+			async (f: Feed) => {
+				const runtime = await runtimeAnalytics(f);
+				expect(await runtime.revoke()).toBe(true);
+				session(f);
+				await runtime.enable(f.now() + 1);
+				return runtime;
+			},
+		],
+		[
+			"ran under another native profile than the enrolled default one",
+			async (f: Feed) => {
+				const runtime = await runtimeAnalytics(f);
+				f.options.env = { CLAUDE_CONFIG_DIR: join(f.home, "opted-out-profile") };
+				session(f);
+				f.options.env = {};
+				return runtime;
+			},
+		],
+	])("queues nothing for a session that %s", async (_, setUp) => {
+		const f = await feed();
+		const runtime = await setUp(f);
+		expire(f);
+		prune(f, ROOT2);
+		expect(runtime.queued()).toEqual([]);
+		// The expired session was still dropped: only the new session's one read remains.
+		expect(f.counts()).toMatchObject({ reads: 1 });
+	});
+
+	it("queues nothing once the feed is switched off, and drops the session's state", async () => {
+		const f = await feed();
+		const runtime = await runtimeAnalytics(f);
+		session(f);
+		f.options.dependencyFeed = "0";
+		expire(f);
+		f.hook({ ...f.base(C), hook_event_name: "SubagentStart", session_id: ROOT2 });
+		expect(runtime.queued()).toEqual([]);
+		expect(f.counts()).toBeUndefined();
 	});
 });
