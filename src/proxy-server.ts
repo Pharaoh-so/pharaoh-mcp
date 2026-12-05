@@ -397,6 +397,8 @@ export class ProxyServer {
 			this.clientInitialized = true;
 			const info = this.server.getClientVersion();
 			this.ensureHooks(info);
+			if (this.managedHookClients)
+				this.nativeFeed?.refreshHooks(info, this.managedHookClients, this.installScope);
 			const downstream: DownstreamClient = {
 				client: { name: info?.name, version: info?.version },
 				plugin: claudePluginState(),
