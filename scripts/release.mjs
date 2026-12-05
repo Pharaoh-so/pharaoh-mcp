@@ -141,6 +141,11 @@ const PQ_TRANSPORT_PATHS = ["runtime/pharaoh-tls.d.mts", "runtime/pharaoh-tls.mj
 const RELEASE_EVIDENCE_PATHS = ["runtime/release-evidence.d.mts", "runtime/release-evidence.mjs"];
 // The once-a-day update notice and the consented updater's stable launcher ship separately,
 // so each is its own complete group of raw files, hash-bound to source.
+// Closed observer settings module (Pharaoh-so/pharaoh#1995): optional until source promotion.
+const RUNTIME_HOOK_SETTINGS_PACK_PATHS = [
+	"runtime/runtime-hook-settings.d.mts",
+	"runtime/runtime-hook-settings.mjs",
+];
 const UPDATE_NOTICE_PACK_PATHS = ["runtime/update-notice.d.mts", "runtime/update-notice.mjs"];
 const UPDATE_LAUNCHER_PACK_PATHS = ["runtime/launcher-v1.d.mts", "runtime/launcher-v1.mjs"];
 const UPDATE_RUNTIME_PACK_PATHS = [...UPDATE_NOTICE_PACK_PATHS, ...UPDATE_LAUNCHER_PACK_PATHS];
@@ -245,6 +250,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				DESIGN_RUNTIME_PATHS.includes(path) ||
 				DESIGN_PQ_RUNTIME_PATHS.includes(path) ||
 				MEMORY_CLIENT_SETTINGS_PACK_PATHS.includes(path) ||
+				RUNTIME_HOOK_SETTINGS_PACK_PATHS.includes(path) ||
 				INSTALL_SCOPE_PACK_PATHS.includes(path) ||
 				/^(?:package\.json|README\.md|LICENSE|NOTICE|CHANGELOG\.md|\.mcp\.json|inspect-tools\.json|trace-app\.html|\.claude-plugin\/plugin\.json|dist\/[a-z][a-z0-9-]*\.(?:js|d\.ts)(?:\.map)?|skills\/(?:\.gitkeep|[a-z-]+\/SKILL\.md)|npx-skills\/[a-z-]+\/SKILL\.md|commands\/(?:plan|review|sessions)\.md|hooks\/(?:hooks\.json|route-grep\.mjs))$/.test(
 					path,
@@ -264,6 +270,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Update launcher", UPDATE_LAUNCHER_PACK_PATHS, UPDATE_LAUNCHER_PACK_PATHS],
 		["Local worktree", LOCAL_WORKTREE_PACK_PATHS, LOCAL_WORKTREE_SOURCE_PATHS],
 		["Install scope", INSTALL_SCOPE_PACK_PATHS, INSTALL_SCOPE_PACK_PATHS],
+		["Runtime hook settings", RUNTIME_HOOK_SETTINGS_PACK_PATHS, RUNTIME_HOOK_SETTINGS_PACK_PATHS],
 		["Change review", CHANGE_REVIEW_PACK_PATHS, CHANGE_REVIEW_PACK_PATHS],
 		["Change review completion", CHANGE_REVIEW_COMPLETION_PATHS, CHANGE_REVIEW_COMPLETION_PATHS],
 		["Design runtime", DESIGN_RUNTIME_PATHS, DESIGN_RUNTIME_PATHS],
