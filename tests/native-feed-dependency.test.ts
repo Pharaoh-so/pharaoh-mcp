@@ -5,7 +5,7 @@
  * Breaks when: a decoy, the writer or a self-writing reader is told; a change is missed at
  * the first eligible boundary; a stale or unknown handoff replays; the feed leaks when off.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	existsSync,
@@ -463,7 +463,7 @@ describe("dependency feed boundaries", () => {
 		const rootDir = f.stateDir();
 		for (const name of readdirSync(rootDir).filter((entry) => entry.endsWith(".json")))
 			mkdirSync(join(rootDir, name.replace(".json", ".lock")), { mode: 0o700 });
-		// The first recheck still passes at 138 ms; the claim recheck then spins at least 16 ms.
+		// The first recheck still passes at 138 ms; the claim recheck then spins at least 14 ms.
 		while (performance.now() < startedAt + 138);
 		expect(prepareNativeFeedOutput(output!)).toBe(false);
 		expect(output?.hookSpecificOutput.additionalContext).toBe("");
@@ -623,6 +623,33 @@ describe("dependency feed boundaries", () => {
 			}),
 		);
 		expect(runs.map((run) => run.stdout).join("")).toContain("recipientToken=");
+	});
+	// Breaks when a boundary that finds the cohort lock held gives up instead of waiting its turn.
+	it("records both workers' reads when their hooks contend for the cohort lock at once", async () => {
+		const f = await feed();
+		const rounds = 10;
+		for (let r = 0; r < rounds; r++) for (const w of "ab") f.put(`src/${w}${r}.ts`, `${w}${r}\n`);
+		f.start(A, B);
+		f.prove();
+		const module = pathToFileURL(join(import.meta.dirname, "../runtime/native-feed-hook.mjs")).href;
+		// Each round, both processes wait at a file barrier, then run one read boundary at once.
+		const driver = `import {existsSync,readFileSync,writeFileSync} from 'node:fs';import {runNativeFeedHook,prepareNativeFeedOutput,confirmNativeFeedEmission} from ${JSON.stringify(module)};const {payloads,options,self,other}=JSON.parse(readFileSync(0,'utf8'));for(const [round,payload] of payloads.entries()){writeFileSync(self+round,'');const until=Date.now()+5000;while(!existsSync(other+round)&&Date.now()<until);const output=runNativeFeedHook(payload,{...options,startedAt:performance.now(),launch:()=>{}});if(output&&prepareNativeFeedOutput(output))confirmNativeFeedEmission(output);}`;
+		const barrier = join(f.home, "barrier-");
+		const worker = (agent: string, self: string, other: string) =>
+			new Promise<number | null>((resolve) => {
+				const args = ["--input-type=module", "-e", driver];
+				const child = spawn(process.execPath, args, { stdio: ["pipe", "ignore", "inherit"] });
+				child.on("exit", resolve);
+				const payloads = Array.from({ length: rounds }, (_, r) =>
+					f.read(agent, `src/${self}${r}.ts`),
+				);
+				const options = { ...f.options, now: undefined };
+				child.stdin.end(
+					JSON.stringify({ payloads, options, self: barrier + self, other: barrier + other }),
+				);
+			});
+		expect(await Promise.all([worker(A, "a", "b"), worker(B, "b", "a")])).toEqual([0, 0]);
+		expect(f.counts()).toMatchObject({ reads: 2 * rounds, readsUncorroborated: 0 });
 	});
 	it("leaves another runtime's recipient state alone", async () => {
 		const f = await feed();

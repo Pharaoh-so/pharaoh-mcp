@@ -297,7 +297,8 @@ export function runNativeFeedHook(payload, options) {
 		const boundary = admittedBoundary(payload, options, now);
 		if (!boundary) return null;
 		const { checkout, cohort, profile } = boundary;
-		const store = createFeedStore(options);
+		// A sibling's hook may hold the cohort lock; wait for it only while this hook has time.
+		const store = createFeedStore({ ...options, late });
 		const rootId = payload.session_id;
 		store.registerFeedRoot({
 			cohort,
