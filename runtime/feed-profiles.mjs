@@ -3,7 +3,7 @@
  * interactive check, or the mock-model release harness run against that exact build.
  */
 const EVENTS = Object.freeze(["SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse"]);
-/** Eligible versions are exact: a future client release requires its own transport fixture. */
+/** Qualified versions are exact: each has its own transport fixture (docs/VISION.md § Native children). */
 export const TESTED_FEED_PROFILES = Object.freeze([
 	Object.freeze({
 		client: "codex",
@@ -55,17 +55,65 @@ export const TESTED_FEED_PROFILES = Object.freeze([
 		events: EVENTS,
 	}),
 ]);
-/** Select only a recorded exact native version that supports this event/output contract. */
+/** Claude Code builds that failed the release harness: never admitted, not even as untested. */
+export const DENIED_FEED_VERSIONS = Object.freeze([]);
+const RELEASE = /^(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,5})$/;
+const parts = (version) => RELEASE.exec(version)?.slice(1).map(Number) ?? null;
+
+/**
+ * Whether `version` is a later patch of the newest qualified release line: same major and
+ * minor, higher patch, and not denied. A new minor or an older build still needs qualifying.
+ * @param {string} version - The version the client negotiated
+ * @param {readonly string[]} qualified - Exactly qualified versions of the same client
+ * @param {readonly string[]} denied - Versions that failed qualification
+ * @returns {boolean}
+ */
+export function isLaterPatch(version, qualified, denied = DENIED_FEED_VERSIONS) {
+	const candidate = parts(version);
+	if (!candidate || denied.includes(version)) return false;
+	const newest = qualified
+		.map(parts)
+		.filter(Boolean)
+		.sort((a, b) => b[0] - a[0] || b[1] - a[1] || b[2] - a[2])[0];
+	return Boolean(
+		newest && candidate[0] === newest[0] && candidate[1] === newest[1] && candidate[2] > newest[2],
+	);
+}
+
+const QUALIFIED_CLAUDE = TESTED_FEED_PROFILES.filter((p) => p.client === "claude-code").map(
+	(p) => p.version,
+);
+
+/**
+ * Select a recorded exact native version that supports this event/output contract or, for
+ * Claude Code only, a later patch of its newest qualified line, labelled untested-version. Its
+ * payloads go through the same field checks, so one whose shape changed stays quiet.
+ */
 export function classifyFeedProfile(name, version, event, contract = "additional-context-v1") {
 	if (typeof name !== "string" || typeof version !== "string" || typeof event !== "string")
 		return null;
-	return (
-		TESTED_FEED_PROFILES.find(
-			(profile) =>
-				profile.name === name &&
-				profile.version === version &&
-				profile.contract === contract &&
-				profile.events.includes(event),
-		) ?? null
+	if (name === "claude-code" && DENIED_FEED_VERSIONS.includes(version)) return null;
+	const exact = TESTED_FEED_PROFILES.find(
+		(profile) =>
+			profile.name === name &&
+			profile.version === version &&
+			profile.contract === contract &&
+			profile.events.includes(event),
 	);
+	if (exact) return exact;
+	if (
+		name !== "claude-code" ||
+		contract !== "additional-context-v1" ||
+		!EVENTS.includes(event) ||
+		!isLaterPatch(version, QUALIFIED_CLAUDE)
+	)
+		return null;
+	return Object.freeze({
+		client: "claude-code",
+		name,
+		version,
+		contract,
+		events: EVENTS,
+		qualification: "untested-version",
+	});
 }
