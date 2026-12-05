@@ -790,6 +790,22 @@ describe("native feed authorization and sibling claims", () => {
 		expect(store.createShareReceipt({ cohort, recipientToken, finding: body })).toBeNull();
 		expect(store.recipientCapability(scope("worker-a"))).not.toBe(recipientToken);
 	});
+	it("delivers a sibling's report on a path the recipient only reported on itself", () => {
+		// Seen on 0.3.100: both workers read the provider through shell commands only, so neither
+		// observed it; each reported on it, and the later report never reached the earlier author.
+		authorize();
+		for (const agent of ["worker-a", "worker-b"]) recipient(agent, ["src/other.ts"]);
+		const share = (agent: string, summary: string) => {
+			const recipientToken = store.recipientCapability(scope(agent))!;
+			const finding = { kind: "reported" as const, summary, references: ["src/provider.mjs"] };
+			const receiptId = store.createShareReceipt({ cohort, recipientToken, finding })!;
+			return store.consumeShareReceipt({ ...scope(agent), receiptId })!;
+		};
+		const first = share("worker-a", "Adapter output names the status field statusText.");
+		const second = share("worker-b", "The status argument is passed as statusText.");
+		expect(store.drainRecipient(scope("worker-a"))!.events.map((e) => e.id)).toEqual([second.id]);
+		expect(store.drainRecipient(scope("worker-b"))!.events.map((e) => e.id)).toEqual([first.id]);
+	});
 	it("refuses credential or source-shaped report content and references before persistence", () => {
 		authorizedWorkers("worker-a");
 		const recipientToken = store.recipientCapability(scope("worker-a"))!;

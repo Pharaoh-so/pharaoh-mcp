@@ -1,0 +1,65 @@
+{
+	"clientInfo": {
+		"name": "claude-code",
+		"title": "Claude Code",
+		"version": "2.1.335",
+		"description": "Anthropic's agentic coding tool",
+		"websiteUrl": "https://claude.com/claude-code"
+	},
+	"evidence": {
+		"kind": "mock-model-release-harness",
+		"source": "scripts/qualify-claude-code.mjs",
+		"observed": [
+			"negotiated MCP client name and version",
+			"root SessionStart and UserPromptSubmit context in the root's next model request",
+			"SubagentStart and Read PostToolUse shared the same session and child IDs",
+			"both child markers reached the child's next model request in order",
+			"Pharaoh's change notice reached the child after an out-of-band write"
+		],
+		"observedReadKeys": [
+			"agent_id",
+			"agent_type",
+			"cwd",
+			"duration_ms",
+			"effort",
+			"hook_event_name",
+			"permission_mode",
+			"prompt_id",
+			"session_id",
+			"tool_input",
+			"tool_name",
+			"tool_response",
+			"tool_use_id",
+			"transcript_path"
+		],
+		"synthetic": ["identifiers", "cwd", "file path", "model responses"]
+	},
+	"start": {
+		"hook_event_name": "SubagentStart",
+		"session_id": "11111111-1111-4111-8111-111111111111",
+		"agent_id": "a1111111111111111",
+		"agent_type": "general-purpose",
+		"cwd": "/fixture/repo"
+	},
+	"checkpoint": {
+		"hook_event_name": "PostToolUse",
+		"session_id": "11111111-1111-4111-8111-111111111111",
+		"agent_id": "a1111111111111111",
+		"agent_type": "general-purpose",
+		"cwd": "/fixture/repo",
+		"tool_name": "Read",
+		"tool_input": {
+			"file_path": "/fixture/repo/src/example.ts"
+		},
+		"tool_response": {
+			"type": "text",
+			"file": {
+				"filePath": "/fixture/repo/src/example.ts",
+				"content": "Fixture.\n",
+				"numLines": 2,
+				"startLine": 1,
+				"totalLines": 2
+			}
+		}
+	}
+}

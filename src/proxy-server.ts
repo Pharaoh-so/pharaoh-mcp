@@ -437,6 +437,29 @@ export class ProxyServer {
 		};
 	}
 
+	/** The client's one verified checkout root, when it shares its roots (rootCheckoutDirectory). */
+	private async clientRootCheckout(signal: AbortSignal): Promise<string | undefined> {
+		if (!this.clientCapabilities.roots) return undefined;
+		try {
+			const { roots } = await this.server.listRoots(undefined, { signal, timeout: 2_000 });
+			const [{ rootCheckoutDirectory }, { installedLocalAnalyzer }] = await Promise.all([
+				import("./design-evaluate.js"),
+				import("./local/worker-host.js"),
+			]);
+			const reader = installedLocalAnalyzer()?.reader;
+			return reader
+				? rootCheckoutDirectory(
+						roots.map((root) => root.uri),
+						reader,
+					)
+				: undefined;
+		} catch {
+			signal.throwIfAborted();
+			// ALLOWED-CATCH: a client that can't list its roots leaves the explicit or process directory.
+			return undefined;
+		}
+	}
+
 	/**
 	 * Wire up list/call handlers. Each handler reads this.backend fresh at
 	 * dispatch time — do NOT hoist the reference into a local, or setBackend()
@@ -470,18 +493,25 @@ export class ProxyServer {
 			const { name } = req.params;
 			let args = req.params.arguments ?? {};
 			if (name === "design_context") {
-				const { localDesignCheckout, readDesignContext } = await import("./design-evaluate.js");
+				const { agentDesignContext, localDesignCheckout, readDesignContext } = await import(
+					"./design-evaluate.js"
+				);
 				const { safeDesignError } = await import("./design-cli.js");
 				try {
-					const { checkout, analyzer } = localDesignCheckout();
-					if (this.installScope?.kind === "local" && this.installScope.root !== checkout.root)
-						return localRefusal("unverified_worktree");
 					if (
 						typeof args.target !== "string" ||
 						(args.search !== undefined && typeof args.search !== "string") ||
-						Object.keys(args).some((key) => key !== "target" && key !== "search")
+						(args.knownVision !== undefined &&
+							(typeof args.knownVision !== "string" || !/^[a-f0-9]{64}$/.test(args.knownVision))) ||
+						Object.keys(args).some((key) => !["target", "search", "knownVision"].includes(key))
 					)
 						return localRefusal("invalid_local_request");
+					// The client's one checkout root, else this process's directory: a desktop worktree
+					// session starts this server in the main checkout but lists the worktree as its root (QA F1).
+					const directory = (await this.clientRootCheckout(extra.signal)) ?? process.cwd();
+					const { checkout, analyzer } = localDesignCheckout(directory);
+					if (this.installScope?.kind === "local" && this.installScope.root !== checkout.root)
+						return localRefusal("unverified_worktree");
 					const context = await readDesignContext(
 						this.designServer,
 						checkout,
@@ -489,8 +519,13 @@ export class ProxyServer {
 						args.target,
 						args.search,
 						extra.signal,
+						args.knownVision,
 					);
-					return { content: [{ type: "text", text: JSON.stringify(context) }] };
+					return {
+						content: [
+							{ type: "text", text: JSON.stringify(agentDesignContext(context, args.target)) },
+						],
+					};
 				} catch (e) {
 					return { isError: true, content: [{ type: "text", text: safeDesignError(e).message }] };
 				}

@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DesignFact } from "../runtime/design-contract.mjs";
 import { firstPromptRequest } from "../runtime/local-worktree-hook.mjs";
+import {
+	agentDesignContext,
+	readDesignContext,
+	rootCheckoutDirectory,
+} from "../src/design-evaluate.js";
 import { readFirstPromptDesign } from "../src/design-first-prompt.js";
+import * as projection from "../src/design-projection.js";
 import * as scope from "../src/local/scope.js";
 import type { LocalSnapshot } from "../src/local/snapshot.js";
 import * as capture from "../src/local/snapshot.js";
@@ -96,7 +102,7 @@ describe("before the first visual edit", () => {
 			expect(await ask(prompt)).toContain(`near ${target}`);
 	});
 	it("finds the route by directory and prefers its production UI over an exact backend filename", async () => {
-		const { ask } = nativeCheckout([
+		const { ask, bytes } = nativeCheckout([
 			"apps/store/pricing/page.tsx",
 			"apps/store/home/page.tsx",
 			"apps/store/theme.css",
@@ -108,6 +114,8 @@ describe("before the first visual edit", () => {
 		expect(await ask("Make the pricing section easier to scan.")).toContain(
 			"near apps/store/pricing/page.tsx",
 		);
+		// A failed markup read leaves the choice to names.
+		bytes.mockRejectedValueOnce(Error("unreadable"));
 		expect(await ask("Make the booking section easier to scan.")).toContain(
 			"near src/frontend/booking-cards.ts",
 		);
@@ -123,6 +131,99 @@ describe("before the first visual edit", () => {
 		expect(await ask(prompt)).toContain("near src/web/dashboard.ts");
 		list.mockReturnValue(["src/web/dashboard.ts", "src/mobile/dashboard.ts"]);
 		expect(await ask(prompt)).toBeUndefined();
+	});
+	it("counts a script as UI only when its leading bytes render markup", async () => {
+		const row = 'const row = `<tr class="row"><td class="name">x</td></tr>`;';
+		const [page, view, route] = [
+			"src/web/setup-page.ts",
+			"src/web/setup-view.ts",
+			"src/web/routes/setup.ts",
+		];
+		const values = {
+			[page]: row,
+			[view]: "export interface SetupView { name: string; }",
+			// One inline banner: a server module, not UI.
+			[route]: 'res.send(`<p class="banner">Reload.</p>`);',
+			"src/analysis/health-score.ts": "export function score() {}",
+			"src/web/dashboard.ts": row,
+			"src/web/dashboard.css": "",
+			"src/api/checkout-summary.ts": "export function total() {}",
+			"src/checkout/Checkout.tsx": "",
+			"src/theme.ts": 'export const theme = { primary: "#123456" };',
+			"src/components/Card.tsx": "",
+			"src/components/Card.styles.ts":
+				"const card = css`padding: 16px; gap: 8px; border-radius: 12px; color: var(--text);`;",
+		};
+		const { ask, bytes, list } = nativeCheckout([page, view, route], { values });
+		const setup = "Add a Last mapped column to the workspace table on the setup page.";
+		expect(await ask(setup)).toContain(`near ${page}`);
+		// Only the tied scripts were read for markup, before any neighbourhood capture.
+		expect(bytes.mock.calls[0][2]).toEqual([route, page, view]);
+		values[page] = `${" ".repeat(128 * 1024)}${row}`;
+		expect(await ask(setup)).toBeUndefined();
+		// A longer script without markup in the scanned bytes is unknown, not dropped for UI.
+		list.mockReturnValue([page, "src/web/setup-wizard.tsx"]);
+		expect(await ask(setup)).toContain(`near ${page}`);
+		// At most six scripts are read.
+		list.mockReturnValue([..."abcdefg"].map((n) => `src/${n}/setup.ts`));
+		expect(await ask(setup)).toBeUndefined();
+		expect(bytes.mock.lastCall?.[2]).toHaveLength(6);
+		// A visual request drops a better-named module that renders nothing for UI, whether a script
+		// renders it or a component file is UI, but keeps theme modules,
+		for (const [paths, prompt, target] of [
+			[
+				["src/analysis/health-score.ts", "src/web/dashboard.ts"],
+				"Change the Health headline on the dashboard so the score shows one decimal place.",
+				"src/web/dashboard.ts",
+			],
+			[
+				["src/checkout/Checkout.tsx", "src/api/checkout-summary.ts"],
+				"Restyle the checkout summary",
+				"src/checkout/Checkout.tsx",
+			],
+			[
+				["src/theme.ts", "src/components/ThemeToggle.tsx"],
+				"Update the theme colours so the contrast is better",
+				"src/theme.ts",
+			],
+			// and a script that renders UI breaks a tie with its own stylesheet as a component does,
+			[
+				["src/web/dashboard.ts", "src/web/dashboard.css"],
+				"Restyle the dashboard",
+				"src/web/dashboard.ts",
+			],
+			// while a component keeps a tie with its rendered styles script.
+			[
+				["src/components/Card.tsx", "src/components/Card.styles.ts"],
+				"Restyle the card",
+				"src/components/Card.tsx",
+			],
+		] as const) {
+			list.mockReturnValue([...paths]);
+			expect(await ask(prompt)).toContain(`near ${target}`);
+		}
+	});
+	it("ranks neighbour scripts that render UI as UI when choosing the analyzer's inputs", async () => {
+		const views = ["a", "b", "c", "d", "e"].map((n) => `ui/${n}-view.ts`);
+		const plain = [..."abcdefgh"].map((n) => `ui/${n}.ts`);
+		const values = Object.fromEntries(
+			[...views, ...plain, "ui/app.ts", "ui/Dashboard.tsx", "ui/Sidebar.tsx"].map((f) => [f, ""]),
+		);
+		values["ui/menu.ts"] = 'const nav = `<nav class="menu"><a class="item">Home</a></nav>`;';
+		const { ask, analyze, list, bytes } = nativeCheckout([...views, "ui/app.ts", "ui/menu.ts"], {
+			values,
+		});
+		const analyzed = () => [...(analyze.mock.lastCall?.[1].sources.keys() ?? [])];
+		expect(await ask("Make ui/app.ts less cramped")).toContain("near ui/app.ts");
+		expect(analyzed()).toContain("ui/menu.ts");
+		expect(analyzed()).not.toContain("ui/e-view.ts");
+		// Unread scripts never push out a sibling component the known ranking keeps.
+		list.mockReturnValue([...plain, "ui/Dashboard.tsx", "ui/Sidebar.tsx"]);
+		expect(await ask("Make ui/Dashboard.tsx less cramped")).toContain("near ui/Dashboard.tsx");
+		expect(analyzed()).toContain("ui/Sidebar.tsx");
+		// If the larger read fails, the known neighbours are read alone.
+		bytes.mockRejectedValueOnce(Error("too large"));
+		expect(await ask("Make ui/Dashboard.tsx less cramped")).toContain("near ui/Dashboard.tsx");
 	});
 	it("keeps a named unsupported view from falling back to an unrelated app screen", async () => {
 		const { ask, analyze } = nativeCheckout([
@@ -142,7 +243,10 @@ describe("before the first visual edit", () => {
 			"src/email/templates/components/layout.tsx",
 			"src/landing/memory-section.ts",
 		];
-		const { ask } = nativeCheckout(app);
+		// memory-section.ts renders UI, so a "memory" term left in would take the target.
+		const values = Object.fromEntries(app.map((f) => [f, ""]));
+		values[app[3]] = 'const s = `<section class="memory"><div class="brain"></div></section>`;';
+		const { ask } = nativeCheckout(app, { values });
 		for (const prompt of [
 			"Round the corners of the map-ready email CTA.",
 			"Give the map-ready email a softer shadow.",
@@ -536,5 +640,99 @@ describe("elective design context coverage", () => {
 			partial: true,
 		});
 		expect(manualDesignEvidence("tests/fixtures/new.tsx", response)).toBe(response);
+	});
+
+	const fixture = {
+		root: "/fixture",
+		repoSlug: "fixture/app",
+		worktreeId: "tree",
+		device: "1",
+		inode: "2",
+	};
+	const analyzer = {
+		root: "/package",
+		entry: "/package/worker",
+		reader: "/package/reader",
+		designAnalysisV1: true,
+	};
+	/** Read a context answer with no hosted policy, the given VISION.md and analyzer facts. */
+	function answer(vision: string | null, facts: DesignFact[], target: string, known?: string) {
+		vi.spyOn(capture, "readDesignVision").mockResolvedValue(
+			vision === null ? { status: "absent" } : { status: "present", bytes: Buffer.from(vision) },
+		);
+		vi.spyOn(capture, "captureLocalSnapshot").mockResolvedValue(
+			snap({ "src/cart/Cart.tsx": "export const Cart = () => null;" }),
+		);
+		vi.spyOn(worker, "runDesignAnalysis").mockResolvedValue({
+			kind: "context",
+			facts,
+			partial: false,
+		});
+		vi.spyOn(scope, "sameLocalCheckout").mockReturnValue(true);
+		vi.spyOn(projection, "approvedProjection").mockRejectedValue(
+			new projection.DesignError(3, "Sign in"),
+		);
+		return readDesignContext(
+			"https://pharaoh.test",
+			fixture,
+			analyzer,
+			target,
+			undefined,
+			AbortSignal.timeout(5000),
+			known,
+		);
+	}
+	const token = { kind: "token" as const, name: "--brand", file: "src/theme.css", line: 2 };
+
+	it("labels a missing VISION.md absent and says when nothing comes from the target", async () => {
+		const result = await answer(null, [token], "src/cart/Cart.tsx");
+		expect(result.vision).toEqual({ status: "absent", text: null });
+		expect(result.checkout).toBe("/fixture");
+		expect(result.target).toEqual({ file: "src/cart/Cart.tsx", exists: true });
+		expect(result.coverage).toEqual({
+			status: "no-target-facts",
+			reason: "No component, caller or token in this answer comes from the target file.",
+		});
+		const missing = await answer(null, [token], "src/cart/Drawer.tsx");
+		expect(missing.target).toEqual({ file: "src/cart/Drawer.tsx", exists: false });
+		const about = await answer(
+			null,
+			[{ ...token, file: "src/cart/Cart.tsx" }],
+			"src/cart/Cart.tsx",
+		);
+		expect(about.coverage).toBeUndefined();
+	});
+
+	it("leaves out only the VISION.md text the caller holds and keeps the target's facts when trimming", async () => {
+		const other = "0".repeat(64);
+		const first = await answer("# Vision", [], "src/cart/Cart.tsx");
+		expect(first.vision).toMatchObject({ status: "draft", text: "# Vision" });
+		const held = (first.vision as { digest: string }).digest;
+		expect(held).toMatch(/^[a-f0-9]{64}$/);
+		const again = await answer("# Vision", [], "src/cart/Cart.tsx", held);
+		expect(again.vision).toEqual({ status: "draft", digest: held, textOmitted: true });
+		const stale = await answer("# Vision", [], "src/cart/Cart.tsx", other);
+		expect(stale.vision).toMatchObject({ text: "# Vision" });
+		const elsewhere = Array.from({ length: 15 }, (_, i) => ({ ...token, line: i + 1 }));
+		const own = { ...token, file: "src/cart/Cart.tsx", line: 40 };
+		const trimmed = agentDesignContext(
+			{ facts: [...elsewhere, own], partial: false },
+			"src/cart/Cart.tsx",
+		);
+		expect(trimmed.facts).toHaveLength(12);
+		expect(trimmed.facts[0]).toEqual(own);
+		expect(trimmed).toMatchObject({ partial: true, omitted: { token: 4 } });
+	});
+
+	it("reads the client's one verified checkout root", () => {
+		vi.spyOn(scope, "resolveLocalCheckout").mockImplementation((path) =>
+			path === "/work/tree"
+				? { kind: "checkout", checkout: { ...fixture, root: "/work/tree" } }
+				: { kind: "hosted-only" },
+		);
+		expect(rootCheckoutDirectory(["file:///work/tree", "file:///tmp/notes"], "/r")).toBe(
+			"/work/tree",
+		);
+		expect(rootCheckoutDirectory(["file:///tmp/notes", "https://x.test/"], "/r")).toBeUndefined();
 	});
 });

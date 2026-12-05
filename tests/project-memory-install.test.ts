@@ -313,6 +313,9 @@ it.each([
 	expect(cue).toContain("Contrast on dark surfaces.");
 	expect(cue).toContain('"proposalRecordVersion":1');
 	expect(cue).toContain('"approvalRevision":3');
+	// A memory note is recorded intent; only an approved policy revision is a rule.
+	expect(cue).toContain("recorded intent for its cited scope, not a design rule");
+	expect(cue).toContain('"label":"design policy approval, revision 3"');
 	expect(cue).not.toContain("NEVER");
 	expect(cue?.match(/<\/project_history>/g)).toHaveLength(1);
 	expect(send.mock.calls[0][0]).toBe("https://mcp.pharaoh.so/api/project-memory/first-prompt");
@@ -786,6 +789,8 @@ it("runs the worktree cue from the installed, activated bundle", async () => {
 					kind: "decision",
 					status: "approved",
 					summary: "Sessions restore only with membership proof.",
+					client: "codex",
+					provenance: "agent_reported",
 					createdAt: "2026-11-04T10:00:00.000Z",
 					paths: ["src/recovery.ts"],
 				},
@@ -800,7 +805,10 @@ it("runs the worktree cue from the installed, activated bundle", async () => {
 			tool_input: { command: "*** Begin Patch\n*** Update File: src/recovery.ts\n*** End Patch\n" },
 			tool_response: "Success. Updated the following files:\nM src/recovery.ts",
 		});
-		expect(edited).toContain("Sessions restore only with membership proof.");
+		// The route the record came by, marked as an agent's summary; never an author.
+		expect(edited).toContain(
+			"decision (approved, 2026-11-04, agent-reported via codex hook): Sessions restore only with membership proof.",
+		);
 	}
 	resetHookPreferences(true, home);
 	expect(run("rg 'function anotherWidget'")).toBe("");
@@ -950,6 +958,7 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	await refresh();
 	expect(launched).toHaveLength(2);
 	const shown = edit("src/recovery.ts");
+	// A record without a route (a list kept before routes were sent) names none.
 	expect(shown).toContain(
 		"decision (approved, 2026-11-04): Sessions restore only with membership proof. Why: A refresh",
 	);

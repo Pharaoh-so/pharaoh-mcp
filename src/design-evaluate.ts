@@ -1,9 +1,14 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, lstatSync } from "node:fs";
 import { open } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type DesignQuery, validDesignQuery } from "../runtime/design-contract.mjs";
+import {
+	type DesignContext,
+	type DesignQuery,
+	validDesignQuery,
+} from "../runtime/design-contract.mjs";
 import { designFile, manualDesignEvidence } from "./design-coverage.js";
 import {
 	approvedProjection,
@@ -42,13 +47,26 @@ export const DESIGN_CONTEXT_TOOL = {
 				maxLength: 128,
 				description: "Optional component or token name to prioritize",
 			},
+			knownVision: {
+				type: "string",
+				pattern: "^[a-f0-9]{64}$",
+				description:
+					"vision.digest from an earlier answer, to leave out VISION.md text you already have",
+			},
 		},
 		required: ["target"],
 		additionalProperties: false,
 	},
 	annotations: { readOnlyHint: true, destructiveHint: false },
 };
-export function localDesignCheckout() {
+/** Design facts per kind in one tool answer. The CLI prints every fact. */
+const AGENT_FACTS_PER_KIND = 12;
+
+/**
+ * The verified checkout and analyzer for one design command.
+ * @param directory - Where to look: an explicit checkout, a client root or the process directory
+ */
+export function localDesignCheckout(directory = process.cwd()) {
 	const analyzer = installedLocalAnalyzer();
 	if (!analyzer)
 		throw new DesignError(
@@ -57,11 +75,55 @@ export function localDesignCheckout() {
 		);
 	if (!analyzer.designAnalysisV1)
 		throw new DesignError(4, "This analyzer release does not support design intelligence.");
-	const evidence = resolveLocalCheckout(process.cwd(), analyzer.reader);
+	const evidence = resolveLocalCheckout(directory, analyzer.reader);
 	if (evidence.kind !== "checkout")
 		throw new DesignError(2, "Open a verified GitHub checkout to use design intelligence.");
 	return { analyzer, checkout: evidence.checkout };
 }
+/**
+ * Where design context reads when the agent names no checkout: the one verified checkout among
+ * the client's MCP roots. A desktop worktree session starts its MCP server in the main checkout,
+ * so the server's own directory can be the wrong one (QA F1).
+ * @param roots - The client's root URIs (`roots/list`)
+ * @param reader - The verified analyzer's packed reader
+ * @returns That checkout's root, or undefined when no root or several distinct checkouts verify
+ */
+export function rootCheckoutDirectory(
+	roots: readonly string[],
+	reader: string,
+): string | undefined {
+	const found = new Set<string>();
+	for (const uri of roots.slice(0, 16)) {
+		if (!URL.canParse(uri) || new URL(uri).protocol !== "file:") continue;
+		const evidence = resolveLocalCheckout(fileURLToPath(uri), reader);
+		if (evidence.kind === "checkout") found.add(evidence.checkout.root);
+	}
+	return found.size === 1 ? [...found][0] : undefined;
+}
+
+/**
+ * One tool answer's share of a design context: at most AGENT_FACTS_PER_KIND facts of each kind,
+ * the target's own facts first, with the count left out, so an answer stays within a few thousand
+ * tokens. Trimming marks the answer partial; the target's facts always survive it.
+ */
+export function agentDesignContext<T extends { facts: DesignContext["facts"]; partial: boolean }>(
+	context: T,
+	target: string,
+): T {
+	const own = (f: DesignContext["facts"][number]) =>
+		f.file === target || f.declaration?.file === target;
+	const omitted: Record<string, number> = {};
+	const kept = (["component", "caller", "token"] as const).flatMap((kind) => {
+		const all = context.facts.filter((f) => f.kind === kind);
+		if (all.length <= AGENT_FACTS_PER_KIND) return all;
+		omitted[kind] = all.length - AGENT_FACTS_PER_KIND;
+		return [...all.filter(own), ...all.filter((f) => !own(f))].slice(0, AGENT_FACTS_PER_KIND);
+	});
+	return Object.keys(omitted).length
+		? { ...context, facts: kept, partial: true, omitted }
+		: context;
+}
+
 function checkedCheckout(checkout: VerifiedCheckout, analyzer: LocalAnalyzer) {
 	if (!sameLocalCheckout(checkout, analyzer.reader))
 		throw new DesignError(2, "The checkout changed during this run. Run again.");
@@ -94,6 +156,8 @@ export async function readDesignContext(
 	target: string,
 	search: string | undefined,
 	signal: AbortSignal,
+	/** The VISION.md digest the caller already holds; its text is left out when it still matches. */
+	knownVision?: string,
 ) {
 	const query: DesignQuery = { kind: "context", target, ...(search && { search }) };
 	if (!validDesignQuery(query))
@@ -160,8 +224,25 @@ export async function readDesignContext(
 	if (checked.fingerprint !== snapshot.fingerprint)
 		throw new DesignError(2, "Saved design files changed during this run. Run again.");
 	checkedCheckout(checkout, analyzer);
+	const exists =
+		snapshot.sources.has(target) ||
+		lstatSync(join(checkout.root, target), { throwIfNoEntry: false }) !== undefined;
+	// Say so when nothing in the answer comes from the target itself (QA F2).
+	const aboutTarget = facts.facts.some((f) => f.file === target || f.declaration?.file === target);
+	const known = Boolean(latest.text !== null && knownVision && knownVision === latest.candidate);
 	return {
 		...facts,
+		...(!("coverage" in facts) &&
+			!aboutTarget && {
+				coverage: {
+					status: "no-target-facts",
+					reason: exists
+						? "No component, caller or token in this answer comes from the target file."
+						: "The target file does not exist yet. These facts come from nearby files.",
+				},
+			}),
+		checkout: checkout.root,
+		target: { file: target, exists },
 		...(approvedIntent && { approvedIntent }),
 		...(drift?.kind === "lint" && {
 			drift: { findings: drift.findings, unknown: drift.unknown, evaluated: drift.evaluated },
@@ -172,9 +253,12 @@ export async function readDesignContext(
 				? "unreadable"
 				: approvedCandidate === latest.candidate
 					? "approved"
-					: "draft",
+					: latest.candidate === "deleted" && !policy
+						? "absent"
+						: "draft",
 			...(latest.unavailable && { observation: latest.unavailable }),
-			text: latest.text,
+			...(latest.text !== null && latest.candidate && { digest: latest.candidate }),
+			...(known ? { textOmitted: true } : { text: latest.text }),
 		},
 		policyAccess: access,
 		...(policy && {

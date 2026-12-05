@@ -293,6 +293,13 @@ const MAX_MEMORY_CUES = 2;
 const MEMORY_CUE_CHARS = 1_100;
 const MAX_SHOWN_SESSIONS = 8;
 const MAX_SHOWN_RECORDS = 32;
+const ROUTES = {
+	__proto__: null,
+	"claude-code": "via claude-code hook",
+	codex: "via codex hook",
+	mcp: "via MCP",
+	manual: "revised by a person",
+};
 
 function anchoredMemory(directory, repo, binding, now) {
 	try {
@@ -320,10 +327,7 @@ function anchoredMemory(directory, repo, binding, now) {
 	}
 }
 
-/**
- * A refresh must end, and write its verdict, before the detached sender's own
- * 10-second exit (diagnostics-sender.mjs) can cut it off.
- */
+/** A refresh ends, verdict written, before the sender's 10-second exit (diagnostics-sender.mjs). */
 const ANCHORED_TIMEOUT_MS = 8_000;
 
 /** The verdict a kept list carries forward: what Pharaoh last said about giving memories back. */
@@ -345,12 +349,11 @@ function writeAnchoredMemory(directory, repo, binding, records, shown, now, verd
 }
 
 /**
- * Fetch the records that cite a file and keep them, owner-private, for five
- * minutes. The request names the repo only. A refusal or failure leaves an
- * empty list, so a repo without memory access is not asked again until it expires.
- * The list also keeps Pharaoh's last answer about giving memories back:
- * "allowed" when it answered, "locked" when the repo's plan keeps memories
- * without giving them back. A failed request keeps the answer before it.
+ * Keep the records that cite a file, owner-private, for five minutes; the request names
+ * the repo only. A refusal or failure keeps an empty list, so a repo without access is
+ * not asked again until it expires. The list keeps Pharaoh's last answer about giving
+ * memories back ("allowed", or "locked" for a plan that keeps them without giving them
+ * back); a failed request keeps the answer before it.
  */
 export async function refreshAnchoredMemory(
 	repo,
@@ -377,10 +380,9 @@ export async function refreshAnchoredMemory(
 }
 
 /**
- * Whether Pharaoh last said this repo's plan keeps memories without giving
- * them back, for this sign-in. The prompt reminder and the pilot's recall
- * lines stay out then; with no answer yet, or after a failed check, they run
- * and the server decides (VISION.md § Memory saves what a turn proved).
+ * Whether Pharaoh last said, for this sign-in, that this repo's plan keeps memories
+ * without giving them back; the prompt reminder and the pilot's recall lines stay out
+ * then. Otherwise the server decides (VISION.md § Memory saves what a turn proved).
  *
  * @param {string} repo - The checkout's GitHub repo
  * @param {{binding?: string, stateDirectory: string, now?: number}} options - The sign-in and the hook state directory
@@ -437,8 +439,8 @@ export function primeAnchoredMemory(
 
 /**
  * After an edit, show at most two kept records that cite the edited file, once
- * per conversation, with their rationale inline. Matching is local: the edited
- * path is never sent.
+ * per conversation, with their route and rationale inline. Matching is local: the
+ * edited path is never sent.
  */
 export function memoryCue(
 	input,
@@ -467,7 +469,12 @@ export function memoryCue(
 	const header = `Project memory about ${paths.filter((path) => matches.some((record) => record.paths.includes(path))).join(", ")}. These are dated notes from earlier work in ${target.repo}; check them against the current code before relying on them.`;
 	const room = Math.floor((MEMORY_CUE_CHARS - header.length) / matches.length) - 1;
 	const lines = matches.map((record) => {
-		const line = `- ${record.kind} (${record.status}, ${String(record.createdAt).slice(0, 10)}): ${record.summary}${typeof record.detail === "string" ? ` Why: ${record.detail}` : ""}`;
+		// The route, never an author (packet.ts memoryRoute).
+		const route = ROUTES[record.client];
+		const from = route
+			? `, ${record.provenance === "agent_reported" ? "agent-reported " : ""}${route}`
+			: "";
+		const line = `- ${record.kind} (${record.status}, ${String(record.createdAt).slice(0, 10)}${from}): ${record.summary}${typeof record.detail === "string" ? ` Why: ${record.detail}` : ""}`;
 		return line.length <= room
 			? line
 			: `${line.slice(0, Math.max(0, room - 60))}… (pharaoh_memory_expand ${record.id} v${record.version})`;

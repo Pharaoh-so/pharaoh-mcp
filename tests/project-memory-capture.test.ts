@@ -152,6 +152,9 @@ it("asks once when a check proves the edit, then saves the note and the observed
 	]);
 	// The ask rides on the proving check; the final reply carries the note, so Stop never blocks.
 	expect(outputs[2]).toContain("changed src/math.js and `npm test` then passed");
+	expect(outputs[2]).toContain(
+		'the decision or fix, naming the function or file, in one sentence; start a decision with "Decision:"',
+	);
 	expect(outputs[3]).toBeUndefined();
 	expect((outputs[4] as { systemMessage?: string })?.systemMessage).toContain(
 		"Undo: npx @pharaoh-so/mcp --undo-memory",
@@ -182,6 +185,7 @@ it("asks once when a check proves the edit, then saves the note and the observed
 			repo,
 			client: "claude-code",
 			kind: "lesson",
+			provenance: "agent_reported",
 			summary: "Sort numbers with a comparator in median.",
 			detail: "Default sort compares text, so 10 sorted before 9.",
 			verification: expect.stringContaining("`npm test` exited 0 after the change"),
@@ -190,6 +194,8 @@ it("asks once when a check proves the edit, then saves the note and the observed
 		},
 		{ kind: "observation", summary: "To check a change to math.js, run `npm test`." },
 	]);
+	// The procedure is what the hook observed, not the agent's words.
+	expect(saved[1]).not.toHaveProperty("provenance");
 	// A record already gone (a shared procedure undone earlier) doesn't stop the rest.
 	request.mockRejectedValueOnce(Object.assign(new Error("gone"), { rejected: true }));
 	// Rate limited: the receipt stays, so the undo can run again.
@@ -269,12 +275,16 @@ it("undoes only the newest save, and turning capture off drops what was not sent
 	expect(await undoLastCapture({ request, home })).toEqual({ undone: 1, repo });
 	expect(request).not.toHaveBeenCalled();
 	expect(fs.existsSync(join(directory, "last.json"))).toBe(true);
-	write(pending, { repo, createdAt: 3, records: [], done: [] });
+	const unsent = { operationId: memorySession, kind: "decision", provenance: "agent_reported" };
+	write(pending, { repo, createdAt: 3, records: [{ ...unsent, summary: "Unsent." }], done: [] });
 	setMemoryCapture(false, home);
 	expect([
 		fs.existsSync(join(directory, pending)),
 		fs.existsSync(join(directory, "last.json")),
 	]).toEqual([false, true]);
+	// Opted out, an agent's unsent decision never leaves the machine.
+	await sendCapture(join(directory, pending), { request, credentials });
+	expect(request).not.toHaveBeenCalled();
 });
 
 it("sees an edit made without an edit tool, and voids the proof when one follows the check", () => {
@@ -347,11 +357,20 @@ it("never repeats an earlier memory cue and still observes review edits and chec
 	);
 	// The prior cue controls prompting only; this new check must still be recorded.
 	expect(recordToolEvent({ ...input, ...bash("npm run lint") }, options)).toBeUndefined();
+	const decision =
+		"Pharaoh memory: **Decision:** Run the worker check in lint.\nWhy: The worker shares lint's parser.";
 	expect(
-		stopDecision({ ...input, ...stop(note) }, { ...options, launch })?.systemMessage,
+		stopDecision({ ...input, ...stop(decision) }, { ...options, launch })?.systemMessage,
 	).toContain("Pharaoh is saving");
 	expect(launch).toHaveBeenCalledTimes(1);
 	const saved = JSON.parse(fs.readFileSync(launch.mock.calls[0][0], "utf8"));
+	// A decision is saved as one, and stays a candidate until a person approves it.
+	expect(saved.records[0]).toMatchObject({
+		kind: "decision",
+		provenance: "agent_reported",
+		summary: "Run the worker check in lint.",
+	});
+	expect(saved.records[0]).not.toHaveProperty("status");
 	expect(JSON.stringify(saved.records)).toContain("npm run lint");
 	expect(JSON.stringify(saved.records)).toContain("src/worker.js");
 });

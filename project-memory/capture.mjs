@@ -51,9 +51,9 @@ const SECRET_SHAPED =
 	/\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA|glpat-|npm_)|(?:token|secret|passw(?:or)?d|api[_-]?key|auth|credential)\w*\s*[=:]/i;
 
 /**
- * A saved procedure leaves the machine, so its command never carries a secret: inline
- * environment (`FOO=bar npm test`) is dropped, and a command with a credential-shaped
- * string, or a long opaque word mixing letters and digits, is not kept at all.
+ * A saved procedure leaves the machine, so it carries no secret: inline environment
+ * (`FOO=bar npm test`) is dropped, and a command with a credential-shaped string or a
+ * long opaque word of letters and digits is not kept.
  */
 function withoutSecrets(text) {
 	const bare = text.replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, "");
@@ -76,6 +76,7 @@ const ZERO_FAILED =
 const GO_PACKAGE_OK = /^ok\s+\S+\s+(?:\(cached\)|[\d.]+s)\s*$/m;
 const NOTE = /^[ \t>*_]*Pharaoh memory[*_]*:[*_]*[ \t]*(.*)$/im;
 const WHY = /^[ \t>*_]*Why[*_]*:[*_]*[ \t]*/im;
+const DECISION = /^[*_]*Decision[*_]*:[*_]*\s*/i;
 
 export function captureDirectory(root) {
 	return join(root, "capture");
@@ -185,9 +186,9 @@ function turnStart(input, now) {
 }
 
 /**
- * Source files the worktree changed after `since`, by any means: an agent can edit with a
- * shell command (sed, a script) that no edit hook sees. Git decides what changed; the
- * modification time decides whether this turn changed it.
+ * Source files the worktree changed after `since` by any means, including a shell edit
+ * (sed, a script) no edit hook sees. Git decides what changed; the modification time
+ * decides whether this turn changed it.
  */
 function worktreeEdits(root, since, until) {
 	let status;
@@ -261,9 +262,8 @@ function stateName(client, input) {
 }
 
 /**
- * Record one code edit or check command in the turn's local log. The first check that
- * proves the turn returns the ask, as context for the agent; Stop asks only if that
- * did not reach the final reply.
+ * Log one code edit or check command for the turn. The first check that proves the turn
+ * returns the ask as agent context; Stop asks only if the ask missed the final reply.
  */
 export function recordToolEvent(
 	input,
@@ -364,8 +364,8 @@ export function deferCaptureForReview(
 
 function memoryNoteInstruction() {
 	return [
-		"Pharaoh memory: <what you changed and where, naming the function or file, in one sentence>",
-		"Why: <the root cause or constraint behind it, specific enough to act on later; not just that a test failed>",
+		'Pharaoh memory: <the decision or fix, naming the function or file, in one sentence; start a decision with "Decision:">',
+		"Why: <its reason: the root cause or constraint behind it, specific enough to act on later; not just that a test failed>",
 		'If nothing here is worth remembering, write "Pharaoh memory: none". No code, secrets or personal details.',
 	].join("\n");
 }
@@ -385,7 +385,7 @@ function clip(text, limit) {
 	return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), limit / 2))}…`;
 }
 
-/** The agent's note from its final message: a summary and a reason, or nothing. */
+/** The agent's note from its final message: kind, summary and reason, or nothing. */
 export function parseNote(message) {
 	if (typeof message !== "string") return;
 	const note = NOTE.exec(message);
@@ -398,10 +398,11 @@ export function parseNote(message) {
 	// The safety rules read line starts (code, transcript lines), so they see the text as
 	// written, before it is flattened onto one line.
 	if (!safeRecap(rawSummary) || !safeRecap(rawDetail)) return;
-	const summary = clip(rawSummary, 500);
+	const decision = DECISION.exec(rawSummary);
+	const summary = clip(rawSummary.slice(decision?.[0].length), 500);
 	const detail = clip(rawDetail, 1000);
 	if (!summary || !detail || /^none\b/i.test(summary)) return;
-	return { summary, detail };
+	return { summary, detail, kind: decision ? "decision" : "lesson" };
 }
 
 /** The two records a proven turn saves: the agent's note and the observed procedure. */
@@ -413,7 +414,8 @@ export function captureRecords(note, proof, client, now = Date.now()) {
 	const files = proof.paths.map((path) => basename(path)).join(", ");
 	return [
 		{
-			kind: "lesson",
+			kind: note.kind,
+			provenance: "agent_reported",
 			summary: note.summary,
 			detail: note.detail,
 			verification: clip(`\`${proof.check}\` ${evidence} after the change (${day}).`, 300),
@@ -586,10 +588,10 @@ function readPrivate(path, limit = 16_384) {
 }
 
 /**
- * Detached sender: save a pending capture, then keep a receipt for --undo-memory. The
- * first attempt pins the revision and cited refs, so a retry sends the same payload under
- * the same operation ID and Pharaoh returns the record it already saved. A refusal drops
- * the record; an unconfirmed send waits for a later Stop, up to five attempts in a day.
+ * Detached sender: save a pending capture, then keep a receipt for --undo-memory. The first
+ * attempt pins revision and refs, so a retry resends the same payload and operation ID and
+ * gets the saved record back. A refusal drops a record; an unconfirmed send retries at a
+ * later Stop, five attempts a day at most.
  */
 export async function sendCapture(
 	path,
@@ -635,7 +637,7 @@ export async function sendCapture(
 			const { id, version } = result?.record ?? {};
 			done.push({ operationId: record.operationId, ...(id && { id, version }) });
 		} catch (error) {
-			// A stale sign-in (401) and the rate limit (429) can pass later; other refusals are final.
+			// Only RETRYABLE refusals can pass later; the rest are final.
 			if (error?.rejected && !RETRYABLE.includes(error.status)) {
 				done.push({ operationId: record.operationId });
 				continue;
@@ -705,7 +707,7 @@ export async function undoLastCapture({ request = requestMemory, home = homedir(
 			);
 			if (result?.forgotten) undone += 1;
 		} catch (error) {
-			// Unconfirmed, rate limited (429) or a stale sign-in (401): keep the rest for a retry.
+			// Unconfirmed or RETRYABLE: keep the rest for a retry.
 			if (!error?.rejected || RETRYABLE.includes(error.status)) {
 				atomicWrite(receipt, JSON.stringify({ repo: data.repo, records, at: latest.at }));
 				throw error;
