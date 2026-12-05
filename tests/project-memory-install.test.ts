@@ -58,6 +58,7 @@ import {
 	readHookPreferences,
 	resetHookPreferences,
 	setChangeReview,
+	setMemoryCapture,
 	writeHookPreferences,
 } from "../project-memory/preferences.mjs";
 import {
@@ -69,6 +70,7 @@ import {
 } from "../project-memory/setup.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
 import {
+	firstPromptHistory,
 	firstPromptMemory,
 	firstPromptRequest,
 	localWorktreeDiagnosticsReady,
@@ -318,6 +320,18 @@ it.each([
 	expect(cue).toContain('"label":"design policy approval, revision 3"');
 	expect(cue).not.toContain("NEVER");
 	expect(cue?.match(/<\/project_history>/g)).toHaveLength(1);
+	// The approval comes without its rule's text, so it never prompts a question; an explicit
+	// request against an effective rule is told it needs the authenticated approval. A note can.
+	const policy =
+		"This cue has no rule text, so an approval reason alone never calls for a question.";
+	expect(cue).toContain(policy);
+	expect(cue).toContain("say that changing the rule needs the existing authenticated approval");
+	const note =
+		"Ask before departing from an approved note only when you have verified its behaviour";
+	expect(cue).toContain(note);
+	const notesOnly = render?.({ ...design, target: "ui/Other.tsx" });
+	expect(notesOnly).toContain(note);
+	expect(notesOnly).not.toContain(policy);
 	expect(send.mock.calls[0][0]).toBe("https://mcp.pharaoh.so/api/project-memory/first-prompt");
 	expect(JSON.parse(send.mock.calls[0][1].body as string)).toEqual({ repo });
 	expect(
@@ -359,8 +373,13 @@ it.each([
 	expect(launch).toHaveBeenCalledTimes(1);
 	writeCredentials({ ...credentials, project_memory_session: randomUUID() }, path);
 	expect(render?.(design)).toBe("");
+	// Recorded history offers to write an answer into a commit only while capture runs.
+	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(true);
+	setMemoryCapture(false, home);
+	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(false);
 	send.mockClear();
 	writeHookPreferences({ [client]: { memory: false } }, home);
+	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(false);
 	expect(await read()).toBeUndefined();
 	expect(send).not.toHaveBeenCalled();
 });
