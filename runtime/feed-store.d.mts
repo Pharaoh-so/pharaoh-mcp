@@ -10,6 +10,8 @@ export interface FeedOptions {
 	credentialsPath?: string;
 	/** Clock used by lifecycle tests. */
 	now?: () => number;
+	/** The caller's deadline: a held lock is retried briefly until it returns true. */
+	late?: () => boolean;
 }
 export interface FeedConnection {
 	/** Optional OS process instance owning this locally negotiated connection. */

@@ -18,6 +18,7 @@ import {
 	privateFeedPath,
 	readFeedJSON,
 	removeFeedFile,
+	retryFeedLock,
 	writeFeedJSON,
 } from "./feed-io.mjs";
 import {
@@ -385,6 +386,8 @@ export function shareFindingRefusal(finding) {
 /** Create a bounded feed store. A busy/unsafe local store quietly refuses optional context work. */
 export function createFeedStore(options = {}) {
 	const now = options.now ?? Date.now;
+	// Required writes wait their turn for a held lock; a hook passes its deadline here.
+	const lock = (dir, operation, name) => retryFeedLock(dir, operation, name, now, options.late);
 	const root = feedRoot(options);
 	const directory = (name, create = false) =>
 		create ? ensureFeedDirectory(join(ensureFeedRoot(options), name)) : join(root, name);
@@ -609,7 +612,7 @@ export function createFeedStore(options = {}) {
 		return attempt(() => {
 			const dir = directory("state", true);
 			return (
-				feedLock(
+				lock(
 					dir,
 					() => {
 						if (
@@ -663,7 +666,6 @@ export function createFeedStore(options = {}) {
 						return guard.captureOnly && !stableHead ? false : result;
 					},
 					`${cohort}.lock`,
-					now(),
 				) ?? false
 			);
 		});
@@ -850,6 +852,7 @@ export function createFeedStore(options = {}) {
 			let removed = 0;
 			for (let i = 0; i < Math.min(limit, candidates.length); i++) {
 				const cohort = candidates[(cursor + i) % candidates.length];
+				// Optional cleanup: a cohort held by a hook waits for the next sweep.
 				feedLock(
 					directory("state", true),
 					() => {
@@ -923,9 +926,7 @@ export function createFeedStore(options = {}) {
 		});
 	}
 	function registry(operation) {
-		return attempt(
-			() => feedLock(ensureFeedRoot(options), operation, "registry.lock", now()) ?? false,
-		);
+		return attempt(() => lock(ensureFeedRoot(options), operation, "registry.lock") ?? false);
 	}
 	const api = {
 		recordFeedConnection(connection) {
@@ -1715,7 +1716,7 @@ export function createFeedStore(options = {}) {
 				if (!COHORT.test(input.cohort)) return false;
 				return attempt(
 					() =>
-						feedLock(
+						lock(
 							directory("state", true),
 							() => {
 								const current = load(input.cohort);
@@ -1733,7 +1734,6 @@ export function createFeedStore(options = {}) {
 								return true;
 							},
 							`${input.cohort}.lock`,
-							now(),
 						) ?? false,
 				);
 			}

@@ -28,3 +28,11 @@ export function feedLock<T>(
 	name?: string,
 	now?: number,
 ): T | null;
+/** Take a lock with a bounded retry, stopping once `late()` is true; null when it stayed held. */
+export function retryFeedLock<T>(
+	directory: string,
+	operation: () => T,
+	name: string,
+	now: () => number,
+	late?: () => boolean,
+): T | null;

@@ -123,6 +123,36 @@ export function removeFeedFile(path) {
 		if (error.code !== "ENOENT") throw error;
 	}
 }
+// Sibling workers and parallel tool calls fire hooks within the same millisecond.
+const LOCK_ATTEMPTS = 8;
+const LOCK_RETRY_MS = 2;
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Take a filesystem lock, retrying briefly while another process holds it, so concurrent
+ * hooks take turns instead of one dropping its boundary. Synchronous, like `feedLock`.
+ * @param now Clock read before each attempt, for stale-lock checks.
+ * @param late Stops retrying once it returns true: the caller's own deadline.
+ * @returns the operation's result, or null when the lock stayed held.
+ */
+export function retryFeedLock(directory, operation, name, now, late = () => false) {
+	for (let attempt = 1; ; attempt++) {
+		// An operation may itself return null, so contention is "never ran", not a null result.
+		let ran = false;
+		const result = feedLock(
+			directory,
+			() => {
+				ran = true;
+				return operation();
+			},
+			name,
+			now(),
+		);
+		if (ran) return result;
+		if (attempt >= LOCK_ATTEMPTS || late()) return null;
+		Atomics.wait(SLEEP, 0, 0, LOCK_RETRY_MS);
+	}
+}
 /** Try one filesystem lock; contention drops optional work instead of waiting. */
 export function feedLock(directory, operation, name = "feed.lock", now = Date.now()) {
 	privateFeedPath(directory, true);

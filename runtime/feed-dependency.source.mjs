@@ -24,11 +24,11 @@ import {
 	ensureFeedDirectory,
 	ensureFeedRoot,
 	feedHash,
-	feedLock,
 	feedRoot,
 	privateFeedPath,
 	readFeedJSON,
 	removeFeedFile,
+	retryFeedLock,
 	writeFeedJSON,
 } from "./feed-io.mjs";
 import { FEED_COUNT_MAX, FEED_WORKERS_MAX } from "./runtime-contract.mjs";
@@ -59,7 +59,6 @@ const MAX_NOTICE_BYTES = 200;
 // File reads per boundary: two ordinary checks, more to pin down an ambiguous window.
 const CHECKS = 2;
 const AMBIGUOUS_CHECKS = 4;
-const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 // Expired roots reported per prune; the rest wait for a later prune, so a hook stays fast.
 const MAX_REPORTS = 2;
 const COUNTERS = Object.freeze([
@@ -734,17 +733,6 @@ function boundedEntries(directory, limit = 256) {
 	}
 }
 
-/** Take one recipient's lock, retrying briefly; parallel tool calls share a recipient. */
-function withLock(directory, name, operation, now, late) {
-	for (let attempt = 0; attempt < 8; attempt++) {
-		const result = feedLock(directory, operation, `${name}.lock`, now());
-		if (result !== null) return result;
-		if (late()) return null;
-		Atomics.wait(SLEEP, 0, 0, 2);
-	}
-	return null;
-}
-
 /**
  * Before any other work at a possibly-writing child boundary, leave a mark. If the hook
  * stops early, the recipient's next completed boundary treats this window as ambiguous.
@@ -1152,9 +1140,9 @@ export function advanceDependencyFeed(input) {
 		if (!dirs) return null;
 		const name = recipientName(dirs.rootKey, agentId);
 		let pruneDue = false;
-		const result = withLock(
+		// Parallel tool calls share a recipient, so its lock retries briefly.
+		const result = retryFeedLock(
 			dirs.rootDir,
-			name,
 			() => {
 				const time = now();
 				const state = loadState(join(dirs.rootDir, `${name}.json`), authorization, time);
@@ -1219,6 +1207,7 @@ export function advanceDependencyFeed(input) {
 							: null,
 				};
 			},
+			`${name}.lock`,
 			now,
 			late,
 		);
@@ -1235,9 +1224,8 @@ function claimMutation(claim, operation) {
 	if (!claim || !UUID.test(claim.id ?? "")) return false;
 	try {
 		return (
-			withLock(
+			retryFeedLock(
 				claim.rootDir,
-				claim.name,
 				() => {
 					const file = join(claim.rootDir, `${claim.name}.json`);
 					const time = claim.now();
@@ -1247,8 +1235,8 @@ function claimMutation(claim, operation) {
 					if (result === "read") return true;
 					return result && saveState(claim.rootDir, `${claim.name}.json`, state);
 				},
+				`${claim.name}.lock`,
 				claim.now,
-				() => false,
 			) ?? false
 		);
 	} catch {
