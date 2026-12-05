@@ -47,8 +47,15 @@ interface FeedCompatibility {
 		| "registration-unavailable"
 		| "registry-suppressed"
 		| "unavailable";
-	/** Allowlisted builds from live connection metadata, not individual worker identities. */
-	observedProfiles: Array<{ client: "codex" | "claude-code"; version: string }>;
+	/**
+	 * Admitted builds from live connection metadata, not worker identities; untested-version is a
+	 * later patch without its own fixture.
+	 */
+	observedProfiles: Array<{
+		client: "codex" | "claude-code";
+		version: string;
+		qualification: "qualified" | "untested-version";
+	}>;
 }
 
 /** Current, authorized local delivery counts for one cohort. */
@@ -241,16 +248,19 @@ function compatibility(
 				? profile.reason
 				: "unavailable",
 		);
-	const versions = new Set<string>();
-	// Never display arbitrary build names or versions reported by a client.
+	const versions = new Map<string, "qualified" | "untested-version">();
+	// Never display arbitrary build names or versions reported by a client: only the ones the
+	// classifier admits, which are exact qualified versions or bounded numeric later patches.
 	for (const entry of live) {
 		if (!record(entry) || entry.state !== "initialized") continue;
 		const match = classifyFeedProfile(entry.name, entry.clientVersion, "PostToolUse");
-		if (match?.client === client) versions.add(match.version);
+		if (match?.client === client) versions.set(match.version, match.qualification ?? "qualified");
 	}
 	return {
 		...result("eligible", "compatible"),
-		observedProfiles: [...versions].sort().map((version) => ({ client, version })),
+		observedProfiles: [...versions.keys()]
+			.sort()
+			.map((version) => ({ client, version, qualification: versions.get(version) ?? "qualified" })),
 	};
 }
 

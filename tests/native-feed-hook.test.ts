@@ -30,7 +30,12 @@ import {
 	resolveFeedProfile,
 } from "../runtime/feed-identity.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
-import { TESTED_FEED_PROFILES } from "../runtime/feed-profiles.mjs";
+import {
+	classifyFeedProfile,
+	DENIED_FEED_VERSIONS,
+	isLaterPatch,
+	TESTED_FEED_PROFILES,
+} from "../runtime/feed-profiles.mjs";
 import { liveRecapRevision, summarizeFeedRuns } from "../runtime/feed-recap.mjs";
 import {
 	createFeedStore,
@@ -484,6 +489,43 @@ describe("observed native payload contracts", () => {
 				client === "codex" ? `codex-${version}.json` : `claude-code-${version}.json`,
 			).sort(),
 		);
+	});
+
+	it("admits a later 2.1 patch of Claude Code as untested-version, and nothing else unqualified", () => {
+		const event = "PostToolUse";
+		expect(classifyFeedProfile("claude-code", "2.1.338", event)).toMatchObject({
+			client: "claude-code",
+			version: "2.1.338",
+			qualification: "untested-version",
+		});
+		const qualified = classifyFeedProfile("claude-code", "2.1.337", event);
+		expect(qualified).toMatchObject({ client: "claude-code", version: "2.1.337" });
+		expect(qualified).not.toHaveProperty("qualification");
+		// Older gaps, a new minor or major, and anything not a plain release need qualifying.
+		for (const version of [
+			"2.1.333",
+			"2.1.326",
+			"2.2.0",
+			"3.0.0",
+			"2.1.338-beta",
+			"2.1.0338",
+			"2.1",
+		])
+			expect(classifyFeedProfile("claude-code", version, event)).toBeNull();
+		// Only the same major counts, and only a client named claude-code can be one.
+		for (const version of ["3.1.338", "1.1.338"])
+			expect(classifyFeedProfile("claude-code", version, event)).toBeNull();
+		for (const name of ["codex-mcp-client", "another-client"])
+			expect(classifyFeedProfile(name, "2.1.338", event)).toBeNull();
+		expect(classifyFeedProfile("codex-mcp-client", "0.166.1", event)).toBeNull();
+		expect(classifyFeedProfile("claude-code", "2.1.338", "Stop")).toBeNull();
+		expect(classifyFeedProfile("claude-code", "2.1.338", event, "other-contract")).toBeNull();
+		// A release that failed qualification is denied by exact version.
+		expect(isLaterPatch("2.1.338", ["2.1.337"], ["2.1.338"])).toBe(false);
+		expect(isLaterPatch("2.1.339", ["2.1.337"], ["2.1.338"])).toBe(true);
+		// A denied build is never also a qualified one.
+		const qualifiedVersions = TESTED_FEED_PROFILES.map(({ version }) => version);
+		expect(DENIED_FEED_VERSIONS.filter((v) => qualifiedVersions.includes(v))).toEqual([]);
 	});
 
 	it("keeps warmed compatibility and startup-inclusive delivery within their latency budgets", async () => {

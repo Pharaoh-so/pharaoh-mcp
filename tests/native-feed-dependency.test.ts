@@ -64,14 +64,18 @@ afterEach(() => {
 	for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
-async function feed(mode: string | null = "1", client: Client = "claude-code") {
+async function feed(
+	mode: string | null = "1",
+	client: Client = "claude-code",
+	version = "2.1.334",
+) {
 	let clock = Date.now();
 	const now = () => clock;
 	const install = await nativeInstallation(now, REPO, "private-access", client);
 	const { home, credentialsPath, checkout, generation: signIn, cohort, store } = install;
 	homes.push(home);
 	const [name, clientVersion] =
-		client === "codex" ? ["codex-mcp-client", "0.166.0"] : ["claude-code", "2.1.334"];
+		client === "codex" ? ["codex-mcp-client", "0.166.0"] : ["claude-code", version];
 	const connection = fixtureConnection(cohort, signIn, checkout, { client, name, clientVersion });
 	expect(store.recordFeedConnection(connection)).toBe(true);
 	const proof = () => fixtureProof(signIn, checkout, clock, { owner: 456, repo: REPO, epoch: 1 });
@@ -152,6 +156,61 @@ async function feed(mode: string | null = "1", client: Client = "claude-code") {
 }
 
 type Feed = Awaited<ReturnType<typeof feed>>;
+
+describe("a later Claude Code patch nobody has qualified yet", () => {
+	const notice = "Pharaoh: src/api.ts changed on disk after you read it (1 line, writer unknown).";
+	type Payload = Record<string, unknown> & { tool_response?: { file?: Record<string, unknown> } };
+	/** A reader, a live sibling, an out-of-band change, then the reader's next boundary. */
+	async function heard(version: string, change: (payload: Payload) => object = (p) => p) {
+		const f = await feed("1", "claude-code", version);
+		f.put("src/api.ts", "export type Order = { id: string };\n");
+		f.put("src/other.ts", "export const other = 1;\n");
+		f.start(A, B);
+		f.hook(change(f.read(A, "src/api.ts") as Payload));
+		f.put("src/api.ts", "export type Order = { id: number };\n");
+		return f.hook(change(f.read(A, "src/other.ts") as Payload)).notices;
+	}
+
+	it("delivers on a later 2.1 patch, and not on an older build or a new minor", async () => {
+		expect(await heard("2.1.338")).toEqual([notice]);
+		expect(await heard("2.1.333")).toEqual([]);
+		expect(await heard("2.2.0")).toEqual([]);
+	});
+
+	// An untested build whose payload shape changed must stay quiet, never guess.
+	it.each([
+		[
+			// Each change below would deliver if its own check were removed.
+			"a renamed result field",
+			(p: Payload) => ({ ...p, tool_response: { type: "text", files: p.tool_response?.file } }),
+		],
+		[
+			"a changed result type",
+			(p: Payload) => ({ ...p, tool_response: { ...p.tool_response, type: "image" } }),
+		],
+		[
+			"a result for a different file than the one requested",
+			(p: Payload) => ({
+				...p,
+				tool_input: {
+					file_path: String(p.tool_response?.file?.filePath).replace(/\.ts$/, ".elsewhere.ts"),
+				},
+			}),
+		],
+		[
+			// The #1921 kind of change: a count that agrees with neither counting rule.
+			"changed line-count semantics",
+			(p: Payload) => ({
+				...p,
+				tool_response: { ...p.tool_response, file: { ...p.tool_response?.file, numLines: 99 } },
+			}),
+		],
+		["a missing child id", ({ agent_id: _agent, ...rest }: Payload) => rest],
+		["a malformed session id", (p: Payload) => ({ ...p, session_id: "not a session" })],
+	])("stays quiet on %s", async (_name, change) => {
+		expect(await heard("2.1.338", change)).toEqual([]);
+	});
+});
 
 describe("dependency feed delivery", () => {
 	it("tells every verified reader at its next boundary, and nobody else, once", async () => {

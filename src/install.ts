@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { nativeFeedHooksReady, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
-import { TESTED_FEED_PROFILES } from "../runtime/feed-profiles.mjs";
+import { classifyFeedProfile } from "../runtime/feed-profiles.mjs";
 import { LAUNCHER_NAME } from "../runtime/launcher-v1.mjs";
 import {
 	automaticRuntimeIntent,
@@ -1212,11 +1212,10 @@ async function installFeedHook(
 	dependencies.nativeFeedHooks(client, hookPath, hookOptions);
 	if (!options.offerNativeDelegation || scope.kind !== "global") return undefined;
 	const target = run.targets.find((target) => target.client === client && target.cli);
+	const name = client === "codex" ? "codex-mcp-client" : "claude-code";
 	if (
 		!target?.version ||
-		!TESTED_FEED_PROFILES.some(
-			(profile) => profile.client === client && profile.version === target.version,
-		)
+		classifyFeedProfile(name, target.version, "PostToolUse")?.client !== client
 	)
 		return undefined;
 	const eligible = () =>

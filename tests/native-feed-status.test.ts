@@ -96,7 +96,7 @@ describe("native feed status", () => {
 			repo: "fixture/repo",
 			compatibility: "eligible",
 			compatibilityReason: "compatible",
-			observedProfiles: [{ client: "codex", version: "0.166.0" }],
+			observedProfiles: [{ client: "codex", version: "0.166.0", qualification: "qualified" }],
 			queuedEvents: 1,
 			recipients: 2,
 			claimedEvents: 1,
@@ -299,6 +299,48 @@ describe("native feed status", () => {
 		expect(result.cohorts.some((view) => view.sessionRecap.runs.length < 8)).toBe(true);
 		expect(Buffer.byteLength(`${JSON.stringify(result, null, 2)}\n`)).toBeLessThanOrEqual(65_536);
 	}, 20_000);
+
+	it("labels each live Claude Code build qualified or untested-version", async () => {
+		const claude = await nativeInstallation(
+			Date.now,
+			"fixture/repo",
+			"fixture-access",
+			"claude-code",
+		);
+		try {
+			writeFileSync(join(claude.checkout, ".git", "HEAD"), "ref: refs/heads/main\n");
+			// Two windows on different patches of one line share the cohort.
+			for (const clientVersion of ["2.1.338", "2.1.337"])
+				expect(
+					claude.store.recordFeedConnection(
+						fixtureConnection(claude.cohort, claude.generation, claude.checkout, {
+							client: "claude-code",
+							name: "claude-code",
+							clientVersion,
+						}),
+					),
+				).toBe(true);
+			const access = fixtureProof(claude.generation, claude.checkout, Date.now(), {
+				owner: 456,
+				repo: "fixture/repo",
+				epoch: 1,
+			});
+			expect(claude.store.putAccessProof({ cohort: claude.cohort, proof: access })).toBe(true);
+			const status = nativeFeedStatus({
+				home: claude.home,
+				credentialsPath: claude.credentialsPath,
+			});
+			expect(status.cohorts[0]).toMatchObject({
+				compatibility: "eligible",
+				observedProfiles: [
+					{ client: "claude-code", version: "2.1.337", qualification: "qualified" },
+					{ client: "claude-code", version: "2.1.338", qualification: "untested-version" },
+				],
+			});
+		} finally {
+			rmSync(claude.home, { recursive: true, force: true });
+		}
+	});
 
 	it("does not create any files when native feed state is absent", () => {
 		const absent = join(home, "absent");

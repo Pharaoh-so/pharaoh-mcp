@@ -224,7 +224,7 @@ describe("NPX developer install", () => {
 	});
 
 	it.skipIf(typeof process.getuid !== "function")(
-		"offers delegation only for enabled managed hooks on an exact detected CLI build",
+		"offers delegation only for enabled managed hooks on a qualified or later-patch CLI build",
 		async () => {
 			const offer = vi.fn<NonNullable<InstallOptions["offerNativeDelegation"]>>(async () => null);
 			const hooks = vi.fn(syncNativeFeedHooks);
@@ -270,6 +270,12 @@ describe("NPX developer install", () => {
 			offer.mockClear();
 			expect(await runInstall(install)).toBe(0);
 			expect(offer).not.toHaveBeenCalled();
+
+			// 2.1.329 is an older build nobody qualified; a later patch of the newest qualified
+			// line is offered, as untested-version, through the same classifier the feed uses.
+			targets[1].version = "2.1.338";
+			expect(await runInstall(install)).toBe(0);
+			expect(offer.mock.calls).toEqual([["claude-code", "2.1.338", expect.any(Function)]]);
 		},
 	);
 
