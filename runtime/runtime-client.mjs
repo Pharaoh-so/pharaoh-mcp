@@ -15,7 +15,7 @@ import {
 	supportsAutomaticRuntimeHooks,
 	syncRuntimeHooks,
 	updateRuntimeHooks,
-} from "./runtime-hooks.mjs";
+} from "./runtime-hook-settings.mjs";
 import { nativeRegistration, updateNativeSessionState } from "./runtime-metadata.mjs";
 import {
 	EVENT_TTL_MS,

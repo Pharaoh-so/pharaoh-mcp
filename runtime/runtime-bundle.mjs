@@ -5,12 +5,12 @@ import { join } from "node:path";
 import { installMemoryBundle } from "../project-memory/bundle.mjs";
 import { ensureRuntimeRoot } from "./runtime-storage.mjs";
 
-const FILES = [
+export const RUNTIME_BUNDLE_FILES = [
 	"runtime-hook.mjs",
 	"runtime-client.mjs",
 	"pharaoh-tls.mjs",
 	"runtime-contract.mjs",
-	"runtime-hooks.mjs",
+	"runtime-hook-settings.mjs",
 	"runtime-native.mjs",
 	"runtime-metadata.mjs",
 	"runtime-storage.mjs",
@@ -20,7 +20,7 @@ const FILES = [
 
 /** Install the content-addressed, owner-private observer and return its executable path. */
 export function installRuntimeBundle(home, packageRoot = new URL("../", import.meta.url)) {
-	const files = FILES.map((name) => [
+	const files = RUNTIME_BUNDLE_FILES.map((name) => [
 		name,
 		readFileSync(new URL(`runtime/${name}`, packageRoot)).toString("base64"),
 	]);

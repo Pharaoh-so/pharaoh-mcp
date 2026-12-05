@@ -505,9 +505,11 @@ describe("NPX developer install", () => {
 		const startAgent = vi.fn(async () => true);
 		const dependencies = { ask, choose, startAgent };
 		expect(await runFixture({ dependencies }, ["claude", "codex"])).toBe(0);
-		// The whole summary: who's connected, the hook Codex has to trust, then one command per agent.
-		expect(output).toHaveLength(4);
-		expect(output.slice(2)).toEqual([
+		// Summary: connected, Codex hook trust, other-client URL, then one command per agent.
+		expect(output).toEqual([
+			"✓ Connected to Claude Code and Codex",
+			"! Codex: trust the Pharaoh hook in /hooks",
+			"Other MCP clients: https://mcp.pharaoh.so/mcp",
 			`Start: claude "${SETUP_TOOL_PROMPT}"`,
 			`Start: codex "${SETUP_TOOL_PROMPT}"`,
 		]);
@@ -1491,7 +1493,34 @@ describe("NPX developer install", () => {
 			},
 		});
 		expect([code, started]).toEqual([1, []]);
-		expect(output.join("\n")).toContain("Run it on their computer instead");
+		expect(output.join("\n")).toContain(
+			"Pharaoh: no Claude Code, Codex, Claude Desktop or Cursor on this computer, so there's nothing to connect.",
+		);
+	});
+
+	it("prints the hosted MCP URL for other clients after a successful connect", async () => {
+		await installWith({
+			authenticate: async () => ({ credentials: CREDENTIALS }),
+		});
+		expect(output.join("\n")).toContain("Other MCP clients: https://mcp.pharaoh.so/mcp");
+	});
+
+	it("configures a Cursor-only machine with the install server's MCP URL", async () => {
+		const cursorPath = join(home, ".cursor", "mcp.json");
+		const server = "https://staging.pharaoh.test";
+		const code = await runFixture({
+			server,
+			dependencies: {
+				discover: () => [{ client: "cursor" as const, path: cursorPath }],
+				authenticate: async () => ({ credentials: CREDENTIALS }),
+			},
+		});
+		expect(code).toBe(0);
+		expect(JSON.parse(readFileSync(cursorPath, "utf8"))).toEqual({
+			mcpServers: { pharaoh: { url: `${server}/mcp` } },
+		});
+		expect(output.join("\n")).toContain("✓ Connected to Cursor");
+		expect(output.join("\n")).toContain(`Other MCP clients: ${server}/mcp`);
 	});
 
 	// Breaks when the sign-in box shows the bare activation page instead of the link with the code

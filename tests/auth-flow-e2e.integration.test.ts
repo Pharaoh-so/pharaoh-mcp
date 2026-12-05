@@ -970,7 +970,7 @@ describe("auth-flow E2E", () => {
 		if (scenario.code !== 0) expect(stderr).not.toBe("");
 		if (scenario.code === 3) {
 			expect(stderr).toContain(
-				"Pharaoh: not signed in. Run npx @pharaoh-so/mcp in a terminal on a computer with Claude Code, Codex or Claude Desktop to sign in.\nOther ways to connect: https://pharaoh.so/docs\n",
+				"Pharaoh: not signed in. Run npx @pharaoh-so/mcp in a terminal on a computer with Claude Code, Codex, Claude Desktop or Cursor to sign in.\nOther ways to connect: https://pharaoh.so/docs\n",
 			);
 		}
 		if (scenario.preservesCredentials !== undefined)

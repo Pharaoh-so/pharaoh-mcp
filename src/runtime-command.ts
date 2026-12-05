@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import { installRuntimeBundle } from "../runtime/runtime-bundle.mjs";
 import {
 	attachRuntimeTarget,
@@ -191,6 +192,7 @@ export async function enableInstalledRuntime(
 	if (!canActivate()) return false;
 	return enableRuntime(deviceApproval.client, server, installRuntimeBundle(), {
 		...options,
+		privatePaths: ensureLocalPrivatePaths,
 		clientBuild: installedBuild(deviceApproval.client),
 		proxyBuild: getPackageVersion(),
 		deviceApproval,
@@ -208,6 +210,7 @@ export async function attachInstalledRuntime(
 	if (!canActivate()) return false;
 	return attachRuntimeTarget(client, installRuntimeBundle(), {
 		...options,
+		privatePaths: ensureLocalPrivatePaths,
 		canActivate,
 		clientBuild: installedBuild(client),
 		proxyBuild: getPackageVersion(),
@@ -298,6 +301,7 @@ export async function runRuntimeCommand(args: string[]): Promise<number> {
 	}
 	const enabled = await enableRuntime(client, server, installRuntimeBundle(), {
 		scope,
+		privatePaths: ensureLocalPrivatePaths,
 		clientBuild: installedBuild(client),
 		proxyBuild: getPackageVersion(),
 		onApproval: (url, reference) => {

@@ -52,6 +52,7 @@ import {
 	type Progress,
 	pickOption,
 	printLines,
+	remoteMcpUrl,
 	resolveSseUrl,
 	showProgress,
 	tokenToCredentials,
@@ -187,7 +188,7 @@ function agentCommand(agent: AgentLaunch): string {
 
 /** What a computer with no supported client hears, instead of a sign-in it couldn't use. */
 const NO_AGENT_HERE = [
-	"Pharaoh: no Claude Code, Codex or Claude Desktop on this computer, so there's nothing to connect.",
+	"Pharaoh: no Claude Code, Codex, Claude Desktop or Cursor on this computer, so there's nothing to connect.",
 	"Running this for someone else? Run it on their computer instead.",
 	OTHER_WAYS_TO_CONNECT,
 ];
@@ -551,8 +552,8 @@ interface ConnectedInstall extends InstallPlan {
 	/** The launch every registration and hook names. */
 	configuredLaunch: LaunchConfig;
 	outcomes: ClientOutcome[];
-	/** Coding clients (not Claude Desktop) this install configured or found configured. */
-	codingClients: ClientId[];
+	/** Stdio coding clients (Claude Code / Codex) this install configured or found configured. */
+	codingClients: Array<"claude-code" | "codex">;
 	/** Claude Code's Global hooks name this machine's hook entry, not its paths (portableHooks). */
 	portable: boolean;
 	/** Lines the summary prints after the client list. */
@@ -720,6 +721,7 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 		migrateLegacy,
 		scope,
 		nativeFeed: true,
+		remoteMcpUrl: remoteMcpUrl(options.server),
 	});
 	const desktopRestarted = await restartOpenDesktop(
 		plan,
@@ -948,15 +950,13 @@ async function restartOpenDesktop(
 	return desktopRestarted;
 }
 
-/** The coding clients (not Claude Desktop) whose registration is configured. */
-function codingClientsOf(outcomes: ClientOutcome[]): ClientId[] {
-	return outcomes
-		.filter(
-			(outcome) =>
-				outcome.client !== "claude-desktop" &&
-				(outcome.status === "configured" || outcome.status === "already-configured"),
-		)
-		.map((outcome) => outcome.client);
+/** The coding clients (stdio proxy + hooks) whose registration is configured. */
+function codingClientsOf(outcomes: ClientOutcome[]): Array<"claude-code" | "codex"> {
+	return outcomes.flatMap((outcome) => {
+		if (outcome.client !== "claude-code" && outcome.client !== "codex") return [];
+		if (outcome.status !== "configured" && outcome.status !== "already-configured") return [];
+		return [outcome.client];
+	});
 }
 
 /** The families a portable hook command names: this machine's entry must run every one. */
@@ -1049,14 +1049,10 @@ async function installHooks(run: ConnectedInstall): Promise<void> {
 	const analyzer =
 		options.server === DEFAULT_SERVER ? dependencies.localAnalyzer(managedProxyRoot) : undefined;
 	if (options.server === DEFAULT_SERVER)
-		await dependencies.updateNotice(
-			codingClients.filter(
-				(client): client is "claude-code" | "codex" =>
-					client === "claude-code" || client === "codex",
-			),
-			configuredLaunch.command,
-			{ scope, portable: run.portable },
-		);
+		await dependencies.updateNotice(codingClients, configuredLaunch.command, {
+			scope,
+			portable: run.portable,
+		});
 	if (analyzer) syncWorktreeHooks(run, managedProxyRoot);
 	// The feed is independent of analyzer, memory, and runtime-analytics enrollment.
 	if (process.platform === "win32" && codingClients.length)
@@ -1117,7 +1113,7 @@ function reportDeadHooks({
 			`${foreign === 1 ? "1 Pharaoh hook from another machine is" : `${foreign} Pharaoh hooks from another machine are`} inactive here; run ${INSTALL_COMMAND} on that machine to finish.`,
 		);
 	for (const [index, outcome] of outcomes.entries()) {
-		if (outcome.client === "claude-desktop") continue;
+		if (outcome.client !== "claude-code" && outcome.client !== "codex") continue;
 		const dead = dependencies.deadHooks(outcome.client, { scope });
 		if (!dead.length) continue;
 		const hooks = dead.length === 1 ? "1 Pharaoh hook" : `${dead.length} Pharaoh hooks`;
@@ -1158,7 +1154,7 @@ async function installFeedHooks(
 		const feed = outcome.nativeFeed;
 		if (
 			!feed ||
-			outcome.client === "claude-desktop" ||
+			(outcome.client !== "claude-code" && outcome.client !== "codex") ||
 			!codingClients.includes(outcome.client) ||
 			!feedClients.includes(outcome.client)
 		)
@@ -1313,7 +1309,6 @@ async function attachRuntimeAnalytics(run: ConnectedInstall): Promise<void> {
 	const { options, dependencies, scope } = run;
 	if (options.skipRuntime || options.server !== DEFAULT_SERVER) return;
 	for (const client of run.codingClients) {
-		if (client !== "claude-code" && client !== "codex") continue;
 		if (run.runtimeInstallations.some((intent) => intent.client === client)) continue;
 		try {
 			await dependencies.attachRuntime(client, runtimeActivatable(run, client), { scope });
@@ -1331,6 +1326,7 @@ async function attachRuntimeAnalytics(run: ConnectedInstall): Promise<void> {
  * @returns The connected clients' outcomes.
  */
 function writeSummary({
+	options,
 	dependencies,
 	outcomes,
 	notes,
@@ -1348,6 +1344,8 @@ function writeSummary({
 		codexHookUntrusted(dirname(codex.path))
 	)
 		write("! Codex: trust the Pharaoh hook in /hooks");
+	// Always print once for editors install does not auto-write (VS Code, Windsurf, …).
+	write(`Other MCP clients: ${remoteMcpUrl(options.server)}`);
 	return connected;
 }
 
