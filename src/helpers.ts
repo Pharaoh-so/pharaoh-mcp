@@ -341,6 +341,48 @@ async function dropTypedAhead(input: NodeJS.ReadableStream): Promise<void> {
 	input.pause();
 }
 
+/** Top-level flags that take a following value on the install/proxy fallthrough path. */
+const TOP_LEVEL_FLAGS_WITH_VALUE = new Set([
+	"--server",
+	"--feed-client",
+	"--feed-registration",
+	"--scope",
+	"--path",
+	"--install-scope",
+	"--install-root",
+	"--client",
+]);
+
+/** Top-level flags allowed when falling through to install or the proxy (after FLAG_COMMANDS). */
+const TOP_LEVEL_FLAGS = new Set([
+	...TOP_LEVEL_FLAGS_WITH_VALUE,
+	"--logout",
+	"--migrate-legacy",
+	"--memory-hooks",
+	"--skip-runtime",
+	"--native-delegation",
+]);
+
+/**
+ * The first unknown `--flag` on the install/proxy fallthrough path, or null.
+ * Does not throw from `parseArgs` (managed launch flags must stay ignored there).
+ *
+ * @param argv - Remaining argv after subcommands and flag-commands
+ */
+export function unknownTopLevelFlag(argv: readonly string[]): string | null {
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (!arg.startsWith("-")) continue;
+		if (TOP_LEVEL_FLAGS_WITH_VALUE.has(arg)) {
+			i++;
+			continue;
+		}
+		if (TOP_LEVEL_FLAGS.has(arg)) continue;
+		return arg;
+	}
+	return null;
+}
+
 /** Parse CLI arguments. */
 export function parseArgs(argv: string[] = process.argv.slice(2)): {
 	server: string;
@@ -443,6 +485,7 @@ export function printUsage(): void {
 		"  --disable-native-context-preview [--client <name>]  Leave the native context preview",
 		"  --doctor          Report bounded local setup markers offline; changes nothing",
 		"  --client <name>   With --doctor, select claude-code to inspect project markers",
+		"  --inspect         Print the bundled tool catalog as JSON and exit",
 		"  --runtime-enable --client <name>  Opt in to native runtime observations (claude-code or codex)",
 		"  --runtime-revoke [--client <name>]  Turn off collection and revoke consent",
 		"  --runtime-status [--client <name>] [--json]  Read local runtime status",

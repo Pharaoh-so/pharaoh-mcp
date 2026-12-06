@@ -1355,7 +1355,8 @@ describe("NPX developer install", () => {
 		writeUpdateState({ latest: "0.3.86" }, directory);
 		const noon = new Date(2030, 0, 2, 12).getTime();
 		expect(updateNotice("claude-code", { directory, now: noon })).toEqual({
-			systemMessage: "Pharaoh 0.3.86 is available — you're on 0.3.84.",
+			systemMessage:
+				"Pharaoh 0.3.86 is available — you're on 0.3.84. Run: npx @pharaoh-so/mcp@latest install, then restart Claude Code.",
 			hookSpecificOutput: {
 				hookEventName: "SessionStart",
 				additionalContext:
@@ -1407,11 +1408,40 @@ describe("NPX developer install", () => {
 		writeFileSync(join(runtimes, "current.json"), '{"version":"0.3.86"}');
 		expect(updateNotice("codex", { directory })).toBeNull();
 		writeFileSync(join(runtimes, "current.json"), '{"version":"0.3.85"}');
-		expect(updateNotice("codex", { directory })?.hookSpecificOutput.additionalContext).toBe(
+		const launcherNoon = new Date(2030, 0, 4, 12).getTime();
+		const launcherNotice = updateNotice("codex", { directory, now: launcherNoon });
+		expect(launcherNotice?.systemMessage).toBe(
+			"Pharaoh 0.3.86 is available — you're on 0.3.85. Ask your agent to update Pharaoh, then restart Codex.",
+		);
+		expect(launcherNotice?.hookSpecificOutput.additionalContext).toBe(
 			"Pharaoh 0.3.86 is available; this machine has 0.3.85. If the person asks to update Pharaoh, call pharaoh_update: it checks the release's npm signature and build provenance, and the new version runs when they next start Codex.",
 		);
 		writeFileSync(join(runtimes, "pending.json"), '{"version":"0.3.86"}');
 		expect(updateNotice("codex", { directory })).toBeNull();
+	});
+
+	/** Breaks when: a known-broken launcher install is told to call pharaoh_update, goes silent after
+	 * pending.json, or the person line omits the install command (#2017 / #2019). */
+	it("tells an install-needed launcher version to run install, and keeps saying so after pending", () => {
+		const directory = join(home, ".pharaoh");
+		const runtimes = join(directory, "runtimes", "mcp");
+		mkdirSync(runtimes, { recursive: true });
+		writeUpdateState({ version: "0.3.101", latest: "0.3.102" }, directory);
+		writeFileSync(join(runtimes, "current.json"), '{"version":"0.3.101"}');
+		const noon = new Date(2030, 0, 3, 12).getTime();
+		const notice = updateNotice("claude-code", { directory, now: noon });
+		expect(notice?.systemMessage).toBe(
+			"Pharaoh 0.3.102 is available — you're on 0.3.101. Run: npx @pharaoh-so/mcp@latest install, then restart Claude Code.",
+		);
+		expect(notice?.hookSpecificOutput.additionalContext).toContain(
+			"run `npx @pharaoh-so/mcp@latest install`",
+		);
+		expect(notice?.hookSpecificOutput.additionalContext).not.toContain("pharaoh_update");
+		writeFileSync(join(runtimes, "pending.json"), '{"version":"0.3.102"}');
+		expect(
+			updateNotice("claude-code", { directory, now: noon + 3_600_000 })?.hookSpecificOutput
+				.additionalContext,
+		).toContain("hooks broken");
 	});
 
 	it("keeps a legacy pin without consent, then migrates on the explicit opt-in", async () => {

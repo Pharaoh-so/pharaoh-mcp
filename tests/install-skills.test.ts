@@ -24,7 +24,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { configureClients, verifiedCodingClients } from "../src/client-install.js";
-import { askYesNo, parseArgs, pickOption } from "../src/helpers.js";
+import { askYesNo, parseArgs, pickOption, unknownTopLevelFlag } from "../src/helpers.js";
 import {
 	allowReadTools,
 	CODEX_SKILLS,
@@ -973,8 +973,11 @@ describe("mergeOpenClawConfig", () => {
 // ── parseArgs backward compat ───────────────────────────────────────
 
 describe("parseArgs backward compat — --install-skills is not a parseArgs concern", () => {
-	it("parseArgs ignores unknown flags without throwing", () => {
+	it("parseArgs still ignores managed launch flags without throwing", () => {
 		expect(() => parseArgs(["--server", "https://mcp.pharaoh.so"])).not.toThrow();
+		expect(() =>
+			parseArgs(["--install-scope", "local", "--install-root", "/tmp/repo"]),
+		).not.toThrow();
 	});
 
 	it("parseArgs returns defaults when called with no args", () => {
@@ -991,6 +994,24 @@ describe("parseArgs backward compat — --install-skills is not a parseArgs conc
 	it("parseArgs still handles --server correctly", () => {
 		const result = parseArgs(["--server", "https://custom.example.com"]);
 		expect(result.server).toBe("https://custom.example.com");
+	});
+
+	/** Breaks when: --bogus falls through to the proxy (#1992), or managed launch flags are rejected. */
+	it("unknownTopLevelFlag rejects typos and keeps managed launch flags", () => {
+		expect(unknownTopLevelFlag(["--bogus"])).toBe("--bogus");
+		expect(
+			unknownTopLevelFlag([
+				"--install-scope",
+				"local",
+				"--install-root",
+				"/tmp/repo",
+				"--feed-client",
+				"claude-code",
+				"--feed-registration",
+				"00000000-0000-4000-8000-000000000001",
+			]),
+		).toBeNull();
+		expect(unknownTopLevelFlag(["--migrate-legacy", "--scope", "global"])).toBeNull();
 	});
 });
 
