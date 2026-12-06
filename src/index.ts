@@ -127,7 +127,7 @@ async function cleanupClientRegistrations(
 		provenanceFailed = true;
 	}
 	if (reset) cleanSlate();
-	cleanCodexSetup();
+	const codexRemoved = cleanCodexSetup();
 	if (!(await cleanupClientHooks())) provenanceFailed = true;
 	const unresolved = outcomes.filter(
 		(outcome) => outcome.status === "failed" || outcome.status === "ambiguous",
@@ -139,8 +139,13 @@ async function cleanupClientRegistrations(
 	}
 	return {
 		ok: !provenanceFailed && !unresolved.length,
-		removed: outcomes.some((outcome) => outcome.status === "configured"),
+		removed: codexRemoved || registrationRemoved(outcomes),
 	};
+}
+
+/** Whether a cleanup outcome deleted a managed registration. */
+function registrationRemoved(outcomes: { status: string }[]): boolean {
+	return outcomes.some((outcome) => outcome.status === "configured");
 }
 
 /**
@@ -186,8 +191,14 @@ async function cleanupClientHooks(): Promise<boolean> {
 	return cleaned;
 }
 
+/** What a scoped cleanup achieved: whether it finished, and whether it deleted a registration. */
+interface CleanupResult {
+	ok: boolean;
+	removed: boolean;
+}
+
 /** Remove one owned activation boundary without clearing sign-in or another checkout. */
-async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promise<boolean> {
+async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promise<CleanupResult> {
 	const { cleanupManagedClients } = await import("./setup.js");
 	if (client === "claude-desktop" || client === "cursor")
 		return cleanupRegistrationOnly(scope, client, cleanupManagedClients);
@@ -218,13 +229,13 @@ async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promi
 	} catch {
 		notices.push(RECORD_UNREADABLE);
 		printLines(...notices);
-		return false;
+		return { ok: false, removed: false };
 	}
 	for (const outcome of outcomes)
 		if (!["configured", "already-configured"].includes(outcome.status))
 			notices.push(outcome.recovery ?? "Pharaoh: scoped registration cleanup needs attention.");
 	if (notices.length) printLines(...notices);
-	return runtimeCleaned && !notices.length;
+	return { ok: runtimeCleaned && !notices.length, removed: registrationRemoved(outcomes) };
 }
 
 /** Remove only the MCP registration for clients without stdio hooks (Desktop, Cursor). */
@@ -232,13 +243,13 @@ function cleanupRegistrationOnly(
 	scope: InstallScope,
 	client: "claude-desktop" | "cursor",
 	cleanupManagedClients: typeof import("./setup.js").cleanupManagedClients,
-): boolean {
+): CleanupResult {
 	let outcomes: ReturnType<typeof cleanupManagedClients>;
 	try {
 		outcomes = cleanupManagedClients({ scope, client });
 	} catch {
 		printLines(RECORD_UNREADABLE);
-		return false;
+		return { ok: false, removed: false };
 	}
 	const unresolved = outcomes.filter(
 		(outcome) => !["configured", "already-configured"].includes(outcome.status),
@@ -246,7 +257,7 @@ function cleanupRegistrationOnly(
 	const label = client === "cursor" ? "Cursor" : "Desktop";
 	for (const outcome of unresolved)
 		printLines(outcome.detail ?? `Pharaoh: ${label} cleanup needs attention.`);
-	return unresolved.length === 0;
+	return { ok: unresolved.length === 0, removed: registrationRemoved(outcomes) };
 }
 
 /** The scoped cleanup command's usage line, said for any argument it doesn't accept. */
@@ -256,7 +267,7 @@ const CLEANUP_USAGE =
 /** Validate the explicit scoped removal command before doing any filesystem work. */
 async function runScopedCleanup(args: string[]): Promise<void> {
 	const { scope, client } = cleanupArguments(args);
-	process.exitCode = (await cleanupInstallScope(scope, client)) ? 0 : 1;
+	process.exitCode = (await cleanupInstallScope(scope, client)).ok ? 0 : 1;
 	if (!process.exitCode)
 		printLines("Pharaoh: selected installation removed. Restart the client to unload it.");
 }
@@ -646,7 +657,7 @@ async function runClean(): Promise<void> {
 async function cleanGlobalOnly(scopeUnknown: boolean): Promise<void> {
 	let cleaned = true;
 	for (const client of CLEANUP_CLIENTS)
-		cleaned = (await cleanupInstallScope({ kind: "global" }, client)) && cleaned;
+		cleaned = (await cleanupInstallScope({ kind: "global" }, client)).ok && cleaned;
 	if (scopeUnknown) {
 		const { cleanSlate, cleanCodexSetup } = await import("./setup.js");
 		cleanSlate();
@@ -661,10 +672,14 @@ async function signOut(): Promise<void> {
 	const { uninstallClaudePlugin } = await import("./install-skills.js");
 	const { recordedLocalRoots } = await import("./setup.js");
 	let localCleaned = true;
+	let removed = false;
 	try {
 		for (const root of recordedLocalRoots()) {
-			for (const client of ["claude-code", "codex"] as const)
-				localCleaned = (await cleanupInstallScope({ kind: "local", root }, client)) && localCleaned;
+			for (const client of ["claude-code", "codex"] as const) {
+				const cleanedScope = await cleanupInstallScope({ kind: "local", root }, client);
+				localCleaned = cleanedScope.ok && localCleaned;
+				removed = cleanedScope.removed || removed;
+			}
 		}
 	} catch {
 		localCleaned = false;
@@ -674,21 +689,23 @@ async function signOut(): Promise<void> {
 	}
 	// Retain the origin-bound bearer in memory long enough to request revocation.
 	// A cleanup step that fails must never leave credentials on disk.
-	const previousCredentials = await takeCredentialsForLogout();
+	const { credentials: previousCredentials, stored } = await takeCredentialsForLogout();
 	const { clearRuntimeForCleanup } = await import("./runtime-command.js");
 	const runtimeCleaned = await clearRuntimeForCleanup(previousCredentials);
 	clearMemoryHookChoices(false);
 	reportMemorySetup();
-	const { ok: cleaned, removed } = await cleanupClientRegistrations(false);
+	const registrations = await cleanupClientRegistrations(false);
 	uninstallClaudePlugin();
-	if (previousCredentials)
+	removed = registrations.removed || removed;
+	if (stored && removed)
 		printLines("Pharaoh: credentials cleared and local setup cleanup finished.");
+	else if (stored) printLines("Pharaoh: credentials cleared.");
 	else
 		printLines(
 			"Pharaoh: no credentials were stored on this machine.",
 			...(removed ? ["Pharaoh: local setup cleanup finished."] : []),
 		);
-	process.exit(cleaned && runtimeCleaned && localCleaned ? 0 : 1);
+	process.exit(registrations.ok && runtimeCleaned && localCleaned ? 0 : 1);
 }
 
 /** The install a person runs in a terminal (or the explicit `install` command on a pipe). */

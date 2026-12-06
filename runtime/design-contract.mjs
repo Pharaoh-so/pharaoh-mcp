@@ -106,7 +106,8 @@ export function validDesignResult(r) {
 		);
 	if (r.kind === "context")
 		return (
-			keys(r, ["kind", "facts", "partial"]) &&
+			keys(r, ["kind", "facts", "partial"], ["capped"]) &&
+			(r.capped === undefined || typeof r.capped === "boolean") &&
 			bounded(
 				r.facts,
 				128,

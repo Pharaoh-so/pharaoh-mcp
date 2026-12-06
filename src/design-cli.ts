@@ -1,7 +1,7 @@
 /** `pharaoh-mcp design`: sign-in, context, lint, checkout wiring, evidence and rule proposals. */
-import { constants, lstatSync } from "node:fs";
+import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { validDesignQuery, validDesignRules } from "../runtime/design-contract.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
@@ -14,6 +14,7 @@ import {
 } from "./credentials.js";
 import {
 	ciPolicy,
+	designTargetOnDisk,
 	localDesignCheckout,
 	readDesignContext,
 	runDesignLint,
@@ -165,6 +166,20 @@ async function revokeDesignSession(origin: string, refreshToken: string): Promis
 	}
 }
 
+/** The checkout-relative target, rejected before checkout discovery when it is missing or invalid. */
+function requireContextTarget(values: DesignValues): string {
+	const target = values.target ?? "";
+	if (
+		!validDesignQuery({
+			kind: "context",
+			target,
+			...(values.search ? { search: values.search } : {}),
+		})
+	)
+		throw new DesignError(2, "Provide a valid checkout-relative UI target.");
+	return target;
+}
+
 /** Commands that need the local checkout, before its hosted binding is read. */
 async function runCheckoutAction(
 	action: string,
@@ -172,6 +187,7 @@ async function runCheckoutAction(
 	values: DesignValues,
 	signal: AbortSignal,
 ): Promise<number> {
+	const contextTarget = action === "context" ? requireContextTarget(values) : undefined;
 	const { analyzer, checkout } = localDesignCheckout();
 	if (action === "verify-ci" && values.bundle) {
 		const policy = await ciPolicy(
@@ -186,28 +202,19 @@ async function runCheckoutAction(
 		);
 		return 0;
 	}
-	if (action === "context") {
-		const target = values.target ?? "";
-		if (
-			!validDesignQuery({
-				kind: "context",
-				target,
-				...(values.search ? { search: values.search } : {}),
-			})
-		)
-			throw new DesignError(2, "Provide a valid checkout-relative UI target.");
+	if (contextTarget !== undefined) {
 		// The tool still answers for a file that does not exist yet. The CLI does not: a typo
 		// would otherwise print a full fact list and exit 0.
-		if (lstatSync(join(checkout.root, target), { throwIfNoEntry: false }) === undefined)
+		if (!designTargetOnDisk(checkout.root, contextTarget))
 			throw new DesignError(
 				2,
-				`${target} does not exist in this checkout. Pass a path relative to the checkout root.`,
+				`${contextTarget} does not exist in this checkout. Pass a path relative to the checkout root.`,
 			);
 		const context = await readDesignContext(
 			origin,
 			checkout,
 			analyzer,
-			target,
+			contextTarget,
 			values.search,
 			signal,
 		);

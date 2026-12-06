@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "a6f8a17329bce3eed00c2785f50b907c8cbb4259",
-  "payloadSha256": "9fe3721be9b0b2b96833a1d501882112d967937bda02bf782f95341f940c0a3d",
+  "commit": "e4f36c174b885561fc64cbd38f0a4d131d1de22f",
+  "payloadSha256": "3eead6a5853f7fc7578e06629e27b7269dd5d21f7886227fc5ab806ab90baac8",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -21,7 +21,7 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "dc6c750d63d836d1ea943590aff6444fbc0628d5b96e9d6571e29dd13b4b89f5",
+      "sha256": "d2c565c32f11cf111808dbf689e89e60222aa5fb17af286b7118cf27ef0c5bed",
       "mode": "100644"
     },
     {
@@ -111,7 +111,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "6e51f183d1dcd2aaa9354b9e0aa46bef2c311a70681abf5650b99a06b9a27c45",
+      "sha256": "5cda0a0af6471783f45148a021fef3905ee50547404b2aa4d602bc97c65df083",
       "mode": "100644"
     },
     {
@@ -166,7 +166,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "ec1ac530f16dba4144d338b0b02ca52cbd33f91398bd203004b6809fb5f0ba5f",
+      "sha256": "dcdf3915ac7ae0ccdee95f5a444ac731d4c86171f832ad7eeb291144b23b7f36",
       "mode": "100644"
     },
     {
@@ -206,7 +206,7 @@
     },
     {
       "path": "project-memory/bundle.mjs",
-      "sha256": "f487b97a0e506e64143c6b79a44f963c2cd374b98e0748f3638cabe7fdb9ed20",
+      "sha256": "109268a906bfe1d67b26f4f28b61176115c5d87352fc147e354d40f3716e1d48",
       "mode": "100644"
     },
     {
@@ -341,12 +341,12 @@
     },
     {
       "path": "runtime/design-contract.d.mts",
-      "sha256": "5a6c18e1ca43c704a0ed795b5cc272a8bdaa1ecc2c9de16931b9ea83820ab597",
+      "sha256": "206cea5394cfe3031ed345febc5b5f8afe157150b03c07dbb50ed0081fbbee16",
       "mode": "100644"
     },
     {
       "path": "runtime/design-contract.mjs",
-      "sha256": "d218129a270ec0af4dccb20acfa4f5df7d3c8ebd1218e70190f7d130279b1694",
+      "sha256": "81ecbff436a9f9216ecbb0837d1ad26b5a4c566accc27516f1912c2c7be2d2ec",
       "mode": "100644"
     },
     {
@@ -706,22 +706,22 @@
     },
     {
       "path": "src/credentials.ts",
-      "sha256": "29741ed2ef23e6d5672b9657d4a6b405ce13c17038ba67eade060588ba622c1d",
+      "sha256": "f13cb3285e0d9a566b77d074cb05cc4431db2b43bb1d142483a8e5468d87cf0d",
       "mode": "100644"
     },
     {
       "path": "src/design-cli.ts",
-      "sha256": "06010a7a9f3faa2954b77a59ebff87c49031cf17fb71bfc6597f88f1b963eddd",
+      "sha256": "df54701a1e454722882d5b62ad69eca5d32e139fbf55836f0a2f76b4a5899ce9",
       "mode": "100644"
     },
     {
       "path": "src/design-coverage.ts",
-      "sha256": "5298ae033cdd955b3c72923a1bc0f6493772dcdb661f5d9a798ff4c507f8025b",
+      "sha256": "0e2faa5dc208e00f49c91bebe907229ba98caa51995a7782a8fa926ddc8f3039",
       "mode": "100644"
     },
     {
       "path": "src/design-evaluate.ts",
-      "sha256": "e455d615753d81ffde37bc82b195818cfa358343ce5353e24cb8372d55807789",
+      "sha256": "3c7681b7cb887c1910f0fa968a6a3ddddea86d974ada12e8132f513887b9a235",
       "mode": "100644"
     },
     {
@@ -766,7 +766,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "bc3477b73180010a8d02fa4009982880825760d767f2201387f8c0301c262ba1",
+      "sha256": "99b9b1055c1c5f9c11c5538b7ac2841381f5bf0b87d3ff2ae64e454046d1e8db",
       "mode": "100644"
     },
     {
@@ -901,7 +901,7 @@
     },
     {
       "path": "src/setup.ts",
-      "sha256": "5086c8bb4fe124f80cbbe02e0441ee9f46d2eecff8ac467a82eb8cfcf01b4492",
+      "sha256": "2856b2b5ceb9d82fa05015d2efb67d9e184d8cf3a3406a44f894126e83983b69",
       "mode": "100644"
     },
     {
@@ -951,12 +951,12 @@
     },
     {
       "path": "tests/design-lint.test.ts",
-      "sha256": "2b9c637f72a146d52c5a4e6722e9df4ff0b043dc8670af6e8bf084ecb79e51f8",
+      "sha256": "cf24f70990fab2474589ec70d202453d470ae52ab351676b0365f6b236b57313",
       "mode": "100644"
     },
     {
       "path": "tests/feed-install.test.ts",
-      "sha256": "c7a0d7845a4d3e543c4979e85cbe2578370310762806cda855292597ee6ce4d9",
+      "sha256": "05604c25e6370fc99eb855161546fc27a4e78d6808551345e75822e0fd2d4348",
       "mode": "100644"
     },
     {
@@ -1036,7 +1036,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "43d03e7963cd4d182a4b61dab3a85604a2086fd0a71477c091aa239b06549331",
+      "sha256": "0cb76d7a905fe8cd264e5cf44e1d270dd959576e59debc93b976f947401c19e4",
       "mode": "100644"
     },
     {
@@ -1126,7 +1126,7 @@
     },
     {
       "path": "tests/refresh.integration.test.ts",
-      "sha256": "0e79ea8cb7d3b69baae88e07fb9bc36735b7d225cd2c71b80848c3d9865784e0",
+      "sha256": "fbf20f4443a8506439a902d468bda34637748a79143049d28885755e7fd1ca9f",
       "mode": "100644"
     },
     {

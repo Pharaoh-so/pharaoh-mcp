@@ -696,7 +696,10 @@ describe("refreshIfNeeded with several proxies sharing one credentials file", ()
 			logout = takeCredentialsForLogout(path);
 		});
 		expect((await refreshIfNeeded(stale, server.url, path)).ok).toBe(true);
-		expect((await logout)?.access_token).toBe("phat_1");
+		expect(await logout).toMatchObject({
+			credentials: { access_token: "phat_1" },
+			stored: true,
+		});
 		expect(existsSync(path)).toBe(false);
 		const restarted = await refreshIfNeeded(stale, server.url, path);
 		expect(restarted.ok ? "ok" : restarted.action).toBe("reauth");
