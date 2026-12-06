@@ -5,84 +5,130 @@ All notable changes to `@pharaoh-so/mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-- Managed Claude Code and Codex sessions can receive checkout-local component, caller and style references on visual requests. No design enrollment or lint policy is needed. The native-context switch controls delivery.
-
-### Added
-- `--doctor` says when design guidance and first-prompt recall are off in every client because one client's project memory runtime doesn't match the Pharaoh version its hooks run. It names that client and the command that refreshes it, `npx @pharaoh-so/mcp@latest install`. `update` says the same when a client's runtime won't match and nothing will refresh it at its next session start, as when its hooks come from settings synced from another computer.
-- On visual requests, managed Claude Code and Codex can receive relevant Project Memory decisions and their recorded reasons before the first edit. A separate entry gives the reason for a matching design policy approval. The hook sends only the repository name with your sign-in and matches the evidence locally.
-- Design lint can require Ed25519 and ML-DSA-65 signatures on the same approved policy. Pass `--require-pq-signature` on a current Node 24 LTS installation. An older server or a missing signature makes the check fail.
-- `npx @pharaoh-so/mcp pharaoh_setup --repo <name>` runs Pharaoh's setup from a shell, like the six question tools. An agent that just ran `install` can't call Pharaoh's MCP tools until its next session, so it runs setup this way in the same one.
-- Pharaoh updates itself when you say so. When the session-start notice says a release is out, ask your agent to update Pharaoh (`pharaoh_update`), and the version you already run checks the release; `npx @pharaoh-so/mcp@latest update` does the same from npm's newest code, which runs before it is checked, as with `install`. The release is installed into a private folder from registry.npmjs.org. It is kept only when npm's registry signature and its Sigstore build provenance from the publish workflow of `Pharaoh-so/pharaoh-mcp` match the installed bytes, and nothing is kept when Sigstore can't be reached. It becomes active at your next session start; the running session keeps its version. `~/.pharaoh/runtimes/mcp/update.log` records each step. Windows keeps updating with `install`.
-- `plugins/cursor/`: the Cursor Marketplace plugin, generated from the same skills as the Claude directory plugin (plan, review, refactor and pharaoh) with the hosted MCP server at `https://mcp.pharaoh.so/mcp`. `.cursor-plugin/marketplace.json` lists it, so Cursor reads it from this repository's link. It has no hooks or commands and isn't part of the npm package.
+## [0.3.102] - 2026-12-05
 
 ### Changed
 - `install` configures Cursor when `~/.cursor` is present: it writes the hosted MCP URL into `~/.cursor/mcp.json` (remote HTTP, not the local stdio proxy). Custom and disabled Cursor entries are preserved. A Cursor-only machine is a valid install target. The summary always prints the hosted URL for editors install does not write. Cleanup can remove a managed Cursor registration.
+
+### Fixed
+- Runtime analytics hooks no longer fail at `UserPromptSubmit` with `ERR_MODULE_NOT_FOUND` for `~/.pharaoh/runtime-observations/bundles/project-memory/hook-config.mjs`. The installed observer bundle no longer pulls package-only project-memory helpers. After this release, run `npx @pharaoh-so/mcp@latest install` (or `--runtime-enable --client …`) so settings point at the new bundle; `update` alone does not rewrite that path.
+
+## [0.3.100] - 2026-12-04
+
+### Added
+- `--doctor` says when design guidance and first-prompt recall are off in every client because one client's project memory runtime doesn't match the Pharaoh version its hooks run. It names that client and the command that refreshes it, `npx @pharaoh-so/mcp@latest install`. `update` says the same when a client's runtime won't match and nothing will refresh it at its next session start, as when its hooks come from settings synced from another computer.
+- `plugins/cursor/`: the Cursor Marketplace plugin, generated from the same skills as the Claude directory plugin (plan, review, refactor and pharaoh) with the hosted MCP server at `https://mcp.pharaoh.so/mcp`. `.cursor-plugin/marketplace.json` lists it, so Cursor reads it from this repository's link. It has no hooks or commands and isn't part of the npm package.
+
+## [0.3.99] - 2026-12-04
+
+### Changed
 - Claude Code's Global worktree, update-notice and project-memory hooks no longer name this computer's Node or home folder. `install` writes a per-computer entry, `~/.pharaoh/bin/pharaoh-hook`, and those hooks run `"$HOME/.pharaoh/bin/pharaoh-hook" …`, so a `~/.claude/settings.json` synced between computers works on each one. Another computer's older entries (under a different home folder) stay in place, guarded so they do nothing here, until you run `install` there. A computer that uses the same home path shares this computer's entries, so the summary asks you to run `install` once on every computer that shares the settings. Codex, Windows, Local installs, native-feed and runtime-observation hooks keep their commands.
 - Installs and updates accept a release only when its signed evidence verifies. The evidence carries Ed25519 and ML-DSA-65 signatures, both from keys this package pins. They cover the version, the source commit, the tarball and the exact lockfile it's installed from with `npm ci`. Without that evidence the release isn't installed, and your current version keeps running. Updates also still check npm's registry signature and Sigstore's build provenance. `install` puts this release's launcher in place. So does any update this release stages with verified evidence. From then on, the launcher checks both signatures again before it switches versions. An install that reaches this release through `pharaoh_update` from an earlier version keeps its earlier launcher until this release stages an update or `install` runs again.
+
+## [0.3.98] - 2026-12-04
+
+### Added
+- Managed Claude Code and Codex sessions can receive checkout-local component, caller and style references on visual requests. No design enrollment or lint policy is needed. The native-context switch controls delivery.
+- On visual requests, managed Claude Code and Codex can receive relevant Project Memory decisions and their recorded reasons before the first edit. A separate entry gives the reason for a matching design policy approval. The hook sends only the repository name with your sign-in and matches the evidence locally.
+
+### Changed
 - Every connection to Pharaoh (sign-in, token refresh, the MCP connection, project memory, Local authorization and feed publication) uses TLS 1.3 with one key-exchange group, the post-quantum hybrid X25519MLKEM768, set on each connection. A server or network device that won't negotiate it, or doesn't answer within 10 seconds, is refused before the request is sent, with the reason on one line, and nothing falls back to classical TLS. Updates from registry.npmjs.org are unchanged. A loopback `--server` (local development) is exempt.
 - The local analyzer runs only when every one of its files matches the SHA-256 list this package ships for its exact version. A changed or missing file keeps answers hosted and prints the command that reinstalls it.
 - Verified catch receipts report that the same test failed on the draft and passed after the fix. They name the test file when its path is safe to display. The receipt and its proof no longer repeat an agent-written headline.
-- Setup keeps its interactive card. Routine lookups return the answer and relevant limitations without opening a Pharaoh card or asking the agent to repeat a panel.
-- On macOS and Linux, the Claude Code plugin's Grep hook runs the Node.js Pharaoh was installed with, like its MCP entry and other hooks, instead of whichever `node` is first on PATH. A Node unpacked into your home folder, which isn't on Claude Code's PATH, now works for the hook too.
-- `install` stops before sign-in when the computer has no Claude Code, Codex or Claude Desktop (an agent's cloud sandbox, say), and says to run it on your own computer. Before, it signed in anyway and suggested shell queries.
-- A shell query made before signing in says to run the command on a computer with Claude Code, Codex or Claude Desktop, and links the other ways to connect.
-- The sign-in box shows the activation link with your code already in it, and says to keep the command running until sign-in is approved.
-- `install` prepares Pharaoh while you sign in, then shows what's left on one line, with the step and the seconds so far (`Installing Pharaoh 0.3.83 · 4s`, then `Connecting Claude Code and Codex · 5s`), erased before the summary. A new version installs from the release npx just downloaded, with npm still checking every package, and goes online only when npm's cache can't supply that exact version. Piped and CI output is unchanged.
-- `install` ends with a "Try Pharaoh in:" menu of your connected Claude Code and Codex, plus Skip: ↑/↓ and Enter pick, a number picks at once, and n or Esc skips. One agent gets the same menu instead of a yes/no question. The one you pick starts with the setup prompt, and the menu collapses to "Starting Claude Code…". Without either CLI there's no menu, and piped output still prints each agent's command.
-- On macOS and Linux, `install` registers Claude Code, Codex and Claude Desktop, and the saved-worktree hooks, through a stable launcher (`~/.pharaoh/runtimes/mcp/launcher-v1.mjs`) instead of the versioned runtime path, so updates change no client setting. Codex asks you to trust Pharaoh's hooks once after this install, and not after later updates. Only the version the launcher runs writes the Claude Code plugin.
-- `pharaoh-mcp` depends on `sigstore` 3.1.0, loaded only when an update runs.
-- An update (`pharaoh_update`, or `npx @pharaoh-so/mcp@latest update`) also moves any Pharaoh registration still pinned to one version onto the launcher, even when nothing newer is out, so every client on the machine follows updates. It adds no registration and leaves entries you changed alone. An agent still on a pinned version runs that version's update, so update from an agent on the launcher, or from the terminal.
-- When Claude Desktop is open on macOS, `install` asks to restart it: an open Desktop saves its earlier settings over a changed registration. Desktop closes the way ⌘Q closes it, Pharaoh registers while it's closed, and Desktop opens again. Run from Desktop's own terminal, `install` can't restart it, and says to quit Desktop and run again.
 
 ### Removed
 - Node 18, 20 and 23, and Node 24 before 24.5: their OpenSSL can't offer ML-KEM. Pharaoh needs Node 22.20 or later (24.5 or later on Node 24), and the check reads the OpenSSL version, so a Node built against an older system OpenSSL is refused too. On an older one, `install` and every command that reaches Pharaoh stop before any request or install step and say which Node to install; `--help`, `--version`, `--doctor`, `--clean`, `cleanup` and `--logout` still run. An install that updates to this release on an older Node keeps its MCP server up, answers every tool call with that line, and records it in `~/.pharaoh/runtimes/mcp/update.log`, until a newer Node runs `install` again. An installed hook on an older Node sends nothing and says the same once. Updates no longer check for Sigstore's Node versions, which the new floor covers.
 
 ### Fixed
-- Runtime analytics hooks no longer fail at `UserPromptSubmit` with `ERR_MODULE_NOT_FOUND` for `~/.pharaoh/runtime-observations/bundles/project-memory/hook-config.mjs`. The installed observer bundle no longer pulls package-only project-memory helpers. After this release, run `npx @pharaoh-so/mcp@latest install` (or `--runtime-enable --client …`) so settings point at the new bundle; `update` alone does not rewrite that path.
-
 - `install` no longer leaves Claude Code's hooks broken without a word. A Claude Code registration that `claude mcp add` wrote for an older pinned version (`npx @pharaoh-so/mcp@x.y.z` with an empty `env`) was kept silently as custom, so install skipped every Claude Code hook. It now counts as a pin `--migrate-legacy` moves, and the migrated client's hooks are rewritten. Any Pharaoh hook that still can't run because the Node or script it names is gone (Node moved, or settings copied from another machine) is named on that client's summary line, and `--doctor` counts them per client. Your own hooks are never counted or changed.
 
-- Opted-in Claude Code change review can retry a missed first snapshot once before the agent starts editing. The retry preserves the original capture history.
-
-- Claude Code keeps its verified receipt on the first edit when the home directory is reached through a symlink. Startup now uses the same installed hook path as setup, so the receipt plugin stays loaded through the final reply.
-
-- Claude Code can discover Pharaoh’s tools on the first edit even when the hosted tool list is slow. The proxy supplies the catalog shipped with the package, then asks Claude to reload the live descriptions when they become available.
-
-- In an interactive Claude Code chat, an enabled change review now shows its verified catch after the final reply, even when another Stop hook keeps Claude working. The receipt needs Claude Code to load the completion plugin. Older clients and sessions where the plugin is disabled or blocked keep the local proof without showing a receipt. For a Local installation, start Claude Code at the repository root.
-
-- After you agree to restart Claude Desktop, `install` no longer waits out 30 seconds when you then say no to Desktop's own quit question. It can't see that answer, so from 2 seconds in the line reads `Waiting for Claude Desktop to quit · Enter skips`, and Enter ends the wait. A Desktop left open gets one line saying what it's missing (`No Pharaoh until you quit it and run the install again.`, or `Stays on an older Pharaoh until…` when it had Pharaoh already) and no "restart it and ask" after it. When the check for a running Desktop fails, `install` no longer takes that to mean Desktop is closed.
-- `install` moves a Claude Code, Codex or Claude Desktop registration still pinned to one version folder (`~/.pharaoh/runtimes/mcp/0.3.82/…`) to the stable launcher, so it follows updates. Before, a pin without an install receipt was kept as your own setting and never updated. Codex moves when its CLI is installed. Your other MCP servers, and a Pharaoh entry you changed, stay as they are. When Claude Desktop is open on macOS, `install` says to quit it and run again: an open Desktop saves its earlier settings over the change.
-- A Codex registration stays install's when `codex mcp add` wrote it but a later check failed (Codex saved another setting meanwhile, say). Before, it had no install receipt, so it got no Pharaoh hooks or skills and later installs kept it as your own.
-- `--undo-memory` keeps its receipt when Pharaoh answers with its rate limit or a stale sign-in, so running it again finishes the undo; before, those records were left saved and the receipt was gone.
+## [0.3.97] - 2026-12-03
 
 ### Added
+- Design lint can require Ed25519 and ML-DSA-65 signatures on the same approved policy. Pass `--require-pq-signature` on a current Node 24 LTS installation. An older server or a missing signature makes the check fail.
+
+### Fixed
+- Opted-in Claude Code change review can retry a missed first snapshot once before the agent starts editing. The retry preserves the original capture history.
+
+## [0.3.96] - 2026-12-03
+
+### Changed
+- Setup keeps its interactive card. Routine lookups return the answer and relevant limitations without opening a Pharaoh card or asking the agent to repeat a panel.
+
+## [0.3.94] - 2026-11-24
+
+### Fixed
+- Claude Code keeps its verified receipt on the first edit when the home directory is reached through a symlink. Startup now uses the same installed hook path as setup, so the receipt plugin stays loaded through the final reply.
+
+## [0.3.93] - 2026-11-24
+
+### Fixed
+- Claude Code can discover Pharaoh’s tools on the first edit even when the hosted tool list is slow. The proxy supplies the catalog shipped with the package, then asks Claude to reload the live descriptions when they become available.
+
+## [0.3.92] - 2026-11-22
+
+### Fixed
+- In an interactive Claude Code chat, an enabled change review now shows its verified catch after the final reply, even when another Stop hook keeps Claude working. The receipt needs Claude Code to load the completion plugin. Older clients and sessions where the plugin is disabled or blocked keep the local proof without showing a receipt. For a Local installation, start Claude Code at the repository root.
+
+## [0.3.87] - 2026-11-18
+
+### Changed
+- On macOS and Linux, the Claude Code plugin's Grep hook runs the Node.js Pharaoh was installed with, like its MCP entry and other hooks, instead of whichever `node` is first on PATH. A Node unpacked into your home folder, which isn't on Claude Code's PATH, now works for the hook too.
+- A shell query made before signing in says to run the command on a computer with Claude Code, Codex or Claude Desktop, and links the other ways to connect.
+
+### Fixed
+- After you agree to restart Claude Desktop, `install` no longer waits out 30 seconds when you then say no to Desktop's own quit question. It can't see that answer, so from 2 seconds in the line reads `Waiting for Claude Desktop to quit · Enter skips`, and Enter ends the wait. A Desktop left open gets one line saying what it's missing (`No Pharaoh until you quit it and run the install again.`, or `Stays on an older Pharaoh until…` when it had Pharaoh already) and no "restart it and ask" after it. When the check for a running Desktop fails, `install` no longer takes that to mean Desktop is closed.
+
+## [0.3.86] - 2026-11-17
+
+### Added
+- `npx @pharaoh-so/mcp pharaoh_setup --repo <name>` runs Pharaoh's setup from a shell, like the six question tools. An agent that just ran `install` can't call Pharaoh's MCP tools until its next session, so it runs setup this way in the same one.
+
+### Changed
+- `install` stops before sign-in when the computer has no Claude Code, Codex or Claude Desktop (an agent's cloud sandbox, say), and says to run it on your own computer. Before, it signed in anyway and suggested shell queries.
+- The sign-in box shows the activation link with your code already in it, and says to keep the command running until sign-in is approved.
+- An update (`pharaoh_update`, or `npx @pharaoh-so/mcp@latest update`) also moves any Pharaoh registration still pinned to one version onto the launcher, even when nothing newer is out, so every client on the machine follows updates. It adds no registration and leaves entries you changed alone. An agent still on a pinned version runs that version's update, so update from an agent on the launcher, or from the terminal.
+- When Claude Desktop is open on macOS, `install` asks to restart it: an open Desktop saves its earlier settings over a changed registration. Desktop closes the way ⌘Q closes it, Pharaoh registers while it's closed, and Desktop opens again. Run from Desktop's own terminal, `install` can't restart it, and says to quit Desktop and run again.
+
+### Fixed
+- `install` moves a Claude Code, Codex or Claude Desktop registration still pinned to one version folder (`~/.pharaoh/runtimes/mcp/0.3.82/…`) to the stable launcher, so it follows updates. Before, a pin without an install receipt was kept as your own setting and never updated. Codex moves when its CLI is installed. Your other MCP servers, and a Pharaoh entry you changed, stay as they are. When Claude Desktop is open on macOS, `install` says to quit it and run again: an open Desktop saves its earlier settings over the change.
+- A Codex registration stays install's when `codex mcp add` wrote it but a later check failed (Codex saved another setting meanwhile, say). Before, it had no install receipt, so it got no Pharaoh hooks or skills and later installs kept it as your own.
+
+## [0.3.84] - 2026-11-14
+
+### Added
+- Pharaoh updates itself when you say so. When the session-start notice says a release is out, ask your agent to update Pharaoh (`pharaoh_update`), and the version you already run checks the release; `npx @pharaoh-so/mcp@latest update` does the same from npm's newest code, which runs before it is checked, as with `install`. The release is installed into a private folder from registry.npmjs.org. It is kept only when npm's registry signature and its Sigstore build provenance from the publish workflow of `Pharaoh-so/pharaoh-mcp` match the installed bytes, and nothing is kept when Sigstore can't be reached. It becomes active at your next session start; the running session keeps its version. `~/.pharaoh/runtimes/mcp/update.log` records each step. Windows keeps updating with `install`.
 - An update notice at session start. When npm has a newer Pharaoh, the day's first Claude Code or Codex session shows one line, "Pharaoh 0.3.86 is available — you're on 0.3.84.", and every session gives your agent the update command (`npx @pharaoh-so/mcp@latest install`) and the restart step. Nothing shows while you're current, and a session never waits on the network: the proxy's daily background check keeps npm's latest in `~/.pharaoh/update-notice.json`. `install` adds the hook for each Claude Code and Codex client it connects, at a path that stays put across updates, so Codex asks you to trust it once in `/hooks`. `--logout` and `--clean` remove it. When an agent runs `install` for an existing sign-in, the output ends with "Restart … to use Pharaoh …" instead of commands that start another agent.
+
+### Changed
+- `install` prepares Pharaoh while you sign in, then shows what's left on one line, with the step and the seconds so far (`Installing Pharaoh 0.3.83 · 4s`, then `Connecting Claude Code and Codex · 5s`), erased before the summary. A new version installs from the release npx just downloaded, with npm still checking every package, and goes online only when npm's cache can't supply that exact version. Piped and CI output is unchanged.
+- `install` ends with a "Try Pharaoh in:" menu of your connected Claude Code and Codex, plus Skip: ↑/↓ and Enter pick, a number picks at once, and n or Esc skips. One agent gets the same menu instead of a yes/no question. The one you pick starts with the setup prompt, and the menu collapses to "Starting Claude Code…". Without either CLI there's no menu, and piped output still prints each agent's command.
+- On macOS and Linux, `install` registers Claude Code, Codex and Claude Desktop, and the saved-worktree hooks, through a stable launcher (`~/.pharaoh/runtimes/mcp/launcher-v1.mjs`) instead of the versioned runtime path, so updates change no client setting. Codex asks you to trust Pharaoh's hooks once after this install, and not after later updates. Only the version the launcher runs writes the Claude Code plugin.
+- `pharaoh-mcp` depends on `sigstore` 3.1.0, loaded only when an update runs.
+
+## [0.3.82] - 2026-11-12
+
+### Added
 - Project memory saves by itself. When a turn edits code and a check (tests, a type check, lint or a build) then passes, the session-end hook asks your agent once to end its reply with the fix or decision and why, and saves that with a procedure built from what the hooks saw: the files edited, the check command and that it passed. A turn without that proof saves nothing. The session shows each save; `npx @pharaoh-so/mcp --undo-memory` removes the last one, and `npx @pharaoh-so/mcp --disable-memory-capture` stops automatic saving (`install --memory-hooks` turns it back on). Claude Code reports a check's exit status; Codex doesn't, so there a check counts only when the test runner's own summary shows it passed. Existing installs get the hooks at their next session start; Codex asks you to trust them in `/hooks` or Settings > Hooks.
 - The background memory check at session start turns memory on for each repo as soon as the server confirms it, instead of waiting for the full list, and a check cut short by a short session no longer holds the next one off for an hour.
 - The edit-time memory cue now comes with project memory, with no question: when your agent edits a file a project memory cites, it shows what the memory says about that file. Existing installs get it at their next session start; Codex asks you to review and trust the new hook in `/hooks` or Settings > Hooks. The structural hints (a Pharaoh query for a code grep, a note when an edited file differs from the mapped revision) stay a separate question, reworded plainly. `npx @pharaoh-so/mcp --disable-memory-hooks` turns all of it off; `pharaoh_setup` names it. Install prints memory lines only when something fails.
-- `install` no longer waits to learn which of your repos have project memory. It sets up the memory hooks right away; they stay quiet until the check that runs in the background at your next session start confirms a repo, and install says so in one line.
-- Project memory reaches sign-ins from before it existed. The proxy asks the server once a day, read-only, which of your repos have memory; no token rotates, and a failed check leaves your credentials untouched and retries in an hour. `install` asks too, so an existing sign-in gets the memory hooks without signing in again.
-- When a Claude Code or Codex session starts, the proxy turns on the memory reminder hooks if they are missing, and says so once in a tool reply with the off command (`npx @pharaoh-so/mcp --disable-memory-hooks`). It never asks, and it leaves alone anyone who declined, Claude Code with `disableAllHooks`, and a Pharaoh hook entry you edited. Codex runs a new hook only after you review and trust it in `/hooks` or Settings > Hooks.
-- `plugins/pharaoh/`: the Claude directory plugin, generated from the same skills (plan, review, refactor and pharaoh) with the hosted connector at `https://mcp.pharaoh.so/mcp`. It has no hooks or commands and isn't part of the npm package.
-- `NOTICE`: the brainstorm, debug, tdd and verify skills are adapted from [superpowers](https://github.com/obra/superpowers) (MIT, Copyright (c) 2025 Jesse Vincent). Each skill's `license:` field says so too.
 
 ### Changed
 - `install` ends in four lines in the usual case: who's signed in, which agents are connected, anything that needs you (a problem, or trusting Pharaoh's hook in Codex, shown only until you've trusted it), then the next step. In a terminal the last line asks to start Claude Code or Codex with "Run the Pharaoh setup tool." as the first message: Enter starts it, and with both installed Enter picks the first. Without a terminal, or with `CI` or `NO_COLOR` set, it prints each agent's command instead. Claude Desktop has no command to start, so it gets one line: open it (restart it after a new registration) and ask. The agent runs in the same terminal after install finishes, without npx's own `npm_*` variables; your npm credentials and registry settings stay. Project memory and the CLAUDE.md line no longer report at install unless something failed.
-- Every tool declares `openWorldHint: false` (Pharaoh reaches only your own connected repos), and `pharaoh_account`'s description says it links the plans page.
-- When a repo isn't live, and in `pharaoh_account` for free workspaces, replies link to the plans page on pharaoh.so instead of showing a price and a checkout link.
-- `get_unused_code` says a Dead function's file has no import that could reach it, instead of "file not imported". An import that names other functions from the same file doesn't count, and never did.
-- The Trace card draws its bars in block characters (`█ ▏ ░`) in your client's monospace font instead of solid CSS bars.
-- `/review` works as before, second opinion from Codex or Claude included. It no longer calls itself "the definitive code review", and Phase 0 says that `gh pr view` asks GitHub for the open PR's target branch with your gh login.
-- `/plan` says "This is a review: make no code changes during it" instead of claiming plan mode. A plain "yes" or "yes to all" still doesn't pick BIG or SMALL, so it asks once more; if the reply still doesn't pick one, or you tell it to choose, it picks and says which. `.claude/plan-review.md` adds review criteria, and your own instructions come first.
-- `pharaoh:refactor` runs the six steps its description lists: module context, blast radius, reachability, dependencies, naming conflicts, and a search for the tests to change.
-- Skills install from `npx-skills/`, this package's build of `skills/`.
-- `pharaoh_account` only reads now: your plan, live repo and upgrade link. Switching the live repo and refreshing a repo moved to the new `pharaoh_manage_repo`, which Claude Code asks about before it runs. The interactive setup's allow rules need no change: they already list the read-only tools, `pharaoh_account` among them, and leave `pharaoh_manage_repo` out.
-- Every tool has a title, and the tool descriptions say what each tool returns instead of which other tool to avoid.
-- The steering that used to sit in the server instructions moved to the npx `pharaoh` skill. Registrations are pinned to a version, so it takes effect when you upgrade. Codex gets only the review skill, so it doesn't get this.
-- The `pharaoh` skill's connection URL is `https://mcp.pharaoh.so/mcp` instead of `/sse`. The skill also carries the guidance that was only in the server instructions: one Pharaoh call answers what grep and file reads take many turns to piece together, load Pharaoh's tools before the first code search when your client defers them, summarize a block marked "Trace view available" instead of reproducing it, and check related repos when a change touches shared interfaces.
-- The server instructions state facts: what Pharaoh maps, which tool answers which question, what the graph leaves to grep, how repos are mapped and what each account tool does. Asking Pharaoh first, not re-checking its answers with grep, surfacing and crediting its ★ blocks and the rest of that guidance now live in the `pharaoh` skill. Claude Code and OpenClaw list the skill in every session and load its body only when they use it. The Grep hook and the optional `~/.claude/CLAUDE.md` line are unchanged and apply from the start of a session.
+
+### Fixed
+- `--undo-memory` keeps its receipt when Pharaoh answers with its rate limit or a stale sign-in, so running it again finishes the undo; before, those records were left saved and the receipt was gone.
+
+## [0.3.81] - 2026-11-11
+
+### Added
+- `install` no longer waits to learn which of your repos have project memory. It sets up the memory hooks right away; they stay quiet until the check that runs in the background at your next session start confirms a repo, and install says so in one line.
+
+## [0.3.80] - 2026-11-11
+
+### Added
+- Project memory reaches sign-ins from before it existed. The proxy asks the server once a day, read-only, which of your repos have memory; no token rotates, and a failed check leaves your credentials untouched and retries in an hour. `install` asks too, so an existing sign-in gets the memory hooks without signing in again.
+- When a Claude Code or Codex session starts, the proxy turns on the memory reminder hooks if they are missing, and says so once in a tool reply with the off command (`npx @pharaoh-so/mcp --disable-memory-hooks`). It never asks, and it leaves alone anyone who declined, Claude Code with `disableAllHooks`, and a Pharaoh hook entry you edited. Codex runs a new hook only after you review and trust it in `/hooks` or Settings > Hooks.
 
 ## [0.3.77] - 2026-11-06
 
@@ -221,6 +267,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.56] - 2026-11-04
 
+### Added
+- `plugins/pharaoh/`: the Claude directory plugin, generated from the same skills (plan, review, refactor and pharaoh) with the hosted connector at `https://mcp.pharaoh.so/mcp`. It has no hooks or commands and isn't part of the npm package.
+- `NOTICE`: the brainstorm, debug, tdd and verify skills are adapted from [superpowers](https://github.com/obra/superpowers) (MIT, Copyright (c) 2025 Jesse Vincent). Each skill's `license:` field says so too.
+
+### Changed
+- Every tool declares `openWorldHint: false` (Pharaoh reaches only your own connected repos), and `pharaoh_account`'s description says it links the plans page.
+- When a repo isn't live, and in `pharaoh_account` for free workspaces, replies link to the plans page on pharaoh.so instead of showing a price and a checkout link.
+- `get_unused_code` says a Dead function's file has no import that could reach it, instead of "file not imported". An import that names other functions from the same file doesn't count, and never did.
+- The Trace card draws its bars in block characters (`█ ▏ ░`) in your client's monospace font instead of solid CSS bars.
+- `/review` works as before, second opinion from Codex or Claude included. It no longer calls itself "the definitive code review", and Phase 0 says that `gh pr view` asks GitHub for the open PR's target branch with your gh login.
+- `/plan` says "This is a review: make no code changes during it" instead of claiming plan mode. A plain "yes" or "yes to all" still doesn't pick BIG or SMALL, so it asks once more; if the reply still doesn't pick one, or you tell it to choose, it picks and says which. `.claude/plan-review.md` adds review criteria, and your own instructions come first.
+- `pharaoh:refactor` runs the six steps its description lists: module context, blast radius, reachability, dependencies, naming conflicts, and a search for the tests to change.
+- Skills install from `npx-skills/`, this package's build of `skills/`.
+- `pharaoh_account` only reads now: your plan, live repo and upgrade link. Switching the live repo and refreshing a repo moved to the new `pharaoh_manage_repo`, which Claude Code asks about before it runs. The interactive setup's allow rules need no change: they already list the read-only tools, `pharaoh_account` among them, and leave `pharaoh_manage_repo` out.
+- Every tool has a title, and the tool descriptions say what each tool returns instead of which other tool to avoid.
+- The steering that used to sit in the server instructions moved to the npx `pharaoh` skill. Registrations are pinned to a version, so it takes effect when you upgrade. Codex gets only the review skill, so it doesn't get this.
+- The `pharaoh` skill's connection URL is `https://mcp.pharaoh.so/mcp` instead of `/sse`. The skill also carries the guidance that was only in the server instructions: one Pharaoh call answers what grep and file reads take many turns to piece together, load Pharaoh's tools before the first code search when your client defers them, summarize a block marked "Trace view available" instead of reproducing it, and check related repos when a change touches shared interfaces.
+- The server instructions state facts: what Pharaoh maps, which tool answers which question, what the graph leaves to grep, how repos are mapped and what each account tool does. Asking Pharaoh first, not re-checking its answers with grep, surfacing and crediting its ★ blocks and the rest of that guidance now live in the `pharaoh` skill. Claude Code and OpenClaw list the skill in every session and load its body only when they use it. The Grep hook and the optional `~/.claude/CLAUDE.md` line are unchanged and apply from the start of a session.
+
 ### Fixed
 - A connected project that is still mapping during normal setup now starts memory on an ordinary prompt after its mapped revision is verified.
 
@@ -282,22 +347,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Publish from the standalone public source repository with npm provenance, after the reviewed source passes its required checks.
 - Include the test runtime needed to validate the package independently.
 
-## [0.3.48] - 2026-10-20
-
-### Added
-- Compact Trace views for supporting MCP App clients, with expandable evidence, yellow bars and green success markers. Existing text results remain available.
-- The same static Trace resource before and after sign-in. Resource reads do not start device authentication, and view data comes only from authorized tool results.
-
-## [Unreleased]
-
 Security review of 2026-10-17 (findings SC-2, SC-6, SC-7, SC-8, SC-9). See README § Security for what the installer writes.
 
-### Changed
 - The interactive setup allow-lists Pharaoh's six read-only tools and `pharaoh_account` by full name in `~/.claude/settings.json`, only when that file already exists, and says so. It replaces the blanket `mcp__pharaoh` rule earlier versions wrote on every start, which also auto-approved account deletion and `pharaoh_admin`. Proxy starts no longer touch permissions.
 - Slash command files in `~/.claude/commands/` are written only when absent or Pharaoh's own (front-matter marker `# managed-by: pharaoh-mcp`, or the header and `$ARGUMENTS` footer of an earlier install). A user's file with the same name is kept and named in the output; symlinks are never followed.
 - `~/.pharaoh` is created `0700` and set to `0700` on every start, whichever path creates it first.
 - Every registration (`claude mcp add`, OpenClaw, the shipped `.mcp.json`) runs `npx @pharaoh-so/mcp@<the installed version>`. Upgrading is `npx @pharaoh-so/mcp@latest`; the interactive setup prints a hint when the registry has a newer version.
 - `package.json` `repository` names the building repository. The release workflow requests npm provenance when the source repository is public; private-source releases publish without it.
+
+## [0.3.48] - 2026-10-20
+
+### Added
+- Compact Trace views for supporting MCP App clients, with expandable evidence, yellow bars and green success markers. Existing text results remain available.
+- The same static Trace resource before and after sign-in. Resource reads do not start device authentication, and view data comes only from authorized tool results.
 
 ## [0.1.5] - 2026-03-24
 

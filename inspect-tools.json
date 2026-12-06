@@ -42,7 +42,7 @@
     {
       "name": "pharaoh_recon",
       "title": "Codebase Recon",
-      "description": "Pharaoh queries in one call, run in parallel: codebase map, module profiles, function searches, blast radius and dependency paths.\n\nCALL THIS WHEN:\n• Planning a change, reviewing a PR or assessing architecture, when the modules and functions to check are known\n\nRETURNS: Each requested section as its single-purpose tool returns it.",
+      "description": "One call.\n\nCALL THIS WHEN:\n• Planning a change or PR review\n\nblast_radius: up to 3 {entity, entity_type, format, calls_only}. dependencies: up to 3 {from, to}. Example: {\"entity\":\"resolveTenantPlan\",\"entity_type\":\"function\"}, {\"from\":\"auth\",\"to\":\"db\"}.\n\nRETURNS: Each section as its tool returns it.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -72,7 +72,7 @@
             }
           },
           "blast_radius": {
-            "description": "Blast radius targets",
+            "description": "Up to 3 items, each {entity, entity_type, format, calls_only}",
             "maxItems": 3,
             "type": "array",
             "items": {
@@ -108,7 +108,7 @@
             }
           },
           "dependencies": {
-            "description": "Module pairs to trace a dependency path between",
+            "description": "Up to 3 items, each {from, to}",
             "maxItems": 3,
             "type": "array",
             "items": {
@@ -485,7 +485,7 @@
     {
       "name": "pharaoh_manage_repo",
       "title": "Refresh Repo",
-      "description": "Re-map a repo now. Every repo is mapped during the trial and on Pro, and re-maps on every push.\n\n• refresh_repo { repo, full? }: queue a re-map of one repo.\n• set_free_repo { repo }: retired; it changes nothing, since there is no live repo to choose.\n\nCALL THIS WHEN:\n• A repo's graph looks out of date, or needs a full rebuild\n\nRETURNS: The queued job.",
+      "description": "Re-map a repo now. Every repo is mapped during the trial and on Pro, and re-maps on every push.\n\n• refresh_repo { repo, full? }: queue a re-map of one repo.\n\nCALL THIS WHEN:\n• A repo's graph looks out of date, or needs a full rebuild\n\nRETURNS: The queued job.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -493,7 +493,6 @@
           "action": {
             "type": "string",
             "enum": [
-              "set_free_repo",
               "refresh_repo"
             ],
             "description": "Which change to make"

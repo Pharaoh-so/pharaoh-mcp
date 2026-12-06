@@ -1,9 +1,9 @@
 /** `pharaoh-mcp design`: sign-in, context, lint, checkout wiring, evidence and rule proposals. */
-import { constants } from "node:fs";
+import { constants, lstatSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { validDesignRules } from "../runtime/design-contract.mjs";
+import { validDesignQuery, validDesignRules } from "../runtime/design-contract.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { pollForToken, printActivationPrompt, requestDeviceCode } from "./auth.js";
 import {
@@ -31,7 +31,9 @@ import { verifyWorkflowRelease, wireDesignCheckout } from "./design-wiring.js";
 import { DEFAULT_SERVER, tokenToCredentials } from "./helpers.js";
 import { readDesignVision } from "./local/snapshot.js";
 
-const usage = `pharaoh-mcp design context --target <file> [--search <name>]
+const usage = `pharaoh-mcp design context --target <file> [--search <text>]
+  --target is a path relative to the checkout root.
+  --search keeps facts whose name or path contains the text.
 pharaoh-mcp design login [--draft] | logout | evidence [--revision <number>] [--cursor <id>]
 pharaoh-mcp design bootstrap [--eslint] [--maintain] | upgrade | maintain [--off] | uninstall
 pharaoh-mcp design lint [--eslint] [--json] [--require-pq-signature]
@@ -185,11 +187,27 @@ async function runCheckoutAction(
 		return 0;
 	}
 	if (action === "context") {
+		const target = values.target ?? "";
+		if (
+			!validDesignQuery({
+				kind: "context",
+				target,
+				...(values.search ? { search: values.search } : {}),
+			})
+		)
+			throw new DesignError(2, "Provide a valid checkout-relative UI target.");
+		// The tool still answers for a file that does not exist yet. The CLI does not: a typo
+		// would otherwise print a full fact list and exit 0.
+		if (lstatSync(join(checkout.root, target), { throwIfNoEntry: false }) === undefined)
+			throw new DesignError(
+				2,
+				`${target} does not exist in this checkout. Pass a path relative to the checkout root.`,
+			);
 		const context = await readDesignContext(
 			origin,
 			checkout,
 			analyzer,
-			values.target ?? "",
+			target,
 			values.search,
 			signal,
 		);
