@@ -1164,3 +1164,24 @@ test("a rerun keeps evidence only for these bytes and this commit, and lists eve
 		/Could not list/,
 	);
 });
+
+test("the README matches package.json: its Node line, install command and links", () => {
+	const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+	const readme = readFileSync(join(root, "README.md"), "utf8");
+	const { engines } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+	const range = /^\^(\d+\.\d+)\.\d+ \|\| >=(\d+\.\d+)\.\d+$/.exec(engines.node);
+	assert.ok(
+		range,
+		`engines.node is now "${engines.node}". Update this test and the README Requirements line together.`,
+	);
+	const requirement = readme.split("\n").find((line) => line.startsWith("- **Node.js**"));
+	assert.ok(requirement, "The README needs a Node.js line under Requirements.");
+	assert.ok(
+		requirement.includes(`${range[1]} or later`) && requirement.includes(`${range[2]} or later`),
+		`The README Node line must say ${range[1]} and ${range[2]}, like engines.node. It says: ${requirement}`,
+	);
+	assert.match(readme, /npx @pharaoh-so\/mcp@latest install/);
+	assert.doesNotMatch(readme, /Node\.js\*{0,2} (>=|≥) ?18/);
+	assert.doesNotMatch(readme, /^npx @pharaoh-so\/mcp$/m);
+	assert.doesNotMatch(readme, /docs\.pharaoh\.so|status\.pharaoh\.so/);
+});
