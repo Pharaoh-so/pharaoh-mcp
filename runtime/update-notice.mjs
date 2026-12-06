@@ -45,6 +45,14 @@ const SHOWN = "update-notice-shown";
 export const UPDATE_COMMAND = "npx @pharaoh-so/mcp@latest install";
 const LABELS = { "claude-code": "Claude Code", codex: "Codex" };
 const VERSION = /^(\d{1,4})\.(\d{1,4})\.(\d{1,6})$/;
+/**
+ * Broken releases whose hooks need `install`, not `pharaoh_update` (#2002 / #2017).
+ * Inclusive floor, exclusive ceiling — keep in sync with src/db/proxy-update-notice.ts.
+ * This stable hook copy only updates on install; Claude Desktop and Cursor never run it
+ * (they see the /setup banner only).
+ */
+const INSTALL_NEEDED_FROM = "0.3.91";
+const INSTALL_NEEDED_BEFORE = "0.3.102";
 
 /** Remove a temporary file; a leftover only costs disk space. */
 function discard(path) {
@@ -139,12 +147,32 @@ export function copyUpdateNoticeHook(directory) {
 }
 
 /**
+ * Whether `version` is a known-broken proxy that needs a full install
+ * (0.3.91 through 0.3.101 inclusive). Unparseable versions are not.
+ * @param {unknown} version
+ */
+export function isInstallNeededProxy(version) {
+	const have = parts(version);
+	const from = parts(INSTALL_NEEDED_FROM);
+	const before = parts(INSTALL_NEEDED_BEFORE);
+	if (!have || !from || !before) return false;
+	const olderThan = (a, b) => {
+		for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
+		return false;
+	};
+	return !olderThan(have, from) && olderThan(have, before);
+}
+
+/**
  * How the agent is told to update. One place, so an install with another update
  * path changes this sentence and nothing else.
  * @param {"claude-code" | "codex"} client
  * @param {boolean} launcher - The install runs behind the stable launcher
+ * @param {boolean} installNeeded - Broken release that `pharaoh_update` cannot repair
  */
-function howToUpdate(client, launcher) {
+function howToUpdate(client, launcher, installNeeded) {
+	if (installNeeded)
+		return `If the person asks to update Pharaoh, run \`${UPDATE_COMMAND}\` (update alone leaves this version's hooks broken), then tell them to restart ${LABELS[client]}.`;
 	if (launcher)
 		return `If the person asks to update Pharaoh, call pharaoh_update: it checks the release's npm signature and build provenance, and the new version runs when they next start ${LABELS[client]}.`;
 	return `If the person asks to update Pharaoh, run \`${UPDATE_COMMAND}\` (and the \`--migrate-legacy\` command it prints, if it prints one), then tell them to restart ${LABELS[client]} to use the new version.`;
@@ -217,14 +245,19 @@ export function updateNotice(
 	const launched = launcherVersion(directory, "current.json");
 	const installed = launched ?? state.version;
 	if (!newerVersion(state.latest, installed)) return null;
-	// Already accepted: the staged version runs from the next session start.
+	const installNeeded = isInstallNeededProxy(installed);
+	// Already accepted: the staged version runs from the next session start —
+	// except install-needed, where pending/`pharaoh_update` does not repair hooks.
 	const staged = launched ? launcherVersion(directory, "pending.json") : undefined;
-	if (staged && !newerVersion(state.latest, staged)) return null;
-	const context = `Pharaoh ${state.latest} is available; this machine has ${installed}. ${howToUpdate(client, Boolean(launched))}`;
+	if (!installNeeded && staged && !newerVersion(state.latest, staged)) return null;
+	const context = `Pharaoh ${state.latest} is available; this machine has ${installed}. ${howToUpdate(client, Boolean(launched), installNeeded)}`;
+	const personLine = installNeeded
+		? `Pharaoh ${state.latest} is available — you're on ${installed}. Run: ${UPDATE_COMMAND}, then restart ${LABELS[client]}.`
+		: launched
+			? `Pharaoh ${state.latest} is available — you're on ${installed}. Ask your agent to update Pharaoh, then restart ${LABELS[client]}.`
+			: `Pharaoh ${state.latest} is available — you're on ${installed}. Run: ${UPDATE_COMMAND}, then restart ${LABELS[client]}.`;
 	return {
-		...(claimDay(directory, now) && {
-			systemMessage: `Pharaoh ${state.latest} is available — you're on ${installed}.`,
-		}),
+		...(claimDay(directory, now) && { systemMessage: personLine }),
 		hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context },
 	};
 }

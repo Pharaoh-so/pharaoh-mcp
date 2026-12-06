@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "af2ece7450a21bbb1cef5c0a897f9d57349f8b0e",
-  "payloadSha256": "574d7d3961f485085a0006b76826466d542ff818e75733f9d495d244bee2cbab",
+  "commit": "2934a842a36d38224351011de1d3612cb5b23d32",
+  "payloadSha256": "d42be8ecd63724087e846b24fba29e71682932cc74f9cb5543a4f5906b21748c",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -621,7 +621,7 @@
     },
     {
       "path": "runtime/update-notice.mjs",
-      "sha256": "50ddb424df648440caa46cd339632de885fc17b56c69e354045d200abcb0f5e0",
+      "sha256": "9a19e477f6ad8b392e371eb683d5b46c7f3144961a67a6809daa4256742b7226",
       "mode": "100644"
     },
     {
@@ -761,12 +761,12 @@
     },
     {
       "path": "src/helpers.ts",
-      "sha256": "9e5f3bcd1d771079d61aef9f8782a74df7dec75ba9014f1a759cfb6ed7fedada",
+      "sha256": "ce1d7a3475c137e4b7c4434e78960f236170d69cb3cfcdc050aebd6adbddd6a6",
       "mode": "100644"
     },
     {
       "path": "src/index.ts",
-      "sha256": "77daafc0a80af153d0fbfa16730e0a7bfa5f4e6bfeb2c36eaace1fa1a18b3f60",
+      "sha256": "9968bc6fb80d2b7ceaa83929e4bf22f53583f74ce0b5aea96d526189cd5803cc",
       "mode": "100644"
     },
     {
@@ -1026,12 +1026,12 @@
     },
     {
       "path": "tests/install-skills.test.ts",
-      "sha256": "028bf92359daca691392e41fdd76afcb9784e7cabc3240c46f133504f5554551",
+      "sha256": "67acfd3981dba9516ee5be6683d897515b5b4a3bf68b33ff4316a4f1280f194f",
       "mode": "100644"
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "2f05c867346f9eedd1dfbf7e7d359b6f21c653450cd0137a1c61fa7c30dbd472",
+      "sha256": "3d23a60f6e4f13895416adbe4d2b17b9f3dd4853e6868fe324af9e0e5a81cf6c",
       "mode": "100644"
     },
     {

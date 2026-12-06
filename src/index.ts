@@ -33,6 +33,7 @@ import {
 	parseArgs,
 	printLines,
 	printUsage,
+	unknownTopLevelFlag,
 } from "./helpers.js";
 import { gitWorktreeRoot, installScopeArguments } from "./install-scope.js";
 import {
@@ -326,6 +327,13 @@ async function main(): Promise<void> {
 	if (!explicitInstall && (await runSubcommand(args))) return;
 	if (await runFlagCommand(args)) return;
 
+	const unknown = unknownTopLevelFlag(args);
+	if (unknown) {
+		printLines(`Pharaoh: unknown flag ${unknown}. Use --help.`);
+		process.exitCode = 1;
+		return;
+	}
+
 	const { server, serverArgv, feedClient, feedRegistration, logout } = parseArgs(args);
 	if (logout) return signOut();
 
@@ -413,11 +421,12 @@ const FLAG_COMMANDS: FlagCommand[] = [
 	{ applies: (args) => args.includes("--doctor"), run: runDoctor },
 	{ applies: (args) => args.some((arg) => arg.startsWith("--runtime-")), run: runRuntime },
 	{
-		// Inspect mode — serve tool schemas over stdio for Glama directory inspection
+		// Inspect mode — dump the bundled tool catalog as JSON (README). The stdio MCP
+		// server in inspect.ts remains for refuseRuntime / Glama directory listing.
 		applies: (args) => args.includes("--inspect"),
 		run: async () => {
-			const { runInspect } = await import("./inspect.js");
-			await runInspect();
+			const { loadBundledCatalog } = await import("./catalog.js");
+			process.stdout.write(`${JSON.stringify(loadBundledCatalog(), null, 2)}\n`);
 		},
 	},
 	{
