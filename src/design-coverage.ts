@@ -10,10 +10,10 @@ export function manualDesignEvidence(target: string, response: DesignContext) {
 	if (!designFile.test(target))
 		return {
 			kind: "context" as const,
-			facts: [],
+			facts: [] as DesignContext["facts"],
 			partial: true,
 			coverage: {
-				status: "unsupported-target",
+				status: "unsupported-target" as const,
 				reason: "The installed analyzer does not analyze this file type.",
 			},
 		};

@@ -122,7 +122,10 @@ describe("feed sign-in lifecycle", () => {
 	it("logout leaves a withdrawal fence even after its credentials file was removed", async () => {
 		await saveAuthorizedCredentials(credentials, credentialsPath);
 		rmSync(credentialsPath);
-		expect(await takeCredentialsForLogout(credentialsPath)).toBeNull();
+		expect(await takeCredentialsForLogout(credentialsPath)).toEqual({
+			credentials: null,
+			stored: false,
+		});
 		expect(readFeedSignIn(credentialsPath)).toBeNull();
 		writeCredentials(credentials, credentialsPath);
 		expect(

@@ -211,11 +211,15 @@ function configuredCodexPharaoh(): { owned: boolean; enabled?: boolean } | null 
 	}
 }
 
-export function cleanCodexSetup(): void {
-	if (!hasCodex()) return;
+/** Remove a legacy Codex registration this installer owns. Returns whether one was removed. */
+export function cleanCodexSetup(): boolean {
+	if (!hasCodex()) return false;
 	try {
-		if (configuredCodexPharaoh()?.owned) codexMcp(["remove", "pharaoh"]);
+		if (!configuredCodexPharaoh()?.owned) return false;
+		codexMcp(["remove", "pharaoh"]);
+		return true;
 	} catch {
 		printLines("Pharaoh: Codex setup could not remove its MCP registration.");
+		return false;
 	}
 }

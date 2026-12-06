@@ -55,6 +55,8 @@ export interface DesignContext {
 	kind: "context";
 	facts: DesignFact[];
 	partial: boolean;
+	/** True when a file or fact budget truncated the answer. Not set for skipped Vue/Python or an incomplete capture. */
+	capped?: boolean;
 }
 export interface DesignLint {
 	kind: "lint";

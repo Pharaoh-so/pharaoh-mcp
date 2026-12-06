@@ -277,6 +277,15 @@ describe("design command arguments", () => {
 		expect(text).toContain("--target is a path relative to the checkout root.");
 		expect(text).toContain("--search keeps facts whose name or path contains the text.");
 	});
+	it("rejects a missing --target before looking for a checkout", async () => {
+		const checkout = vi.spyOn(evaluate, "localDesignCheckout");
+		const err = vi.spyOn(console, "error").mockImplementation(() => {});
+		expect(await runDesignCommand(["context"])).toBe(2);
+		expect(checkout).not.toHaveBeenCalled();
+		expect(err.mock.calls.flat().join("\n")).toContain(
+			"Provide a valid checkout-relative UI target.",
+		);
+	});
 	it("exits 2 and names a missing target, with no facts JSON", async () => {
 		vi.spyOn(evaluate, "localDesignCheckout").mockReturnValue({
 			analyzer: {
@@ -301,6 +310,57 @@ describe("design command arguments", () => {
 		expect(out).not.toHaveBeenCalled();
 		expect(err.mock.calls.flat().join("\n")).toBe(
 			"components/ui/missing.tsx does not exist in this checkout. Pass a path relative to the checkout root.",
+		);
+	});
+	it.each([
+		[
+			"ENOTDIR",
+			(root: string) => {
+				writeFileSync(join(root, "file"), "x");
+				return "file/button.tsx";
+			},
+		],
+		[
+			"EACCES",
+			(root: string) => {
+				const locked = join(root, "locked");
+				mkdirSync(locked);
+				chmodSync(locked, 0);
+				return "locked/button.tsx";
+			},
+		],
+		[
+			"ELOOP",
+			(root: string) => {
+				symlinkSync("loop", join(root, "loop"));
+				return "loop/button.tsx";
+			},
+		],
+	])("treats %s on --target like a missing file", async (_code, place) => {
+		const root = mkdtempSync(join(tmpdir(), "pharaoh-design-target-"));
+		onTestFinished(() => {
+			const locked = join(root, "locked");
+			if (existsSync(locked)) chmodSync(locked, 0o700);
+			rmSync(root, { recursive: true, force: true });
+		});
+		const target = place(root);
+		vi.spyOn(evaluate, "localDesignCheckout").mockReturnValue({
+			analyzer: {
+				root: "/analyzer",
+				entry: "/analyzer/worker",
+				reader: "/analyzer/reader",
+				designAnalysisV1: true,
+			},
+			checkout: { root, repoSlug: "acme/ui", worktreeId: "wt", device: "1", inode: "2" },
+		});
+		const read = vi.spyOn(evaluate, "readDesignContext");
+		const out = vi.spyOn(console, "log").mockImplementation(() => {});
+		const err = vi.spyOn(console, "error").mockImplementation(() => {});
+		expect(await runDesignCommand(["context", "--target", target])).toBe(2);
+		expect(read).not.toHaveBeenCalled();
+		expect(out).not.toHaveBeenCalled();
+		expect(err.mock.calls.flat().join("\n")).toBe(
+			`${target} does not exist in this checkout. Pass a path relative to the checkout root.`,
 		);
 	});
 });
@@ -350,8 +410,8 @@ describe("design context failures", () => {
 			reader: "/analyzer/reader",
 			designAnalysisV1: true as const,
 		};
-		const taken = (incomplete: boolean) => ({
-			sources: new Map([[target, Buffer.from("export const Button = () => null;")]]),
+		const taken = (incomplete: boolean, file = target) => ({
+			sources: new Map([[file, Buffer.from("export const Button = () => null;")]]),
 			configFiles: new Map<string, string>(),
 			incomplete,
 			fingerprint: "snapshot",
@@ -362,30 +422,78 @@ describe("design context failures", () => {
 		vi.spyOn(scope, "sameLocalCheckout").mockReturnValue(true);
 		vi.spyOn(projection, "approvedProjection").mockRejectedValue(new DesignError(3, "Sign in"));
 		const analyzed = vi.spyOn(worker, "runDesignAnalysis");
-		const ask = (partial: boolean, incomplete: boolean) => {
-			captured.mockResolvedValue(taken(incomplete));
+		const own = (file: string) => ({ kind: "component" as const, file, name: "Button", line: 1 });
+		const ask = (
+			partial: boolean,
+			incomplete: boolean,
+			opts: {
+				capped?: boolean;
+				file?: string;
+				facts?: { kind: "component"; file: string; name: string; line: number }[];
+			} = {},
+		) => {
+			const file = opts.file ?? target;
+			captured.mockResolvedValue(taken(incomplete, file));
 			analyzed.mockResolvedValue({
 				kind: "context",
-				facts: [{ kind: "component", file: target, name: "Button", line: 1 }],
+				facts: opts.facts ?? [own(file)],
 				partial,
+				...(opts.capped !== undefined && { capped: opts.capped }),
 			});
 			return evaluate.readDesignContext(
 				"https://pharaoh.test",
 				designCheckout,
 				analyzer,
-				target,
+				file,
 				undefined,
 				AbortSignal.timeout(1000),
 			);
 		};
-		const cut = await ask(true, true);
-		expect(cut.partial).toBe(true);
-		expect(cut.partialReason).toBe(
-			"This answer is partial: at most 80 code files, 80 stylesheets and 40 facts of each kind are kept, and snapshot.incomplete marks the checkout capture partial too.",
-		);
-		const whole = await ask(false, false);
+		const bounded = "design context kept a bounded set of files and facts";
+		const leftOut = "facts from tests, fixtures, and examples were left out";
+		const factsOnly = await ask(true, false, { capped: true });
+		expect(factsOnly.partialReason).toBe(`This answer is partial: ${bounded}.`);
+		// Older analyzers omit `capped`. Their own partial is still the budget.
+		const legacy = await ask(true, false);
+		expect(legacy.partialReason).toBe(`This answer is partial: ${bounded}.`);
+		const captureOnly = await ask(false, true, { capped: false });
+		expect(captureOnly.partial).toBe(true);
+		expect(captureOnly.partialReason).toContain("checkout capture omitted some saved files");
+		expect(captureOnly.partialReason).not.toContain("bounded set");
+		expect(captureOnly.partialReason).not.toContain("snapshot.incomplete");
+		const both = await ask(true, true, { capped: true });
+		expect(both.partialReason).toContain("bounded set of files and facts");
+		expect(both.partialReason).toContain("checkout capture omitted some saved files");
+		const whole = await ask(false, false, { capped: false });
 		expect(whole.partial).toBe(false);
 		expect("partialReason" in whole).toBe(false);
+		// Dropped fixture facts are left out. That partial is not a collector cap.
+		const dropped = await ask(false, false, {
+			facts: [
+				own(target),
+				{ kind: "component", file: "tests/fixtures/Layout.tsx", name: "Layout", line: 3 },
+			],
+		});
+		expect(dropped.partial).toBe(true);
+		expect(dropped.facts.map((fact) => fact.file)).toEqual([target]);
+		expect(dropped.partialReason).toBe(`This answer is partial: ${leftOut}.`);
+		expect(dropped.partialReason).not.toContain("bounded set");
+		const cappedAndDropped = await ask(true, false, {
+			capped: true,
+			facts: [
+				own(target),
+				{ kind: "component", file: "examples/Widget.tsx", name: "Widget", line: 2 },
+			],
+		});
+		expect(cappedAndDropped.partialReason).toContain(bounded);
+		expect(cappedAndDropped.partialReason).toContain(leftOut);
+		// Unsupported targets stay partial via coverage; they must not blame a file/fact cap.
+		analyzed.mockClear();
+		const vue = await ask(true, false, { file: "components/ui/button.vue" });
+		expect(vue.coverage).toMatchObject({ status: "unsupported-target" });
+		expect(vue.partial).toBe(true);
+		expect("partialReason" in vue).toBe(false);
+		expect(analyzed).not.toHaveBeenCalled();
 	});
 });
 

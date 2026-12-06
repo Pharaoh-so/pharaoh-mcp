@@ -8,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	renameSync,
@@ -292,17 +293,34 @@ export function deleteCredentials(path = CREDENTIALS_PATH): void {
 	}
 }
 
-/** Snapshot credentials for same-origin revocation and delete them under the refresh lock. */
+/**
+ * Snapshot credentials for same-origin revocation and delete them under the refresh lock.
+ * `stored` is whether a credentials file was on disk, including one that did not parse.
+ * @param path - Credentials file (defaults to `~/.pharaoh/credentials.json`)
+ * @returns The parsed credentials, when they were valid, and whether a file was stored
+ */
 export async function takeCredentialsForLogout(
 	path = CREDENTIALS_PATH,
-): Promise<Credentials | null> {
+): Promise<{ credentials: Credentials | null; stored: boolean }> {
 	const release = await acquireCredentialsLock(path);
 	try {
-		const previous = readCredentials(path);
+		const stored = credentialsFileStored(path);
+		const credentials = readCredentials(path);
 		deleteCredentials(path);
-		return previous;
+		return { credentials, stored };
 	} finally {
 		release();
+	}
+}
+
+/** Whether a credentials file is present. The caller holds the refresh lock. */
+function credentialsFileStored(path: string): boolean {
+	try {
+		lstatSync(path);
+		return true;
+	} catch (err) {
+		if (isMissing(err)) return false;
+		throw err;
 	}
 }
 

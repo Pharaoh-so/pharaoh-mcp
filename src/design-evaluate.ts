@@ -61,9 +61,43 @@ export const DESIGN_CONTEXT_TOOL = {
 };
 /** Design facts per kind in one tool answer. The CLI prints every fact. */
 const AGENT_FACTS_PER_KIND = 12;
-/** Caps that make a design context partial. They match the collector; the snapshot flag is its own. */
-const PARTIAL_REASON =
-	"This answer is partial: at most 80 code files, 80 stylesheets and 40 facts of each kind are kept, and snapshot.incomplete marks the checkout capture partial too.";
+
+/**
+ * Why an answer is partial. `analyzerPartial` is the analyzer's own flag, read before
+ * manualDesignEvidence. `factsPartial` is the flag after that filter. The bounded-set
+ * sentence follows the analyzer (`capped` when the build sends it), never a partial the
+ * filter set on its own. Dropped test, fixture, and example facts are left out. An
+ * unsupported target is partial only in `factsPartial` and adds nothing — coverage already
+ * says the file type is not analyzed.
+ */
+function designPartialReason(
+	analyzerPartial: boolean,
+	factsPartial: boolean,
+	captureIncomplete: boolean,
+	detail: { capped?: boolean; droppedFacts: boolean },
+): string | undefined {
+	const bounded = detail.capped ?? analyzerPartial;
+	// A post-manual partial the analyzer did not set is either a drop or an unsupported type.
+	const leftOut = detail.droppedFacts && factsPartial;
+	const reasons = [
+		bounded ? "design context kept a bounded set of files and facts" : undefined,
+		leftOut ? "facts from tests, fixtures, and examples were left out" : undefined,
+		captureIncomplete ? "the checkout capture omitted some saved files" : undefined,
+	].filter((reason): reason is string => reason !== undefined);
+	if (!reasons.length) return undefined;
+	return `This answer is partial: ${reasons.join(", and ")}.`;
+}
+
+/** Whether `target` is present under `root`. A path that cannot be stated is not a file there. */
+export function designTargetOnDisk(root: string, target: string): boolean {
+	try {
+		return lstatSync(join(root, target), { throwIfNoEntry: false }) !== undefined;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOTDIR" || code === "EACCES" || code === "ELOOP") return false;
+		throw error;
+	}
+}
 
 /**
  * The verified checkout and analyzer for one design command.
@@ -170,12 +204,11 @@ export async function readDesignContext(
 		throw new DesignError(2, "Provide a valid checkout-relative UI target.");
 	const initial = await observedVision(checkout, analyzer, signal);
 	const snapshot = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
-	const facts = manualDesignEvidence(
-		target,
-		designFile.test(target)
-			? await runDesignAnalysis(analyzer, snapshot, query, signal)
-			: { kind: "context", facts: [], partial: true },
-	);
+	const supported = designFile.test(target);
+	const analyzed = supported
+		? await runDesignAnalysis(analyzer, snapshot, query, signal)
+		: { kind: "context" as const, facts: [], partial: true };
+	const facts = manualDesignEvidence(target, analyzed);
 	if (facts.kind !== "context") throw new DesignError(2, "Unexpected analyzer response.");
 	let policy: Awaited<ReturnType<typeof approvedProjection>> | undefined;
 	let access = "approved";
@@ -230,17 +263,22 @@ export async function readDesignContext(
 	if (checked.fingerprint !== snapshot.fingerprint)
 		throw new DesignError(2, "Saved design files changed during this run. Run again.");
 	checkedCheckout(checkout, analyzer);
-	const exists =
-		snapshot.sources.has(target) ||
-		lstatSync(join(checkout.root, target), { throwIfNoEntry: false }) !== undefined;
+	const exists = snapshot.sources.has(target) || designTargetOnDisk(checkout.root, target);
 	// Say so when nothing in the answer comes from the target itself (QA F2).
 	const aboutTarget = facts.facts.some((f) => f.file === target || f.declaration?.file === target);
 	const known = Boolean(latest.text !== null && knownVision && knownVision === latest.candidate);
 	const partial = facts.partial || snapshot.incomplete;
+	// The analyzer's own partial, not the post-manual flag. Unsupported targets never ran it.
+	const analyzerPartial = supported && analyzed.partial;
+	const capped = supported && typeof analyzed.capped === "boolean" ? analyzed.capped : undefined;
+	const partialReason = designPartialReason(analyzerPartial, facts.partial, snapshot.incomplete, {
+		...(capped !== undefined && { capped }),
+		droppedFacts: analyzed.facts.length !== facts.facts.length,
+	});
 	return {
 		...facts,
 		partial,
-		...(partial && { partialReason: PARTIAL_REASON }),
+		...(partialReason && { partialReason }),
 		...(!("coverage" in facts) &&
 			!aboutTarget && {
 				coverage: {
