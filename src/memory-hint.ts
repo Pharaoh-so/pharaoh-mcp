@@ -85,10 +85,8 @@ export async function updateMemoryHint(
 			return null;
 		// One check at a time across every proxy sharing this file. The claim is short,
 		// so a check cut short (its session ended) doesn't hold the next one off for an hour.
+		// The day's release stamp is written only after a successful response, so an outage stays retryable.
 		holdOff(path, now + CLAIM_MS);
-		// Claimed before asking, so a failed or concurrent check never asks again the same day.
-		if (releaseDue)
-			writeUpdateState({ release_checked_at: new Date(now).toISOString() }, directory);
 		return { creds, releaseDue };
 	});
 	if (!claimed) return null;
@@ -120,9 +118,21 @@ export async function updateMemoryHint(
 		} catch {
 			return failed();
 		}
-		const latest = body?.proxy_release?.latest;
-		if (asksRelease && typeof latest === "string" && /^\d+\.\d+\.\d+$/.test(latest))
-			await withLock(path, () => writeUpdateState({ latest }, directory));
+		// A failed fetch never reaches here, so the day stays open. failed() holds the next
+		// check off for an hour, so a down registry is not asked again in a tight loop.
+		const published = body?.proxy_release?.latest;
+		const latest =
+			typeof published === "string" && /^\d+\.\d+\.\d+$/.test(published) ? published : undefined;
+		if (asksRelease)
+			await withLock(path, () =>
+				writeUpdateState(
+					{
+						...(latest ? { latest } : {}),
+						release_checked_at: new Date(now).toISOString(),
+					},
+					directory,
+				),
+			);
 		const wait = Number(body?.project_memory_retry_after_ms);
 		if (body?.project_memory_checked === true) break;
 		// Proven repos turn their hooks on now; the check carries on for the rest.

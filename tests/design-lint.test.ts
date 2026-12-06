@@ -24,13 +24,19 @@ import {
 } from "../runtime/design-signature.mjs";
 import { PINNED_SIGNERS, verifyMlDsa65 } from "../runtime/launcher-v1.mjs";
 import { runDesignCommand } from "../src/design-cli.js";
+import * as evaluate from "../src/design-evaluate.js";
+import * as projection from "../src/design-projection.js";
 import {
+	DesignError,
 	designOrigin,
 	designVerificationPins,
 	digest,
 	verifyProjection,
 } from "../src/design-projection.js";
 import { callerWorkflow, wireDesignCheckout } from "../src/design-wiring.js";
+import * as scope from "../src/local/scope.js";
+import * as snapshot from "../src/local/snapshot.js";
+import * as worker from "../src/local/worker-host.js";
 
 // These tests answer for Pharaoh with a stubbed global fetch: send its transport there.
 vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
@@ -263,6 +269,123 @@ describe("design command arguments", () => {
 		const [used, other] = stream === "log" ? [out, err] : [err, out];
 		expect(used.mock.calls.flat().join("\n")).toContain(line);
 		expect(other).not.toHaveBeenCalled();
+	});
+	it("says --target is relative to the checkout root and what --search keeps", async () => {
+		const out = vi.spyOn(console, "log").mockImplementation(() => {});
+		expect(await runDesignCommand(["context", "--help"])).toBe(0);
+		const text = out.mock.calls.flat().join("\n");
+		expect(text).toContain("--target is a path relative to the checkout root.");
+		expect(text).toContain("--search keeps facts whose name or path contains the text.");
+	});
+	it("exits 2 and names a missing target, with no facts JSON", async () => {
+		vi.spyOn(evaluate, "localDesignCheckout").mockReturnValue({
+			analyzer: {
+				root: "/analyzer",
+				entry: "/analyzer/worker",
+				reader: "/analyzer/reader",
+				designAnalysisV1: true,
+			},
+			checkout: {
+				root: "/repo/ui",
+				repoSlug: "acme/ui",
+				worktreeId: "wt",
+				device: "1",
+				inode: "2",
+			},
+		});
+		const read = vi.spyOn(evaluate, "readDesignContext");
+		const out = vi.spyOn(console, "log").mockImplementation(() => {});
+		const err = vi.spyOn(console, "error").mockImplementation(() => {});
+		expect(await runDesignCommand(["context", "--target", "components/ui/missing.tsx"])).toBe(2);
+		expect(read).not.toHaveBeenCalled();
+		expect(out).not.toHaveBeenCalled();
+		expect(err.mock.calls.flat().join("\n")).toBe(
+			"components/ui/missing.tsx does not exist in this checkout. Pass a path relative to the checkout root.",
+		);
+	});
+});
+
+const designCheckout = {
+	root: "/repo/ui",
+	repoSlug: "acme/ui",
+	worktreeId: "wt",
+	device: "1",
+	inode: "2",
+};
+
+describe("design context failures", () => {
+	it("names the Git worktree a design command needs", () => {
+		vi.spyOn(worker, "installedLocalAnalyzer").mockReturnValue({
+			root: "/analyzer",
+			entry: "/analyzer/worker",
+			reader: "/analyzer/reader",
+			designAnalysisV1: true,
+		});
+		vi.spyOn(scope, "resolveLocalCheckout").mockReturnValue({ kind: "unverified" });
+		expect(() => evaluate.localDesignCheckout("/tmp/notes")).toThrow(
+			"Open a Git worktree with a single github.com origin to use design intelligence.",
+		);
+	});
+	it("names the design file cap and leaves blast-radius capture unchanged", async () => {
+		vi.spyOn(scope, "sameLocalCheckout").mockReturnValue(true);
+		vi.spyOn(scope, "listLocalCheckoutPaths").mockReturnValue(
+			Array.from({ length: 2049 }, (_, i) => `src/f${i}.ts`),
+		);
+		const signal = AbortSignal.timeout(1000);
+		await expect(
+			snapshot.captureLocalSnapshot(designCheckout, "/reader", signal, "design"),
+		).rejects.toMatchObject({
+			code: 2,
+			message: "/repo/ui has 2049 design files, above the 2048 file limit.",
+		});
+		const blast = snapshot.captureLocalSnapshot(designCheckout, "/reader", signal);
+		await expect(blast).rejects.toThrow("Worktree exceeds the local file limit");
+		await expect(blast).rejects.not.toBeInstanceOf(DesignError);
+	});
+	it("says why an answer is partial, and stays quiet when it is not", async () => {
+		const target = "components/ui/button.tsx";
+		const analyzer = {
+			root: "/analyzer",
+			entry: "/analyzer/worker",
+			reader: "/analyzer/reader",
+			designAnalysisV1: true as const,
+		};
+		const taken = (incomplete: boolean) => ({
+			sources: new Map([[target, Buffer.from("export const Button = () => null;")]]),
+			configFiles: new Map<string, string>(),
+			incomplete,
+			fingerprint: "snapshot",
+			capturedAt: 0,
+		});
+		vi.spyOn(snapshot, "readDesignVision").mockResolvedValue({ status: "absent" });
+		const captured = vi.spyOn(snapshot, "captureLocalSnapshot");
+		vi.spyOn(scope, "sameLocalCheckout").mockReturnValue(true);
+		vi.spyOn(projection, "approvedProjection").mockRejectedValue(new DesignError(3, "Sign in"));
+		const analyzed = vi.spyOn(worker, "runDesignAnalysis");
+		const ask = (partial: boolean, incomplete: boolean) => {
+			captured.mockResolvedValue(taken(incomplete));
+			analyzed.mockResolvedValue({
+				kind: "context",
+				facts: [{ kind: "component", file: target, name: "Button", line: 1 }],
+				partial,
+			});
+			return evaluate.readDesignContext(
+				"https://pharaoh.test",
+				designCheckout,
+				analyzer,
+				target,
+				undefined,
+				AbortSignal.timeout(1000),
+			);
+		};
+		const cut = await ask(true, true);
+		expect(cut.partial).toBe(true);
+		expect(cut.partialReason).toBe(
+			"This answer is partial: at most 80 code files, 80 stylesheets and 40 facts of each kind are kept, and snapshot.incomplete marks the checkout capture partial too.",
+		);
+		const whole = await ask(false, false);
+		expect(whole.partial).toBe(false);
+		expect("partialReason" in whole).toBe(false);
 	});
 });
 

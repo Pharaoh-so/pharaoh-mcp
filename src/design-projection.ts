@@ -9,17 +9,10 @@ import {
 } from "../runtime/design-signature.mjs";
 import { PINNED_SIGNERS, REVOKED_SIGNERS, verifyMlDsa65 } from "../runtime/launcher-v1.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
+import { DesignError } from "./local/design-error.js";
 import { originBoundRefresh } from "./refresh.js";
 
-export class DesignError extends Error {
-	constructor(
-		readonly code: 1 | 2 | 3 | 4,
-		message: string,
-		options?: ErrorOptions,
-	) {
-		super(message, options);
-	}
-}
+export { DesignError };
 /** A successful authorized lookup with no approved policy is ordinary discovery. */
 export class NoApprovedDesignPolicy extends DesignError {
 	constructor() {

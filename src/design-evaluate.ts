@@ -61,6 +61,9 @@ export const DESIGN_CONTEXT_TOOL = {
 };
 /** Design facts per kind in one tool answer. The CLI prints every fact. */
 const AGENT_FACTS_PER_KIND = 12;
+/** Caps that make a design context partial. They match the collector; the snapshot flag is its own. */
+const PARTIAL_REASON =
+	"This answer is partial: at most 80 code files, 80 stylesheets and 40 facts of each kind are kept, and snapshot.incomplete marks the checkout capture partial too.";
 
 /**
  * The verified checkout and analyzer for one design command.
@@ -77,7 +80,10 @@ export function localDesignCheckout(directory = process.cwd()) {
 		throw new DesignError(4, "This analyzer release does not support design intelligence.");
 	const evidence = resolveLocalCheckout(directory, analyzer.reader);
 	if (evidence.kind !== "checkout")
-		throw new DesignError(2, "Open a verified GitHub checkout to use design intelligence.");
+		throw new DesignError(
+			2,
+			"Open a Git worktree with a single github.com origin to use design intelligence.",
+		);
 	return { analyzer, checkout: evidence.checkout };
 }
 /**
@@ -230,8 +236,11 @@ export async function readDesignContext(
 	// Say so when nothing in the answer comes from the target itself (QA F2).
 	const aboutTarget = facts.facts.some((f) => f.file === target || f.declaration?.file === target);
 	const known = Boolean(latest.text !== null && knownVision && knownVision === latest.candidate);
+	const partial = facts.partial || snapshot.incomplete;
 	return {
 		...facts,
+		partial,
+		...(partial && { partialReason: PARTIAL_REASON }),
 		...(!("coverage" in facts) &&
 			!aboutTarget && {
 				coverage: {

@@ -1771,10 +1771,63 @@ printActivationPrompt({ user_code: 'ABCD-1234', verification_uri: 'https://mcp.p
 		const credentials = join(home, ".pharaoh", "credentials.json");
 		writeFileSync(credentials, "{}");
 		const logout = runCliWith(old(), "--logout");
-		expect([existsSync(credentials), logout.stderr]).toEqual([
-			false,
-			expect.stringContaining("credentials cleared"),
-		]);
+		expect([existsSync(credentials), logout.status]).toEqual([false, 0]);
+	});
+
+	/**
+	 * Breaks when: --logout says credentials were cleared on a machine that had none stored.
+	 */
+	it("says when logout found no stored credentials", () => {
+		const logout = runCli("--logout");
+		expect(logout.status).toBe(0);
+		expect(logout.stderr).toContain("Pharaoh: no credentials were stored on this machine.");
+		expect(logout.stderr).not.toContain("cleanup finished");
+	});
+
+	/**
+	 * Breaks when: logout without credentials stops saying it removed a managed registration it did remove.
+	 */
+	it("reports the cleanup when logout removed a managed registration", () => {
+		const cursorPath = join(home, ".cursor", "mcp.json");
+		mkdirSync(dirname(cursorPath), { recursive: true });
+		const [configured] = configureClients(
+			[{ client: "cursor", path: cursorPath }],
+			{ command: "relative", args: [] },
+			{ home, platform: process.platform, env: { PATH: "" } },
+		);
+		expect(configured.status).toBe("configured");
+		const logout = runCli("--logout");
+		expect(logout.stderr).toContain("Pharaoh: local setup cleanup finished.");
+		expect(JSON.parse(readFileSync(cursorPath, "utf8")).mcpServers?.pharaoh).toBeUndefined();
+	});
+
+	/**
+	 * Breaks when: a stdio launch from a client the installer doesn't detect stops serving
+	 * (VS Code, Windsurf and others launch the proxy too), or its wait line names one client.
+	 */
+	it("serves sign-in to a stdio launch from an undetected client", () => {
+		rmSync(join(home, ".claude"), { recursive: true, force: true });
+		rmSync(join(home, ".codex"), { recursive: true, force: true });
+		const empty = join(home, "empty-home");
+		mkdirSync(empty);
+		const preload = join(home, "hide-apps.mjs");
+		writeFileSync(
+			preload,
+			`import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const exists = fs.existsSync;
+fs.existsSync = (path, ...args) =>
+	String(path).startsWith("/Applications") ? false : exists(path, ...args);
+syncBuiltinESMExports();
+`,
+		);
+		const result = runCliWith({
+			HOME: empty,
+			NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+		});
+		expect(result.status).toBe(0);
+		expect(result.stderr).toContain("Any Pharaoh tool call returns the sign-in steps.");
+		expect(result.stderr).not.toContain("Claude Code");
 	});
 
 	it("routes install --help before the question-tool CLI without starting sign-in", () => {

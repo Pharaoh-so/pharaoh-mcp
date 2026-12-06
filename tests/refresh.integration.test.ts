@@ -830,7 +830,7 @@ describe("updateMemoryHint", () => {
 		]).toEqual([undefined, undefined, "phat_0"]);
 	});
 
-	/** Breaks when: the session-start notice loses npm's latest, or the release is asked for more than once a day. */
+	/** Breaks when: the session-start notice loses npm's latest, the release is asked for more than once a day, or a failed fetch spends the day. */
 	it("asks for the newest release on the first call of one check a day, and keeps it beside the credentials", async () => {
 		const url = (fetch: ReturnType<typeof vi.fn>) => fetch.mock.calls.map(([called]) => called);
 		const paced = vi
@@ -848,19 +848,41 @@ describe("updateMemoryHint", () => {
 		const plain = "https://mcp.pharaoh.so/device/project-memory";
 		expect(url(paced)).toEqual([`${plain}?proxy=${getPackageVersion()}`, plain]);
 		expect(readUpdateState(dir)).toMatchObject({ latest: "0.3.90" });
-		// The same day, a forced memory check and a failed one never ask again.
+		// The successful response recorded the day, so another start does not ask again.
+		writeFileSync(`${path}.memory-check`, String(Date.now() - 1));
+		const sameDay = vi.fn(
+			answer({ project_memory_checked: true, proxy_release: { latest: "9.9.9" } }),
+		);
+		vi.stubGlobal("fetch", sameDay);
+		expect(await updateMemoryHint(DEFAULT_SERVER, { path })).toBeNull();
+		expect(sameDay).not.toHaveBeenCalled();
+		// A failed fetch does not spend the day: the stamp stays, and the next check still asks.
 		const failing = vi.fn(async () => {
 			throw new Error("offline");
 		});
 		vi.stubGlobal("fetch", failing);
-		writeUpdateState(
-			{ release_checked_at: new Date(Date.now() - 25 * 3_600_000).toISOString() },
-			dir,
-		);
-		await updateMemoryHint(DEFAULT_SERVER, { path, force: true });
+		const due = new Date(Date.now() - 25 * 3_600_000).toISOString();
+		writeUpdateState({ release_checked_at: due }, dir);
 		writeFileSync(`${path}.memory-check`, String(Date.now() - 1));
-		await updateMemoryHint(DEFAULT_SERVER, { path, force: true });
-		expect(url(failing)).toEqual([`${plain}?proxy=${getPackageVersion()}`, plain]);
+		await updateMemoryHint(DEFAULT_SERVER, { path });
+		expect(readUpdateState(dir)).toMatchObject({ latest: "0.3.90", release_checked_at: due });
+		// The failure's hour-long holdoff stops a second start from hammering the registry.
+		expect(await updateMemoryHint(DEFAULT_SERVER, { path })).toBeNull();
+		expect(url(failing)).toEqual([`${plain}?proxy=${getPackageVersion()}`]);
+		writeFileSync(`${path}.memory-check`, String(Date.now() - 1));
+		await updateMemoryHint(DEFAULT_SERVER, { path });
+		expect(url(failing)).toEqual([
+			`${plain}?proxy=${getPackageVersion()}`,
+			`${plain}?proxy=${getPackageVersion()}`,
+		]);
+		// A good answer with no release (the server couldn't read npm) still spends the day.
+		const bare = vi.fn(answer({ project_memory_checked: true }));
+		vi.stubGlobal("fetch", bare);
+		writeFileSync(`${path}.memory-check`, String(Date.now() - 1));
+		await updateMemoryHint(DEFAULT_SERVER, { path });
+		expect(url(bare)).toEqual([`${plain}?proxy=${getPackageVersion()}`]);
+		expect(readUpdateState(dir)).toMatchObject({ latest: "0.3.90" });
+		expect(readUpdateState(dir)).not.toMatchObject({ release_checked_at: due });
 		// A day on, a release that's due runs a check even though memory isn't due.
 		const next = vi.fn(
 			answer({ project_memory_checked: true, proxy_release: { latest: "0.3.91" } }),

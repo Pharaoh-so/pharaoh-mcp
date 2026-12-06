@@ -114,7 +114,9 @@ const RECORD_UNREADABLE =
 	"Pharaoh: the installation record could not be read; managed cleanup could not be verified.";
 
 /** Explicit reset retains its old broad Claude cleanup; logout removes managed connections only. */
-async function cleanupClientRegistrations(reset: boolean): Promise<boolean> {
+async function cleanupClientRegistrations(
+	reset: boolean,
+): Promise<{ ok: boolean; removed: boolean }> {
 	const { cleanCodexSetup, cleanupManagedClients, cleanSlate } = await import("./setup.js");
 	let outcomes: ReturnType<typeof cleanupManagedClients> = [];
 	let provenanceFailed = false;
@@ -135,7 +137,10 @@ async function cleanupClientRegistrations(reset: boolean): Promise<boolean> {
 			`Pharaoh: ${outcome.client} cleanup needs attention. ${outcome.recovery ?? "Retry the install command."}`,
 		);
 	}
-	return !provenanceFailed && !unresolved.length;
+	return {
+		ok: !provenanceFailed && !unresolved.length,
+		removed: outcomes.some((outcome) => outcome.status === "configured"),
+	};
 }
 
 /**
@@ -631,7 +636,7 @@ async function runClean(): Promise<void> {
 	const runtimeCleaned = await clearRuntimeForCleanup();
 	clearMemoryHookChoices(false);
 	reportMemorySetup();
-	const cleaned = await cleanupClientRegistrations(true);
+	const { ok: cleaned } = await cleanupClientRegistrations(true);
 	uninstallClaudePlugin();
 	printLines("Pharaoh: local setup cleanup finished.");
 	process.exit(cleaned && runtimeCleaned ? 0 : 1);
@@ -674,9 +679,15 @@ async function signOut(): Promise<void> {
 	const runtimeCleaned = await clearRuntimeForCleanup(previousCredentials);
 	clearMemoryHookChoices(false);
 	reportMemorySetup();
-	const cleaned = await cleanupClientRegistrations(false);
+	const { ok: cleaned, removed } = await cleanupClientRegistrations(false);
 	uninstallClaudePlugin();
-	printLines("Pharaoh: credentials cleared and local setup cleanup finished.");
+	if (previousCredentials)
+		printLines("Pharaoh: credentials cleared and local setup cleanup finished.");
+	else
+		printLines(
+			"Pharaoh: no credentials were stored on this machine.",
+			...(removed ? ["Pharaoh: local setup cleanup finished."] : []),
+		);
 	process.exit(cleaned && runtimeCleaned && localCleaned ? 0 : 1);
 }
 
@@ -948,7 +959,8 @@ async function serveUntilAuthorized(
 			await useSse(proxy, creds);
 		},
 	});
-	printLines("Pharaoh: awaiting authentication via Claude Code...");
+	// Any MCP client can launch this, not only the ones the installer detects.
+	printLines("Pharaoh: not signed in yet. Any Pharaoh tool call returns the sign-in steps.");
 	await waitForProxyLifetime(proxy, server);
 }
 

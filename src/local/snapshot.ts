@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, posix } from "node:path";
+import { DesignError } from "./design-error.js";
 import type { VerifiedCheckout } from "./dispatch.js";
 import { listLocalCheckoutPaths, sameLocalCheckout } from "./scope.js";
 
@@ -312,7 +313,15 @@ export async function captureLocalSnapshot(
 	const inventory = listLocalCheckoutPaths(checkout, reader);
 	if (!inventory) throw new Error("Worktree inventory unavailable");
 	const files = candidates(inventory, mode === "design");
-	if (files.length > MAX_FILES) throw new Error("Worktree exceeds the local file limit");
+	if (files.length > MAX_FILES) {
+		// Blast-radius capture keeps the generic error. Design context names the cap and the checkout.
+		if (mode === "design")
+			throw new DesignError(
+				2,
+				`${checkout.root} has ${files.length} design files, above the ${MAX_FILES} file limit.`,
+			);
+		throw new Error("Worktree exceeds the local file limit");
+	}
 	const output = await readConfined(reader, checkout, files, signal);
 	const snapshot = await captureInheritedConfigs(
 		decode(output, files),
