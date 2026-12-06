@@ -190,6 +190,17 @@ test("local worktree releases require exact compiled and source assets", () => {
 	];
 	const source = [...modules.map((name) => `src/local/${name}.ts`), ...raw];
 	verifyPackPaths(packed, [], source);
+	const designError = ["dist/local/design-error.d.ts", "dist/local/design-error.js"];
+	const designSource = [...source, "src/local/design-error.ts"];
+	verifyPackPaths([...packed, ...designError], [], designSource);
+	assert.throws(
+		() => verifyPackPaths([...packed, ...designError], [], source),
+		/Design error is absent/,
+	);
+	assert.throws(
+		() => verifyPackPaths([...packed, designError[1]], [], designSource),
+		/Missing Design error/,
+	);
 	assert.throws(() => verifyPackPaths(packed), /verified source/);
 	assert.throws(
 		() => verifyPackPaths([...packed, "dist/local/unlisted.js"], [], source),
