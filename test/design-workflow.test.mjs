@@ -173,12 +173,13 @@ test("private PR evaluation, signature policy and optional native results stay b
 	const source = readFileSync(join(root, "src/design-projection.ts"), "utf8");
 	// A key the origin serves but nobody pinned never verifies a policy.
 	if (source.includes("PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS")) {
-		await run(
-			"evaluate",
-			"verify",
-			{ PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS: "B".repeat(43) },
-			2,
-		);
+		// Pin a well-formed thumbprint of another key, so this exercises "served but unpinned",
+		// not a malformed-pin rejection.
+		const otherJwk = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+		const otherPin = createHash("sha256")
+			.update(JSON.stringify({ crv: otherJwk.crv, kty: otherJwk.kty, x: otherJwk.x }))
+			.digest("base64url");
+		await run("evaluate", "verify", { PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS: otherPin }, 2);
 		assert.match(verification(), /Invalid, stale or mismatched signed design policy/);
 	}
 	// Strict mode without configured pins. Before Pharaoh-so/pharaoh#1852 the CLI verified
