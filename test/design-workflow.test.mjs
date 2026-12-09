@@ -67,6 +67,12 @@ test("private PR evaluation, signature policy and optional native results stay b
 	};
 	const marker = `45:2:${sha}`;
 	const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+	// From Pharaoh-so/pharaoh#2110 the CLI trusts only pinned Ed25519 design keys. A local
+	// signer is trusted the way a dedicated server's is: its RFC 7638 thumbprint, configured.
+	const edJwk = publicKey.export({ format: "jwk" });
+	env.PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS = createHash("sha256")
+		.update(JSON.stringify({ crv: edJwk.crv, kty: edJwk.kty, x: edJwk.x }))
+		.digest("base64url");
 	const server = createServer((req, res) => {
 		if (req.url !== "/api/design/keys") {
 			res.writeHead(404).end();
@@ -164,10 +170,21 @@ test("private PR evaluation, signature policy and optional native results stay b
 	};
 	await run("result", "gate", gate);
 	const verification = () => readFileSync(join(runner, "design-verification.log"), "utf8");
+	const source = readFileSync(join(root, "src/design-projection.ts"), "utf8");
+	// A key the origin serves but nobody pinned never verifies a policy.
+	if (source.includes("PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS")) {
+		// Pin a well-formed thumbprint of another key, so this exercises "served but unpinned",
+		// not a malformed-pin rejection.
+		const otherJwk = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+		const otherPin = createHash("sha256")
+			.update(JSON.stringify({ crv: otherJwk.crv, kty: otherJwk.kty, x: otherJwk.x }))
+			.digest("base64url");
+		await run("evaluate", "verify", { PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS: otherPin }, 2);
+		assert.match(verification(), /Invalid, stale or mismatched signed design policy/);
+	}
 	// Strict mode without configured pins. Before Pharaoh-so/pharaoh#1852 the CLI verified
 	// and failed; from #1852 it refused before verifying; from #1925 it verifies against the
 	// package's pinned design keys (PINNED_SIGNERS), which never pinned this fixture's key.
-	const source = readFileSync(join(root, "src/design-projection.ts"), "utf8");
 	const refusesWithoutPins =
 		source.includes("designVerificationPins") && !source.includes("PINNED_SIGNERS");
 	await run("evaluate", "verify", { PHARAOH_DESIGN_REQUIRE_PQ: "1" }, 2);
