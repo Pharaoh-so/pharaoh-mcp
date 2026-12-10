@@ -103,16 +103,16 @@ function copySource(root, destination, manifest) {
 	}
 }
 /** Installed third-party dependencies are shared unchanged; live workspace-source links are refused. */
-function dependencyIdentity(root, manifest) {
+function dependencyIdentity(root, manifest, deadline = performance.now() + 10_000) {
 	const hash = createHash("sha256"),
-		visited = new Set();
+		visited = new Set(),
+		now = Date.now();
 	let entries = 0,
-		bytes = 0;
-	const deadline = performance.now() + 10_000;
+		newest = 0;
 	function scan(path) {
 		if (++entries > 250_000 || performance.now() > deadline)
 			throw new Error("Dependency inspection exceeds limit.");
-		const s = lstatSync(path),
+		const s = lstatSync(path, { bigint: true }),
 			link = s.isSymbolicLink() ? realpathSync(path) : null;
 		hash.update(JSON.stringify([path, s.isDirectory() ? "directory" : "file", link]));
 		if (link) {
@@ -133,9 +133,8 @@ function dependencyIdentity(root, manifest) {
 			return;
 		}
 		if (s.isFile()) {
-			bytes += s.size;
-			if (bytes > 1024 * 1024 * 1024) throw new Error("Dependency content exceeds limit.");
-			hash.update(readFileSync(path));
+			hash.update([s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join());
+			newest = Math.max(newest, Number(s.ctimeMs));
 		}
 		if (s.isDirectory())
 			for (const name of readdirSync(path).sort()) {
@@ -154,7 +153,12 @@ function dependencyIdentity(root, manifest) {
 			scan(real);
 		}
 	}
-	return hash.digest("hex");
+	// Metadata, not bytes: writes move ctime. It is coarse, so wait out changes within 1 s (racy git).
+	const wait = newest + 1001 - now;
+	if (wait < 1) return hash.digest("hex");
+	if (performance.now() + wait > deadline) throw new Error("Dependency inspection exceeds limit.");
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+	return dependencyIdentity(root, manifest, deadline);
 }
 function bundle(root, names) {
 	let bytes = 0;

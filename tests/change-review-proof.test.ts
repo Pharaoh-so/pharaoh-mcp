@@ -638,6 +638,19 @@ it("recovers only dead owned locks and refuses live workspace dependency links",
 	await expect(command("snapshot")).rejects.toThrow("workspace dependency");
 });
 
+it("refuses a dependency rewritten after the snapshot with its size and modification time kept", async () => {
+	// This breaks when the dependency identity reads only size and mtime: the rewrite keeps both.
+	fs.unlinkSync(join(root, "node_modules"));
+	const dependency = join(root, "node_modules", "dep", "index.js");
+	fs.mkdirSync(dirname(dependency), { recursive: true });
+	fs.writeFileSync(dependency, "export const a = 1;\n");
+	fs.utimesSync(dependency, 1e9, 1e9);
+	await prepare();
+	expect(run().phase).toBe("snapshotted");
+	fs.writeFileSync(dependency, "export const a = 2;\n");
+	fs.utimesSync(dependency, 1e9, 1e9);
+	await expect(command("before", beforeArgs)).rejects.toThrow("dependencies changed");
+});
 it("recovers an interrupted empty lock and cancels the owned test process after parent death", async () => {
 	reserve();
 	const lock = join(options.directory, `operation-${runId}.lock`);
