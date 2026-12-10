@@ -1,17 +1,28 @@
 /**
- * The Claude Code plugin's Grep hook: a structural search for a code symbol is
- * sent to Pharaoh once per session, and text searches always run.
+ * The Claude Code plugin's Grep hook: a structural search for a code symbol, by
+ * the Grep tool or a shell grep -r / rg / git grep, is sent to Pharaoh once per
+ * session, and text searches always run.
  *
  * Breaks when:
  * - a symbol-shaped Grep over code isn't redirected while Pharaoh is signed in
- * - a text, config or non-code search is redirected
+ * - a recursive shell search for a symbol over code isn't redirected
+ * - a text, config or non-code search, or a shell command that isn't a
+ *   recursive code search (a pipeline grep, a log file, --help), is redirected
  * - the same symbol is refused twice in one session (agents get stuck on
  *   unmapped repos and unpushed code)
  * - the script stops being runnable on its own, or its reply stops being a
  *   PreToolUse deny Claude Code understands
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -19,12 +30,15 @@ import {
 	CREDENTIALS_FILE,
 	type GrepHookInput,
 	routeGrep,
+	shellSymbolSearch,
 	symbolSearched,
 } from "../hooks/route-grep.mjs";
 import { CREDENTIALS_PATH } from "../src/credentials.js";
 
 /** The hook as hooks/hooks.json runs it: plain `node`, no loader. */
 const HOOK_SCRIPT = join(__dirname, "..", "hooks", "route-grep.mjs");
+/** This package: a checkout with src/, hooks/ and tests/ for shell searches to resolve against. */
+const PACKAGE_ROOT = join(__dirname, "..");
 
 describe("symbolSearched", () => {
 	it.each([
@@ -106,10 +120,87 @@ describe("routeGrep", () => {
 		expect(routeGrep(grep(input), true, new Set())).not.toBeNull();
 	});
 
+	it("routes a shell search, sharing the once-per-session rule with Grep", () => {
+		const seen = new Set<string>();
+		const bash: GrepHookInput = {
+			session_id: "s1",
+			tool_name: "Bash",
+			cwd: PACKAGE_ROOT,
+			tool_input: { command: 'rg -n "resolveFromToken" src' },
+		};
+
+		expect(routeGrep(bash, true, seen)).toMatch(/run this command again/);
+		expect(routeGrep(bash, true, seen)).toBeNull();
+		expect(routeGrep(grep({ pattern: "resolveFromToken" }), true, seen)).toBeNull();
+	});
+
 	it("ignores other tools", () => {
 		const input = { ...grep({ pattern: "resolveWidget" }), tool_name: "Glob" };
 
 		expect(routeGrep(input, true, new Set())).toBeNull();
+	});
+});
+
+describe("shellSymbolSearch", () => {
+	// Command shapes from agent transcripts on the dev machine (2026-12), with
+	// paths and symbols swapped for ones that exist in this package.
+	it.each([
+		['grep -rn "withJobDir(" src | head', "withJobDir"],
+		['grep -rn "readHookPreferences" src --include=*.ts | head -30', "readHookPreferences"],
+		[
+			'grep -rn "readHookPreferences" --include=*.ts . | grep -v node_modules | head -30',
+			"readHookPreferences",
+		],
+		['rg -n "resolveFromToken" src', "resolveFromToken"],
+		['rg "function symbolSearched" hooks', "symbolSearched"],
+		['git grep -n "routeGrep" -- src tests', "routeGrep"],
+		[`cd ${PACKAGE_ROOT} && grep -rn "classifyBashGrep" hooks project-memory`, "classifyBashGrep"],
+		['grep -rln "evictTenantSessions" src tests 2>/dev/null', "evictTenantSessions"],
+		["git grep -n 'shellSymbolSearch\\(' -- '*.mjs'", "shellSymbolSearch"],
+		["rg -g '*.{ts,tsx}' -n \"TenantStore\" src | wc -l", "TenantStore"],
+		["rg -n -t py load_config", "load_config"],
+		["grep -rnw resolveWidget src/auth.ts", "resolveWidget"],
+	])("routes %s", (command, symbol) => {
+		expect(shellSymbolSearch(command, PACKAGE_ROOT)).toBe(symbol);
+	});
+
+	it.each([
+		// Searches of command output, files that aren't code, or text
+		'pnpm test 2>&1 | grep -E "Tests |Test Files"',
+		"git log --oneline | grep resolveWidget",
+		"grep resolveWidget server.log",
+		// One file read with plain grep, not a search of the repo
+		'grep -n "resolveFromToken" src/auth.ts',
+		'grep -rn "resolveWidget" README.md',
+		'grep -rn "pharaoh_local" --include=*.ts --include=*.yml . | head -40',
+		'grep -rn "DELETE FROM oauth_clients" src',
+		'rg -n "resolveWidget" docs',
+		'rg -n "resolveWidget" node_modules/pharaoh-parser',
+		'grep -rn "resolveWidget" /etc',
+		'grep -rn "resolveWidget" ~/.claude',
+		// A revision, not a path: the graph holds the default branch only
+		'git grep -n -A6 "raw_content_failed" origin/main -- src',
+		// Several commands, output kept or acted on, shell expansion, help
+		'grep -rn "withJobDir(" src | head; grep -rn "path.join(jobDir" src | head',
+		'grep -rn "resolveWidget" src > matches.txt',
+		'rg -l "sendEmail" src | xargs sed -i "" s/a/b/',
+		'grep -rn "$SYMBOL" src',
+		'grep -rvn "resolveWidget" src',
+		// Leaves code out, or starts outside a repo or inside dependencies
+		"rg -n -T ts -T js -T py resolveWidget src",
+		"rg -n -g '!*.{ts,tsx,js,mjs,py}' resolveWidget src",
+		"cd ../../node_modules/vitest && rg -n startVitest .",
+		"cd / && grep -rn resolveWidget tmp",
+		// Unquoted braces: the shell expands them into a different search
+		"rg -g *.{ts,tsx} -n TenantStore src",
+		"rg --help",
+		"grep --help",
+	])("lets %s run", (command) => {
+		expect(shellSymbolSearch(command, PACKAGE_ROOT)).toBeNull();
+	});
+
+	it("never routes without a working directory to resolve paths against", () => {
+		expect(shellSymbolSearch('rg -n "resolveFromToken" src', undefined)).toBeNull();
 	});
 });
 
@@ -154,6 +245,23 @@ describe("route-grep-hook as Claude Code runs it", () => {
 		expect(first.hookSpecificOutput.permissionDecision).toBe("deny");
 		expect(first.hookSpecificOutput.permissionDecisionReason).toContain("`resolveWidget`");
 		expect(second).toBe("");
+	});
+
+	it("denies a shell symbol search once and records it in the session's state file", () => {
+		const input: GrepHookInput = {
+			session_id: "bash-1",
+			tool_name: "Bash",
+			cwd: PACKAGE_ROOT,
+			tool_input: { command: 'grep -rn "resolveFromToken" src | head' },
+		};
+
+		const first = JSON.parse(runHook(input, true));
+		const second = runHook(input, true);
+
+		expect(first.hookSpecificOutput.permissionDecision).toBe("deny");
+		expect(first.hookSpecificOutput.permissionDecisionReason).toContain("`resolveFromToken`");
+		expect(second).toBe("");
+		expect(readdirSync(join(stateDir, "bash-1"))).toEqual(["resolveFromToken"]);
 	});
 
 	it("allows everything when signed out, and on input it can't read", () => {

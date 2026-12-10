@@ -33,10 +33,7 @@ export interface RuntimeOptions {
 	) => Promise<RuntimeOAuthCredentials | null> | RuntimeOAuthCredentials | null;
 	fetchImpl?: typeof fetch;
 	/** Installer's private-path guard for Local-scope settings writes. */
-	privatePaths?: (
-		scope: { kind: "local"; root: string },
-		paths: string[],
-	) => void;
+	privatePaths?: (scope: { kind: "local"; root: string }, paths: string[]) => void;
 }
 export interface RuntimeIdentity {
 	installationId: string;
@@ -69,6 +66,8 @@ export interface RuntimeStatus extends Partial<RuntimeIdentity> {
 	tokenCoverage: "observed" | "unobserved" | "unsupported";
 	activation?: "active" | "absent";
 	activeTargets?: number;
+	/** Present when consent is "off": a recorded choice to turn it off, or never enabled. */
+	offReason?: "turned_off" | "not_enabled";
 }
 export function runtimeStatus(client: string, options?: RuntimeOptions): RuntimeStatus;
 export function automaticRuntimeIntent(

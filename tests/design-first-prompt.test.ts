@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
 import type { DesignFact } from "../runtime/design-contract.mjs";
 import {
+	type FirstPromptOutcome,
 	firstPromptRequest,
 	handleLocalWorktreeHook,
 	renderFirstPromptCue,
@@ -302,6 +303,53 @@ describe("before the first visual edit", () => {
 			expect(await ask(prompt)).toBeUndefined();
 		expect(analyze).not.toHaveBeenCalled();
 	});
+	/** Breaks when: a withheld cue stops saying why (#2118): a tie, only non-production matches, an unanalyzed type or no match. */
+	it("says why it withholds a cue", async () => {
+		const { repo, analyze, identity } = nativeCheckout([
+			"src/orders/Checkout.tsx",
+			"src/shop/Checkout.tsx",
+			"src/trace.html",
+			"examples/gallery/Gallery.tsx",
+			"tests/fixtures/Cart.tsx",
+		]);
+		const why = async (prompt: string) => {
+			const heard: FirstPromptOutcome[] = [];
+			const cue = await readFirstPromptDesign(
+				repo.root,
+				prompt,
+				new AbortController().signal,
+				undefined,
+				undefined,
+				undefined,
+				(o) => heard.push(o),
+			);
+			expect(cue).toBeUndefined();
+			return heard.at(-1);
+		};
+		expect(await why("Restyle the checkout")).toEqual({ silence: "tie" });
+		expect(await why("Restyle Checkout.tsx")).toEqual({ silence: "tie" });
+		expect(await why("Restyle the embedded trace in src/trace.html")).toEqual({
+			silence: "unsupported",
+		});
+		expect(await why("Restyle the gallery")).toEqual({ silence: "non-production" });
+		expect(await why("Use new colors in tests/fixtures/Cart.tsx")).toEqual({
+			silence: "non-production",
+		});
+		expect(await why("Restyle the invoice footer")).toEqual({ silence: "no-target" });
+		expect(analyze).not.toHaveBeenCalled();
+		// Permanent conditions name themselves rather than reading as a timeout.
+		identity.mockReturnValueOnce({ kind: "hosted-only" });
+		expect(await why("Restyle the gallery")).toEqual({ silence: "unverified" });
+		vi.mocked(worker.installedLocalAnalyzer).mockReturnValueOnce({
+			root: "/package",
+			entry: "/package/worker",
+			reader: "/package/reader",
+			designAnalysisV1: false,
+		});
+		expect(await why("Restyle the gallery")).toEqual({ silence: "no-analyzer" });
+		vi.mocked(scope.listLocalCheckoutPaths).mockReturnValueOnce(undefined);
+		expect(await why("Restyle the gallery")).toEqual({ silence: "failed" });
+	});
 	it("labels a representative screen and suppresses ambiguous representative screens", async () => {
 		const { ask, list } = nativeCheckout(["src/App.tsx", "src/components/Chip.tsx"]);
 		expect(await ask("Increase the button padding")).toContain(
@@ -309,6 +357,95 @@ describe("before the first visual edit", () => {
 		);
 		list.mockReturnValue(["src/App.tsx", "docs/App.tsx"]);
 		expect(await ask("Increase the button padding")).toBeUndefined();
+	});
+	it("matches a plural prompt noun to the singular UI file (#2117)", async () => {
+		const { ask } = nativeCheckout(["web/components/Button.tsx"], {
+			facts: [{ kind: "component", name: "Button", file: "web/components/Button.tsx", line: 2 }],
+		});
+		expect(await ask("the buttons feel cramped")).toContain(
+			"component Button at web/components/Button.tsx:2",
+		);
+	});
+	it("names the surface before a treatment word that is also a filename", async () => {
+		const { ask } = nativeCheckout([
+			"src/email/templates/components/layout.tsx",
+			"src/landing/site-footer.ts",
+		]);
+		expect(await ask("Improve the footer layout on mobile")).toContain(
+			"near src/landing/site-footer.ts",
+		);
+		expect(await ask("Improve the layout")).toContain(
+			"near src/email/templates/components/layout.tsx",
+		);
+	});
+	it("adds the shared component a prompt names and the Tailwind theme tokens a page uses", async () => {
+		const page =
+			'export default function IndexPage() { return <p className="text-muted-foreground" />; }';
+		const { ask } = nativeCheckout(
+			["app/page.tsx", "components/ui/button.tsx", "app/globals.css", "tailwind.config.js"],
+			{
+				values: {
+					"app/page.tsx": page,
+					"components/ui/button.tsx": "",
+					"app/globals.css": "",
+					"tailwind.config.js": "",
+				},
+				facts: [
+					{ kind: "component", name: "IndexPage", file: "app/page.tsx", line: 1 },
+					{ kind: "component", name: "Button", file: "components/ui/button.tsx", line: 4 },
+					{ kind: "token", name: "--muted-foreground", file: "app/globals.css", line: 9 },
+					{ kind: "token", name: "--muted-foreground", file: "app/globals.css", line: 31 },
+					{ kind: "token", name: "--primary", file: "app/globals.css", line: 5 },
+				],
+			},
+		);
+		expect((await ask("Make the homepage buttons stand out more"))?.split("\n").slice(1)).toEqual([
+			"- component Button at components/ui/button.tsx:4",
+			"- component IndexPage at app/page.tsx:1",
+			"- token --muted-foreground at app/globals.css:9",
+		]);
+	});
+	it("names the target app's own shared component in a monorepo", async () => {
+		const { ask } = nativeCheckout(
+			[
+				"apps/admin/components/ui/button.tsx",
+				"apps/web/app/page.tsx",
+				"apps/web/components/ui/button.tsx",
+			],
+			{
+				facts: [
+					{
+						kind: "component",
+						name: "Button",
+						file: "apps/admin/components/ui/button.tsx",
+						line: 2,
+					},
+					{ kind: "component", name: "Button", file: "apps/web/components/ui/button.tsx", line: 7 },
+				],
+			},
+		);
+		const lines = (await ask("Make the homepage buttons stand out more"))?.split("\n").slice(1);
+		expect(lines?.[0]).toBe("- component Button at apps/web/components/ui/button.tsx:7");
+	});
+	it("names the CSS constant that carries a token", async () => {
+		const { ask } = nativeCheckout(["src/landing/pricing-cards.ts", "src/landing/shared.ts"], {
+			values: {
+				"src/landing/pricing-cards.ts": "export const css = `.card{color:var(--gold)}`;",
+				"src/landing/shared.ts": "",
+			},
+			facts: [
+				{
+					kind: "token",
+					name: "--gold",
+					file: "src/landing/shared.ts",
+					line: 128,
+					declaration: { file: "src/landing/shared.ts", name: "BASE_CSS_VARS" },
+				},
+			],
+		});
+		expect(await ask("Make the pricing cards less cramped")).toContain(
+			"- token --gold at src/landing/shared.ts:128 (in BASE_CSS_VARS)",
+		);
 	});
 	it("keeps real declarations, callers and tokens on the relevant surface and omits fixture and prose", async () => {
 		const [target, , , tokenFile] = files,
@@ -931,7 +1068,9 @@ describe("recorded history before the first visual edit", () => {
 			"/package/reader",
 			"src/web/dashboard.ts",
 			expect.any(Number),
+			expect.any(Function),
 		);
+		// Hosted-only installs stay silent on UserPromptSubmit (#2120); the design cue still attaches.
 		const hook = handleLocalWorktreeHook(
 			{ hook_event_name: "UserPromptSubmit", prompt: DASHBOARD, cwd: "/fixture" },
 			{
@@ -939,8 +1078,10 @@ describe("recorded history before the first visual edit", () => {
 				resolveCheckout: () => ({ kind: "unverified" }),
 				home: "/nonexistent",
 			},
-		);
-		if (!hook || !design) throw Error("Expected a prompt result and a design cue");
+		) ?? {
+			hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "" },
+		};
+		if (!design) throw Error("Expected a design cue");
 		const lines =
 			renderFirstPromptCue(hook, design, () => false).hookSpecificOutput.additionalContext?.split(
 				"\n",
@@ -970,6 +1111,20 @@ describe("recorded history before the first visual edit", () => {
 		expect(text[0]).toContain("near src/email/templates/map-ready.tsx");
 		expect(text).toContain(
 			'- d9afdf93, 2026-10-20: "feat: send the map-ready email from the sync cycle, about the live repo"; prose reason "Both versions keep the codebase_mapped slot, so the two-email limit holds, and map-ready never follows the finish-setup reminder."; no surviving term',
+		);
+	});
+
+	it("drops a sprawling add-commit Why with no surviving term or prompt overlap (#2119)", async () => {
+		const fixture = commit(
+			"f",
+			"Add UI fixtures\n\nWhy: this fixture exists only so the QA hook run has UI files; it is not part of flask.\n",
+		);
+		const { items, cue } = historyCheckout([fixture, D32ABB63]);
+		// The dashboard reason still shows; the fixture Why (no term in sources, no prompt overlap) does not.
+		expect(await items(DASHBOARD)).toEqual([ITEM_1819]);
+		expect((await cue(DASHBOARD))?.text).not.toContain("fixture exists only so");
+		expect((await historyCheckout([fixture]).cue(DASHBOARD))?.text).not.toContain(
+			"<recorded_history>",
 		);
 	});
 
@@ -1089,6 +1244,125 @@ describe("recorded history before the first visual edit", () => {
 		expect(cue?.text).not.toContain("<recorded_history>");
 	});
 
+	/** Breaks when: a target with no facts loses the reasons its commits record (#2118), or shows a cue
+	 * whose history was dropped or held no reason, or a missing history stops saying why. */
+	it("shows a fact-less target only with confirmed recorded history, and says why otherwise", async () => {
+		const css = "src/checkout/checkout.css";
+		const why = commit(
+			"c",
+			"Tighten checkout spacing\n\nWhy: The form felt cramped on small screens.\n",
+		);
+		const native = nativeCheckout([css, "src/checkout/Checkout.tsx"], {
+			values: { [css]: "body { margin: 0; }", "src/checkout/Checkout.tsx": "" },
+			facts: [],
+		});
+		const read = vi
+			.spyOn(scope, "readLocalHistory")
+			.mockReturnValue({ ref: "origin/main", head: HEAD, commits: [why] });
+		const head = vi.spyOn(scope, "localHistoryHead").mockReturnValue(HEAD);
+		const ask = async (prompt = "Restyle checkout.css so the page feels less cramped.") => {
+			let heard: FirstPromptOutcome = {};
+			const cue = await readFirstPromptDesign(
+				native.repo.root,
+				prompt,
+				new AbortController().signal,
+				performance.now() + 2400,
+				undefined,
+				{ offerRecord: false, safe: safeRecap },
+				(o) => {
+					heard = o;
+				},
+			);
+			return { text: cue?.text, heard };
+		};
+		const shown = await ask();
+		expect(shown.text?.split("\n")[0]).toBe(
+			`Pharaoh read ${css} and found no components, callers or tokens to cite.`,
+		);
+		expect(shown.text).toContain("<recorded_history>");
+		expect(shown.text).toContain("The form felt cramped on small screens.");
+		// The branch moved after the read: no history, so no cue.
+		head.mockReturnValueOnce("5".repeat(40));
+		expect(await ask()).toEqual({
+			text: undefined,
+			heard: { silence: "no-facts", history: "unconfirmed" },
+		});
+		// A recheck that fails drops the cue for that reason: no facts isn't why.
+		read.mockImplementationOnce(() => {
+			native.bytes.mockResolvedValueOnce({ ...snap({}), fingerprint: "edited" });
+			return { ref: "origin/main", head: HEAD, commits: [why] };
+		});
+		expect(await ask()).toEqual({ text: undefined, heard: {} });
+		// A first recheck too slow to repeat drops history before the branch check. With no hosted read
+		// pending, and with one pending past its cutoff, a fact-less target shows nothing.
+		const captured = native.bytes.getMockImplementation();
+		let elapsed = 0;
+		const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+		for (const prepare of [undefined, () => new Promise<string>(() => {})]) {
+			let slow = false;
+			read.mockImplementationOnce(() => {
+				slow = true;
+				return { ref: "origin/main", head: HEAD, commits: [why] };
+			});
+			native.bytes.mockImplementation(async (...args) => {
+				if (slow) {
+					slow = false;
+					elapsed += 1200;
+				}
+				return captured?.(...args) ?? snap({});
+			});
+			let heard: FirstPromptOutcome = {};
+			const cue = await readFirstPromptDesign(
+				native.repo.root,
+				"Restyle checkout.css so the page feels less cramped.",
+				new AbortController().signal,
+				elapsed + 2400,
+				prepare,
+				{ offerRecord: false, safe: safeRecap },
+				(o) => {
+					heard = o;
+				},
+			);
+			expect(cue).toBeUndefined();
+			expect(heard).toEqual({ silence: "no-facts", history: "unconfirmed" });
+		}
+		clock.mockRestore();
+		if (captured) native.bytes.mockImplementation(captured);
+		// A file the checkout no longer holds gets no history-only cue.
+		native.bytes.mockImplementationOnce(async () => snap({ "src/checkout/Checkout.tsx": "" }));
+		expect((await ask()).text).toBeUndefined();
+		// Commits that record no reason.
+		read.mockReturnValueOnce({ ref: "origin/main", head: HEAD, commits: [commit("d", "Tweak\n")] });
+		expect(await ask()).toEqual({
+			text: undefined,
+			heard: { silence: "no-facts", history: "no-reasons" },
+		});
+		// A shallow clone or no default branch, as the reader reports it.
+		for (const gap of ["shallow", "no-default-branch"] as const) {
+			read.mockImplementationOnce((_c, _r, _p, _d, missing) => {
+				missing?.(gap);
+				return undefined;
+			});
+			expect(await ask()).toEqual({
+				text: undefined,
+				heard: { silence: "no-facts", history: gap },
+			});
+		}
+		// A cue with facts still shows without history, and says why the history is missing.
+		vi.mocked(worker.runDesignAnalysis).mockImplementation(async () => ({
+			kind: "context",
+			partial: true,
+			facts: [{ kind: "component", name: "Checkout", file: "src/checkout/Checkout.tsx", line: 1 }],
+		}));
+		read.mockImplementationOnce((_c, _r, _p, _d, missing) => {
+			missing?.("shallow");
+			return undefined;
+		});
+		const withFacts = await ask("Restyle Checkout.tsx so the form feels less cramped.");
+		expect(withFacts.text).toContain("component Checkout at src/checkout/Checkout.tsx:1");
+		expect(withFacts.heard).toEqual({ history: "shallow" });
+	});
+
 	it("chooses each commit's reason by shape, then by the prompt's terms", () => {
 		for (const [body, expected] of [
 			// A Why section beats an attributed line and causal prose; "Why this works" opens none.
@@ -1132,9 +1406,9 @@ describe("recorded history before the first visual edit", () => {
 		const listed = list.mock.calls.length;
 		expect(await ask()).toContain(ITEM_1819);
 		expect(list.mock.calls.length - listed).toBe(3);
-		// The read ends within 400 ms, before the branch check and the recheck's 500 ms reserve.
+		// The read ends within 400 ms, before the first recheck's 500 ms floor.
 		expect(budgets[0].until - budgets[0].at).toBeLessThanOrEqual(400);
-		expect(budgets[0].until).toBeLessThanOrEqual(deadline - 100 - 500 - 80);
+		expect(budgets[0].until).toBeLessThanOrEqual(deadline - 100 - 500);
 		// The branch moved and no file did: only the history goes.
 		head.mockReturnValueOnce("5".repeat(40));
 		const moved = await ask();
@@ -1149,7 +1423,7 @@ describe("recorded history before the first visual edit", () => {
 		// A timeout, a shallow clone or no default branch reads nothing; the local cue stands.
 		read.mockReturnValueOnce(undefined);
 		expect(await ask()).not.toContain("<recorded_history>");
-		// Without 150 ms of room before the cutoff, nothing is read.
+		// Without 150 ms of room before that floor, nothing is read.
 		read.mockClear();
 		expect(await ask(700)).toContain("near src/web/dashboard.ts");
 		expect(read).not.toHaveBeenCalled();
@@ -1160,6 +1434,92 @@ describe("recorded history before the first visual edit", () => {
 		});
 		expect(kept?.text).toContain(ITEM_1814);
 		expect(kept?.recall).toBeUndefined();
+	});
+
+	it("keeps history through a loaded analysis and slow Git spawns, and drops it when the branch moves", async () => {
+		const { repo, read, head, list, analyze } = historyCheckout([D32ABB63, C1914FC0]);
+		// A loaded machine on a fake clock: the inventory and each recheck take 300 ms, the history
+		// read 150 ms, and the analysis worker `work` ms in its own process.
+		let now = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => now);
+		const inventory = Object.keys(SOURCES);
+		let listing = 300;
+		list.mockImplementation(() => {
+			now += listing;
+			return inventory;
+		});
+		let work = 0;
+		const analysed = analyze.getMockImplementation();
+		analyze.mockImplementation(async (...args) => {
+			const done = now + work;
+			args[4]?.();
+			const answer = await analysed?.(...args);
+			// The worker answers on a later turn of the event loop.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			now = Math.max(now, done);
+			return answer as Awaited<ReturnType<typeof worker.runDesignAnalysis>>;
+		});
+		const readAt: number[] = [];
+		let reading = 150;
+		read.mockImplementation(() => {
+			readAt.push(now);
+			now += reading;
+			return { ref: "origin/main", head: HEAD, commits: [D32ABB63, C1914FC0] };
+		});
+		let branch = HEAD;
+		let spawn = 0;
+		head.mockImplementation((_checkout, _reader, until) => {
+			now += spawn;
+			return now < until ? branch : undefined;
+		});
+		const ask = async (analysis: number, branchCheck = 200, checks = 300, git = 150) => {
+			[now, work, spawn, listing, reading, readAt.length] = [
+				0,
+				analysis,
+				branchCheck,
+				checks,
+				git,
+				0,
+			];
+			return (
+				await readFirstPromptDesign(
+					repo.root,
+					DASHBOARD,
+					new AbortController().signal,
+					2400,
+					undefined,
+					{
+						offerRecord: false,
+						safe: safeRecap,
+					},
+				)
+			)?.text;
+		};
+		// A slow analysis leaves no room after the first recheck; the read ran beside the worker.
+		expect(await ask(1000)).toContain(ITEM_1819);
+		expect(readAt).toEqual([300]);
+		// A 200 ms branch check survives: the final check keeps as long as the first one took.
+		expect(await ask(300)).toContain(ITEM_1819);
+		// The branch moved: only the history goes.
+		branch = "5".repeat(40);
+		const moved = await ask(1000);
+		expect(moved).toContain("near src/web/dashboard.ts");
+		expect(moved).not.toContain("<recorded_history>");
+		// A branch check past its budget drops history first; the local cue stands.
+		branch = HEAD;
+		const late = await ask(1000, 800);
+		expect(late).toContain("near src/web/dashboard.ts");
+		expect(late).not.toContain("<recorded_history>");
+		// A first check that ends with no room to repeat it returns the cue at once, without history.
+		head.mockClear();
+		const last = await ask(1700);
+		expect(last).toContain("near src/web/dashboard.ts");
+		expect(last).not.toContain("<recorded_history>");
+		expect(head).not.toHaveBeenCalled();
+		// 1 s checks leave no room for a 400 ms read before the first recheck: the cue still returns.
+		const slow = await ask(100, 200, 1000, 400);
+		expect(slow).toContain("near src/web/dashboard.ts");
+		expect(readAt).toEqual([]);
 	});
 });
 
@@ -1208,7 +1568,7 @@ describe("default-branch history from the checkout's object store", () => {
 			git(["commit", "-q", "--cleanup=verbatim", "-F", "-"], message);
 			return git(["rev-parse", "HEAD"]);
 		};
-		const read = () => {
+		const read = (gap?: (why: scope.HistoryGap) => void) => {
 			const origin = scope.resolveLocalCheckout(root, reader());
 			if (origin.kind !== "checkout") throw Error(`Unresolved fixture: ${origin.kind}`);
 			return scope.readLocalHistory(
@@ -1216,6 +1576,7 @@ describe("default-branch history from the checkout's object store", () => {
 				reader(),
 				"src/web/dashboard.ts",
 				performance.now() + 5000,
+				gap,
 			);
 		};
 		return { root, git, save, read };
@@ -1251,9 +1612,11 @@ describe("default-branch history from the checkout's object store", () => {
 		const { git, save, read, root } = repository();
 		save(C1914FC0.message, "one");
 		git(["branch", "-m", "main", "work"]);
-		expect(read()).toBeUndefined();
+		const gaps: string[] = [];
+		expect(read((why) => gaps.push(why))).toBeUndefined();
 		git(["branch", "-m", "work", "main"]);
-		expect(read()?.commits).toHaveLength(1);
+		// Without origin/HEAD, local main is read: its unpushed commits included.
+		expect(read((why) => gaps.push(why))?.commits).toHaveLength(1);
 		save(`Large\n\n${"word ".repeat(60_000)}\n`, "two");
 		expect(read()).toBeUndefined();
 		const clone = `${root}-shallow`;
@@ -1262,7 +1625,8 @@ describe("default-branch history from the checkout's object store", () => {
 		});
 		const shallow = repository(realpathSync(clone));
 		shallow.git(["remote", "set-url", "origin", "https://github.com/fixture/app.git"]);
-		expect(shallow.read()).toBeUndefined();
+		expect(shallow.read((why) => gaps.push(why))).toBeUndefined();
+		expect(gaps).toEqual(["no-default-branch", "shallow"]);
 	});
 
 	it("never runs the repository's own Git config while reading", () => {

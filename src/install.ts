@@ -5,7 +5,12 @@ import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { nativeFeedHooksReady, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
+import {
+	nativeFeedDependencyState,
+	nativeFeedHookNode,
+	nativeFeedHooksReady,
+	syncNativeFeedHooks,
+} from "../runtime/feed-hooks.mjs";
 import { classifyFeedProfile } from "../runtime/feed-profiles.mjs";
 import { LAUNCHER_NAME } from "../runtime/launcher-v1.mjs";
 import {
@@ -25,6 +30,7 @@ import {
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { copyUpdateNoticeHook } from "../runtime/update-notice.mjs";
 import {
+	DeviceCodeExpiredError,
 	pollForToken,
 	printActivationPrompt,
 	printAuthSuccess,
@@ -48,7 +54,6 @@ import {
 	DEFAULT_SERVER,
 	INSTALL_COMMAND,
 	NPX_COMMAND,
-	OTHER_WAYS_TO_CONNECT,
 	type Progress,
 	pickOption,
 	printLines,
@@ -57,6 +62,7 @@ import {
 	showProgress,
 	tokenToCredentials,
 } from "./helpers.js";
+import { probeHookNode, slowHookNodeNote } from "./hook-node.js";
 import { askInstallPath, gitWorktreeRoot, resolveInstallScope } from "./install-scope.js";
 import type { ClientId, ClientOutcome, InstallScope, LaunchConfig } from "./install-types.js";
 import { installedLocalAnalyzer } from "./local/worker-host.js";
@@ -186,12 +192,17 @@ function agentCommand(agent: AgentLaunch): string {
 	return agent.cwd ? `cd -- '${agent.cwd.replaceAll("'", "'\\''")}' && ${command}` : command;
 }
 
-/** What a computer with no supported client hears, instead of a sign-in it couldn't use. */
-const NO_AGENT_HERE = [
-	"Pharaoh: no Claude Code, Codex, Claude Desktop or Cursor on this computer, so there's nothing to connect.",
-	"Running this for someone else? Run it on their computer instead.",
-	OTHER_WAYS_TO_CONNECT,
-];
+/**
+ * What a computer with no supported client hears, instead of a sign-in it couldn't use. It ends
+ * like every other run, with the hosted MCP URL an editor the installer doesn't set up can use.
+ */
+function noAgentHere(server: string | undefined): string[] {
+	return [
+		"Pharaoh: no Claude Code, Codex, Claude Desktop or Cursor on this computer, so there's nothing to connect.",
+		"Running this for someone else? Run it on their computer instead.",
+		`Other MCP clients: ${remoteMcpUrl(server)}`,
+	];
+}
 
 /** The menu title for the first run; each connected agent CLI is an option, then Skip. */
 const TRY_TITLE = "Try Pharaoh in:";
@@ -461,7 +472,11 @@ interface InstallDependencies {
 	deadHooks: typeof deadPharaohHooks;
 	/** How many Pharaoh-marked hooks are another machine's, guarded so they do nothing here. */
 	foreignHooks: typeof guardedPharaohHooks;
+	/** How fast the Node that runs the feed hook starts. */
+	probeHookNode: typeof probeHookNode;
 	bootstrapFeed: typeof bootstrapLegacyFeedSignIn;
+	/** The sign-in saved on this computer, if any. */
+	savedCredentials: () => Credentials | null;
 	localAnalyzer: typeof installedLocalAnalyzer;
 	freshRuntimeClients: typeof freshRuntimeClients;
 	verifiedRuntimeClients: typeof verifiedCodingClients;
@@ -471,7 +486,7 @@ interface InstallDependencies {
 	disableRuntime: typeof disableRuntime;
 }
 
-/** Install hooks/skills only for coding clients whose enabled registration was verified. */
+/** Install hooks only for coding clients whose enabled registration was verified. */
 export interface InstallOptions {
 	server: string;
 	/** Literal --server option tokens; absent retains the existing programmatic default. */
@@ -513,15 +528,16 @@ export interface InstallOptions {
 	dependencies?: Partial<InstallDependencies>;
 }
 
-/** The installer's progress line, and the runtime's notes held back until sign-in ends. */
+/** The installer's progress line, and the runtime's notes held back until its questions are done. */
 interface InstallUi {
-	/** The current progress line: a placeholder until sign-in ends, then the real one. */
+	/** The current progress line: a placeholder until the questions are done, then the real one. */
 	progress: Progress;
-	signedIn: boolean;
+	/** The questions before setup (legacy migration, the runtime notice) are done. */
+	asked: boolean;
 	/** The runtime version being installed, once one has to be. */
 	installing?: string;
 	runtimeReady: boolean;
-	/** Runtime notes written before sign-in ended. */
+	/** Runtime notes written before the questions were done. */
 	held: string[];
 }
 
@@ -562,8 +578,9 @@ interface ConnectedInstall extends InstallPlan {
 
 /**
  * Discover the supported clients (none: stop before anything else), prepare the pinned
- * runtime while signing in, then configure every client independently. A failed runtime never reaches a configuration writer, and an install that
- * stops early stops the runtime's preparation too. Partial successes are retained.
+ * runtime, configure every client independently, then sign in. A failed runtime never reaches
+ * a configuration writer, and an install that stops early stops the runtime's preparation too.
+ * Partial successes are retained: a sign-in that never finishes leaves each registration working.
  * @returns A shell exit status; does not terminate the caller or mark onboarding complete.
  */
 export async function runInstall(options: InstallOptions): Promise<number> {
@@ -571,7 +588,7 @@ export async function runInstall(options: InstallOptions): Promise<number> {
 	const write = dependencies.write;
 	const ui: InstallUi = {
 		progress: { visible: false, step() {}, stop() {} },
-		signedIn: false,
+		asked: false,
 		runtimeReady: false,
 		held: [],
 	};
@@ -619,7 +636,9 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		nativeFeedHooks: syncNativeFeedHooks,
 		deadHooks: deadPharaohHooks,
 		foreignHooks: guardedPharaohHooks,
+		probeHookNode,
 		bootstrapFeed: bootstrapLegacyFeedSignIn,
+		savedCredentials: readCredentials,
 		localAnalyzer: installedLocalAnalyzer,
 		freshRuntimeClients,
 		verifiedRuntimeClients: verifiedCodingClients,
@@ -645,7 +664,7 @@ async function planInstall(
 	// any download, and say so in words the agent relays (VISION.md § Two screens).
 	const discovered = dependencies.discover();
 	if (!discovered.length) {
-		write(...NO_AGENT_HERE);
+		write(...noAgentHere(options.server));
 		return 1;
 	}
 	const interactive = options.interactive ?? Boolean(process.stdin.isTTY && process.stderr.isTTY);
@@ -698,31 +717,52 @@ async function reportConflicts({
 	return true;
 }
 
-/** Sign in, configure every client, set up hooks and analytics, then write the summary and the next step. */
+/**
+ * Configure every client, sign in, set up hooks and analytics, then write the summary and the
+ * next step. Registrations come first and need no sign-in: a stdio launch serves sign-in itself
+ * and Cursor runs its own OAuth, so a sign-in that never finishes still leaves each client working.
+ */
 async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): Promise<number> {
 	const { options, dependencies, scope, targets } = plan;
-	// The runtime and the newest version need no sign-in, so both start now and the
-	// install waits only for what's left.
+	// The runtime and the newest version start now; the install waits only for what's left.
 	const runtime = startRuntime(dependencies, ui, signal);
 	const latestVersion = dependencies.latest();
 	if (options.skipRuntime && !(await disableRuntimeAnalytics(dependencies))) return 1;
 	const migrateLegacy = await legacyMigrationConsent(plan);
+	// Read before any registration is written: only a client with none yet is fresh.
 	const runtimeInstallations = runtimeEnrollments(plan);
-	const { credentials, runtimeApprovals, reused } = await dependencies.authenticate(
-		options.server,
-		runtimeInstallations,
-	);
-	const launch = await runtimeAfterSignIn(plan, ui, runtime);
+	const launch = await preparedRuntime(plan, ui, runtime);
 	// Registrations and hooks name the launcher, so a later update changes no client setting.
 	const launcher = await dependencies.launcher(launch);
 	const configuredLaunch = launchFor(plan, launch, launcher);
-	if (await reportConflicts(plan)) return 1;
-	const outcomes = dependencies.configure(targets, configuredLaunch, {
-		migrateLegacy,
-		scope,
-		nativeFeed: true,
-		remoteMcpUrl: remoteMcpUrl(options.server),
-	});
+	const register = async () =>
+		(await reportConflicts(plan))
+			? null
+			: dependencies.configure(targets, configuredLaunch, {
+					migrateLegacy,
+					scope,
+					nativeFeed: true,
+					remoteMcpUrl: remoteMcpUrl(options.server),
+				});
+	// Registrations come before sign-in only for Pharaoh's own server, with no other origin's
+	// sign-in saved: a registration naming another server beside saved credentials would send
+	// their refresh token there if this sign-in failed.
+	const saved = dependencies.savedCredentials();
+	const early =
+		options.server === DEFAULT_SERVER && (!saved || sameOrigin(saved.sse_url, options.server));
+	let outcomes = early ? await register() : [];
+	if (!outcomes) return 1;
+	ui.progress.stop();
+	const signedIn = await signIn(plan, outcomes, runtimeInstallations);
+	if (!signedIn) return 1;
+	const { credentials, runtimeApprovals, reused } = signedIn;
+	// The hooks and instruction line need the sign-in.
+	ui.progress = dependencies.progress();
+	ui.progress.step(`Connecting ${listClients(targets)}`);
+	if (!early) {
+		outcomes = await register();
+		if (!outcomes) return 1;
+	}
 	const desktopRestarted = await restartOpenDesktop(
 		plan,
 		ui,
@@ -754,6 +794,7 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 	for (const { client } of runtimeInstallations) await activateRuntimeAnalytics(run, client);
 	await attachRuntimeAnalytics(run);
 	reportDeadHooks(run);
+	reportSlowHookNode(run);
 
 	ui.progress.stop();
 	const connected = writeSummary(run);
@@ -771,8 +812,8 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 }
 
 /**
- * Start preparing the runtime. Until sign-in ends, its progress and notes are
- * held back so the sign-in prompt stays clean.
+ * Start preparing the runtime. Until the questions before setup are done, its progress
+ * and notes are held back so they stay clean.
  */
 function startRuntime(
 	dependencies: InstallDependencies,
@@ -783,12 +824,12 @@ function startRuntime(
 	const runtime = dependencies.runtime(
 		(version) => {
 			ui.installing = version;
-			if (ui.signedIn) ui.progress.step(`Installing Pharaoh ${version}`);
+			if (ui.asked) ui.progress.step(`Installing Pharaoh ${version}`);
 		},
-		(message) => (ui.signedIn ? write(message) : ui.held.push(message)),
+		(message) => (ui.asked ? write(message) : ui.held.push(message)),
 		signal,
 	);
-	// Awaited after sign-in; a failure before then must not go unhandled.
+	// Awaited once the questions are done; a failure before then must not go unhandled.
 	runtime.then(
 		() => {
 			ui.runtimeReady = true;
@@ -796,6 +837,39 @@ function startRuntime(
 		() => {},
 	);
 	return runtime;
+}
+
+/**
+ * Sign in once the registrations are written. When it doesn't finish (the code expired, it
+ * was refused, the network failed), say so, what is connected anyway, and that running the
+ * install again adds the rest. Native errors are never printed.
+ * @returns The sign-in, or null when it didn't finish.
+ */
+async function signIn(
+	{ options, dependencies }: InstallPlan,
+	outcomes: ClientOutcome[],
+	runtimeInstallations: RuntimeEnrollmentIntent[],
+): Promise<InstallAuthResult | null> {
+	try {
+		return await dependencies.authenticate(options.server, runtimeInstallations);
+	} catch (error) {
+		const write = dependencies.write;
+		write(
+			`Pharaoh: ${error instanceof DeviceCodeExpiredError ? "sign-in timed out before it was approved" : "sign-in could not finish"}. Run the same command again: ${INSTALL_COMMAND}`,
+		);
+		const connected = outcomes.filter((outcome) => CONNECTED.has(outcome.status));
+		if (connected.length)
+			write(`✓ Connected to ${listClients(connected)}. Pharaoh asks you to sign in on first use.`);
+		for (const outcome of outcomes) writeOutcome(outcome, write);
+		// Its connection is no longer new on the next run, so default enrollment won't apply there.
+		for (const { client } of runtimeInstallations)
+			if (outcomes.some((outcome) => outcome.client === client && outcome.created))
+				write(
+					`${CLIENT_LABELS[client]}: runtime analytics not enabled: the sign-in didn't finish. Run --runtime-enable --client ${client} to turn it on.`,
+				);
+		if (connected.length) write("Running it again signs you in here and adds the hooks.");
+		return null;
+	}
 }
 
 /** --skip-runtime: turn runtime analytics off for every client. False when a choice could not be saved. */
@@ -867,13 +941,13 @@ function runtimeEnrollments({
 	return runtimeInstallations;
 }
 
-/** Once sign-in ends: the held notes, the progress line, and the prepared runtime. */
-async function runtimeAfterSignIn(
+/** Once the questions are done: the held notes, the progress line, and the prepared runtime. */
+async function preparedRuntime(
 	{ dependencies, targets }: InstallPlan,
 	ui: InstallUi,
 	runtime: Promise<LaunchConfig>,
 ): Promise<LaunchConfig> {
-	ui.signedIn = true;
+	ui.asked = true;
 	if (ui.held.length) dependencies.write(...ui.held);
 	// What's left shows as one line naming the step, erased before the summary.
 	ui.progress = dependencies.progress();
@@ -960,7 +1034,7 @@ function codingClientsOf(outcomes: ClientOutcome[]): Array<"claude-code" | "code
 }
 
 /** The families a portable hook command names: this machine's entry must run every one. */
-const PORTABLE_FAMILIES = ["local-worktree", "memory", "update-notice"];
+const PORTABLE_FAMILIES = ["local-worktree", "memory", "native-feed", "update-notice"];
 
 /**
  * Whether Claude Code's Global hooks can name "$HOME/.pharaoh/bin/pharaoh-hook" instead of
@@ -1013,6 +1087,30 @@ function portableHooks(
 		ready: false,
 		note: "Pharaoh: ~/.pharaoh/bin/pharaoh-hook could not be set up, so Claude Code's hooks keep this machine's paths.",
 	};
+}
+
+/**
+ * One note when the Node that runs Claude Code's feed hook starts too slowly for its 150 ms,
+ * so parallel-agent notices would be skipped without a word. Only while those notices are on.
+ */
+function reportSlowHookNode({
+	dependencies,
+	outcomes,
+	codingClients,
+	notes,
+	scope,
+	configuredLaunch,
+}: ConnectedInstall) {
+	const feed = outcomes.find((outcome) => outcome.client === "claude-code")?.nativeFeed;
+	if (!feed || !codingClients.includes("claude-code")) return;
+	const where = { home: feed.home, settingsPath: feed.settingsPath };
+	if (nativeFeedDependencyState("claude-code", where) !== "on") return;
+	// Only the Node this install wrote into its hooks (or hook entry), read back from hooks it
+	// wrote: a cloned repo's Local settings can carry a feed hook naming any binary.
+	const node = nativeFeedHookNode("claude-code", { ...where, scope });
+	if (node !== configuredLaunch.command) return;
+	const note = slowHookNodeNote(node, dependencies.probeHookNode(node), INSTALL_COMMAND);
+	if (note) notes.push(note);
 }
 
 /** The caller's optional client setup: its notes, and whether it failed (a nonzero exit). */
@@ -1204,6 +1302,8 @@ async function installFeedHook(
 		registration: feed.registration,
 		serverArgv: feed.serverArgv,
 		scope,
+		// Claude Code's Global feed hooks name this machine's hook entry once it is in place.
+		portable: run.portable,
 	};
 	dependencies.nativeFeedHooks(client, hookPath, hookOptions);
 	if (!options.offerNativeDelegation || scope.kind !== "global") return undefined;
@@ -1277,7 +1377,13 @@ async function activateRuntimeAnalytics(
 		return;
 	}
 	const canActivate = runtimeActivatable(run, client);
-	let activated = false;
+	const approval = run.runtimeApprovals?.find((entry) => entry.client === client);
+	// The reason names the step that stopped enrollment: no device sign-in ran,
+	// the sign-in page returned no approval, or saving the enrollment failed.
+	const enable = `Run --runtime-enable --client ${client}`;
+	let failure = run.reused
+		? `this install reused your saved sign-in, so it couldn't show the runtime notice. ${enable} to turn it on`
+		: `the sign-in page didn't confirm the runtime notice. ${enable} to turn it on`;
 	try {
 		if (!canActivate()) {
 			dependencies.write(
@@ -1285,23 +1391,23 @@ async function activateRuntimeAnalytics(
 			);
 			return;
 		}
-		const approval = run.runtimeApprovals?.find((entry) => entry.client === client);
 		if (approval && credentials.runtime_session) {
-			activated = await dependencies.enableRuntime(
-				options.server,
-				approval,
-				credentials.runtime_session,
-				canActivate,
-				{ scope },
-			);
+			failure = `Pharaoh couldn't save the enrollment. ${enable} to retry`;
+			if (
+				await dependencies.enableRuntime(
+					options.server,
+					approval,
+					credentials.runtime_session,
+					canActivate,
+					{ scope },
+				)
+			)
+				return;
 		}
 	} catch {
 		// Analytics setup failures leave the working client connection available.
 	}
-	if (!activated)
-		dependencies.write(
-			`${label}: runtime analytics could not be enabled. Check --runtime-status or try --runtime-enable --client ${client}.`,
-		);
+	dependencies.write(`${label}: runtime analytics not enabled: ${failure}.`);
 }
 
 /** Attach runtime analytics to the other managed coding clients; a failure is a note. */

@@ -51,6 +51,66 @@ export interface FirstPromptDesign {
 	references: Array<{ file: string; name: string; direct: boolean }>;
 }
 
+/** Why a visual prompt got no design cue, or a cue without recorded history. Codes only: no path or prompt text. */
+export interface FirstPromptOutcome {
+	/**
+	 * no-target: no production UI file matched; tie: more than one did; non-production: only a test,
+	 * example, fixture or build file did; unsupported: the match's file type isn't analyzed; no-facts:
+	 * the target has no components, callers or tokens to cite, and no recorded reasons stood in;
+	 * no-analyzer: the installed local analyzer doesn't read design facts; unverified: the folder
+	 * isn't a Git checkout with one GitHub origin Pharaoh can verify; failed: the local read failed;
+	 * unfinished: the read ran out of time, or the checkout or hook settings changed during it.
+	 */
+	silence?:
+		| "no-target"
+		| "tie"
+		| "non-production"
+		| "unsupported"
+		| "no-facts"
+		| "no-analyzer"
+		| "unverified"
+		| "failed"
+		| "unfinished";
+	/**
+	 * shallow: a shallow clone; no-default-branch: none of origin/HEAD, main or master; no-reasons:
+	 * no commit records a usable reason for the target; unconfirmed: not read or confirmed in time.
+	 */
+	history?: "shallow" | "no-default-branch" | "no-reasons" | "unconfirmed";
+}
+
+/** The last visual prompt's outcome, as the hook records it for `--doctor`. */
+export interface FirstPromptRecord extends FirstPromptOutcome {
+	/** The client whose hook ran. */
+	client: "claude-code" | "codex";
+	/** When, in milliseconds since the epoch. */
+	at: number;
+	/** Whether a cue reached the prompt. */
+	shown: boolean;
+}
+
+/**
+ * The record for one visual prompt: no silence when the cue was shown; "unfinished" when a cue
+ * came back but wasn't shown, or the read never answered; otherwise the read's own reason.
+ */
+export function firstPromptRecord(
+	client: "claude-code" | "codex",
+	at: number,
+	cue: unknown,
+	shown: boolean,
+	outcome: FirstPromptOutcome,
+): FirstPromptRecord;
+
+/** Every silence code, as the hook records them. */
+export const FIRST_PROMPT_SILENCES: readonly NonNullable<FirstPromptOutcome["silence"]>[];
+/** Every history code, as the hook records them. */
+export const FIRST_PROMPT_HISTORY_GAPS: readonly NonNullable<FirstPromptOutcome["history"]>[];
+
+/** Record the last visual prompt's outcome under ~/.pharaoh/local-worktree; never throws. */
+export function recordFirstPromptOutcome(home: string, record: FirstPromptRecord): void;
+
+/** The last visual prompt's recorded outcome, or undefined when none is readable. */
+export function readFirstPromptOutcome(home: string): FirstPromptRecord | undefined;
+
 /** Options for one first-prompt hosted read. */
 export interface FirstPromptMemoryOptions {
 	client: "codex" | "claude-code";
@@ -122,6 +182,7 @@ export interface LocalWorktreeAnalysis {
 	 * an optional hosted read whose signal aborts when only the final recheck's reserve remains;
 	 * `recall` is its value when a completed recheck covered its arrival. With `history`, reasons
 	 * recorded in the target's default-branch commits are appended once confirmed current.
+	 * `report` hears why there is no cue, or why a cue carries no history.
 	 */
 	readFirstPromptDesign<T>(
 		cwd: string,
@@ -130,6 +191,7 @@ export interface LocalWorktreeAnalysis {
 		deadline?: number,
 		prepare?: (checkout: VerifiedCheckout, signal: AbortSignal) => Promise<T | undefined>,
 		history?: FirstPromptHistoryOptions,
+		report?: (outcome: FirstPromptOutcome) => void,
 	): Promise<(FirstPromptDesign & { recall?: T }) | undefined>;
 	resolveLocalCheckout(cwd: string): CheckoutEvidence;
 	fingerprintLocalSources(

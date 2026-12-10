@@ -203,6 +203,33 @@ export function designVerificationPins(
 		);
 	}
 }
+/** RFC 7638 thumbprint of an Ed25519 public JWK: base64url SHA-256 of {crv, kty, x}. */
+export function ed25519Thumbprint(jwk: { crv?: unknown; kty?: unknown; x?: unknown }): string {
+	return createHash("sha256")
+		.update(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x }))
+		.digest("base64url");
+}
+
+/**
+ * Trusted Ed25519 design keys: PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS when set (a dedicated or
+ * development server's keys), else the keys pinned in this package. Revoked keys never count.
+ */
+function designEd25519Pins(): string[] {
+	const configured = process.env.PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS;
+	const pins = configured ? configured.split(",") : [...PINNED_SIGNERS.design.ed25519];
+	if (
+		!pins.length ||
+		pins.length > 8 ||
+		new Set(pins).size !== pins.length ||
+		!pins.every((pin) => /^[A-Za-z0-9_-]{43}$/.test(pin))
+	)
+		throw new DesignError(
+			2,
+			"PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS must list 1 to 8 Ed25519 key thumbprints.",
+		);
+	return pins.filter((pin) => !REVOKED_SIGNERS.includes(pin));
+}
+
 export async function verifyProjection(
 	origin: string,
 	token: unknown,
@@ -211,6 +238,8 @@ export async function verifyProjection(
 	ci?: CiBinding,
 	pqSignature?: unknown,
 	requirePq = false,
+	/** Trusted Ed25519 design keys; tests substitute their own. A served key alone is never trusted. */
+	ed25519Pins: readonly string[] = designEd25519Pins(),
 ): Promise<Projection> {
 	const pins = designVerificationPins(requirePq);
 	if (typeof token !== "string" || token.length > bundleLimit) throw invalid();
@@ -235,6 +264,9 @@ export async function verifyProjection(
 		(keys[0].alg && keys[0].alg !== "EdDSA")
 	)
 		throw invalid();
+	// The Ed25519 key must be pinned in this package too, in strict and compatibility mode alike.
+	const thumbprint = ed25519Thumbprint(keys[0]);
+	if (!ed25519Pins.includes(thumbprint) || REVOKED_SIGNERS.includes(thumbprint)) throw invalid();
 	const key = createPublicKey({ key: keys[0], format: "jwk" });
 	if (
 		!verify(null, Buffer.from(parts.slice(0, 2).join(".")), key, Buffer.from(parts[2], "base64url"))

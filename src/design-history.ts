@@ -314,25 +314,32 @@ export function applicableHistory(
 		});
 	}
 	if (!items.length) return;
-	// Items naming the request first, then stronger shapes, then more shared terms. The sort is
-	// stable, so the newest comes first among equals.
-	const ranked = [...items].sort(
-		(a, b) =>
-			Number(b.score > 0) - Number(a.score > 0) ||
-			SHAPES.indexOf(a.shape) - SHAPES.indexOf(b.shape) ||
-			b.score - a.score,
-	);
-	return {
-		ref: history.ref,
-		path,
-		shown: ranked.slice(0, SHOWN).map(({ score: _score, body, ...item }) => {
+	// Resolve pointers before ranking so a multi-file fixture Why with no term in the selected
+	// sources ranks below (and is dropped when) anything that still points at code (#2119).
+	const ranked = items
+		.map(({ score, body, ...item }) => {
 			const candidates = [
 				...new Set([...pointerTerms(item.subject), ...pointerTerms(body.slice(0, POINTER_TEXT))]),
 			].slice(0, POINTER_TERMS);
 			const pointer = surviving(candidates, sources);
-			return pointer ? { ...item, pointer } : item;
-		}),
-		others: ranked.slice(SHOWN).map((item) => item.sha),
+			return pointer ? { ...item, pointer, score } : { ...item, score };
+		})
+		.sort(
+			(a, b) =>
+				Number(b.score > 0) - Number(a.score > 0) ||
+				SHAPES.indexOf(a.shape) - SHAPES.indexOf(b.shape) ||
+				b.score - a.score ||
+				Number(Boolean(b.pointer)) - Number(Boolean(a.pointer)),
+		);
+	// Keep items that still name code or overlap the prompt. A generic Why on a sprawling add
+	// commit (no surviving term, no prompt overlap) is dropped instead of prompting on every file.
+	const usable = ranked.filter((item) => item.pointer || item.score > 0);
+	if (!usable.length) return;
+	return {
+		ref: history.ref,
+		path,
+		shown: usable.slice(0, SHOWN).map(({ score: _score, ...item }) => item),
+		others: usable.slice(SHOWN).map((item) => item.sha),
 	};
 }
 

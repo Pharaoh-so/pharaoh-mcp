@@ -1,7 +1,7 @@
 {
 	"name": "pharaoh",
 	"displayName": "Pharaoh",
-	"description": "Agents ship invisible bugs. Plan, review and refactor with Pharaoh's map of your GitHub repos, so your agent sees what a change could break before it ships.",
+	"description": "Agents ship invisible bugs. Pharaoh maps your GitHub repos, so your agent sees what a change could break before it ships.",
 	"author": {
 		"name": "Pharaoh",
 		"email": "hello@pharaoh.so"

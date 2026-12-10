@@ -250,7 +250,7 @@ export async function executeTurn(
 		try {
 			store.saveReceipt(token, target, "confirmed", record);
 		} catch {
-			throw new PilotError("Pharaoh saved the candidate. Check Project Memory for the record.");
+			throw new PilotError("Pharaoh saved the note. Check Project Memory for the record.");
 		}
 		return;
 	}

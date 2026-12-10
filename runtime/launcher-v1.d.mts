@@ -1,5 +1,7 @@
 /** Types for the stable launcher's helpers (launcher-v1.mjs). */
 export declare const LAUNCHER_NAME: string;
+/** A native-feed hook's arguments, with this machine's saved registration when they name none. */
+export declare function nativeFeedArguments(home: string, args: string[]): string[];
 export declare function newerVersion(candidate: unknown, current: unknown): boolean;
 export declare function readPointer(root: string, name: string): Record<string, unknown> | null;
 export declare function writePointer(

@@ -9,6 +9,7 @@ import {
 	readFeedSignInGeneration,
 } from "../runtime/feed-identity.mjs";
 import { feedRoot, writeFeedJSON } from "../runtime/feed-io.mjs";
+import { DENIED_FEED_VERSIONS, TESTED_FEED_PROFILES } from "../runtime/feed-profiles.mjs";
 import {
 	createFeedStore,
 	type FeedAccessProof,
@@ -99,5 +100,32 @@ export function fixtureConnection(
 		name: "codex-mcp-client",
 		clientVersion: "0.166.0",
 		...overrides,
+	};
+}
+
+/**
+ * Claude Code versions relative to the qualified list, so these tests keep passing as the daily
+ * release check qualifies or denies releases: the newest qualified build, the next patch the feed
+ * admits as untested-version (skipping denied ones), and a next minor and majors it refuses.
+ */
+export function claudeReleases() {
+	const parts = (version: string) => version.split(".").map(Number);
+	const newest =
+		TESTED_FEED_PROFILES.filter((p) => p.client === "claude-code")
+			.map((p) => p.version)
+			.sort((a, b) => {
+				const [x, y] = [parts(a), parts(b)];
+				return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+			})
+			.at(-1) ?? "0.0.0";
+	const [major, minor, patch] = parts(newest);
+	let next = patch + 1;
+	while (DENIED_FEED_VERSIONS.includes(`${major}.${minor}.${next}`)) next++;
+	return {
+		qualified: newest,
+		untested: `${major}.${minor}.${next}`,
+		nextMinor: `${major}.${minor + 1}.0`,
+		nextMajor: `${major + 1}.${minor}.${next}`,
+		previousMajor: `${major - 1}.${minor}.${next}`,
 	};
 }

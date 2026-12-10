@@ -5,6 +5,49 @@ All notable changes to `@pharaoh-so/mcp` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Claude Code: the routing hook now also catches symbol searches made through the shell. A `grep -r`, `rg` or `git grep` for a code identifier over TypeScript, JavaScript or Python in a repo gets the same once-per-session pointer to the Pharaoh tool that answers it. Running the command again goes through. Text searches, greps on command output, logs and other files run untouched.
+- `install` and `--doctor` say when the Node that runs Claude Code's feed hook starts too slowly for parallel-agent notices. The hook has 150 ms from Node's own start, and a Node built without a startup snapshot (Homebrew's `node@22` is) spends much of that starting, so on a busy machine notices were skipped without a word. `install` adds one line naming that Node when it has no snapshot or takes 75 ms or more to start; while notices are on, `--doctor` says how long it takes to start, never its path.
+- After sign-in, setup prints one line on what Pharaoh keeps: "Structure only, never your code or prompts", with a link to the security page. If you share diagnostics, it says "Diagnostics on: shares short excerpts, which can include prompts or code" instead.
+
+### Changed
+- Setup asks no questions about Pharaoh's own setup. It adds the Pharaoh-first line to your global `CLAUDE.md` and Codex `AGENTS.md`, and turns on the structural hints (a Pharaoh query when your agent greps for code; a note when an edited file differs from the mapped revision) in each client. Earlier the hints question came once per client. A no you gave to the line before still stands, through `--clean` and `--logout` too, and a line you removed stays removed. Hints you turned off stay off until you run setup with `--memory-hooks`. `--clean` removes the line; `--disable-memory-hooks` turns the hints off.
+- `install` writes each client's Pharaoh entry before it shows the sign-in code. If the sign-in times out or the terminal closes, every client still has Pharaoh, and its first tool call asks you to sign in. Running `install` again signs you in and adds the hooks. When the sign-in doesn't finish, the last lines name the connected clients and say what running it again adds. With `--server`, or beside a saved sign-in from another server, entries are still written only after sign-in, so a saved refresh token never goes to a server it didn't come from. A client whose first sign-in didn't finish names `--runtime-enable`, since the rerun no longer enrolls it in runtime analytics by default.
+
+### Fixed
+- Claude Code's Global native context hooks run `"$HOME/.pharaoh/bin/pharaoh-hook"` like the other Pharaoh hooks, instead of this computer's Node and launcher paths. They carry no registration: the launcher adds the one each computer's own `install` saved, so a runtime it falls back to gets it too, and a computer that never installed the feed stays silent. A `~/.claude/settings.json` synced between computers no longer runs feed hooks that fail on the other one. `install` replaces the old absolute entries, including another computer's. Codex, Windows and Local installs keep their commands.
+
+### Removed
+- The package ships and installs no skills and no `/plan` or `/review` slash commands. The Claude Code plugin keeps the Grep routing hook; `--install-skills` refreshes it and OpenClaw's MCP entry.
+- The next install removes what earlier versions wrote, while it is provably unchanged: the plugin's skills, Codex skills in `~/.agents/skills/`, Claude personal skills, and slash commands whose bytes match the digest recorded when Pharaoh wrote them. Edited or unverifiable copies stay and setup names them. `--install-skills` removes each OpenClaw skill folder its manifest lists when the folder holds only the SKILL.md earlier versions rewrote on every install; a symlink, or a folder with anything else in it, stays and is named. A skill or command without Pharaoh's marker, a symlink, and a file Git tracks in a `--scope local` checkout are never touched.
+- `NOTICE`: the superpowers-derived skills it credited no longer ship.
+
+## [0.3.105] - 2026-12-06
+
+### Changed
+- Pins the local analyzer 0.1.16. Its changes harden hosted mapping; saved-worktree answers are unchanged.
+
+## [0.3.104] - 2026-12-06
+
+### Changed
+- `--logout` on a computer with no stored credentials says so, and mentions setup cleanup only when it removed a managed registration.
+- A non-interactive launch from an MCP client the installer doesn't detect keeps serving and prints "Pharaoh: not signed in yet. Any Pharaoh tool call returns the sign-in steps." instead of naming Claude Code.
+- `pharaoh_manage_repo` advertises only `refresh_repo`.
+
+### Fixed
+- `design context --target` for a file that doesn't exist in the checkout exits 2 and names the path, instead of printing every fact and exiting 0. A design capture over 2,048 files fails with the file count, the cap and the checkout root. Help says `--target` is relative to the checkout root and what `--search` matches.
+- The daily release check records the day only after Pharaoh's server answers, so a failed request is retried.
+- Design context, through the local analyzer 0.1.15, recognizes `forwardRef`, `memo(forwardRef(...))` and exported `cva(...)` components, and `export default <identifier>`.
+
+## [0.3.103] - 2026-12-06
+
+### Changed
+- The session-start update notice this version installs names the next step in its once-a-day line: run `npx @pharaoh-so/mcp@latest install`, or ask your agent to update Pharaoh where the stable launcher is in place.
+- `--inspect` prints the bundled tool catalog as JSON. An unknown top-level flag exits 1.
+- `pharaoh_recon`'s description shows the object shapes `blast_radius` and `dependencies` take.
+
 ## [0.3.102] - 2026-12-05
 
 ### Changed

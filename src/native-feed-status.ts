@@ -1,6 +1,7 @@
 /** Read-only local inspection of authorized native context delivery, without telemetry or value claims. */
 import { opendirSync } from "node:fs";
 import { join } from "node:path";
+import { lastNativeClientBuild, nativeFeedDependencyState } from "../runtime/feed-hooks.mjs";
 import {
 	readFeedRegistration,
 	readFeedSignInGeneration,
@@ -75,6 +76,34 @@ export interface NativeFeedStatusCohort extends FeedCompatibility {
 	/** Additional event references were omitted from this view. */ detailsTruncated: boolean;
 }
 /** Bounded result of local native context inspection. */
+/** Claude Code's parallel-agent notices: local state and whether the feed admits the last build seen. */
+export interface ParallelAgentsStatus {
+	/** Saved choices and registered hooks, with the hook's precedence (nativeFeedDependencyState). */
+	state: ReturnType<typeof nativeFeedDependencyState>;
+	/** The Claude Code build the proxy last negotiated and whether the feed admits it; null before any. */
+	build: { version: string; supported: boolean } | null;
+}
+
+/**
+ * Whether Claude Code's parallel-agent notices are on and, if a build was recorded, admitted. Reads
+ * local files only. A per-session PHARAOH_NATIVE_DEPENDENCY_FEED isn't visible here.
+ * @param options - The home (and environment, for CLAUDE_CONFIG_DIR) to read
+ */
+export function parallelAgentsStatus(
+	options: { home?: string; env?: NodeJS.ProcessEnv } = {},
+): ParallelAgentsStatus {
+	const seen = lastNativeClientBuild("claude-code", options);
+	return {
+		state: nativeFeedDependencyState("claude-code", options),
+		build: seen
+			? {
+					version: seen.version,
+					supported: classifyFeedProfile(seen.name, seen.version, "PostToolUse") !== null,
+				}
+			: null,
+	};
+}
+
 export interface NativeFeedStatus {
 	/** Local status contract version. */ version: 1;
 	/** Availability of authorized state, independent of whether an agent is working. */ status:
@@ -86,6 +115,7 @@ export interface NativeFeedStatus {
 	/** Current authorized cohorts only. */ cohorts: NativeFeedStatusCohort[];
 	/** State unavailable because of missing proof, unsafe files, or malformed data. */ unavailableCohorts: number;
 	/** A fixed read/output bound stopped inspection. */ truncated: boolean;
+	/** Claude Code's parallel-agent notices, from local files; independent of sign-in. */ parallelAgents: ParallelAgentsStatus;
 	/** Counting semantics; no inference of model consumption or benefit. */ semantics: {
 		queued: string;
 		claimed: string;
@@ -371,6 +401,7 @@ export function nativeFeedStatus(
 		cohorts: [],
 		unavailableCohorts: 0,
 		truncated: false,
+		parallelAgents: parallelAgentsStatus({ home: options.home }),
 		semantics: {
 			queued: "Retained local events; some may already be claimed.",
 			claimed: "Per-recipient event claims, not receipt by a model.",

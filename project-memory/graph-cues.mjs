@@ -474,7 +474,9 @@ export function memoryCue(
 		const from = route
 			? `, ${record.provenance === "agent_reported" ? "agent-reported " : ""}${route}`
 			: "";
-		const line = `- ${record.kind} (${record.status}, ${String(record.createdAt).slice(0, 10)}${from}): ${record.summary}${typeof record.detail === "string" ? ` Why: ${record.detail}` : ""}`;
+		const state =
+			record.status === "candidate" || record.status === "approved" ? "saved" : record.status;
+		const line = `- ${record.kind} (${state}, ${String(record.createdAt).slice(0, 10)}${from}): ${record.summary}${typeof record.detail === "string" ? ` Why: ${record.detail}` : ""}`;
 		return line.length <= room
 			? line
 			: `${line.slice(0, Math.max(0, room - 60))}… (pharaoh_memory_expand ${record.id} v${record.version})`;

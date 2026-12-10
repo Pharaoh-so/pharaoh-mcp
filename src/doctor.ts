@@ -5,14 +5,22 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { nativeFeedHookNode } from "../runtime/feed-hooks.mjs";
 import { packageRoot, selectVersion } from "../runtime/launcher-v1.mjs";
-import { type MemoryRuntimeState, memoryRuntimeStates } from "../runtime/local-worktree-hook.mjs";
+import {
+	type FirstPromptRecord,
+	type MemoryRuntimeState,
+	memoryRuntimeStates,
+	readFirstPromptOutcome,
+} from "../runtime/local-worktree-hook.mjs";
 import { runtimeStatus } from "../runtime/runtime-client.mjs";
 import { deadPharaohHooks } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { listClients } from "./client-install.js";
 import { INSTALL_COMMAND } from "./helpers.js";
+import { describeHookNode, type HookNodeStart, probeHookNode } from "./hook-node.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
+import { type ParallelAgentsStatus, parallelAgentsStatus } from "./native-feed-status.js";
 import { getPackageVersion } from "./version.js";
 
 /** How the doctor names each memory runtime state. */
@@ -42,11 +50,67 @@ export function memoryRuntimeFor(home: string, version?: string): MemoryRuntimeS
 	return memoryRuntimeStates(home, undefined, source);
 }
 
+/** How the doctor names each parallel-agents state (nativeFeedDependencyState). */
+const PARALLEL_AGENT_WORDS: Record<ParallelAgentsStatus["state"], string> = {
+	on: "on",
+	shadow: "shadow; changes are counted, not delivered",
+	"off-choice": "off by your saved choice",
+	"off-native": "off; native context is disabled",
+	"off-hooks": `off; its hooks predate it. ${INSTALL_COMMAND} turns it on`,
+	"not-installed": `not set up. ${INSTALL_COMMAND} sets it up`,
+	unsupported: "not available on this platform",
+};
+
+/** The parallel-agents line: the local state, plus whether the feed admits the last Claude Code build seen. */
+function describeParallelAgents({ state, build }: ParallelAgentsStatus): string {
+	const line = `Parallel agents (claude-code): ${PARALLEL_AGENT_WORDS[state]}.`;
+	if (!build || (state !== "on" && state !== "shadow")) return line;
+	return build.supported
+		? `${line} Last Claude Code seen: ${build.version}, supported.`
+		: `${line} Last Claude Code seen: ${build.version}, not supported yet, so no notices arrive.`;
+}
+
 /** Whether design guidance and recall are withheld, and the command that refreshes what holds them. */
-function describeHeldMemory(held: readonly MemoryRuntimeState[]): string {
-	return held.length
-		? `Design guidance and recall: off in every client. ${INSTALL_COMMAND} refreshes the memory runtime for ${listClients(held)}.`
+function describeHeldMemory(states: readonly MemoryRuntimeState[]): string {
+	const held = heldMemoryRuntimes(states);
+	if (held.length)
+		return `Design guidance and recall: off in every client. ${INSTALL_COMMAND} refreshes the memory runtime for ${listClients(held)}.`;
+	// With nothing installed, "nothing holds them back" would read as healthy (QA of 0.3.100, F10).
+	return states.every(({ state }) => state === "absent")
+		? "Design guidance and recall: no Pharaoh memory runtime is installed here."
 		: "Design guidance and recall: no memory runtime holds them back.";
+}
+
+/** Why the last visual prompt got no design cue, and what changes that. */
+const SILENCE_WORDS: Record<NonNullable<FirstPromptRecord["silence"]>, string> = {
+	"no-target":
+		"no production UI file in this checkout matched the request. Name one by its path in the checkout",
+	tie: "more than one file matched the request. Name one by its path in the checkout",
+	"non-production":
+		"only test, example, fixture, benchmark or build files matched, and the cue reads production files only",
+	unsupported: "the matching file's type isn't analyzed (.html, .vue, .svelte, .scss and others)",
+	"no-facts": "the file has no components, callers or tokens to cite, and no recorded reasons",
+	"no-analyzer": "the installed local analyzer doesn't read design facts",
+	unverified: "this folder isn't a Git checkout with one GitHub origin that Pharaoh can verify",
+	failed: "the local read failed",
+	unfinished: "the read ran out of time, or the checkout or hook settings changed during it",
+};
+/** Why the last cue carried no recorded Git history. */
+const HISTORY_WORDS: Record<NonNullable<FirstPromptRecord["history"]>, string> = {
+	shallow: "this is a shallow clone",
+	"no-default-branch": "the checkout has no origin/HEAD, main or master",
+	"no-reasons": "none of the file's recent commits records a reason the cue can use",
+	unconfirmed: "Git couldn't read it, or it couldn't be confirmed in time",
+};
+
+/** The last visual prompt's design cue, as its hook recorded it. */
+function describeFirstPrompt(record: FirstPromptRecord | undefined): string {
+	if (!record) return "Last design cue: no visual prompt recorded yet.";
+	const when = new Date(record.at).toISOString().slice(0, 16).replace("T", " ");
+	const head = `Last design cue (${record.client}, ${when} UTC):`;
+	const history = record.history ? ` No recorded history: ${HISTORY_WORDS[record.history]}.` : "";
+	if (record.shown) return `${head} shown.${history}`;
+	return `${head} none; ${SILENCE_WORDS[record.silence ?? "unfinished"]}.${history}`;
 }
 
 /** Memory runtimes that withhold design guidance and recall from every client. */
@@ -70,6 +134,12 @@ interface LocalSetupDiagnosis {
 	deadHooks: Array<{ client: string; count: number }>;
 	/** Each client's memory runtime against the version the hooks run; a state, never a path or digest. */
 	memoryRuntime: MemoryRuntimeState[];
+	/** Claude Code's parallel-agent notices: local state and the last negotiated build, if one was recorded. */
+	parallelAgents: ParallelAgentsStatus;
+	/** While those notices are on or counted, how fast the feed hook's Node starts; never its path. */
+	feedHookNode?: HookNodeStart | "unstartable";
+	/** The last visual prompt's design cue outcome: reason codes, never a path or prompt. */
+	firstPrompt: FirstPromptRecord | undefined;
 }
 
 /**
@@ -82,6 +152,7 @@ export function diagnoseLocalSetup(
 ): LocalSetupDiagnosis {
 	const home = options.home ?? homedir();
 	const env = options.env ?? process.env;
+	const parallelAgents = parallelAgentsStatus({ home, env });
 	const client =
 		options.clientName === "claude-code"
 			? "claude-code"
@@ -107,7 +178,21 @@ export function diagnoseLocalSetup(
 			count: deadPharaohHooks(name, { home, env }).length,
 		})),
 		memoryRuntime: memoryRuntimeFor(home),
+		parallelAgents,
+		feedHookNode: feedHookNodeStart(parallelAgents, home, env),
+		firstPrompt: readFirstPromptOutcome(home),
 	};
+}
+
+/** Start the feed hook's Node, only while its notices are on or counted. */
+function feedHookNodeStart(
+	{ state }: ParallelAgentsStatus,
+	home: string,
+	env: NodeJS.ProcessEnv,
+): LocalSetupDiagnosis["feedHookNode"] {
+	if (state !== "on" && state !== "shadow") return undefined;
+	const node = nativeFeedHookNode("claude-code", { home, env });
+	return node ? (probeHookNode(node) ?? "unstartable") : undefined;
 }
 
 /**
@@ -136,9 +221,16 @@ export function renderLocalSetupDiagnosis(diagnosis: LocalSetupDiagnosis): strin
 		...diagnosis.memoryRuntime.map(
 			({ client, state }) => `Memory runtime (${client}): ${MEMORY_RUNTIME_WORDS[state]}.`,
 		),
-		describeHeldMemory(heldMemoryRuntimes(diagnosis.memoryRuntime)),
-		"File presence does not establish instruction loading, skill use or compliance.",
+		describeHeldMemory(diagnosis.memoryRuntime),
+		describeParallelAgents(diagnosis.parallelAgents),
+		...(diagnosis.feedHookNode ? [describeHookNode(diagnosis.feedHookNode)] : []),
+		describeFirstPrompt(diagnosis.firstPrompt),
+		"File presence does not establish instruction loading or compliance.",
 		"The configured package pin is not inspected. For a general instruction audit, use Claude Code's /doctor prompt-audit.",
-		"To inspect project markers for Claude Code, run npx @pharaoh-so/mcp@latest --doctor --client claude-code from the repository root.",
+		...(diagnosis.client === "claude-code"
+			? []
+			: [
+					"To inspect project markers for Claude Code, run npx @pharaoh-so/mcp@latest --doctor --client claude-code from the repository root.",
+				]),
 	].join("\n");
 }

@@ -92,7 +92,7 @@ try {
 			(capture && !captureEnabled && !(review && event === "Stop"))
 		)
 			process.exit(0);
-		// The memory cue is part of project memory; the structural cues are their own choice.
+		// The memory cue is part of project memory; the structural cues have their own saved opt-out.
 		const structural = choice?.graph === true;
 		if (event === "PreToolUse" && !structural) process.exit(0);
 		if (

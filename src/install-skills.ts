@@ -1,10 +1,10 @@
 /**
  * --install-skills implementation for the Pharaoh MCP proxy CLI.
  *
- * Installs Pharaoh's Claude Code plugin (skills plus the Grep routing hook,
- * through `claude plugin`), portable Codex skills in ~/.agents/skills/,
- * and OpenClaw skills in ~/.openclaw/skills/. Also merges the Pharaoh MCP
- * server config into OpenClaw.
+ * Installs Pharaoh's Claude Code plugin (the Grep routing hook, through
+ * `claude plugin`) and merges the Pharaoh MCP server config into OpenClaw.
+ * Pharaoh no longer ships skills or slash commands: each run removes the
+ * copies earlier installers wrote while they are provably unchanged.
  */
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -53,51 +53,20 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 /** Path to the bundled package root (one level up from dist/). */
 const PKG_ROOT = join(__dirname, "..");
 
-/**
- * Path to the bundled skills: npx's render of skills/ (written by the build's
- * generate:commands), so installs copy them as-is and never see channel markers.
- */
-const BUNDLED_SKILLS_DIR = join(PKG_ROOT, "npx-skills");
-
-/** Path to the bundled slash commands directory. */
-const BUNDLED_COMMANDS_DIR = join(PKG_ROOT, "commands");
-
 /** Path to the bundled Claude Code hooks (hooks.json and the Grep routing hook). */
 const BUNDLED_HOOKS_DIR = join(PKG_ROOT, "hooks");
 
 /**
- * Namespace prefix applied to every skill installed for OpenClaw. Prevents
- * collision with other skills that ship same-named bare skills (e.g. `plan`,
- * `review`). Claude Code namespaces plugin skills itself (`pharaoh:plan`), so
- * the Claude Code plugin ships the bare names.
+ * Prefix earlier installers gave every skill but the flagship `pharaoh`
+ * (`pharaoh-plan`), so cleanup finds them by name.
  */
 const SKILL_PREFIX = "pharaoh-";
 
 /**
- * Filename of the install manifest written alongside the installed skills.
- * Records which skills we installed in the previous run so the next run can
- * diff against current source and remove skills that were cut or renamed
- * between versions. See `cleanupRemovedSkills` for the diff logic.
+ * The manifest earlier installers wrote into ~/.openclaw/skills/, listing the
+ * bare names of the skills they installed there. See `removeOpenClawSkills`.
  */
 const MANIFEST_FILENAME = ".pharaoh-manifest.json";
-
-/** Current manifest format version. Bump on breaking shape changes. */
-const MANIFEST_VERSION = 1;
-
-/**
- * Shape of the install manifest file. Tracks the BARE source names (not
- * the prefixed install names) so diffs against the current source dir
- * listing are straightforward.
- *
- * We intentionally keep this narrow: any future fields go in a new version
- * with explicit migration in `readPharaohManifest` rather than creeping
- * into v1.
- */
-interface PharaohManifest {
-	version: number;
-	installedAt: string;
-	skills: string[];
-}
 
 /** Shape of the mcpServers entry written into config files. */
 interface McpServerConfig {
@@ -169,19 +138,16 @@ function claudeMarketplaceDir(home: string): string {
 }
 
 /**
- * Write Pharaoh's plugin as a one-plugin local marketplace: the plugin manifest,
- * the skills, and the Grep routing hook (hooks/). The MCP server isn't part of
- * it: `claude mcp add` registers that, and a plugin copy would start a second
- * one. Skipped when the installed plugin is already this package's version.
+ * Write Pharaoh's plugin as a one-plugin local marketplace: the plugin manifest
+ * and the Grep routing hook (hooks/). The MCP server isn't part of it: `claude
+ * mcp add` registers that, and a plugin copy would start a second one. Skipped
+ * when the installed plugin is already what this package version writes.
  *
  * @param home - Home directory override (defaults to os.homedir()).
- * @returns Number of skills in the plugin.
  */
-function writeClaudeMarketplace(home: string): number {
+function writeClaudeMarketplace(home: string): void {
 	const version = getPackageVersion();
-	const skillCount = getSourceSkillNames(BUNDLED_SKILLS_DIR).length;
-	if (installedPluginVersion(join(claudeMarketplaceDir(home), "pharaoh")) === version)
-		return skillCount;
+	if (installedPluginVersion(join(claudeMarketplaceDir(home), "pharaoh")) === version) return;
 	// Behind the stable launcher, only the version current.json names writes the plugin, and
 	// under the lock that activation takes, so an older proxy starting late never overwrites a
 	// newer plugin. A busy lock skips; the next start writes it.
@@ -190,10 +156,9 @@ function writeClaudeMarketplace(home: string): number {
 		withActivateLockSync(runtimes, () => {
 			if (readPointer(runtimes, "current.json")?.version === version) publishClaudePlugin(home);
 		});
-		return skillCount;
+		return;
 	}
 	publishClaudePlugin(home);
-	return skillCount;
 }
 
 /** A plugin hooks.json: event → matcher groups → command handlers. */
@@ -247,7 +212,6 @@ function publishClaudePlugin(home: string): void {
 		join(staging, ".claude-plugin", "plugin.json"),
 		JSON.stringify({ ...manifest, version }, null, "\t"),
 	);
-	cpSync(BUNDLED_SKILLS_DIR, join(staging, "skills"), { recursive: true });
 	cpSync(BUNDLED_HOOKS_DIR, join(staging, "hooks"), { recursive: true });
 	mkdirSync(join(staging, "project-memory"));
 	cpSync(
@@ -278,13 +242,17 @@ function publishClaudePlugin(home: string): void {
 	);
 }
 
-/** Version in an installed plugin's manifest, or null when there's no readable plugin. */
+/**
+ * Version in an installed plugin's manifest, or null when there's no readable plugin or it
+ * isn't what this package writes (an earlier installer's plugin still carries skills/).
+ */
 function installedPluginVersion(plugin: string): string | null {
 	const manifest = join(plugin, ".claude-plugin", "plugin.json");
 	if (
 		!existsSync(manifest) ||
 		!existsSync(join(plugin, "hooks")) ||
-		!existsSync(join(plugin, "project-memory", "client-settings.mjs"))
+		!existsSync(join(plugin, "project-memory", "client-settings.mjs")) ||
+		existsSync(join(plugin, "skills"))
 	)
 		return null;
 	try {
@@ -417,251 +385,68 @@ export function uninstallClaudePlugin(
 }
 
 /**
- * Copy every skill directory from `srcDir` to `dstDir`, prefixing both the
- * target directory name and the `name:` field in its SKILL.md frontmatter
- * with `prefix`.
+ * Remove the OpenClaw skills an earlier installer recorded in its manifest
+ * (`pharaoh` and `pharaoh-<name>`). Those installers rewrote SKILL.md on every
+ * run, so a real directory holding only that file is Pharaoh's; a symlink, or a
+ * directory with anything else in it, is kept. The manifest goes once nothing
+ * it names is kept. Without a readable manifest nothing is removed, and a
+ * directory it doesn't name (a bare `plan` included) is never touched.
  *
- * Exception: a source directory whose name equals the prefix stripped of
- * its trailing dash is copied WITHOUT a double-prefix. Example: with
- * `prefix = "pharaoh-"`, the source dir `pharaoh/` is copied to `pharaoh/`
- * unchanged, not `pharaoh-pharaoh/`. This keeps the flagship skill's name
- * clean.
- *
- * @param srcDir - Source skills directory (bundled with the package).
- * @param dstDir - Destination skills directory (inside the plugin path).
- * @param prefix - Namespace prefix to apply (e.g., `"pharaoh-"`).
- * @param only   - Source skill names to copy; every skill when omitted.
- * @returns Number of skill directories installed.
+ * @param home - Home directory override (defaults to os.homedir()).
+ * @returns How many skill directories were removed, and the paths kept.
  */
-function installPrefixedSkills(
-	srcDir: string,
-	dstDir: string,
-	prefix: string,
-	only?: readonly string[],
-): number {
-	if (!existsSync(srcDir)) return 0;
-
-	mkdirSync(dstDir, { recursive: true });
-
-	// `pharaoh-` → `pharaoh` — the source directory name that's exempt from
-	// the prefix to avoid `pharaoh-pharaoh`.
-	const exemptName = prefix.replace(/-$/, "");
-
-	const entries = readdirSync(srcDir, { withFileTypes: true });
-	let count = 0;
-
-	for (const entry of entries) {
-		if (!entry.isDirectory() || (only && !only.includes(entry.name))) continue;
-		const srcSkill = join(srcDir, entry.name);
-		const srcSkillMd = join(srcSkill, "SKILL.md");
-		if (!existsSync(srcSkillMd)) continue;
-
-		const dstName = entry.name === exemptName ? entry.name : `${prefix}${entry.name}`;
-		const dstSkill = join(dstDir, dstName);
-
-		// Copy the full source tree (SKILL.md + any supporting files).
-		cpSync(srcSkill, dstSkill, { recursive: true, force: true });
-
-		// Rewrite the frontmatter `name:` field only if we applied the prefix.
-		if (dstName !== entry.name) {
-			const dstSkillMd = join(dstSkill, "SKILL.md");
-			const content = readFileSync(dstSkillMd, "utf-8");
-			const rewritten = content.replace(
-				/^(---\n[\s\S]*?)(name:\s*).+(\n[\s\S]*?---)/,
-				`$1$2${dstName}$3`,
-			);
-			writeFileSync(dstSkillMd, rewritten);
-		}
-
-		count++;
-	}
-
-	return count;
-}
-
-/**
- * Delete bare-name skill directories from prior installs that used the dual
- * bare+prefixed layout. Only removes directories that match the name of a
- * bundled source skill (so we don't accidentally delete user-installed
- * skills from other sources that happen to share the `pharaoh/skills/`
- * install path).
- *
- * This is the LEGACY cleanup — it only heals the bare+prefixed dual
- * layout for skills that are STILL in source. Skills cut between
- * versions are handled by `cleanupRemovedSkills` via the manifest.
- *
- * @param srcDir - Bundled source skills directory.
- * @param dstDir - Installed skills directory.
- * @returns Number of stale directories removed.
- */
-function cleanupBareNameSkills(srcDir: string, dstDir: string): number {
-	if (!existsSync(srcDir) || !existsSync(dstDir)) return 0;
-
-	const exemptName = SKILL_PREFIX.replace(/-$/, "");
-	const sourceNames = new Set(
-		readdirSync(srcDir, { withFileTypes: true })
-			.filter((e) => e.isDirectory() && e.name !== exemptName)
-			.map((e) => e.name),
-	);
-
-	let removed = 0;
-	for (const name of sourceNames) {
-		const staleDir = join(dstDir, name);
-		if (existsSync(staleDir)) {
-			rmSync(staleDir, { recursive: true, force: true });
-			removed++;
-		}
-	}
-
-	return removed;
-}
-
-/**
- * Enumerate the bare source skill names by listing the source skills dir.
- * Returns the names that `installPrefixedSkills` would copy (directory
- * entries that contain a `SKILL.md`). Used by both the manifest writer
- * and the cleanup diff logic so the two stay in lockstep.
- *
- * @param srcDir - Bundled source skills directory.
- * @returns Sorted array of bare skill dir names.
- */
-function getSourceSkillNames(srcDir: string): string[] {
-	if (!existsSync(srcDir)) return [];
-	const names: string[] = [];
-	for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
-		if (!entry.isDirectory()) continue;
-		if (!existsSync(join(srcDir, entry.name, "SKILL.md"))) continue;
-		names.push(entry.name);
-	}
-	return names.sort();
-}
-
-/**
- * Read `.pharaoh-manifest.json` from the installed skills directory.
- *
- * Returns `null` when:
- * - The file does not exist (first run after this fix shipped)
- * - The file is corrupted or not valid JSON (treated as missing, caller
- *   will write a fresh one on the next install cycle)
- *
- * Corrupted-manifest handling is silent-but-logged: we don't want a bad
- * manifest to crash the install, but we do want a warning on stderr so
- * operators can spot persistent corruption.
- *
- * @param skillsDir - Installed skills directory.
- * @returns The parsed manifest, or `null` if missing/invalid.
- */
-function readPharaohManifest(skillsDir: string): PharaohManifest | null {
+function removeOpenClawSkills(home: string): { removed: number; kept: string[] } {
+	const skillsDir = join(home, ".openclaw", "skills");
 	const manifestPath = join(skillsDir, MANIFEST_FILENAME);
-	if (!existsSync(manifestPath)) return null;
+	if (!existsSync(manifestPath)) return { removed: 0, kept: [] };
+	let skills: unknown;
 	try {
-		const raw = readFileSync(manifestPath, "utf-8");
-		const parsed = JSON.parse(raw) as Partial<PharaohManifest>;
-		// Defensive shape check — a valid-JSON manifest with the wrong
-		// shape is as useful as no manifest, so we reject it and let the
-		// caller write a fresh one.
-		if (
-			typeof parsed.version !== "number" ||
-			typeof parsed.installedAt !== "string" ||
-			!Array.isArray(parsed.skills) ||
-			!parsed.skills.every((s) => typeof s === "string")
-		) {
-			writeStderr(
-				`Pharaoh: ${MANIFEST_FILENAME} has unexpected shape — treating as missing and writing a fresh one.\n`,
-			);
-			return null;
-		}
-		return parsed as PharaohManifest;
+		skills = (JSON.parse(readFileSync(manifestPath, "utf-8")) as { skills?: unknown }).skills;
 	} catch {
-		writeStderr(
-			`Pharaoh: ${MANIFEST_FILENAME} is not valid JSON — treating as missing and writing a fresh one.\n`,
-		);
-		return null;
+		// ALLOWED-CATCH: an unreadable manifest proves nothing, so the skills it may list stay
 	}
-}
-
-/**
- * Write a fresh manifest file listing the current install's bare skill
- * names. Overwrites any existing manifest. The caller is responsible for
- * ensuring the parent directory exists — `installPrefixedSkills` already
- * does that as part of its own run, so writing the manifest after the
- * install copy completes is safe.
- *
- * @param skillsDir - Installed skills directory.
- * @param skills    - Bare skill names present in the current source.
- */
-function writePharaohManifest(skillsDir: string, skills: readonly string[]): void {
-	const manifest: PharaohManifest = {
-		version: MANIFEST_VERSION,
-		installedAt: new Date().toISOString(),
-		skills: [...skills],
-	};
-	writeFileSync(join(skillsDir, MANIFEST_FILENAME), JSON.stringify(manifest, null, "\t"));
-}
-
-/**
- * Diff-based cleanup of skills removed between versions.
- *
- * Reads the old manifest's skill list and removes any entry that's no
- * longer in the current source. For each removed name, we delete BOTH
- * the bare-name and `pharaoh-` prefixed variants — the dual-layout from
- * the pre-prefix era means both can exist on the same machine for the
- * same skill, and leaving either behind burns context on every session.
- *
- * The flagship `pharaoh` skill is exempt from deletion even if a corrupt
- * manifest lists it as removed. Losing the flagship would break every
- * skill slash command, and the exempt-name guard is the only thing
- * preventing an accidental self-destruct.
- *
- * @param srcDir      - Bundled source skills directory.
- * @param dstDir      - Installed skills directory.
- * @param oldManifest - Manifest from the previous install, or `null` for
- *   first-run-after-fix (in which case this is a no-op).
- * @returns Number of directories removed.
- */
-function cleanupRemovedSkills(
-	srcDir: string,
-	dstDir: string,
-	oldManifest: PharaohManifest | null,
-): number {
-	if (!oldManifest || !existsSync(dstDir)) return 0;
-
-	const exemptName = SKILL_PREFIX.replace(/-$/, "");
-	const currentSkills = new Set(getSourceSkillNames(srcDir));
-	const removed = oldManifest.skills.filter(
-		(name) => !currentSkills.has(name) && name !== exemptName,
-	);
-
-	let deleted = 0;
-	for (const name of removed) {
-		for (const variant of [name, `${SKILL_PREFIX}${name}`]) {
-			const dir = join(dstDir, variant);
-			if (existsSync(dir)) {
-				rmSync(dir, { recursive: true, force: true });
-				deleted++;
-			}
-		}
+	if (
+		!Array.isArray(skills) ||
+		!skills.every((name) => typeof name === "string" && /^[a-z][a-z0-9-]*$/.test(name))
+	) {
+		writeStderr(`Pharaoh: ${manifestPath} is unreadable; kept the skills in ${skillsDir}.\n`);
+		return { removed: 0, kept: [] };
 	}
-	return deleted;
+	let removed = 0;
+	const kept: string[] = [];
+	for (const name of skills as string[]) {
+		const dir = join(skillsDir, installedSkillName(name));
+		const entry = lstatSync(dir, { throwIfNoEntry: false });
+		if (!entry) continue;
+		const onlySkillFile =
+			entry.isDirectory() &&
+			readdirSync(dir).join("/") === "SKILL.md" &&
+			lstatSync(join(dir, "SKILL.md")).isFile();
+		if (onlySkillFile) {
+			rmSync(dir, { recursive: true, force: true });
+			removed++;
+		} else kept.push(dir);
+	}
+	if (kept.length === 0) rmSync(manifestPath, { force: true });
+	return { removed, kept };
 }
 
 /**
- * Marker the installer writes into the front-matter of every command file it
- * installs, as a YAML comment Claude Code ignores. A file in
- * `~/.claude/commands/` is rewritten only when it is Pharaoh's: it carries
- * this marker, or the exact header and `$ARGUMENTS` footer every installer
- * before the marker shipped. Any other file with the same name is the user's
- * and is left alone (security review SC-7).
+ * Marker earlier installers wrote into the front-matter of every command file
+ * they installed in `~/.claude/commands/`, as a YAML comment Claude Code ignores
+ * (security review SC-7). The marker alone never proves a file unchanged: only
+ * the receipt's digest of the bytes Pharaoh wrote does.
  */
 export const PHARAOH_COMMAND_MARKER = "# managed-by: pharaoh-mcp";
 
 /**
- * Commands an earlier installer wrote that this version no longer ships. Each
- * is deleted only while it is still Pharaoh's marked file; a user's own file
- * or a symlink with the name stays. A pre-marker copy (0.3.46 and earlier) is
- * left too: without the bundled file there is nothing to prove it is ours.
+ * Slash commands earlier installers wrote; this version ships none. Each is
+ * deleted only while its bytes match the receipt's digest. A copy that still
+ * carries the marker but can't be verified (edited, or written before the
+ * receipt existed) stays and is reported; a user's own file or a symlink with
+ * the name stays silently.
  */
-const RETIRED_COMMANDS: readonly string[] = ["sessions.md"];
+const RETIRED_COMMANDS: readonly string[] = ["plan.md", "review.md", "sessions.md"];
 
 /** Exact owned command bytes and newly added permissions; never claims pre-existing rules. */
 interface ClaudeExtras {
@@ -768,6 +553,7 @@ function writeClaudeExtras(home: string, owned: ClaudeExtras, scope?: InstallSco
 	}
 }
 
+/** SHA-256 hex of `text`: the receipt's command digests and the skill markers' hashes. */
 function commandDigest(text: string): string {
 	return createHash("sha256").update(text).digest("hex");
 }
@@ -784,34 +570,8 @@ function removeClaudeExtras(home: string, scope?: InstallScope): void {
 		}
 		const claudeEntry = statSync(claudeDirectory, { throwIfNoEntry: false });
 		if (!claudeEntry?.isDirectory()) throw new Error("Unsafe Claude directory.");
-		const directory = join(claudeDirectory, "commands");
-		const commandDirectory = lstatSync(directory, { throwIfNoEntry: false });
-		if (commandDirectory && !commandDirectory.isDirectory())
-			throw new Error("Unsafe commands directory.");
-		const names = new Set([...Object.keys(owned.commands), ...getCommandNames()]);
-		for (const name of names) {
-			const path = join(directory, name);
-			const entry = lstatSync(path, { throwIfNoEntry: false });
-			if (!entry) {
-				delete owned.commands[name];
-				continue;
-			}
-			if (scope?.kind === "local" && gitPathStatus(scope.root, path)) {
-				writeStderr(`Pharaoh: kept tracked command ${path}.\n`);
-				continue;
-			}
-			const content = entry.isFile() ? readFileSync(path, "utf8") : null;
-			const bundled = join(BUNDLED_COMMANDS_DIR, name);
-			const ours =
-				content !== null &&
-				(owned.commands[name]
-					? commandDigest(content) === owned.commands[name]
-					: existsSync(bundled) && isPharaohCommand(content, readFileSync(bundled, "utf8")));
-			if (ours) {
-				rmSync(path);
-				delete owned.commands[name];
-			} else writeStderr(`Pharaoh: kept changed or unverified command ${path}.\n`);
-		}
+		for (const path of removeOwnedCommands(home, owned, scope))
+			writeStderr(`Pharaoh: kept changed or unverified command ${path}.\n`);
 		const settingsPath = claudeExtrasSettings(home, scope);
 		if (scope?.kind === "local" && gitPathStatus(scope.root, settingsPath)) {
 			writeStderr(`Pharaoh: kept tracked settings at ${settingsPath}.\n`);
@@ -847,139 +607,75 @@ function removeClaudeExtras(home: string, scope?: InstallScope): void {
 	}
 }
 
-function getCommandNames(): string[] {
-	return existsSync(BUNDLED_COMMANDS_DIR)
-		? readdirSync(BUNDLED_COMMANDS_DIR).filter((name) => /^[a-z][a-z0-9-]*\.md$/.test(name))
-		: [];
-}
-
-/** The full marker line, with the one thing a reader of the file needs to know. */
-const COMMAND_MARKER_LINE = `${PHARAOH_COMMAND_MARKER} (rewritten by npx ${PACKAGE_NAME} on upgrade; rename this file to keep your own version)`;
-
-/** The front-matter block of a bundled command, `---` to `---` inclusive. */
-function commandHeader(bundled: string): string {
-	const closing = bundled.indexOf("\n---\n", 4);
-	if (!bundled.startsWith("---\n") || closing === -1) {
-		throw new Error("bundled command file has no front-matter — rebuild the package");
-	}
-	return bundled.slice(0, closing + "\n---\n".length);
-}
-
-/** The bundled command with the marker as the last front-matter line. */
-function markCommand(bundled: string): string {
-	const header = commandHeader(bundled);
-	const closingAt = header.length - "---\n".length;
-	return `${header.slice(0, closingAt)}${COMMAND_MARKER_LINE}\n${header.slice(closingAt)}${bundled.slice(header.length)}`;
-}
-
 /**
- * Recognize an untracked command only when its bytes match the current package.
- * A marker alone cannot distinguish an older copy from a user's edited command.
- */
-function isPharaohCommand(existing: string, bundled: string): boolean {
-	return existing === markCommand(bundled) || existing === bundled;
-}
-
-/**
- * Install the bundled slash commands (`.md` files in the package's `commands/`
- * directory) to `~/.claude/commands/`. A destination that is missing or is
- * Pharaoh's own file is written; anything else (the user's file, or a symlink,
- * which is never followed) is kept and reported. Pharaoh's copies of
- * `RETIRED_COMMANDS` are removed.
+ * Delete the receipt's commands and `RETIRED_COMMANDS` while their bytes match
+ * the receipt's digest, dropping each from `owned.commands`. A Local copy Git
+ * tracks stays, as does an edited copy or a symlink.
  *
- * @param home - Home directory override (defaults to os.homedir()).
- * @returns How many commands were written, and the names of the files kept and removed.
+ * @returns Paths kept although the receipt or Pharaoh's marker claims them.
  */
-function installClaudeCodeCommands(
-	home: string,
-	scope?: InstallScope,
-): {
-	installed: number;
-	kept: string[];
-	removed: string[];
-} {
-	const result = { installed: 0, kept: [] as string[], removed: [] as string[] };
-	if (!existsSync(BUNDLED_COMMANDS_DIR)) return result;
-
-	// The user may keep the Claude root in dotfiles through a directory symlink.
-	// Only the managed commands directory and its leaves must refuse symlinks.
-	const claudeDirectory = claudeExtrasDirectory(home, scope);
-	if (scope?.kind === "local") assertProjectDirectories(scope.root, [".claude", "commands"]);
-	mkdirSync(claudeDirectory, { recursive: true });
-	const commandsDst = join(claudeDirectory, "commands");
-	const commandDirectory = lstatSync(commandsDst, { throwIfNoEntry: false });
-	if (
-		!statSync(claudeDirectory).isDirectory() ||
-		(commandDirectory && !commandDirectory.isDirectory())
-	)
-		throw new Error("Unsafe Claude commands directory.");
-	mkdirSync(commandsDst, { recursive: true });
-	const owned = readClaudeExtras(home, scope);
-
-	for (const entry of readdirSync(BUNDLED_COMMANDS_DIR, { withFileTypes: true })) {
-		if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
-		const bundled = readFileSync(join(BUNDLED_COMMANDS_DIR, entry.name), "utf-8");
-		const dst = join(commandsDst, entry.name);
-		const existing = lstatSync(dst, { throwIfNoEntry: false });
-		const content = existing?.isFile() ? readFileSync(dst, "utf8") : null;
+function removeOwnedCommands(home: string, owned: ClaudeExtras, scope?: InstallScope): string[] {
+	const directory = join(claudeExtrasDirectory(home, scope), "commands");
+	const commandDirectory = lstatSync(directory, { throwIfNoEntry: false });
+	if (commandDirectory && !commandDirectory.isDirectory())
+		throw new Error("Unsafe commands directory.");
+	const kept: string[] = [];
+	for (const name of new Set([...Object.keys(owned.commands), ...RETIRED_COMMANDS])) {
+		const path = join(directory, name);
+		const entry = lstatSync(path, { throwIfNoEntry: false });
+		if (!entry) {
+			delete owned.commands[name];
+			continue;
+		}
+		const content = entry.isFile() ? readFileSync(path, "utf8") : null;
+		if (!owned.commands[name] && !content?.includes(PHARAOH_COMMAND_MARKER)) continue;
 		if (
-			existing &&
-			(content === null ||
-				(owned.commands[entry.name]
-					? commandDigest(content) !== owned.commands[entry.name]
-					: !isPharaohCommand(content, bundled)))
+			content !== null &&
+			commandDigest(content) === owned.commands[name] &&
+			!(scope?.kind === "local" && gitPathStatus(scope.root, path))
 		) {
-			result.kept.push(entry.name);
-			continue;
-		}
-		try {
-			ensureLocalPrivatePaths(scope, [dst]);
-		} catch {
-			result.kept.push(entry.name);
-			continue;
-		}
-		const marked = markCommand(bundled);
-		const next = scope?.kind === "local" ? bindLocalSkill(marked, scope.root) : marked;
-		writeFileSync(dst, next);
-		owned.commands[entry.name] = commandDigest(next);
-		result.installed++;
+			rmSync(path);
+			delete owned.commands[name];
+		} else kept.push(path);
 	}
-
-	for (const name of RETIRED_COMMANDS) {
-		const dst = join(commandsDst, name);
-		if (!lstatSync(dst, { throwIfNoEntry: false })?.isFile()) continue;
-		if (scope?.kind === "local" && gitPathStatus(scope.root, dst)) {
-			result.kept.push(name);
-			continue;
-		}
-		if (commandDigest(readFileSync(dst, "utf8")) !== owned.commands[name]) {
-			result.kept.push(name);
-			continue;
-		}
-		rmSync(dst);
-		delete owned.commands[name];
-		result.removed.push(name);
-	}
-
-	writeClaudeExtras(home, owned, scope);
-	return result;
+	return kept;
 }
 
 /**
- * The one-line notice for command files the installer left alone, or null
- * when there were none.
+ * Remove the slash commands earlier installers wrote (`removeOwnedCommands`)
+ * and record what's left in the receipt. Creates nothing.
  *
- * @param kept - File names from `runInstallSkills().keptCommands`.
+ * @returns Paths kept although the receipt or Pharaoh's marker claims them.
  */
-function formatKeptCommands(kept: readonly string[]): string | null {
-	if (kept.length === 0) return null;
-	return `Pharaoh: kept your own ~/.claude/commands/${kept.join(", ")} (not Pharaoh's file). Delete one and re-run to take Pharaoh's version.`;
+function retireClaudeCodeCommands(home: string, scope?: InstallScope): string[] {
+	if (scope?.kind === "local") assertProjectDirectories(scope.root, [".claude", "commands"]);
+	if (!statSync(claudeExtrasDirectory(home, scope), { throwIfNoEntry: false })?.isDirectory())
+		return [];
+	const owned = readClaudeExtras(home, scope);
+	const before = Object.keys(owned.commands).length;
+	const kept = removeOwnedCommands(home, owned, scope);
+	if (Object.keys(owned.commands).length !== before) writeClaudeExtras(home, owned, scope);
+	return kept;
 }
 
-// ── Codex installer ─────────────────────────────────────────────────
+/**
+ * The notice for retired skills or commands left in place, or null when there were none.
+ *
+ * @param kept - Paths from `retireClaudeCodeCommands`, `removeManagedAgentSkills` or `removeOpenClawSkills`.
+ */
+function formatKept(kept: readonly string[]): string | null {
+	if (kept.length === 0) return null;
+	return `Pharaoh no longer ships skills or slash commands. Kept ${kept.join(", ")}: changed since Pharaoh wrote it, or unverifiable. Delete what you don't use.`;
+}
 
-/** Workflow skills rendered from the same reviewed text as the Claude plugin. */
-export const CODEX_SKILLS: readonly string[] = [
+// ── Retired agent skills (Codex and Claude Code) ────────────────────
+
+/**
+ * Workflow skills earlier installers wrote to Codex's `~/.agents/skills/`, to
+ * Claude Code's personal skills when its plugin CLI was unavailable, and to
+ * Local checkouts. Cleanup looks for these names.
+ */
+const RETIRED_SKILLS: readonly string[] = [
 	"pharaoh",
 	"plan",
 	"review",
@@ -991,41 +687,9 @@ export const CODEX_SKILLS: readonly string[] = [
 ];
 const CODEX_SKILL_MARKER = ".pharaoh-managed-skill.json";
 
-function codexSkillName(name: string): string {
+/** The directory name earlier installers used: `pharaoh`, or `pharaoh-<name>`. */
+function installedSkillName(name: string): string {
 	return name === "pharaoh" ? name : `${SKILL_PREFIX}${name}`;
-}
-
-function renderAgentSkill(
-	source: string,
-	name: string,
-	client: AgentInstructionClient,
-	scope?: InstallScope,
-): string {
-	let text = source.replace(
-		/^(---\n[\s\S]*?)(name:\s*).+(\n[\s\S]*?---)/,
-		`$1$2${codexSkillName(name)}$3`,
-	);
-	if (name === "pharaoh") {
-		text = text
-			.replace(
-				"This skill loads automatically in sessions where Pharaoh MCP tools are available. It is not manually invoked — it activates when the `pharaoh` MCP server is connected and tools like `get_codebase_map` are present.",
-				`Use this guide when a task needs repository structure and Pharaoh MCP tools are connected. ${client === "codex" ? "Codex" : "Claude Code"} can select it when relevant, or you can invoke it as ${client === "codex" ? "`$pharaoh`" : "`/pharaoh`"}. Discover the available tools before calling them.`,
-			)
-			.replace('"openclaw": {"always": true}, ', "")
-			.replace("**CLI** (Claude Code, OpenClaw — works everywhere):", "**CLI** (signed-in shell):");
-	}
-	if (name === "plan" && client === "codex") {
-		text = text.replace("(AskUserQuestion in Claude Code)", "(when available in Codex)");
-	}
-	return scope?.kind === "local" ? bindLocalSkill(text, scope.root) : text;
-}
-
-/** Inherited skill files explain their boundary even before any tool can run. */
-function bindLocalSkill(text: string, root: string): string {
-	const end = text.startsWith("---\n") ? text.indexOf("\n---", 4) : -1;
-	const offset = end < 0 ? 0 : text.indexOf("\n", end + 4) + 1;
-	const boundary = `\nThis Pharaoh installation belongs only to the Git worktree whose canonical root is ${JSON.stringify(root)}. Before using this skill, verify the current Git worktree root. If it differs, including a sibling or linked worktree, ignore this skill and do not run its Pharaoh tools.\n\n`;
-	return text.slice(0, offset) + boundary + text.slice(offset);
 }
 
 /** Validate every project-owned ancestor before creating or reading below it. */
@@ -1087,33 +751,23 @@ function agentSkillRoot(
 		: process.env.CLAUDE_CONFIG_DIR || join(home, ".claude");
 }
 
-function skillHash(text: string): string {
-	return createHash("sha256").update(text).digest("hex");
-}
-
-/** A shared skills directory may contain the user's own pharaoh-prefixed skills. */
-function mayUpdateManagedSkill(
-	directory: string,
-	name: string,
-	legacy: string,
-	allowLegacyReview: boolean,
-): boolean {
-	const dir = lstatSync(directory, { throwIfNoEntry: false });
-	if (!dir) return true;
-	if (!dir.isDirectory()) return false;
-	const entries = readdirSync(directory).sort();
+/**
+ * A shared skills directory may contain the user's own pharaoh-prefixed skills:
+ * Pharaoh's copy holds exactly SKILL.md and the marker, whose hash matches SKILL.md.
+ */
+function ownsManagedSkill(directory: string, name: string): boolean {
+	if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return false;
+	if (readdirSync(directory).sort().join(",") !== [CODEX_SKILL_MARKER, "SKILL.md"].sort().join(","))
+		return false;
 	const file = join(directory, "SKILL.md");
-	if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-	const current = readFileSync(file, "utf-8");
-	if (entries.length === 1 && allowLegacyReview && name === "review" && current === legacy)
-		return true;
-	if (entries.join(",") !== [CODEX_SKILL_MARKER, "SKILL.md"].sort().join(",")) return false;
 	const marker = join(directory, CODEX_SKILL_MARKER);
-	if (!lstatSync(marker, { throwIfNoEntry: false })?.isFile()) return false;
+	if (!lstatSync(file).isFile() || !lstatSync(marker).isFile()) return false;
 	try {
 		const recorded = JSON.parse(readFileSync(marker, "utf-8"));
 		return (
-			recorded.version === 1 && recorded.source === name && recorded.hash === skillHash(current)
+			recorded.version === 1 &&
+			recorded.source === name &&
+			recorded.hash === commandDigest(readFileSync(file, "utf-8"))
 		);
 	} catch {
 		// ALLOWED-CATCH: unreadable ownership is the user's skill to preserve.
@@ -1121,147 +775,49 @@ function mayUpdateManagedSkill(
 	}
 }
 
-function installManagedAgentSkills(
-	home: string,
-	client: AgentInstructionClient,
-	scope?: InstallScope,
-): { installed: number; kept: string[] } {
-	const root = agentSkillRoot(home, client, scope);
-	if (!isAbsolute(root)) throw new Error("The agent configuration directory must be absolute.");
-	const target = join(root, "skills");
-	for (const path of [root, target]) {
-		const entry = lstatSync(path, { throwIfNoEntry: false });
-		if (entry && !entry.isDirectory())
-			throw new Error("The agent skills directory is not a regular directory.");
-	}
-	mkdirSync(target, { recursive: true });
-	let installed = 0;
-	const kept: string[] = [];
-	for (const name of CODEX_SKILLS) {
-		const source = readFileSync(join(BUNDLED_SKILLS_DIR, name, "SKILL.md"), "utf-8");
-		const legacy = source.replace(
-			/^(---\n[\s\S]*?)(name:\s*).+(\n[\s\S]*?---)/,
-			`$1$2${codexSkillName(name)}$3`,
-		);
-		const directory = join(target, codexSkillName(name));
-		if (
-			!mayUpdateManagedSkill(directory, name, legacy, client === "codex" && scope?.kind !== "local")
-		) {
-			kept.push(codexSkillName(name));
-			continue;
-		}
-		try {
-			ensureLocalPrivatePaths(scope, [
-				join(directory, "SKILL.md"),
-				join(directory, CODEX_SKILL_MARKER),
-			]);
-		} catch {
-			kept.push(codexSkillName(name));
-			continue;
-		}
-		const text = renderAgentSkill(source, name, client, scope);
-		mkdirSync(directory, { recursive: true });
-		writeNoFollow(
-			join(directory, "SKILL.md"),
-			text,
-			lstatSync(join(directory, "SKILL.md"), { throwIfNoEntry: false })
-				? REWRITE_NO_FOLLOW
-				: APPEND_NO_FOLLOW,
-		);
-		writeNoFollow(
-			join(directory, CODEX_SKILL_MARKER),
-			JSON.stringify({ version: 1, source: name, hash: skillHash(text) }) + "\n",
-			lstatSync(join(directory, CODEX_SKILL_MARKER), { throwIfNoEntry: false })
-				? REWRITE_NO_FOLLOW
-				: APPEND_NO_FOLLOW,
-		);
-		installed++;
-	}
-	return { installed, kept };
-}
-
+/**
+ * Remove the skills earlier installers wrote for `client` while Pharaoh still
+ * owns them unchanged (`ownsManagedSkill`). A Local copy Git tracks, an edited
+ * copy and any other skill stay.
+ *
+ * @returns Directories kept although they carry Pharaoh's marker.
+ */
 function removeManagedAgentSkills(
 	home: string,
 	client: AgentInstructionClient,
 	scope?: InstallScope,
-): void {
+): string[] {
 	const root = agentSkillRoot(home, client, scope);
-	if (!isAbsolute(root)) return;
+	if (!isAbsolute(root)) return [];
 	const target = join(root, "skills");
 	for (const path of [root, target]) {
 		const entry = lstatSync(path, { throwIfNoEntry: false });
-		if (!entry?.isDirectory()) return;
+		if (!entry?.isDirectory()) return [];
 	}
-	for (const name of CODEX_SKILLS) {
-		const directory = join(target, codexSkillName(name));
+	const kept: string[] = [];
+	for (const name of RETIRED_SKILLS) {
+		const directory = join(target, installedSkillName(name));
 		try {
-			const source = readFileSync(join(BUNDLED_SKILLS_DIR, name, "SKILL.md"), "utf-8");
-			const legacy = source.replace(
-				/^(---\n[\s\S]*?)(name:\s*).+(\n[\s\S]*?---)/,
-				`$1$2${codexSkillName(name)}$3`,
-			);
 			if (
-				scope?.kind === "local" &&
-				["SKILL.md", CODEX_SKILL_MARKER].some((name) =>
-					gitPathStatus(scope.root, join(directory, name)),
-				)
-			)
-				continue;
-			if (
-				mayUpdateManagedSkill(
-					directory,
-					name,
-					legacy,
-					client === "codex" && scope?.kind !== "local",
+				ownsManagedSkill(directory, name) &&
+				!(
+					scope?.kind === "local" &&
+					["SKILL.md", CODEX_SKILL_MARKER].some((file) =>
+						gitPathStatus(scope.root, join(directory, file)),
+					)
 				)
 			)
 				rmSync(directory, { recursive: true, force: true });
+			else if (existsSync(join(directory, CODEX_SKILL_MARKER))) kept.push(directory);
 		} catch {
 			// ALLOWED-CATCH: a custom or unreadable skill is retained during cleanup.
-			writeStderr(`Pharaoh: kept the agent skill at ${directory}. Remove it by hand if needed.\n`);
+			kept.push(directory);
 		}
 	}
+	return kept;
 }
 
-// ── OpenClaw installer ──────────────────────────────────────────────
-
-/**
- * Install bundled skills to `~/.openclaw/skills/` with the same `pharaoh-`
- * prefix that Claude Code installs use. Keeps naming consistent across both
- * platforms and avoids collision with other OpenClaw skills that may ship
- * bare names like `plan` or `review`.
- *
- * Overwrites existing skill dirs on reinstall.
- *
- * @param home - Home directory override (defaults to os.homedir()).
- * @returns Number of skill directories copied.
- */
-export function installSkills(home = homedir()): number {
-	const targetDir = join(home, ".openclaw", "skills");
-
-	if (!existsSync(targetDir)) {
-		mkdirSync(targetDir, { recursive: true });
-	}
-
-	// Read previous manifest before copying fresh skills (same rationale as
-	// the Claude Code path — diff the old state against current source so
-	// cut/renamed skills get cleaned up instead of lingering forever).
-	const oldManifest = readPharaohManifest(targetDir);
-
-	// Prefix skills for collision safety (same rationale as Claude Code path).
-	const count = installPrefixedSkills(BUNDLED_SKILLS_DIR, targetDir, SKILL_PREFIX);
-
-	// Legacy dual-layout cleanup for bare-name stragglers of current skills.
-	cleanupBareNameSkills(BUNDLED_SKILLS_DIR, targetDir);
-
-	// Manifest-based cut cleanup for skills removed between versions.
-	cleanupRemovedSkills(BUNDLED_SKILLS_DIR, targetDir, oldManifest);
-
-	// Stamp a fresh manifest reflecting current source.
-	writePharaohManifest(targetDir, getSourceSkillNames(BUNDLED_SKILLS_DIR));
-
-	return count;
-}
+// ── OpenClaw ────────────────────────────────────────────────────────
 
 /**
  * Read ~/.openclaw/openclaw.json, set the Pharaoh MCP server under `mcpServers`
@@ -1509,7 +1065,7 @@ const PHARAOH_CLAUDE_MD_LINE =
 const PHARAOH_DELEGATION_LINE =
 	"In repos Pharaoh has mapped, consider native subagents only when the user's request, applicable instructions and client permissions allow delegation. Use Pharaoh's map to identify separate scopes. Delegate only when each part has a clear independent outcome and can proceed without conflicting changes. Keep small or coupled tasks in the current agent.";
 
-/** File under ~/.pharaoh holding the user's answer, so setup asks once. */
+/** File under ~/.pharaoh holding the user's answer, so a no or a removed line stands. */
 const CLAUDE_MD_ANSWER_FILE = "claude-md-answer";
 
 /**
@@ -1870,7 +1426,8 @@ export function describeClaudeMdOutcome(outcome: ClaudeMdOutcome): string | null
 
 /**
  * Remove Pharaoh's block from ~/.claude/CLAUDE.md, taking out only bytes the
- * installer wrote, and forget the answer so the next setup asks again. A file
+ * installer wrote, and forget a saved yes so the next setup adds it again (a saved
+ * no stays: setup no longer asks, so it is the only record of the decline). A file
  * left empty stays: there's no telling whether the user had it before. Never
  * throws: --clean and --logout go on to their other steps.
  *
@@ -1880,7 +1437,7 @@ function removeClaudeMdBlock(home: string): void {
 	try {
 		const { path, text, block } = readClaudeMd(home);
 		removeInstructionBlocks(path, text, [block]);
-		rmSync(join(home, ".pharaoh", CLAUDE_MD_ANSWER_FILE), { force: true });
+		forgetInstructionAnswer(join(home, ".pharaoh", CLAUDE_MD_ANSWER_FILE));
 	} catch (err) {
 		// ALLOWED-CATCH: the other cleanup steps (credentials on --logout) must still run; the user is told what's left
 		const code = (err as NodeJS.ErrnoException).code;
@@ -1995,6 +1552,26 @@ function readAgentInstruction(target: AgentInstructionTarget): AgentInstructionF
 	return { state: "current", text, block };
 }
 
+/**
+ * Delete a saved Pharaoh-first answer unless it records a no. Setup adds the line
+ * without asking, so a saved no is the only thing that keeps a decline through
+ * --clean and --logout (an account switch, say). Unreadable answers are kept.
+ */
+function forgetInstructionAnswer(answerPath: string): void {
+	const entry = lstatSync(answerPath, { throwIfNoEntry: false });
+	if (!entry) return;
+	if (entry.isFile() && entry.size <= 4096) {
+		try {
+			const saved = readFileSync(answerPath, "utf-8").trim();
+			if (saved === "no" || (saved.startsWith("{") && JSON.parse(saved).answer === "no")) return;
+		} catch {
+			// ALLOWED-CATCH: an answer we can't read may be a no; keeping it never adds a line.
+			return;
+		}
+	}
+	rmSync(answerPath, { force: true });
+}
+
 function hasAgentInstructionAnswer(target: AgentInstructionTarget): boolean {
 	const entry = lstatSync(target.answerPath, { throwIfNoEntry: false });
 	if (!entry) return false;
@@ -2032,7 +1609,7 @@ function saveAgentInstructionAnswer(
 	}
 	try {
 		ensurePharaohHome(join(home, ".pharaoh"));
-		const text = JSON.stringify({ answer, path: target.path }) + "\n";
+		const text = `${JSON.stringify({ answer, path: target.path })}\n`;
 		const entry = lstatSync(target.answerPath, { throwIfNoEntry: false });
 		if (!entry) writeFileSync(target.answerPath, text, { mode: 0o600, flag: "wx" });
 		else if (entry.isFile()) writeNoFollow(target.answerPath, text, REWRITE_NO_FOLLOW);
@@ -2041,7 +1618,11 @@ function saveAgentInstructionAnswer(
 	}
 }
 
-/** Offer the lookup cue together or pilot delegation separately, with remembered per-client answers. */
+/**
+ * Add the Pharaoh-first lookup cue to each client's global instructions without asking,
+ * or offer pilot delegation guidance per client. An earlier remembered answer stands:
+ * a client that declined, or whose line was removed after it was added, is left alone.
+ */
 export async function offerAgentInstructionLines(
 	clients: readonly AgentInstructionClient[],
 	ask: (question: string) => Promise<boolean | null>,
@@ -2091,7 +1672,8 @@ async function offerInstructionLine(
 	eligible?: () => boolean,
 ): Promise<AgentInstructionOutcome[]> {
 	const delegation = purpose === "pharaoh-native-delegation-v1";
-	if (!isTerminal)
+	// Only the pilot guidance asks; the Pharaoh-first line installs with no question, terminal or not.
+	if (delegation && !isTerminal)
 		return targets.map((target) => ({
 			client: target.client,
 			path: target.path,
@@ -2107,11 +1689,12 @@ async function offerInstructionLine(
 			// ALLOWED-CATCH: each unreadable target gets its own failure below.
 		}
 	}
-	const answer = pending.length
-		? await ask(
-				`Add this ${delegation ? "pilot native delegation guidance" : "Pharaoh line"} to your global agent instructions?\n  ${pending.map((target) => target.path).join(" and ")}\n  "${instructionLine(purpose)}"\n${delegation ? "[y/N]" : "[Y/n]"} `,
-			)
-		: null;
+	const answer =
+		pending.length && delegation
+			? await ask(
+					`Add this pilot native delegation guidance to your global agent instructions?\n  ${pending.map((target) => target.path).join(" and ")}\n  "${instructionLine(purpose)}"\n[y/N] `,
+				)
+			: pending.length > 0;
 	return targets.map((target) => {
 		const result = (outcome: ClaudeMdOutcome): AgentInstructionOutcome => ({
 			client: target.client,
@@ -2200,8 +1783,7 @@ function removeAdditionalAgentInstructionLines(home: string): void {
 		try {
 			const file = readAgentInstruction(target);
 			removeInstructionBlocks(target.path, file.text, [file.block]);
-			// A person who removed the pilot line or declined must not receive it on reinstall.
-			rmSync(target.answerPath, { force: true });
+			forgetInstructionAnswer(target.answerPath);
 		} catch {
 			// ALLOWED-CATCH: one protected user file must not prevent the remaining cleanup.
 			writeStderr(
@@ -2367,8 +1949,7 @@ function removeScopedDelegationGuidance(
 				} | null;
 				if (answer?.version === 1 && answer.answer === "no") return true;
 				if (
-					!answer ||
-					answer.version !== 1 ||
+					answer?.version !== 1 ||
 					answer.answer !== "yes" ||
 					typeof answer.path !== "string" ||
 					!isAbsolute(answer.path) ||
@@ -2408,7 +1989,7 @@ function removeScopedDelegationGuidance(
 
 /** What `runInstallSkills` wants the caller to tell the user. */
 export interface InstallResult {
-	/** Files in ~/.claude/commands/ left as they were because they are not Pharaoh's. */
+	/** Retired command files left in place because they changed or can't be verified. */
 	keptCommands: string[];
 	warnings: string[];
 	errors: string[];
@@ -2418,8 +1999,9 @@ export interface InstallResult {
  * Main entry point for --install-skills, also run on every proxy start.
  *
  * Detection priority: Claude Code > OpenClaw > Codex > manual instructions.
- * Installs to all detected platforms (a user may use several). Never touches
- * Claude Code permissions: that is `allowReadTools`, interactive setup only.
+ * Sets up every detected platform (a user may use several) and removes the
+ * skills and slash commands earlier versions installed. Never touches Claude
+ * Code permissions: that is `allowReadTools`, interactive setup only.
  *
  * @param home - Home directory override (defaults to os.homedir()).
  * @param options.silent - Suppress normal summaries; warnings and errors are still reported.
@@ -2445,6 +2027,11 @@ export function runInstallSkills(
 	const keptCommands: string[] = [];
 	const warnings: string[] = [];
 	const errors: string[] = [];
+	const warn = (message: string | null) => {
+		if (!message) return;
+		warnings.push(message);
+		writeStderr(`${message}\n`);
+	};
 
 	// ── Claude Code ──
 	if (hasClaudeCode) {
@@ -2453,23 +2040,14 @@ export function runInstallSkills(
 			// it 0700 (and keep it 0700) before anything is written there.
 			ensurePharaohHome(join(home, ".pharaoh"));
 			removeLegacyClaudePlugin(home);
-			const skillCount = writeClaudeMarketplace(home);
+			writeClaudeMarketplace(home);
 			const registration = registerClaudePlugin(home, options?.claude ?? claudeCliFor(home));
-			if (registration === "failed") {
-				try {
-					const personal = installManagedAgentSkills(home, "claude-code");
-					const message = `Pharaoh: installed ${personal.installed} personal Claude Code skills. Plugin registration is unavailable, so plugin hooks are inactive.${personal.kept.length ? ` Preserved your skills: ${personal.kept.join(", ")}.` : ""}`;
-					warnings.push(message);
-					writeStderr(message + "\n");
-				} catch {
-					const message = "Pharaoh: optional Claude Code personal skills could not be installed.";
-					errors.push(message);
-					writeStderr(message + "\n");
-				}
-			}
-			const commands = installClaudeCodeCommands(home);
-			keptCommands.push(...commands.kept);
-			const keptLine = formatKeptCommands(commands.kept);
+			if (registration === "failed")
+				warn(
+					"Pharaoh: Claude Code plugin registration is unavailable, so plugin hooks are inactive.",
+				);
+			keptCommands.push(...retireClaudeCodeCommands(home));
+			warn(formatKept([...removeManagedAgentSkills(home, "claude-code"), ...keptCommands]));
 
 			if (!silent) {
 				const registrationLine: Record<typeof registration, string> = {
@@ -2482,31 +2060,25 @@ export function runInstallSkills(
 				};
 				writeStderr(
 					[
-						`Pharaoh: Claude Code plugin with ${skillCount} skills and the Grep routing hook`,
+						"Pharaoh: Claude Code plugin with the Grep routing hook",
 						registrationLine[registration],
-						...(commands.installed > 0
-							? [
-									`  → Installed ${commands.installed} slash command${commands.installed === 1 ? "" : "s"} to ~/.claude/commands/`,
-								]
-							: []),
-						...(keptLine ? [`  → ${keptLine}`] : []),
-						...commands.removed.map((name) => `  → Removed retired ~/.claude/commands/${name}`),
 						"",
 					].join("\n"),
 				);
 			}
 		} catch {
 			const message =
-				"Pharaoh: optional Claude Code skill setup could not finish. Other clients continue.";
+				"Pharaoh: optional Claude Code plugin setup could not finish. Other clients continue.";
 			errors.push(message);
-			writeStderr(message + "\n");
+			writeStderr(`${message}\n`);
 		}
 		installed = true;
 	}
 
 	// ── OpenClaw ──
 	if (hasOpenClaw) {
-		const count = installSkills(home);
+		const { removed, kept } = removeOpenClawSkills(home);
+		warn(formatKept(kept));
 		const configUpdated = mergeOpenClawConfig(home);
 
 		if (!silent) {
@@ -2516,10 +2088,12 @@ export function runInstallSkills(
 
 			writeStderr(
 				[
-					`Pharaoh: installed ${count} skills to ~/.openclaw/skills/`,
-					`  → ${configMsg}`,
+					`Pharaoh: ${configMsg}`,
+					...(removed
+						? [`  → Removed ${removed} retired Pharaoh skills from ~/.openclaw/skills/`]
+						: []),
 					"",
-					"Restart OpenClaw to pick up the new skills.",
+					"Restart OpenClaw to pick up the change.",
 					"",
 				].join("\n"),
 			);
@@ -2530,20 +2104,14 @@ export function runInstallSkills(
 	// ── Codex ──
 	if (options?.clients ? options.clients.includes("codex") : detectCodex(home)) {
 		try {
-			const { installed: count, kept } = installManagedAgentSkills(home, "codex");
-			if (!silent) {
-				writeStderr(
-					`Pharaoh: installed ${count} skills to ~/.agents/skills/ for Codex ($pharaoh, $pharaoh-plan, $pharaoh-review, $pharaoh-refactor, $pharaoh-debug, $pharaoh-verify, $pharaoh-brainstorm, $pharaoh-tdd)\n\n`,
-				);
-			}
-			if (kept.length) writeStderr(`Pharaoh: kept your own Codex skills: ${kept.join(", ")}.\n`);
+			warn(formatKept(removeManagedAgentSkills(home, "codex")));
 		} catch (err) {
 			// ALLOWED-CATCH: a directory other tools share must not stop setup before the SC-6
 			// permission migration; the reason is printed even when silent.
 			const msg = err instanceof Error ? err.message : String(err);
-			const message = `Pharaoh: couldn't install Codex skills — ${msg}`;
+			const message = `Pharaoh: couldn't remove retired Codex skills — ${msg}`;
 			errors.push(message);
-			writeStderr(message + "\n");
+			writeStderr(`${message}\n`);
 		}
 		installed = true;
 	}
@@ -2552,7 +2120,7 @@ export function runInstallSkills(
 	if (!installed && !silent) {
 		writeStderr(
 			[
-				"Pharaoh: no supported skill platform detected.",
+				"Pharaoh: no supported platform detected.",
 				"",
 				"Supported platforms:",
 				`  • Claude Code — install the CLI from ${CLAUDE_CLI_SETUP_URL}`,
@@ -2568,7 +2136,7 @@ export function runInstallSkills(
 	return { keptCommands, warnings, errors };
 }
 
-/** Local skills are loose, root-bound files; no home-level plugin is installed. */
+/** Local installs remove the checkout's retired skills and commands; no home-level plugin is installed. */
 function runLocalInstallSkills(
 	home: string,
 	scope: Extract<InstallScope, { kind: "local" }>,
@@ -2578,29 +2146,19 @@ function runLocalInstallSkills(
 	const clients = options.clients ?? ["claude-code", "codex"];
 	for (const client of clients) {
 		try {
-			const skills = installManagedAgentSkills(home, client, scope);
-			if (skills.kept.length)
-				result.warnings.push(
-					`Pharaoh skipped ${client} skills whose files were tracked, could not be kept private, or were user-owned: ${skills.kept.join(", ")}.`,
-				);
-			if (!options.silent)
-				writeStderr(
-					`Pharaoh: installed ${skills.installed} ${client} skills in ${agentSkillRoot(home, client, scope)}/skills.\n`,
-				);
+			const kept = removeManagedAgentSkills(home, client, scope);
 			if (client === "claude-code") {
-				const commands = installClaudeCodeCommands(home, scope);
-				result.keptCommands.push(...commands.kept);
-				if (commands.kept.length)
-					result.warnings.push(
-						"Pharaoh skipped Local slash commands whose files were tracked, could not be kept private, or were user-owned.",
-					);
+				result.keptCommands.push(...retireClaudeCodeCommands(home, scope));
+				kept.push(...result.keptCommands);
 				result.warnings.push(
-					"Local Claude Code uses project skills; the optional global Grep-routing plugin is not installed.",
+					"Local Claude Code: the optional global Grep-routing plugin is not installed.",
 				);
 			}
+			const notice = formatKept(kept);
+			if (notice) result.warnings.push(notice);
 		} catch (error) {
 			result.errors.push(
-				`Pharaoh: Local ${client} skills could not be installed: ${error instanceof Error ? error.message : String(error)}`,
+				`Pharaoh: Local ${client} cleanup could not finish: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 	}
@@ -2706,8 +2264,8 @@ function scopeExtrasConflicts(
 			const problem = settingsActivation(file, disabledHooks);
 			if (problem) problems.push(problem);
 		}
-		for (const name of CODEX_SKILLS) {
-			const directory = join(root, "skills", codexSkillName(name));
+		for (const name of RETIRED_SKILLS) {
+			const directory = join(root, "skills", installedSkillName(name));
 			if (existsSync(join(directory, CODEX_SKILL_MARKER))) {
 				problems.push(
 					`Pharaoh skills remain in ${directory}. Clean up that scope before switching.`,

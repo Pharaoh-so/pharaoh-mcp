@@ -3,6 +3,13 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+	portableHook,
+	portableHookCommand,
+	portableHookHome,
+	portableHookPath,
+	portableHookReady,
+} from "../project-memory/hook-config.mjs";
 import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import { runtimeSettingsPath } from "./runtime-hooks.mjs";
 import {
@@ -102,6 +109,135 @@ export function setNativeFeedDependencyMode(client, mode, options = {}) {
 	else writeRuntimeJSON(root, `dependency-${client}.json`, { version: 1, mode }, 256);
 }
 
+/**
+ * Why parallel-agent notices are or aren't on for this install, from local files only, with the
+ * hook's precedence: a saved choice wins, else Claude Code's default needs hooks that carry
+ * DEPENDENCY_HOOKS_ENV. A per-session PHARAOH_NATIVE_DEPENDENCY_FEED isn't visible here.
+ * @param {string} client - "claude-code" or "codex"
+ * @param {{ home?: string, env?: object, settingsPath?: string }} [options]
+ * @returns {"on" | "shadow" | "off-choice" | "off-native" | "off-hooks" | "not-installed" | "unsupported"}
+ */
+export function nativeFeedDependencyState(client, options = {}) {
+	if (!CLIENTS.includes(client) || process.platform === "win32") return "unsupported";
+	if (!nativeFeedEnabled(client, options)) return "off-native";
+	const choicePath = join(settingsRoot(options), `dependency-${client}.json`);
+	const choice = readRuntimeJSON(choicePath, 256);
+	if (choice?.version === 1 && DEPENDENCY_MODES.includes(choice.mode))
+		return choice.mode === "deliver" ? "on" : choice.mode === "shadow" ? "shadow" : "off-choice";
+	try {
+		lstatSync(choicePath);
+		return "off-choice"; // present but malformed: the hook treats it as off
+	} catch (error) {
+		if (error.code !== "ENOENT") return "off-choice";
+	}
+	if (client !== "claude-code") return "unsupported";
+	const commands = feedCommands(client, options);
+	if (!commands.length) return "not-installed";
+	return commands.some(carriesDependency) ? "on" : "off-hooks";
+}
+
+/** The commands of Pharaoh's feed handlers in a client's settings; none unless read safely. */
+function feedCommands(client, options) {
+	try {
+		const found = readFeedSettings(options.settingsPath ?? runtimeSettingsPath(client, options));
+		if (!found) return [];
+		return Object.values(JSON.parse(found.source).hooks ?? {})
+			.flatMap((groups) => (Array.isArray(groups) ? groups : []))
+			.flatMap((group) => (Array.isArray(group?.hooks) ? group.hooks : []))
+			.filter(ownsFeedHandler)
+			.map((handler) => handler.command);
+	} catch {
+		// An unreadable or unsafe settings file has no hooks this install can rely on.
+		return [];
+	}
+}
+
+// The Node line of this machine's hook entry (writePortableHookShim).
+const ENTRY_NODE = /^exec '((?:[^']|'\\'')*)' /m;
+/**
+ * The Node that runs a client's native feed hook here, for timing its start: only one this
+ * machine's install wrote. Anyone can end a command with NATIVE_FEED_MARKER (a cloned repo's
+ * Local settings can), so the settings must pass readFeedSettings' checks and hold exactly the
+ * handlers desiredFeedHooks writes for the registration saved here, at least one in an enabled
+ * group. A portable command runs the Node of this machine's owner-private hook entry.
+ * Reads local files only.
+ * @param {"claude-code" | "codex"} client
+ * @param {{ home?: string, env?: NodeJS.ProcessEnv, settingsPath?: string, scope?: object }} [options]
+ * @returns {string | null} An absolute Node path, or null when no such hook names one
+ */
+export function nativeFeedHookNode(client, options = {}) {
+	if (!CLIENTS.includes(client) || process.platform === "win32") return null;
+	try {
+		const saved = readRuntimeJSON(join(settingsRoot(options), `registration-${client}.json`), 1024);
+		if (saved?.version !== 1 || saved.client !== client) return null;
+		const own = ownedFeedHooks(client, options, saved.registration);
+		if (!own?.owned.some((group) => group.enabled !== false && group.disabled !== true))
+			return null;
+		const written = { ...options, ...own.identity, registration: saved.registration };
+		const exact = [true, false].some((dependency) =>
+			matchingFeedHooks(
+				own.config.hooks,
+				desiredFeedHooks(client, own.hookPath, written, dependency),
+			),
+		);
+		if (!exact) return null;
+		const node = own.identity.portable ? entryNode(options.home ?? homedir()) : own.identity.node;
+		return node && isAbsolute(node) ? node : null;
+	} catch {
+		// Unsafe or malformed settings, or no entry on this machine: no Node this install wrote.
+		return null;
+	}
+}
+
+// The Node this machine's hook entry runs, once the entry is owner-private (portableHookReady).
+function entryNode(home) {
+	if (!portableHookReady(home)) return undefined;
+	return ENTRY_NODE.exec(readFileSync(portableHookPath(home), "utf8"))?.[1].replaceAll(
+		"'\\''",
+		"'",
+	);
+}
+
+const BUILD = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/;
+/**
+ * Remember the client build the proxy last negotiated, so an offline diagnosis can say whether
+ * the feed admits it. Rewritten only when the build changes or the record is an hour old.
+ * @param {string} client - The managed feed adapter
+ * @param {{ name?: string, version?: string } | undefined} info - Negotiated MCP clientInfo
+ */
+export function recordNativeClientBuild(client, info, options = {}) {
+	if (
+		!CLIENTS.includes(client) ||
+		process.platform === "win32" ||
+		typeof info?.name !== "string" ||
+		!/^[a-z0-9-]{1,40}$/.test(info.name) ||
+		!BUILD.test(info.version ?? "")
+	)
+		return;
+	const now = options.now ?? Date.now();
+	const prior = lastNativeClientBuild(client, options);
+	if (prior?.name === info.name && prior.version === info.version && now - prior.seenAt < 3_600_000)
+		return;
+	writeRuntimeJSON(
+		ensureSettingsRoot(options),
+		`client-build-${client}.json`,
+		{ version: 1, name: info.name, clientVersion: info.version, seenAt: now },
+		256,
+	);
+}
+
+/** The client build recorded by recordNativeClientBuild, or null. */
+export function lastNativeClientBuild(client, options = {}) {
+	if (!CLIENTS.includes(client)) return null;
+	const value = readRuntimeJSON(join(settingsRoot(options), `client-build-${client}.json`), 256);
+	return value?.version === 1 &&
+		typeof value.name === "string" &&
+		BUILD.test(value.clientVersion ?? "") &&
+		Number.isFinite(value.seenAt)
+		? { name: value.name, version: value.clientVersion, seenAt: value.seenAt }
+		: null;
+}
+
 /** Resolve the native settings file shared by this adapter's managed feed hooks. */
 export function nativeFeedSettingsPath(client, options = {}) {
 	return runtimeSettingsPath(client, options);
@@ -174,7 +310,16 @@ function desiredFeedHooks(
 	options,
 	dependency = client === "claude-code" && nativeFeedDependencyMode(client, options) !== null,
 ) {
-	if (typeof hookPath !== "string" || !isAbsolute(hookPath) || !UUID.test(options.registration))
+	// A portable command (Claude Code Global, entry in place: portableHookHome) names this
+	// machine's hook entry and no registration, so settings synced between machines run on
+	// each: the hook reads the registration this machine's install saved, and a machine that
+	// never registered stays silent (readFeedRegistration).
+	const portable =
+		options.viaLauncher === true && portableHookHome(client, options.scope, options) !== undefined;
+	if (
+		(!portable && (typeof hookPath !== "string" || !isAbsolute(hookPath))) ||
+		!UUID.test(options.registration)
+	)
 		throw new Error("Invalid native context registration.");
 	const serverArgv = options.serverArgv ?? [];
 	if (
@@ -195,21 +340,26 @@ function desiredFeedHooks(
 	// rejects any argument it doesn't know and then emits nothing at all, and that code can
 	// run this command after a launcher fallback, an older install or a revert. Claude Code
 	// runs hooks through a shell.
-	const command =
-		(dependency ? DEPENDENCY_PREFIX : "") +
-		[
-			options.node ?? process.execPath,
-			hookPath,
-			...(options.viaLauncher ? ["hook", "native-feed"] : []),
-			"--client",
-			client,
-			"--feed-registration",
-			options.registration,
-			...serverArgv,
-		]
-			.map(word)
-			.join(" ") +
-		` ${NATIVE_FEED_MARKER}`;
+	// The portable entry's guard ends at its first "; ": the assignment goes right after it.
+	const command = portable
+		? portableHookCommand(
+				["native-feed", "--client", client, ...serverArgv],
+				NATIVE_FEED_MARKER,
+			).replace("; ", `; ${dependency ? DEPENDENCY_PREFIX : ""}`)
+		: (dependency ? DEPENDENCY_PREFIX : "") +
+			[
+				options.node ?? process.execPath,
+				hookPath,
+				...(options.viaLauncher ? ["hook", "native-feed"] : []),
+				"--client",
+				client,
+				"--feed-registration",
+				options.registration,
+				...serverArgv,
+			]
+				.map(word)
+				.join(" ") +
+			` ${NATIVE_FEED_MARKER}`;
 	const matchers = dependency
 		? {
 				PostToolUse:
@@ -307,15 +457,31 @@ export function syncNativeFeedHooks(client, hookPath, options = {}) {
 	writeFeedHooks(path, config, found?.before ?? null, desired, options.scope);
 }
 
+// A portable feed command, with or without DEPENDENCY_HOOKS_ENV after its guard.
+const portableFeed = (command) => portableHook(command.replace(`; ${DEPENDENCY_PREFIX}`, "; "));
+// Whether a feed command carries DEPENDENCY_HOOKS_ENV, in either form desiredFeedHooks writes.
+const carriesDependency = (command) =>
+	command.startsWith(DEPENDENCY_PREFIX) ||
+	(portableFeed(command) && command.includes(`; ${DEPENDENCY_PREFIX}`));
+
 // The installer's arguments, read back from a command desiredFeedHooks wrote. The caller writes
-// them again and compares, so a misread can only fail to match.
+// them again and compares, so a misread can only fail to match. A portable command names no
+// Node, hook path or registration: the caller keeps its own.
 function feedCommandArguments(command) {
+	const portable = portableFeed(command);
 	const body = (
 		command.startsWith(DEPENDENCY_PREFIX) ? command.slice(DEPENDENCY_PREFIX.length) : command
 	).slice(0, -NATIVE_FEED_MARKER.length - 1);
-	const [node, hookPath, ...rest] = [...body.matchAll(/'((?:[^']|'\\'')*)'/g)].map(([, word]) =>
+	const words = [...body.matchAll(/'((?:[^']|'\\'')*)'/g)].map(([, word]) =>
 		word.replaceAll("'\\''", "'"),
 	);
+	if (portable) {
+		const [family, clientFlag, client, ...serverArgv] = words;
+		return family === "native-feed" && clientFlag === "--client"
+			? { portable: true, viaLauncher: true, client, serverArgv }
+			: null;
+	}
+	const [node, hookPath, ...rest] = words;
 	const viaLauncher = rest[0] === "hook" && rest[1] === "native-feed";
 	const [clientFlag, client, registrationFlag, registration, ...serverArgv] = viaLauncher
 		? rest.slice(2)
@@ -323,6 +489,33 @@ function feedCommandArguments(command) {
 	return clientFlag === "--client" && registrationFlag === "--feed-registration"
 		? { node, hookPath, viaLauncher, client, registration, serverArgv }
 		: null;
+}
+
+// The groups holding Pharaoh's feed handlers in a client's settings, read with readFeedSettings'
+// checks, and the installer arguments the first one's command was written with. Null when hooks
+// are off, none is there, or that command names another client or `registration`. Throws on
+// unsafe or malformed settings.
+function ownedFeedHooks(client, options, registration) {
+	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
+	const found = readFeedSettings(path);
+	if (!found?.source.includes(NATIVE_FEED_MARKER)) return null;
+	const config = JSON.parse(found.source);
+	if (!hookSettings(config) || config.disableAllHooks === true) return null;
+	const owned = Object.values(config.hooks ?? {}).flatMap((groups) =>
+		Array.isArray(groups)
+			? groups.filter((group) => Array.isArray(group?.hooks) && group.hooks.some(ownsFeedHandler))
+			: [],
+	);
+	if (!owned.length) return null;
+	const {
+		hookPath,
+		client: named,
+		...identity
+	} = feedCommandArguments(owned[0].hooks.find(ownsFeedHandler).command) ?? {};
+	// A portable command names no registration: the one saved on this machine is the one it runs.
+	if (named !== client || (!identity.portable && identity.registration !== registration))
+		return null;
+	return { path, found, config, owned, hookPath, identity };
 }
 
 /**
@@ -352,29 +545,17 @@ export function refreshNativeFeedHooks(client, options = {}) {
 		stored.registration !== options.registration
 	)
 		return false;
-	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
-	const found = readFeedSettings(path);
-	if (!found?.source.includes(NATIVE_FEED_MARKER)) return false;
-	const config = JSON.parse(found.source);
-	if (!hookSettings(config) || config.disableAllHooks === true) return false;
-	const owned = Object.values(config.hooks ?? {}).flatMap((groups) =>
-		Array.isArray(groups)
-			? groups.filter((group) => Array.isArray(group?.hooks) && group.hooks.some(ownsFeedHandler))
-			: [],
-	);
+	const own = ownedFeedHooks(client, options, options.registration);
 	// A group the user disabled or annotated is theirs to keep.
 	if (
-		!owned.length ||
-		owned.some((group) => Object.keys(group).some((key) => key !== "matcher" && key !== "hooks"))
+		!own ||
+		own.owned.some((group) =>
+			Object.keys(group).some((key) => key !== "matcher" && key !== "hooks"),
+		)
 	)
 		return false;
-	const {
-		hookPath,
-		client: named,
-		...identity
-	} = feedCommandArguments(owned[0].hooks.find(ownsFeedHandler).command) ?? {};
-	if (named !== client || identity.registration !== options.registration) return false;
-	const written = { ...options, ...identity };
+	const { path, found, config, hookPath, identity } = own;
+	const written = { ...options, ...identity, registration: options.registration };
 	const dependency = nativeFeedDependencyMode(client, options) !== null;
 	if (!matchingFeedHooks(config.hooks, desiredFeedHooks(client, hookPath, written, !dependency)))
 		return false;

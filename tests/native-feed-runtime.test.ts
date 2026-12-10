@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	lastNativeClientBuild,
 	nativeFeedHooksReady,
 	nativeFeedRegistration,
 	setNativeFeedDependencyMode,
@@ -219,6 +220,8 @@ describe("native feed proxy lifecycle", () => {
 		vi.advanceTimersByTime(40_000);
 		expect(records()[0]).toMatchObject({ id: initial.id, clientVersion: "0.166.0" });
 		expect(value.available()).toBe(true);
+		// --doctor reads the negotiated build later, after the connection record is gone.
+		expect(lastNativeClientBuild("codex", { home })).toMatchObject({ version: "0.166.0" });
 	});
 
 	it("recovers a failed registry write without admitting an ambiguous cohort", () => {

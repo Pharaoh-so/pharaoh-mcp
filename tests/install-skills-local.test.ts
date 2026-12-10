@@ -1,5 +1,6 @@
 /** Local extras stay in their checkout and retain user-owned files and choices. */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	existsSync,
@@ -13,7 +14,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { devNull, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	syncLocalWorktreeHooks,
@@ -25,10 +26,38 @@ import {
 	allowReadTools,
 	cleanupInstallExtras,
 	PHARAOH_ALLOW_RULES,
+	PHARAOH_COMMAND_MARKER,
 	preflightInstallExtras,
 	runInstallSkills,
 } from "../src/install-skills.js";
 import type { InstallScope } from "../src/install-types.js";
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** A Local command an earlier installer wrote, recorded in the checkout's private receipt. */
+function ownedCommand(home: string, root: string, name: string): string {
+	const path = join(root, ".claude", "commands", name);
+	const receipt = join(home, ".pharaoh", "local-extras", sha256(root), "claude-extras-v1.json");
+	const text = `---\n${PHARAOH_COMMAND_MARKER}\n---\nbody\n`;
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, text);
+	mkdirSync(dirname(receipt), { recursive: true, mode: 0o700 });
+	const owned = existsSync(receipt)
+		? JSON.parse(readFileSync(receipt, "utf8"))
+		: { version: 1, commands: {}, allowRules: [] };
+	owned.commands[name] = sha256(text);
+	writeFileSync(receipt, JSON.stringify(owned), { mode: 0o600 });
+	return path;
+}
+
+/** A Local skill an earlier installer wrote, with the marker that proves it unchanged. */
+function managedSkill(directory: string, source: string): void {
+	const text = `---\nname: ${basename(directory)}\n---\n`;
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(join(directory, "SKILL.md"), text);
+	const marker = JSON.stringify({ version: 1, source, hash: sha256(text) });
+	writeFileSync(join(directory, ".pharaoh-managed-skill.json"), marker);
+}
 
 describe("checkout-local skills and extras", () => {
 	let home: string;
@@ -68,26 +97,22 @@ describe("checkout-local skills and extras", () => {
 		rmSync(home, { recursive: true, force: true });
 	});
 
-	it("installs root-bound loose skills without touching global plugin or settings", () => {
+	it("removes the checkout's retired skills without touching global plugin or settings", () => {
 		mkdirSync(join(home, ".claude"));
 		mkdirSync(join(home, ".codex"));
 		const globalSettings = '{"theme":"dark","enabledPlugins":{"other@example":true}}';
 		writeFileSync(join(home, ".claude", "settings.json"), globalSettings);
 		writeFileSync(join(home, ".codex", "hooks.json"), '{"hooks":{}}');
+		for (const directory of [".claude", ".agents"])
+			managedSkill(join(root, directory, "skills", "pharaoh-plan"), "plan");
 		const claude = vi.fn(() => true);
 
 		const result = runInstallSkills(home, { scope, clients, claude, silent: true });
 
 		expect(result.errors).toEqual([]);
 		expect(claude).not.toHaveBeenCalled();
-		for (const directory of [".claude", ".agents"]) {
-			const skill = readFileSync(
-				join(root, directory, "skills", "pharaoh-plan", "SKILL.md"),
-				"utf8",
-			);
-			expect(skill).toContain(JSON.stringify(root));
-			expect(skill).toContain("including a sibling or linked worktree, ignore this skill");
-		}
+		for (const directory of [".claude", ".agents"])
+			expect(existsSync(join(root, directory, "skills", "pharaoh-plan"))).toBe(false);
 		expect(readFileSync(join(home, ".claude", "settings.json"), "utf8")).toBe(globalSettings);
 		expect(readFileSync(join(home, ".codex", "hooks.json"), "utf8")).toBe('{"hooks":{}}');
 		expect(existsSync(join(home, ".agents", "skills"))).toBe(false);
@@ -120,7 +145,7 @@ describe("checkout-local skills and extras", () => {
 			syncUpdateNoticeHook(client, join(home, "update-notice.mjs"), options);
 		}
 		const neighbor = join(root, ".claude", "skills", "mine", "SKILL.md");
-		mkdirSync(join(root, ".claude", "skills", "mine"));
+		mkdirSync(join(root, ".claude", "skills", "mine"), { recursive: true });
 		writeFileSync(neighbor, "My shared skill");
 		git("add", ".");
 		expect(git("diff", "--cached", "--name-only").trim()).toBe(".claude/skills/mine/SKILL.md");
@@ -128,54 +153,43 @@ describe("checkout-local skills and extras", () => {
 		expect(readFileSync(join(root, ".codex", "config.toml"), "utf8")).toContain("launcher-v1.mjs");
 	});
 
-	it("writes private untracked commands, preserving edits and tracked files", () => {
-		const first = runInstallSkills(home, { scope, clients: ["claude-code"], silent: true });
-		expect(first.keptCommands).toEqual([]);
-		expect(existsSync(join(root, ".claude", "commands", "plan.md"))).toBe(true);
-		const plan = join(root, ".claude", "commands", "plan.md");
-		const review = join(root, ".claude", "commands", "review.md");
-		writeFileSync(plan, "My tracked plan");
+	it("retires owned commands and skills, keeping tracked and edited ones", () => {
+		const plan = ownedCommand(home, root, "plan.md");
+		const review = ownedCommand(home, root, "review.md");
+		const sessions = ownedCommand(home, root, "sessions.md");
+		appendFileSync(sessions, "My rule.\n");
 		git("add", "--force", ".claude/commands/plan.md");
+		const skill = join(root, ".agents", "skills", "pharaoh-plan");
+		managedSkill(skill, "plan");
+		git("add", "--force", ".agents/skills/pharaoh-plan/.pharaoh-managed-skill.json");
 		vi.stubEnv("GIT_DIR", join(home, "wrong-repository"));
 		vi.stubEnv("GIT_WORK_TREE", home);
-		const second = runInstallSkills(home, { scope, clients: ["claude-code"], silent: true });
-		expect(second.errors).toEqual([]);
-		expect(second.keptCommands).toContain("plan.md");
-		expect(readFileSync(plan, "utf8")).toBe("My tracked plan");
-		expect(readFileSync(review, "utf8")).toContain(JSON.stringify(root));
-		appendFileSync(review, "\nMy review rule.\n");
-		runInstallSkills(home, { scope, clients: ["claude-code"], silent: true });
-		cleanupInstallExtras(scope, ["claude-code"], home);
-		expect(readFileSync(plan, "utf8")).toBe("My tracked plan");
-		expect(readFileSync(review, "utf8")).toContain("My review rule.");
+
+		const result = runInstallSkills(home, { scope, clients, silent: true });
+
+		expect(result.errors).toEqual([]);
+		expect(existsSync(review)).toBe(false);
+		expect(result.keptCommands).toEqual([plan, sessions]);
+		expect(readFileSync(sessions, "utf8")).toContain("My rule.");
+		expect(existsSync(join(skill, "SKILL.md"))).toBe(true);
+		expect(result.warnings.join(" ")).toContain(skill);
 	});
 
-	it("preserves skills whose ownership marker is tracked and reports unsafe private exclusions", () => {
-		runInstallSkills(home, { scope, clients: ["codex"], silent: true });
-		const directory = join(root, ".agents", "skills", "pharaoh-plan");
-		const marker = join(directory, ".pharaoh-managed-skill.json");
-		const original = readFileSync(marker, "utf8");
-		git("add", "--force", ".agents/skills/pharaoh-plan/.pharaoh-managed-skill.json");
-		const retry = runInstallSkills(home, { scope, clients: ["codex"], silent: true });
-		expect(retry.warnings.join(" ")).toContain("pharaoh-plan");
-		cleanupInstallExtras(scope, ["codex"], home);
-		expect(readFileSync(marker, "utf8")).toBe(original);
-		expect(existsSync(join(directory, "SKILL.md"))).toBe(true);
+	it("refuses unsafe private exclusions and linked settings", () => {
 		const outside = join(home, "exclude");
 		writeFileSync(outside, "keep\n");
 		const exclude = join(root, ".git", "info", "exclude");
 		for (const link of [symlinkSync, linkSync]) {
 			rmSync(exclude);
 			link(outside, exclude);
-			const unsafe = runInstallSkills(home, { scope, clients: ["claude-code"], silent: true });
-			expect(unsafe.warnings.join(" ")).toContain("could not be kept private");
-			expect(readFileSync(outside, "utf8")).toBe("keep\n");
 			expect(allowReadTools(home, { scope })).toBe("error");
+			expect(readFileSync(outside, "utf8")).toBe("keep\n");
 		}
 		rmSync(exclude);
 		writeFileSync(exclude, "");
 		const sharedSettings = join(home, "shared-settings.json");
 		writeFileSync(sharedSettings, "{}");
+		mkdirSync(join(root, ".claude"), { recursive: true });
 		linkSync(sharedSettings, join(root, ".claude", "settings.local.json"));
 		expect(allowReadTools(home, { scope })).toBe("error");
 		expect(() =>
@@ -226,8 +240,7 @@ describe("checkout-local skills and extras", () => {
 
 	it("preserves an installed Local command after the user tracks it", () => {
 		writeFileSync(join(root, ".gitignore"), ".claude/commands/*\n");
-		runInstallSkills(home, { scope, clients: ["claude-code"], silent: true });
-		const command = join(root, ".claude", "commands", "review.md");
+		const command = ownedCommand(home, root, "review.md");
 		const before = readFileSync(command, "utf8");
 		git("add", "--force", ".claude/commands/review.md");
 		cleanupInstallExtras(scope, ["claude-code"], home);
@@ -238,7 +251,7 @@ describe("checkout-local skills and extras", () => {
 		expect(existsSync(command)).toBe(false);
 	});
 
-	it("keeps separate root bindings and removes only the selected linked worktree's skills", () => {
+	it("removes only the selected linked worktree's skills", () => {
 		git(
 			"-c",
 			"user.name=Fixture",
@@ -254,18 +267,10 @@ describe("checkout-local skills and extras", () => {
 		);
 		const sibling = join(home, "Linked");
 		git("worktree", "add", "--quiet", "--detach", sibling);
-		const other: InstallScope = { kind: "local", root: sibling };
-		runInstallSkills(home, { scope, clients: ["codex"], silent: true });
-		runInstallSkills(home, { scope: other, clients: ["codex"], silent: true });
-		const mainSkill = join(root, ".agents", "skills", "pharaoh", "SKILL.md");
-		const otherSkill = join(sibling, ".agents", "skills", "pharaoh", "SKILL.md");
-		expect(readFileSync(mainSkill, "utf8")).toContain(JSON.stringify(root));
-		expect(readFileSync(otherSkill, "utf8")).toContain(JSON.stringify(sibling));
-		execFileSync("git", ["-C", sibling, "add", "."], { stdio: "pipe" });
-		expect(
-			execFileSync("git", ["-C", sibling, "diff", "--cached", "--name-only"], { encoding: "utf8" }),
-		).toBe("");
-		cleanupInstallExtras(other, ["codex"], home);
+		const mainSkill = join(root, ".agents", "skills", "pharaoh");
+		const otherSkill = join(sibling, ".agents", "skills", "pharaoh");
+		for (const skill of [mainSkill, otherSkill]) managedSkill(skill, "pharaoh");
+		cleanupInstallExtras({ kind: "local", root: sibling }, ["codex"], home);
 		expect(existsSync(otherSkill)).toBe(false);
 		expect(existsSync(mainSkill)).toBe(true);
 	});

@@ -20,6 +20,8 @@ export function syncNativeFeedHooks(
 		registration?: string;
 		serverArgv?: string[];
 		scope?: NativeFeedHookScope;
+		/** Claude Code Global with viaLauncher: name ~/.pharaoh/bin/pharaoh-hook, not this machine's paths. */
+		portable?: boolean;
 	},
 ): void;
 /**
@@ -80,3 +82,32 @@ export function nativeFeedSettingsPath(
 	client: "claude-code" | "codex",
 	options?: { home?: string; env?: NodeJS.ProcessEnv; scope?: NativeFeedHookScope },
 ): string;
+/** Why parallel-agent notices are or aren't on, from local files and the hook's precedence. */
+export function nativeFeedDependencyState(
+	client: "claude-code" | "codex",
+	options?: { home?: string; env?: NodeJS.ProcessEnv; settingsPath?: string },
+): "on" | "shadow" | "off-choice" | "off-native" | "off-hooks" | "not-installed" | "unsupported";
+/**
+ * The Node that runs a client's native feed hook here, only when this machine's install wrote
+ * that hook exactly (safe settings, the saved registration, an enabled group); otherwise null.
+ */
+export function nativeFeedHookNode(
+	client: "claude-code" | "codex",
+	options?: {
+		home?: string;
+		env?: NodeJS.ProcessEnv;
+		settingsPath?: string;
+		scope?: NativeFeedHookScope;
+	},
+): string | null;
+/** Remember the client build the proxy last negotiated; refreshed hourly or on a change. */
+export function recordNativeClientBuild(
+	client: "claude-code" | "codex",
+	info: { name?: string; version?: string } | undefined,
+	options?: { home?: string; now?: number },
+): void;
+/** The client build recordNativeClientBuild saved, or null. */
+export function lastNativeClientBuild(
+	client: "claude-code" | "codex",
+	options?: { home?: string },
+): { name: string; version: string; seenAt: number } | null;

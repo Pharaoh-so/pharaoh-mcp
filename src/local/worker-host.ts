@@ -431,12 +431,16 @@ function savedInput(snapshot: LocalSnapshot, repoName: string) {
 	};
 }
 
-/** Dispatch the same worker operation used by CLI lint, CI, and the installed MCP context tool. */
+/**
+ * Dispatch the same worker operation used by CLI lint, CI, and the installed MCP context tool.
+ * `sent`, when given, is called once the worker holds the whole request.
+ */
 export async function runDesignAnalysis<Q extends DesignQuery>(
 	analyzer: LocalAnalyzer,
 	snapshot: LocalSnapshot,
 	query: Q,
 	signal: AbortSignal,
+	sent?: () => void,
 ): Promise<Extract<DesignResult, { kind: Q["kind"] }>> {
 	if (!analyzer.designAnalysisV1 || !validDesignQuery(query))
 		throw new Error("Local design analysis unavailable");
@@ -447,6 +451,7 @@ export async function runDesignAnalysis<Q extends DesignQuery>(
 		{ operation: "designAnalysisV1", input: savedInput(snapshot, "local/design"), query },
 		validator,
 		signal,
+		sent,
 	);
 }
 
@@ -455,6 +460,8 @@ async function runBoundedWorker<T>(
 	request: Record<string, unknown>,
 	valid: (v: unknown) => v is T,
 	signal: AbortSignal,
+	/** Called once the worker holds the whole request. */
+	sent?: () => void,
 ): Promise<T> {
 	signal.throwIfAborted();
 	return await new Promise<T>((resolve, reject) => {
@@ -490,6 +497,7 @@ async function runBoundedWorker<T>(
 			else reject(new Error("Local analysis unavailable"));
 		});
 		child.send(request, (error) => {
+			if (!error) sent?.();
 			if (error) {
 				failed = true;
 				child.kill("SIGKILL");

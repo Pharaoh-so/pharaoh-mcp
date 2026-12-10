@@ -382,6 +382,44 @@ function shellRead(payload, checkout) {
 	return path ? { kind: "read", path, content: response.stdout, startLine: target.start } : null;
 }
 
+const INTEREST_READERS = new Set(["cat", "head", "tail", "sed", "nl"]);
+/**
+ * Checkout files a plainly read-only Claude shell command prints (cat, head, tail, sed -n,
+ * nl), so share notes and save notices about them reach this worker as after a typed Read.
+ * Looser than shellRead (several files and commands, no output check) because it only routes
+ * notes and never becomes a dependency baseline. A `cd` leaves the files' directory unknown.
+ * @param {unknown} command - The Bash tool's command
+ * @param {unknown} cwd - The boundary's working directory
+ * @param {string} checkout - The canonical checkout root
+ * @returns {string[]} Up to 20 checkout-relative paths
+ */
+export function shellReadPaths(command, cwd, checkout) {
+	const commands = shellCommands(command);
+	if (
+		!commands?.length ||
+		typeof cwd !== "string" ||
+		!isAbsolute(cwd) ||
+		!commands.every(readOnlyCommand) ||
+		commands.some(([name]) => name === "cd")
+	)
+		return [];
+	const paths = new Set();
+	for (const [name, ...args] of commands) {
+		if (!INTEREST_READERS.has(name)) continue;
+		const operands = [];
+		for (let index = 0; index < args.length; index++) {
+			// head and tail take a count after -n or -c; sed's first operand is its script.
+			if (/^-[nc]$/.test(args[index]) && name !== "sed" && name !== "cat") index++;
+			else if (!args[index].startsWith("-")) operands.push(args[index]);
+		}
+		for (const operand of name === "sed" ? operands.slice(1) : operands) {
+			const path = paths.size < 20 && checkoutFile(checkout, resolve(cwd, operand));
+			if (path) paths.add(path);
+		}
+	}
+	return [...paths];
+}
+
 /** Claude's verified own Write or Edit: path, preimage and expected postimage. */
 function ownWrite(payload, checkout) {
 	const response = payload.tool_response;
