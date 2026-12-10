@@ -10,7 +10,7 @@ fail() {
 HARNESS_HOME="${HARNESS_HOME:-$HOME/Developer/agent-harness}"
 # A previous install may have left a command pointing into a rejected checkout.
 root=$(/usr/bin/readlink -f "$HARNESS_HOME") || root=$HARNESS_HOME
-for bin in bash git gh jq node pnpm python3 perl sudo grep mkdir dirname rm; do
+for bin in bash git gh jq node pnpm python3 perl sudo grep mkdir dirname rm mktemp; do
 	path=$(type -P "$bin") || fail "$bin is not on PATH"
 	resolved=$(/usr/bin/readlink -f "$path") || fail "cannot resolve $bin"
 	[[ "$resolved" != "$root/"* ]] || fail "$bin points into the harness checkout"
@@ -22,17 +22,30 @@ export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 mkdir -p "$(dirname "$HARNESS_HOME")" "$HOME/.claude" "$HOME/.codex" "$HOME/.agents" "$HOME/.local/bin"
 
 # Keep the cloud credential helper first. gh also supports a token-only VM.
-hgit() {
-	git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
-		-c 'credential.https://github.com.helper=!gh auth git-credential' "$@"
-}
+# Pass the helper to doctor too. Its sync performs a separate authenticated fetch.
+slot=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_$slot=credential.https://github.com.helper"
+export "GIT_CONFIG_VALUE_$slot=!gh auth git-credential"
+export GIT_CONFIG_COUNT=$((slot + 1))
+hgit() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
 repo() { hgit -C "$HARNESS_HOME" "$@"; }
 
+# Start outside either checkout so Git reads only the image's credential setup.
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+hgit init --quiet --bare "$scratch"
 if [[ ! -e "$HARNESS_HOME" && ! -L "$HARNESS_HOME" ]]; then
-	hgit clone --quiet --branch main "$url" "$HARNESS_HOME" 2>/dev/null ||
+	hgit -C "$scratch" clone --quiet --branch main "$url" "$HARNESS_HOME" 2>/dev/null ||
 		fail "cannot clone Pharaoh-so/agent-harness. Check repositoryDependencies and GitHub access."
 fi
-[[ -d "$HARNESS_HOME/.git" && ! -L "$HARNESS_HOME" ]] || fail "expected a harness checkout"
+[[ -d "$HARNESS_HOME/.git" && ! -L "$HARNESS_HOME" && ! -L "$HARNESS_HOME/.git" ]] || fail "expected a harness checkout"
+# Allow only normal clone metadata. Local Git settings can redirect both the
+# files inspected by status and the network requests made by doctor.
+keys=$(repo config --local --no-includes --name-only --list) || fail "cannot inspect Git configuration"
+if grep -Eivq '^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge))$' <<<"$keys"; then
+	fail "unexpected harness Git configuration"
+fi
+[[ $(repo rev-parse --show-toplevel) -ef "$HARNESS_HOME" ]] || fail "unexpected harness worktree"
 origin=$(repo config --local --get-all remote.origin.url) || fail "missing origin"
 case "$origin" in
 	"$url") ;;
@@ -52,9 +65,13 @@ check_tree() {
 }
 check_tree
 
-repo fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main 2>/dev/null ||
+# Fetch in the empty repository, sharing only object storage with the cache.
+# Neither the remote nor the selected commit comes from checkout-local config.
+objects=$(repo rev-parse --path-format=absolute --git-path objects)
+GIT_OBJECT_DIRECTORY="$objects" hgit -C "$scratch" fetch --quiet --no-tags "$url" refs/heads/main 2>/dev/null ||
 	fail "cannot fetch agent-harness main"
-target=$(repo rev-parse --verify 'refs/remotes/origin/main^{commit}')
+target=$(GIT_OBJECT_DIRECTORY="$objects" hgit -C "$scratch" rev-parse --verify 'FETCH_HEAD^{commit}')
+repo update-ref refs/remotes/origin/main "$target"
 repo merge-base --is-ancestor HEAD "$target" || fail "checkout diverged from main"
 repo branch --set-upstream-to=origin/main main >/dev/null
 
@@ -93,17 +110,21 @@ done
 # Desktop sign-ins and local review hook wiring are optional on a cloud worker.
 rc=0
 report=$(doctor 2>&1) || rc=$?
-printf '%s\n' "$report"
-[[ "$report" != *"Traceback (most recent call last):"* ]] || fail "doctor reported a traceback"
+# A subprocess can fail without a FAIL prefix. Reject unexpected output before
+# echoing it so a helper's raw error cannot disclose credentials in build logs.
 optional=0
-while read -r level detail; do
-	[[ "$level" == FAIL ]] || continue
-	case "$detail" in
-		"no model can review: sign one in ("*")"|"not in ~/.claude/settings.json hooks") ;;
-		*) fail "doctor found an unexpected failure" ;;
+while IFS= read -r line; do
+	case "$line" in
+		"  ok    "*|"  warn  "*|Tools|"Review gate"|"Hook commands"|Versions|Harness|"") ;;
+		"Sign-ins (the review gate needs one model; each missing one reviews without that adversary)") ;;
+		"Load guard (cleans up after agents when the machine is busy)") ;;
+		"  FAIL  no model can review: sign one in (claude: /login in a desktop Terminal; codex: codex login)") optional=1 ;;
+		"  FAIL  not in ~/.claude/settings.json hooks") optional=1 ;;
+		"  FAIL  "*) fail "doctor found an unexpected failure" ;;
+		*) fail "unexpected doctor diagnostic" ;;
 	esac
-	optional=1
 done <<<"$report"
+printf '%s\n' "$report"
 ((rc == 0 || (rc == 1 && optional == 1))) || fail "doctor exited $rc"
 grep -Eq '^ +ok +gh signed in$' <<<"$report" || fail "doctor did not confirm GitHub access"
 grep -Eq '^ +(ok +installed harness matches |warn +installed harness:)' <<<"$report" ||
