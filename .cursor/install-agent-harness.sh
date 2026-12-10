@@ -1,116 +1,102 @@
 #!/usr/bin/env bash
-# Install Dan's agent harness before a cloud agent starts work.
-#
-# Official method (https://github.com/Pharaoh-so/agent-harness):
-#   git clone git@github.com:Pharaoh-so/agent-harness.git ~/Developer/agent-harness
-#   ~/Developer/agent-harness/install
-#
-# A later build fast-forwards with the harness's own sync (lib/sync.sh), which
-# moves only to a commit whose review-gate tests passed on this machine.
-# `harness-update` also runs doctor and exits 1 when Claude or Codex is not
-# signed in. That is a doctor report. This script fails when the install breaks.
+# Install the tested main revision for Grok Build, including non-login shells.
 set -euo pipefail
-
-HARNESS_HOME="${HARNESS_HOME:-$HOME/Developer/agent-harness}"
-HARNESS_URL="git@github.com:Pharaoh-so/agent-harness.git"
 
 fail() {
 	echo "agent-harness install failed: $*" >&2
 	exit 1
 }
 
-need() {
-	command -v "$1" >/dev/null 2>&1 || fail "$1 is not on PATH"
-}
-
-need git
-need jq
-need node
-need python3
-need perl
-
-mkdir -p "$(dirname "$HARNESS_HOME")"
-
-fresh=0
-if [[ ! -d "$HARNESS_HOME/.git" ]]; then
-	if [[ -e "$HARNESS_HOME" ]]; then
-		fail "$HARNESS_HOME exists but is not a git checkout"
-	fi
-	echo "agent-harness: cloning $HARNESS_URL"
-	if ! git clone "$HARNESS_URL" "$HARNESS_HOME"; then
-		fail "could not clone $HARNESS_URL. The cloud agent git token must be able to read Pharaoh-so/agent-harness (repositoryDependencies: github.com/Pharaoh-so/agent-harness)."
-	fi
-	fresh=1
-else
-	echo "agent-harness: checkout present at $HARNESS_HOME"
-fi
-
-# url.insteadOf can store the rewritten GitHub URL, token included, as origin.
-stored=$(git -C "$HARNESS_HOME" config --get remote.origin.url || true)
-case "$stored" in
-	*x-access-token* | *ghp_* | *ghs_* | *github_pat_* | *://*:*@*)
-		git -C "$HARNESS_HOME" remote set-url origin "$HARNESS_URL" || fail "could not reset origin to $HARNESS_URL"
-		;;
-esac
-stored=$(git -C "$HARNESS_HOME" config --get remote.origin.url || true)
-case "$stored" in
-	*x-access-token* | *ghp_* | *ghs_* | *github_pat_* | *://*:*@*)
-		fail "origin still contains credentials after reset"
-		;;
-	"")
-		fail "origin URL is empty"
-		;;
-esac
-
-if ! git -C "$HARNESS_HOME" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
-	git -C "$HARNESS_HOME" branch --set-upstream-to=origin/main main || fail "could not set upstream to origin/main"
-fi
-
-# harness-render writes ~/.codex/AGENTS.md and does not create that directory.
-# A cloud VM that has never run Codex otherwise fails the official install there.
-mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.agents"
-# The official install wires its Stop hook and hand-off nudge only into files that
-# already exist (the harness tests start from `{}`). It does not create them, and
-# it leaves review-gate hook wiring per machine.
-if [[ ! -e "$HOME/.claude/settings.json" ]]; then
-	printf '%s\n' '{}' >"$HOME/.claude/settings.json"
-fi
-if [[ ! -e "$HOME/.codex/hooks.json" ]]; then
-	printf '%s\n' '{}' >"$HOME/.codex/hooks.json"
-fi
-
-if [[ "$fresh" -eq 0 ]]; then
-	# shellcheck source=/dev/null
-	source "$HARNESS_HOME/lib/sync.sh"
-	SYNC_FORCE=1 harness_sync "$HARNESS_HOME" || fail "harness sync failed"
-fi
-
-echo "agent-harness: running official install"
-install_status=0
-"$HARNESS_HOME/install" || install_status=$?
-if [[ "$install_status" -ne 0 ]]; then
-	fail "official install exited $install_status"
-fi
-
-shopt -s nullglob
-linked=0
-for src in "$HOME/.local/bin"/*; do
-	name=${src##*/}
-	dest="/usr/local/bin/$name"
-	if [[ -e "$dest" && ! -L "$dest" ]]; then
-		fail "$dest exists and is not a symlink"
-	fi
-	sudo ln -sfn "$src" "$dest" || fail "could not link $name into /usr/local/bin"
-	linked=$((linked + 1))
+for bin in git gh jq node pnpm python3 perl sudo; do
+	command -v "$bin" >/dev/null || fail "$bin is not on PATH"
 done
-if [[ "$linked" -eq 0 ]]; then
-	fail "official install linked no commands into $HOME/.local/bin"
-fi
+gh auth status >/dev/null 2>&1 || fail "gh is not signed in"
 
-export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
-resolved=$(readlink -f "$(command -v doctor)" 2>/dev/null || true)
-if [[ "$resolved" != "$HARNESS_HOME/bin/doctor" ]]; then
-	fail "doctor resolved to '${resolved:-missing}', expected $HARNESS_HOME/bin/doctor"
-fi
+HARNESS_HOME="${HARNESS_HOME:-$HOME/Developer/agent-harness}"
+url=https://github.com/Pharaoh-so/agent-harness.git
+export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
+mkdir -p "$(dirname "$HARNESS_HOME")" "$HOME/.claude" "$HOME/.codex" "$HOME/.agents" "$HOME/.local/bin"
 
-echo "agent-harness: ready ($resolved)"
+# Keep the cloud credential helper first. gh also supports a token-only VM.
+hgit() {
+	git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+		-c 'credential.https://github.com.helper=!gh auth git-credential' "$@"
+}
+repo() { hgit -C "$HARNESS_HOME" "$@"; }
+
+if [[ ! -e "$HARNESS_HOME" && ! -L "$HARNESS_HOME" ]]; then
+	hgit clone --quiet --branch main "$url" "$HARNESS_HOME" 2>/dev/null ||
+		fail "cannot clone Pharaoh-so/agent-harness. Check repositoryDependencies and GitHub access."
+fi
+[[ -d "$HARNESS_HOME/.git" && ! -L "$HARNESS_HOME" ]] || fail "expected a harness checkout"
+origin=$(repo config --local --get-all remote.origin.url) || fail "missing origin"
+case "$origin" in
+	"$url") ;;
+	git@github.com:Pharaoh-so/agent-harness.git) repo remote set-url origin "$url" ;;
+	*) fail "unexpected harness origin" ;;
+esac
+[[ $(repo symbolic-ref -q HEAD) == refs/heads/main ]] || fail "expected the main branch"
+changes=$(repo status --porcelain --untracked-files=all) || fail "cannot inspect checkout"
+[[ -z "$changes" ]] || fail "harness checkout has local changes"
+
+# The official installer links every bin entry, including files Git ignores.
+ignored=$(repo ls-files --others --ignored --exclude-standard -- bin) || fail "cannot inspect ignored commands"
+[[ -z "$ignored" ]] || fail "harness bin contains ignored files"
+
+repo fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main 2>/dev/null ||
+	fail "cannot fetch agent-harness main"
+target=$(repo rev-parse --verify 'refs/remotes/origin/main^{commit}')
+repo merge-base --is-ancestor HEAD "$target" || fail "checkout diverged from main"
+repo branch --set-upstream-to=origin/main main >/dev/null
+
+# Use the fetched helper even when updating an older checkout. It caches passes by SHA.
+sync=$(repo show "$target:lib/sync.sh") || fail "missing harness sync helper"
+# shellcheck source=/dev/null
+source /dev/stdin <<<"$sync"
+rm -f "$HARNESS_HOME/.git/harness-tested/$target.fail"
+harness_test "$HARNESS_HOME" "$target" wait ||
+	fail "review-gate tests failed (see $HARNESS_HOME/.git/harness-tested/$target.log)"
+repo merge --quiet --ff-only "$target" || fail "cannot fast-forward to tested commit"
+[[ $(repo rev-parse HEAD) == "$target" ]] || fail "checkout moved before install"
+
+# The official installer wires hooks only in settings files that already exist.
+for settings in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json"; do
+	if [[ ! -e "$settings" && ! -L "$settings" ]]; then
+		(set -C; printf '%s\n' '{}' >"$settings") || fail "cannot initialize $settings"
+	fi
+done
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+"$HARNESS_HOME/install" || fail "upstream install failed"
+for cmd in ship checks doctor harness-update harness-render; do
+	src="$HARNESS_HOME/bin/$cmd"
+	dest="/usr/local/bin/$cmd"
+	[[ -x "$src" ]] || fail "missing $cmd"
+	if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+		sudo -n ln -s "$src" "$dest" || fail "cannot link $cmd. The cloud image needs passwordless sudo."
+	fi
+	[[ "$dest" -ef "$src" && $(command -v "$cmd") -ef "$src" ]] ||
+		fail "$cmd resolves to another installation"
+done
+[[ -f "$HOME/.claude/skills/plan-v2/SKILL.md" ]] || fail "missing plan-v2"
+[[ -x "$HOME/.claude/hooks/review-gate/review-gate.sh" ]] || fail "missing review gate"
+
+# Desktop sign-ins and local review hook wiring are optional on a cloud worker.
+rc=0
+report=$(doctor 2>&1) || rc=$?
+printf '%s\n' "$report"
+[[ "$report" != *"Traceback (most recent call last):"* ]] || fail "doctor reported a traceback"
+optional=0
+while read -r level detail; do
+	[[ "$level" == FAIL ]] || continue
+	case "$detail" in
+		"no model can review: sign one in ("*")"|"not in ~/.claude/settings.json hooks") ;;
+		*) fail "doctor found an unexpected failure" ;;
+	esac
+	optional=1
+done <<<"$report"
+((rc == 0 || (rc == 1 && optional == 1))) || fail "doctor exited $rc"
+grep -Eq '^ +ok +gh signed in$' <<<"$report" || fail "doctor did not confirm GitHub access"
+grep -Eq '^ +(ok +installed harness matches |warn +installed harness:)' <<<"$report" ||
+	fail "incomplete doctor report"
+[[ $(repo rev-parse HEAD) == "$target" ]] || fail "doctor changed the tested revision"
+echo "agent-harness install: ready at $HARNESS_HOME ($target)"
