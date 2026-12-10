@@ -126,16 +126,22 @@ export function removeFeedFile(path) {
 // Sibling workers and parallel tool calls fire hooks within the same millisecond.
 const LOCK_ATTEMPTS = 8;
 const LOCK_RETRY_MS = 2;
+// A hook can lose a read if the lock holder is paused for longer than eight attempts take.
+// The hook's full budget also bounds waits for a caller whose deadline never fires.
+const DEADLINE_WAIT_MS = 150;
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
 /**
  * Take a filesystem lock, retrying briefly while another process holds it, so concurrent
  * hooks take turns instead of one dropping its boundary. Synchronous, like `feedLock`.
  * @param now Clock read before each attempt, for stale-lock checks.
- * @param late Stops retrying once it returns true: the caller's own deadline.
+ * @param late Retry until this deadline predicate returns true or the wait reaches 150 ms.
+ *   Callers without a deadline get eight attempts.
  * @returns the operation's result, or null when the lock stayed held.
  */
-export function retryFeedLock(directory, operation, name, now, late = () => false) {
+export function retryFeedLock(directory, operation, name, now, late) {
+	const deadlineAt = late ? performance.now() + DEADLINE_WAIT_MS : 0;
+	const deadlinePassed = () => late && (late() || performance.now() >= deadlineAt);
 	for (let attempt = 1; ; attempt++) {
 		// An operation may itself return null, so contention is "never ran", not a null result.
 		let ran = false;
@@ -149,8 +155,10 @@ export function retryFeedLock(directory, operation, name, now, late = () => fals
 			now(),
 		);
 		if (ran) return result;
-		if (attempt >= LOCK_ATTEMPTS || late()) return null;
+		if ((!late && attempt >= LOCK_ATTEMPTS) || deadlinePassed()) return null;
 		Atomics.wait(SLEEP, 0, 0, LOCK_RETRY_MS);
+		// A worker can wake after its deadline if the machine is busy.
+		if (deadlinePassed()) return null;
 	}
 }
 /** Try one filesystem lock; contention drops optional work instead of waiting. */

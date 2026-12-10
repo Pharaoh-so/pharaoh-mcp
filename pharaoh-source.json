@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "08a4a9745dcf49c8bf4449a549bd7040284e8ea5",
-  "payloadSha256": "5269ede39028b3651d91d567161a3a64bf6896fc7a7cedd8b145857defc15177",
+  "commit": "bc4ece8940f2c8eb2a2551d8df9fea04eee7d962",
+  "payloadSha256": "cbccc86199097e8c4cf0f01a709297c48fac031726f6e53ac39905ec196f1511",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -291,12 +291,12 @@
     },
     {
       "path": "runtime/feed-io.d.mts",
-      "sha256": "2f74b537083f523750af004ab02b819c69f45d00d68228980782a17617ca440a",
+      "sha256": "b582e14d701a77b00da538ed0c238e191f0e350946bc7d79c2dab853da4c875e",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-io.mjs",
-      "sha256": "55b2548d17a16e288325a582cde4800528761ed823cf6fb408bbd4f53f50bc78",
+      "sha256": "3a0034d6a448587c34b462724ab06505c79f11616c8eca5395d68e2488b160de",
       "mode": "100644"
     },
     {
@@ -391,7 +391,7 @@
     },
     {
       "path": "runtime/native-feed-hook.mjs",
-      "sha256": "f033efb1c93136d8dcaeb0e66ddea1022f808008554061fd8978d3f19497a6f4",
+      "sha256": "5ec7d2ed0863d5656b3654692a4100536ba457b689817d8ee0484ece5075a194",
       "mode": "100644"
     },
     {
@@ -516,7 +516,7 @@
     },
     {
       "path": "runtime/search-followups.mjs",
-      "sha256": "2d4bdfb5795a25b836e35ed1660afc1f019f9d2b55ab066b37a147aaf9d3a125",
+      "sha256": "2c289f743ca57cb69b525dcf93bd9ddc871fdd614eb3fc76a17e953677082616",
       "mode": "100644"
     },
     {
@@ -951,7 +951,7 @@
     },
     {
       "path": "tests/native-feed-dependency.test.ts",
-      "sha256": "7006a439a05534c7a3df68ca0a486032812b3f4452960244fb1ec7f0e2a143c9",
+      "sha256": "efeee9a554ececd0824b21d1016faec7bcc525c80a206c5dcdfa974b896a1e88",
       "mode": "100644"
     },
     {
