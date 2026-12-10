@@ -108,13 +108,35 @@ run fail dirty
 git -C "$cache" update-index --assume-unchanged lib/sync.sh
 run fail hidden-dirty
 git -C "$cache" update-index --no-assume-unchanged lib/sync.sh
+git -C "$cache" update-index --skip-worktree lib/sync.sh
+run fail skip-worktree
+git -C "$cache" update-index --no-skip-worktree lib/sync.sh
 git -C "$cache" restore lib/sync.sh
+printf '#!/bin/bash\ntouch "%s/stale-command"\n' "$HOME" >"$cache/bin/git"
+chmod +x "$cache/bin/git"
+ln -s "$cache/bin/git" "$root/mock/git"
+run fail stale-command
+[[ ! -e $HOME/stale-command ]]
+rm "$root/mock/git"
+mv "$cache/bin/git" "$cache/bin/bash"
+ln -s "$cache/bin/bash" "$root/mock/bash"
+mkdir -p "$root/project/.cursor"
+cp "$root/install.sh" "$root/project/.cursor/install-agent-harness.sh"
+entry=$(jq -r .install .cursor/environment.json | sed "s|/agent/repos/|$root/project/repos/|g")
+if (cd "$root/project" && /bin/sh -c "$entry") >"$root/log" 2>&1; then exit 1; fi
+[[ ! -e $HOME/stale-command ]]
+grep -q 'bash points into the harness checkout' "$root/log"
+rm "$root/mock/bash" "$cache/bin/bash"
+echo 'ok stale-bash'
 git -C "$cache" remote set-url origin https://example.invalid/wrong.git
 run fail wrong-origin
 git -C "$cache" remote set-url origin "$url"
 git -C "$cache" switch -qc wrong
 run fail wrong-branch
 git -C "$cache" switch -q main
+git -C "$cache" remote set-url origin git@github.com:Pharaoh-so/agent-harness.git
+git -C "$cache" branch other
+git -C "$cache" branch --set-upstream-to=other main >/dev/null
 git -C "$root/remote" commit --allow-empty -qm next
 touch "$HOME/fail-test"
 old=$(git -C "$cache" rev-parse HEAD)
@@ -122,6 +144,8 @@ run fail bad-update
 [[ $(git -C "$cache" rev-parse HEAD) == "$old" ]]
 rm "$HOME/fail-test"
 run pass fast-forward
+[[ $(git -C "$cache" config remote.origin.url) == "$url" ]]
+[[ $(git -C "$cache" rev-parse --abbrev-ref '@{u}') == origin/main ]]
 [[ $(git -C "$cache" rev-parse HEAD) == "$(git -C "$root/remote" rev-parse HEAD)" ]]
 printf 'touch "%s/sourced"\n' "$HOME" >>"$cache/lib/sync.sh"
 git -C "$cache" commit -qam divergent

@@ -7,12 +7,16 @@ fail() {
 	exit 1
 }
 
-for bin in git gh jq node pnpm python3 perl sudo; do
-	command -v "$bin" >/dev/null || fail "$bin is not on PATH"
+HARNESS_HOME="${HARNESS_HOME:-$HOME/Developer/agent-harness}"
+# A previous install may have left a command pointing into a rejected checkout.
+root=$(/usr/bin/readlink -f "$HARNESS_HOME") || root=$HARNESS_HOME
+for bin in bash git gh jq node pnpm python3 perl sudo grep mkdir dirname rm; do
+	path=$(type -P "$bin") || fail "$bin is not on PATH"
+	resolved=$(/usr/bin/readlink -f "$path") || fail "cannot resolve $bin"
+	[[ "$resolved" != "$root/"* ]] || fail "$bin points into the harness checkout"
 done
 gh auth status >/dev/null 2>&1 || fail "gh is not signed in"
 
-HARNESS_HOME="${HARNESS_HOME:-$HOME/Developer/agent-harness}"
 url=https://github.com/Pharaoh-so/agent-harness.git
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 mkdir -p "$(dirname "$HARNESS_HOME")" "$HOME/.claude" "$HOME/.codex" "$HOME/.agents" "$HOME/.local/bin"
@@ -36,14 +40,17 @@ case "$origin" in
 	*) fail "unexpected harness origin" ;;
 esac
 [[ $(repo symbolic-ref -q HEAD) == refs/heads/main ]] || fail "expected the main branch"
-entries=$(repo ls-files -v) || fail "cannot inspect index"
-if grep -Eq '^[a-zS] ' <<<"$entries"; then fail "checkout hides tracked changes"; fi
-changes=$(repo status --porcelain --untracked-files=all) || fail "cannot inspect checkout"
-[[ -z "$changes" ]] || fail "harness checkout has local changes"
+check_tree() {
+	entries=$(repo ls-files -v) || fail "cannot inspect index"
+	if grep -Eq '^[a-zS] ' <<<"$entries"; then fail "checkout hides tracked changes"; fi
+	changes=$(repo status --porcelain --untracked-files=all) || fail "cannot inspect checkout"
+	[[ -z "$changes" ]] || fail "harness checkout has local changes"
 
-# The official installer links every bin entry, including files Git ignores.
-ignored=$(repo ls-files --others --ignored --exclude-standard -- bin) || fail "cannot inspect ignored commands"
-[[ -z "$ignored" ]] || fail "harness bin contains ignored files"
+	# The official installer links every bin entry, including files Git ignores.
+	ignored=$(repo ls-files --others --ignored --exclude-standard -- bin) || fail "cannot inspect ignored commands"
+	[[ -z "$ignored" ]] || fail "harness bin contains ignored files"
+}
+check_tree
 
 repo fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main 2>/dev/null ||
 	fail "cannot fetch agent-harness main"
@@ -60,6 +67,7 @@ harness_test "$HARNESS_HOME" "$target" wait ||
 	fail "review-gate tests failed (see $HARNESS_HOME/.git/harness-tested/$target.log)"
 repo merge --quiet --ff-only "$target" || fail "cannot fast-forward to tested commit"
 [[ $(repo rev-parse HEAD) == "$target" ]] || fail "checkout moved before install"
+check_tree
 
 # The official installer wires hooks only in settings files that already exist.
 for settings in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json"; do
