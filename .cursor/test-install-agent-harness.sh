@@ -94,6 +94,15 @@ if [[ ${REPORT:-normal} == interrupted ]]; then
   echo '  FAIL  not in ~/.claude/settings.json hooks'
   exit 1
 fi
+if [[ ${REPORT:-normal} == multiline* ]]; then
+  echo '  warn  installed harness:'
+  echo '    harness-render: rendered text exceeds baseline'
+  echo '  warn  fixture:'
+  echo '    inventory exceeds baseline'
+  if [[ $REPORT == multiline ]]; then exit 0; fi
+  echo '  FAIL  not in ~/.claude/settings.json hooks'
+  exit 1
+fi
 echo "  ok    installed harness matches $HOME/Developer/agent-harness"
 case "${REPORT:-normal}" in
   normal) echo '  FAIL  no model can review: sign one in (claude: /login in a desktop Terminal; codex: codex login)'; echo '  FAIL  not in ~/.claude/settings.json hooks' ;;
@@ -134,6 +143,8 @@ run pass initial
 echo '{"keep":true}' >"$HOME/.claude/settings.json"
 REPORT=ok run pass cached
 [[ $(cat "$HOME/.claude/settings.json") == '{"keep":true}' ]]
+REPORT=multiline run pass multiline-warning
+REPORT=multiline-cloud run pass multiline-cloud-warning
 REPORT=interrupted run fail interrupted-doctor
 REPORT=traceback run fail traceback
 REPORT=subprocess run fail bare-subprocess-error

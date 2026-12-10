@@ -113,8 +113,17 @@ report=$(doctor 2>&1) || rc=$?
 # A subprocess can fail without a FAIL prefix. Reject unexpected output before
 # echoing it so a helper's raw error cannot disclose credentials in build logs.
 optional=0
+warning=0
 while IFS= read -r line; do
+	# doctor indents the details of harness and inventory warnings by four spaces.
+	if ((warning)) && [[ "$line" == "    "* ]]; then
+		[[ "$line" != *"Traceback (most recent call last):"* && "$line" != *"command not found"* ]] ||
+			fail "doctor subprocess failed"
+		continue
+	fi
+	warning=0
 	case "$line" in
+		"  warn  "*:) warning=1 ;;
 		"  ok    "*|"  warn  "*|Tools|"Review gate"|"Hook commands"|Versions|Harness|"") ;;
 		"Sign-ins (the review gate needs one model; each missing one reviews without that adversary)") ;;
 		"Load guard (cleans up after agents when the machine is busy)") ;;
