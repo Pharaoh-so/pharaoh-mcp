@@ -36,6 +36,8 @@ case "$origin" in
 	*) fail "unexpected harness origin" ;;
 esac
 [[ $(repo symbolic-ref -q HEAD) == refs/heads/main ]] || fail "expected the main branch"
+entries=$(repo ls-files -v) || fail "cannot inspect index"
+if grep -Eq '^[a-zS] ' <<<"$entries"; then fail "checkout hides tracked changes"; fi
 changes=$(repo status --porcelain --untracked-files=all) || fail "cannot inspect checkout"
 [[ -z "$changes" ]] || fail "harness checkout has local changes"
 

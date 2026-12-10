@@ -105,6 +105,9 @@ REPORT=gh run fail github-auth
 printf 'touch "%s/sourced"\n' "$HOME" >>"$cache/lib/sync.sh"
 run fail dirty
 [[ ! -e $HOME/sourced ]]
+git -C "$cache" update-index --assume-unchanged lib/sync.sh
+run fail hidden-dirty
+git -C "$cache" update-index --no-assume-unchanged lib/sync.sh
 git -C "$cache" restore lib/sync.sh
 git -C "$cache" remote set-url origin https://example.invalid/wrong.git
 run fail wrong-origin
