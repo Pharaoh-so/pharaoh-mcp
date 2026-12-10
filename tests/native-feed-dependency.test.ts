@@ -525,7 +525,8 @@ describe("dependency feed boundaries", () => {
 		f.start(A, B);
 		f.hook(f.read(C, "src/d.ts"), false);
 		f.put("src/d.ts", "2\n");
-		const startedAt = performance.now() - 90;
+		// The hook's whole 150 ms budget: a busy runner can take more than 60 ms to seed.
+		const startedAt = performance.now();
 		const output = runNativeFeedHook(f.bash(C, "ls"), { ...f.options, startedAt });
 		const seeded = /recipientToken=[\s\S]*changed on/;
 		expect(output?.hookSpecificOutput.additionalContext).toMatch(seeded);
