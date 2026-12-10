@@ -88,6 +88,34 @@ const HOME_HOOKS = {
 		return ownerPrivate(hook, false) ? hook : null;
 	},
 };
+const FEED_REGISTRATION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * A portable native-feed command (runtime/feed-hooks.mjs) names no registration, so the one
+ * this machine's install saved is added here: every runtime's hook, including one the
+ * launcher falls back to, reads it from its arguments. A command naming one, a machine that
+ * never registered, or a record that isn't owner-private and valid passes `args` unchanged.
+ * @param {string} home - Pharaoh's home (~/.pharaoh)
+ * @param {string[]} args - The hook's arguments after its family
+ * @returns {string[]}
+ */
+export function nativeFeedArguments(home, args) {
+	const client = args[args.indexOf("--client") + 1];
+	if (args.includes("--feed-registration") || !MEMORY_CLIENTS.includes(client)) return args;
+	const feed = join(home, "private", "feed");
+	const path = join(feed, `registration-${client}.json`);
+	if (!ownerPrivate(feed, true) || !ownerPrivate(path, false, 1024)) return args;
+	try {
+		const saved = JSON.parse(readFileSync(path, "utf8"));
+		return saved?.version === 1 &&
+			saved.client === client &&
+			FEED_REGISTRATION.test(saved.registration ?? "")
+			? [...args, "--feed-registration", saved.registration]
+			: args;
+	} catch {
+		return args;
+	}
+}
 const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/;
 const LOCK = ".activate-lock";
 const LOCK_STALE_MS = 60_000;
@@ -421,7 +449,8 @@ export const PINNED_SIGNERS = Object.freeze({
 			"1oVqnsHPVGu2Xh-QqnbVz5T22tL1VQnLtPa6MZS9YOw", // release-ml-dsa-65-standby-8da44c0e
 		]),
 	}),
-	// Design lint's default ML-DSA-65 roots for strict verification (designVerificationPins).
+	// Design lint's default roots: Ed25519 always (designEd25519Pins), ML-DSA-65 in strict mode
+	// (designVerificationPins). A new design key must ship here, or be the standby, before signing.
 	design: Object.freeze({
 		ed25519: Object.freeze([
 			"w8tb4cePXM6ajlqmXT9Np78z5klf-R7qAv7Bj1swEnA", // design-ed25519-active-8da7b81d
@@ -716,7 +745,9 @@ async function main() {
 			}
 		}
 		if (!target) return;
-		process.argv = [process.argv[0], target, ...rest];
+		const args =
+			family === "native-feed" ? nativeFeedArguments(dirname(dirname(root)), rest) : rest;
+		process.argv = [process.argv[0], target, ...args];
 		try {
 			await import(pathToFileURL(target).href);
 		} catch {

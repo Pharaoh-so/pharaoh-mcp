@@ -4,8 +4,10 @@
  */
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { readHookPreferences } from "../project-memory/preferences.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
+import type { Credentials } from "./credentials.js";
 
 /** Response from POST /device. */
 export interface DeviceCodeResponse {
@@ -161,9 +163,17 @@ export async function pollOnce(baseUrl: string, deviceCode: string): Promise<Pol
 	};
 }
 
+/** The device code expired before anyone approved it, so a caller can say "sign in again". */
+export class DeviceCodeExpiredError extends Error {
+	constructor() {
+		super("Device code expired. Please try again.");
+		this.name = "DeviceCodeExpiredError";
+	}
+}
+
 /**
  * Poll for device authorization completion (RFC 8628 §3.5).
- * Blocks until the user authorizes, the code expires, or an error occurs.
+ * Blocks until the user authorizes, the code expires (DeviceCodeExpiredError), or an error occurs.
  * Adds 1s jitter to the server-specified interval to avoid thundering herd.
  */
 export async function pollForToken(
@@ -180,9 +190,7 @@ export async function pollForToken(
 		const result = await pollOnce(baseUrl, deviceCode);
 
 		if (result.status === "authorized") return result.token;
-		if (result.status === "expired") {
-			throw new Error("Device code expired. Please try again.");
-		}
+		if (result.status === "expired") throw new DeviceCodeExpiredError();
 		if (result.status === "denied") throw new Error(result.error);
 		if (result.status === "network_error") throw new Error(result.error);
 
@@ -291,8 +299,31 @@ export function printActivationPrompt(device: ActivationDevice): void {
 	openBrowser(activationLink(device));
 }
 
+/** Where the privacy line points. See docs/gitbook/concepts/security.md. */
+const SECURITY_URL = "pharaoh.so/docs/use-pharaoh/security";
+
 /**
- * Print authentication success message to stderr.
+ * What Pharaoh keeps, said under the sign-in line. Opt-in diagnostics keeps short task excerpts,
+ * which can hold prompt text or incidental source, so the claims print only while it is off
+ * everywhere. Never throws: an unreadable preferences file links the page with no claim.
+ * @param home - Home directory whose saved hook choices are read
+ * @returns The indented privacy line
+ */
+export function privacyLine(home?: string): string {
+	let claim = "What Pharaoh keeps";
+	try {
+		const preferences = readHookPreferences(home);
+		claim = Object.values(preferences).some((choice) => choice?.diagnostics === true)
+			? "Diagnostics on: shares short excerpts, which can include prompts or code"
+			: "Structure only, never your code or prompts";
+	} catch {
+		/* A broken preferences file is reported by setup; sign-in still succeeds. */
+	}
+	return `  ${claim} · ${SECURITY_URL}`;
+}
+
+/**
+ * Print authentication success message to stderr, with the privacy line under it.
  */
 export function printAuthSuccess(
 	login: string | null,
@@ -304,9 +335,37 @@ export function printAuthSuccess(
 	// A personal account is named after its login; say it once.
 	if (tenant && tenant.toLowerCase() !== login?.toLowerCase()) parts.push(`(${tenant})`);
 	parts.push(`· ${repoCount} mapped repo${repoCount === 1 ? "" : "s"}`);
-	process.stderr.write(`${parts.join(" ")}\n`);
+	process.stderr.write(`${parts.join(" ")}\n${privacyLine()}\n`);
 }
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Ask the signed-in origin to end this sign-in (RFC 7009 POST /revoke, by refresh token, which a
+ * client-less device-flow session accepts alone). Logout deletes the local file either way.
+ * @param credentials - What logout took from disk; nothing to revoke when null
+ * @param send - The transport (Pharaoh's hybrid TLS fetch); tests pass their own
+ * @returns True when the server confirmed or there was nothing to revoke
+ */
+export async function revokeSignIn(
+	credentials: Credentials | null,
+	send: typeof fetch = pharaohFetch,
+): Promise<boolean> {
+	if (!credentials?.refresh_token) return true;
+	try {
+		const response = await send(`${new URL(credentials.sse_url).origin}/revoke`, {
+			method: "POST",
+			redirect: "error",
+			signal: AbortSignal.timeout(5_000),
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ token: credentials.refresh_token, token_type_hint: "refresh_token" }),
+		});
+		await response.body?.cancel();
+		return response.ok;
+	} catch {
+		// ALLOWED-CATCH: an unreachable server leaves remote sign-out unconfirmed; logout reports it.
+		return false;
+	}
 }

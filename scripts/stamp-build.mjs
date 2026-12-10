@@ -20,7 +20,7 @@ const { name, version } = JSON.parse(readFileSync(join(root, "package.json"), "u
 const mcp = { mcpServers: { pharaoh: { command: "npx", args: [`${name}@${version}`] } } };
 writeFileSync(join(root, ".mcp.json"), `${JSON.stringify(mcp, null, "\t")}\n`);
 
-// The Claude directory plugin (plugins/pharaoh/, generated from skills/) carries the
+// The Claude directory plugin (plugins/pharaoh/) carries the
 // same version, so a release bumps both.
 const plugin = join(root, "plugins", "pharaoh", ".claude-plugin", "plugin.json");
 const manifest = JSON.parse(readFileSync(plugin, "utf8"));

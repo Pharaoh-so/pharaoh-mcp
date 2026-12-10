@@ -9,6 +9,7 @@ import { saveAuthorizedCredentials } from "../src/credentials.js";
 import { nativeFeedStatus } from "../src/native-feed-status.js";
 
 import {
+	claudeReleases,
 	fixtureConnection,
 	fixtureCredentials,
 	fixtureProof,
@@ -310,7 +311,8 @@ describe("native feed status", () => {
 		try {
 			writeFileSync(join(claude.checkout, ".git", "HEAD"), "ref: refs/heads/main\n");
 			// Two windows on different patches of one line share the cohort.
-			for (const clientVersion of ["2.1.338", "2.1.337"])
+			const release = claudeReleases();
+			for (const clientVersion of [release.untested, release.qualified])
 				expect(
 					claude.store.recordFeedConnection(
 						fixtureConnection(claude.cohort, claude.generation, claude.checkout, {
@@ -333,9 +335,9 @@ describe("native feed status", () => {
 			expect(status.cohorts[0]).toMatchObject({
 				compatibility: "eligible",
 				observedProfiles: [
-					{ client: "claude-code", version: "2.1.337", qualification: "qualified" },
-					{ client: "claude-code", version: "2.1.338", qualification: "untested-version" },
-				],
+					{ client: "claude-code", version: release.qualified, qualification: "qualified" },
+					{ client: "claude-code", version: release.untested, qualification: "untested-version" },
+				].sort((a, b) => a.version.localeCompare(b.version)),
 			});
 		} finally {
 			rmSync(claude.home, { recursive: true, force: true });

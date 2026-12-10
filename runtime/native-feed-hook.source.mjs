@@ -13,6 +13,7 @@ import {
 	markDependencyIntent,
 	pruneDependencyFeed,
 	settleDependencyClaim,
+	shellReadPaths,
 } from "./feed-dependency.source.mjs";
 import {
 	deriveFeedCohortKey,
@@ -173,6 +174,10 @@ function observedSelection(payload, input, client, repo, checkout) {
 		};
 	}
 	if (client === "codex" && tool === "apply_patch") return patchSelection(payload, input);
+	// Workers often read with `cat` (debug-share 9eeb7dec: a report on src/provider.mjs never
+	// reached the worker that had only cat'ed it). Unqualified: interest only, no follow-up credit.
+	if (client === "claude-code" && tool === "Bash")
+		return { paths: shellReadPaths(input.command, payload.cwd, checkout), kind: "read" };
 	return { paths: [pharaohFileSelector(tool, input, repo)], kind: "read" };
 }
 function patchSelection(payload, input) {

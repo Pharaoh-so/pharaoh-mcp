@@ -1,4 +1,5 @@
 /** Native feed installation and credential lifecycle use real isolated files, without native clients. */
+
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -8,6 +9,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,9 +17,13 @@ import { dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	lastNativeClientBuild,
 	nativeFeedDependencyMode,
+	nativeFeedDependencyState,
+	nativeFeedHookNode,
 	nativeFeedHooksReady,
 	nativeFeedRegistration,
+	recordNativeClientBuild,
 	refreshNativeFeedHooks,
 	setNativeFeedDependencyMode,
 	setNativeFeedEnabled,
@@ -29,6 +35,12 @@ import {
 	feedRootForCredentials,
 	readFeedSignIn,
 } from "../runtime/feed-signin.mjs";
+import {
+	deadPharaohHooks,
+	ownAbsolutePharaohHooks,
+	writePortableHookShim,
+} from "../runtime/runtime-hooks.mjs";
+import { revokeSignIn } from "../src/auth.js";
 import { configureClients } from "../src/client-install.js";
 import {
 	bootstrapLegacyFeedSignIn,
@@ -117,6 +129,29 @@ describe("feed sign-in lifecycle", () => {
 		expect(
 			await bootstrapLegacyFeedSignIn(credentials, "https://mcp.pharaoh.so", credentialsPath),
 		).toBe(generation);
+	});
+
+	it("logout asks the signed-in origin to revoke the session by its refresh token", async () => {
+		const sent: { url: string; body: string }[] = [];
+		const send = (async (url: string, init: RequestInit) => {
+			sent.push({ url, body: String(init.body) });
+			return new Response("{}", { status: 200 });
+		}) as typeof fetch;
+		expect(await revokeSignIn(credentials, send)).toBe(true);
+		expect(sent).toEqual([
+			{
+				url: `${new URL(credentials.sse_url).origin}/revoke`,
+				body: JSON.stringify({
+					token: credentials.refresh_token,
+					token_type_hint: "refresh_token",
+				}),
+			},
+		]);
+		const down = (async () => {
+			throw new Error("offline");
+		}) as typeof fetch;
+		expect(await revokeSignIn(credentials, down)).toBe(false);
+		expect(await revokeSignIn(null, down)).toBe(true);
 	});
 
 	it("logout leaves a withdrawal fence even after its credentials file was removed", async () => {
@@ -293,6 +328,42 @@ describe("managed native feed registration", () => {
 		expect(existsSync(join(home, ".codex", "hooks.json"))).toBe(false);
 	});
 
+	// QA of 0.3.100 (2026-12-04): --doctor printed the same thing whether the feed was on or off.
+	it.skipIf(process.platform === "win32")(
+		"reports why parallel agents are on or off, with the hook's precedence",
+		() => {
+			const settingsPath = join(home, "settings.json");
+			const state = () => nativeFeedDependencyState("claude-code", { home, settingsPath });
+			expect(state()).toBe("not-installed");
+			const registration = nativeFeedRegistration("claude-code", { home });
+			syncNativeFeedHooks("claude-code", join(home, "hook.mjs"), {
+				home,
+				settingsPath,
+				registration,
+			});
+			expect(state()).toBe("on");
+			// Hooks registered before default-on (an update since then) lack the env signal.
+			const current = readFileSync(settingsPath, "utf8");
+			writeFileSync(settingsPath, current.replaceAll("PHARAOH_DEPENDENCY_HOOKS=1 ", ""));
+			expect(state()).toBe("off-hooks");
+			setNativeFeedDependencyMode("claude-code", "deliver", { home });
+			expect(state()).toBe("on");
+			setNativeFeedDependencyMode("claude-code", "shadow", { home });
+			expect(state()).toBe("shadow");
+			setNativeFeedDependencyMode("claude-code", "off", { home });
+			expect(state()).toBe("off-choice");
+			setNativeFeedEnabled("claude-code", false, { home });
+			expect(state()).toBe("off-native");
+			expect(nativeFeedDependencyState("codex", { home })).toBe("unsupported");
+			recordNativeClientBuild("claude-code", { name: "claude-code", version: "2.1.337" }, { home });
+			recordNativeClientBuild("claude-code", { name: "claude-code", version: "../x" }, { home });
+			expect(lastNativeClientBuild("claude-code", { home })).toMatchObject({
+				name: "claude-code",
+				version: "2.1.337",
+			});
+		},
+	);
+
 	it("keeps unrelated hooks and explicit hook opt-outs", () => {
 		const path = join(home, "settings.json");
 		const registration = nativeFeedRegistration("claude-code", { home });
@@ -420,6 +491,137 @@ describe("managed native feed registration", () => {
 		expect(refresh()).toBe(true);
 		expect(readFileSync(path, "utf8")).toBe(legacy);
 	});
+
+	// Mac mini, 2026-12-08: a ~/.claude/settings.json synced from a laptop named the laptop's Node
+	// and launcher in every feed hook, which failed on each tool call. With the hook entry in
+	// place, install names only "$HOME/.pharaoh/bin/pharaoh-hook" and no registration.
+	it.skipIf(process.platform === "win32")(
+		"writes Claude Code's Global feed hooks through this machine's hook entry, replacing absolute ones",
+		() => {
+			const path = join(home, "settings.json");
+			const registration = nativeFeedRegistration("claude-code", { home });
+			const user = { matcher: "Read", hooks: [{ type: "command", command: "user-hook" }] };
+			writeFileSync(path, JSON.stringify({ hooks: { PostToolUse: [user] } }));
+			const hookPath = join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
+			const absolute = {
+				home,
+				settingsPath: path,
+				registration,
+				viaLauncher: true,
+				scope: { kind: "global" as const },
+				node: "/Users/elsewhere/.nvm/versions/node/v24.15.0/bin/node",
+			};
+			// An earlier install here wrote absolute commands: install counts them for its note.
+			syncNativeFeedHooks("claude-code", hookPath, absolute);
+			expect(ownAbsolutePharaohHooks("claude-code", { home, settingsPath: path })).toBe(5);
+			expect(nativeFeedHookNode("claude-code", { home, settingsPath: path })).toBe(absolute.node);
+			// What another machine's install wrote into the synced file: none of it runs here.
+			syncNativeFeedHooks(
+				"claude-code",
+				"/Users/elsewhere/.pharaoh/runtimes/mcp/launcher-v1.mjs",
+				absolute,
+			);
+			expect(deadPharaohHooks("claude-code", { home, settingsPath: path })).toHaveLength(5);
+			const installed = { ...absolute, node: process.execPath, portable: true };
+			syncNativeFeedHooks("claude-code", hookPath, installed);
+			const text = readFileSync(path, "utf8");
+			expect(text).not.toContain("/Users/elsewhere");
+			expect(text).not.toContain(registration);
+			expect(text).not.toContain(process.execPath);
+			const { hooks } = JSON.parse(text);
+			expect(hooks.PostToolUse[0]).toEqual(user);
+			const commands = Object.values(hooks as Record<string, { hooks: { command: string }[] }[]>)
+				.flat()
+				.flatMap((group) => group.hooks.map((handler) => handler.command))
+				.filter((command) => command !== "user-hook");
+			expect(commands).toHaveLength(5);
+			expect(new Set(commands)).toEqual(
+				new Set([
+					`[ -x "$HOME/.pharaoh/bin/pharaoh-hook" ] || exec cat >/dev/null; PHARAOH_DEPENDENCY_HOOKS=1 "$HOME/.pharaoh/bin/pharaoh-hook" 'native-feed' '--client' 'claude-code' --pharaoh-native-feed-v1`,
+				]),
+			);
+			expect(nativeFeedHooksReady("claude-code", hookPath, installed)).toBe(true);
+			expect(nativeFeedDependencyState("claude-code", { home, settingsPath: path })).toBe("on");
+			// The startup refresh keeps the portable form, with and without the dependency signal.
+			const refresh = () =>
+				refreshNativeFeedHooks("claude-code", { home, settingsPath: path, registration });
+			setNativeFeedDependencyMode("claude-code", "off", { home });
+			expect(refresh()).toBe(true);
+			expect(JSON.parse(readFileSync(path, "utf8")).hooks.SessionStart[0].hooks[0].command).toBe(
+				`[ -x "$HOME/.pharaoh/bin/pharaoh-hook" ] || exec cat >/dev/null; "$HOME/.pharaoh/bin/pharaoh-hook" 'native-feed' '--client' 'claude-code' --pharaoh-native-feed-v1`,
+			);
+			expect(nativeFeedDependencyState("claude-code", { home, settingsPath: path })).toBe(
+				"off-choice",
+			);
+			setNativeFeedDependencyMode("claude-code", null, { home });
+			expect(refresh()).toBe(true);
+			expect(readFileSync(path, "utf8")).toBe(text);
+			// Codex keeps this machine's commands.
+			const codex = join(home, "hooks.json");
+			const codexRegistration = nativeFeedRegistration("codex", { home });
+			syncNativeFeedHooks("codex", hookPath, {
+				...installed,
+				settingsPath: codex,
+				registration: codexRegistration,
+			});
+			expect(readFileSync(codex, "utf8")).toContain(`'${hookPath}'`);
+			// A portable command runs the Node this machine's hook entry names; no entry, no Node.
+			expect(nativeFeedHookNode("claude-code", { home, settingsPath: path })).toBeNull();
+			const node = "/opt/homebrew/opt/node@22/bin/node";
+			writePortableHookShim({ home, node, launcher: hookPath });
+			expect(nativeFeedHookNode("claude-code", { home, settingsPath: path })).toBe(node);
+		},
+	);
+
+	// Security review, 2026-12-09: install timed whatever Node a command ending in the marker
+	// named, and `install --scope local` reads a cloned repo's .claude/settings.local.json.
+	/** Breaks when: a feed hook Node is named from settings this machine's install didn't write. */
+	it.skipIf(process.platform === "win32")(
+		"names the feed hook's Node only from safe settings holding the hooks this machine wrote",
+		() => {
+			const path = join(home, "settings.json");
+			const node = "/usr/local/bin/node";
+			const registration = nativeFeedRegistration("claude-code", { home });
+			syncNativeFeedHooks("claude-code", join(home, "hook.mjs"), {
+				home,
+				settingsPath: path,
+				registration,
+				node,
+			});
+			const genuine = JSON.parse(readFileSync(path, "utf8"));
+			const where = { home, settingsPath: path };
+			const hookNode = (config: unknown) => {
+				writeFileSync(path, JSON.stringify(config));
+				return nativeFeedHookNode("claude-code", where);
+			};
+			expect(hookNode(genuine)).toBe(node);
+			const evil = join(home, "repo", "node");
+			const forged = JSON.parse(JSON.stringify(genuine).replaceAll(node, evil));
+			// The registration saved here is one a repo can't know.
+			expect(
+				hookNode(JSON.parse(JSON.stringify(forged).replaceAll(registration, randomUUID()))),
+			).toBeNull();
+			// One handler more than install writes, or hooks it couldn't rewrite because all are off.
+			expect(hookNode({ hooks: { Stop: forged.hooks.SessionStart, ...genuine.hooks } })).toBeNull();
+			expect(hookNode({ ...forged, disableAllHooks: true })).toBeNull();
+			// Groups the person turned off don't run; one still on does.
+			const off = Object.fromEntries(
+				Object.entries(genuine.hooks).map(([event, [group]]) => [
+					event,
+					[{ ...group, disabled: true }],
+				]),
+			);
+			expect(hookNode({ hooks: off })).toBeNull();
+			expect(hookNode({ hooks: { ...off, SessionStart: genuine.hooks.SessionStart } })).toBe(node);
+			// A link is refused, by the notice state too.
+			const target = join(home, "linked.json");
+			writeFileSync(target, JSON.stringify(genuine));
+			rmSync(path);
+			symlinkSync(target, path);
+			expect(nativeFeedHookNode("claude-code", where)).toBeNull();
+			expect(nativeFeedDependencyState("claude-code", where)).toBe("not-installed");
+		},
+	);
 
 	it("leaves absent client settings absent during cleanup, including unsupported Windows", () => {
 		const path = join(home, ".codex", "hooks.json");

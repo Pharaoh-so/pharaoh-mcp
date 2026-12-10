@@ -7,7 +7,7 @@
  * The proxy answers Claude Code's `initialize` and first `tools/list` before it
  * has reached (or signed in to) mcp.pharaoh.so, and the client reads instructions
  * only once, at connect. So it serves this copy rather than a stub. See VISION.md
- * § Every connection path delivers the same instructions and tool metadata.
+ * § Every connection path delivers the same hosted instructions and tool metadata.
  */
 
 import { readFileSync } from "node:fs";

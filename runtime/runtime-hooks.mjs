@@ -307,7 +307,8 @@ function markedExecutables(handler) {
 			? [command, String(handler.args[0] ?? "")]
 			: [];
 	if (!PHARAOH_MARK.test(command)) return [];
-	const words = NODE_AND_SCRIPT.exec(command);
+	// The native feed's Claude Code commands may lead with PHARAOH_DEPENDENCY_HOOKS=1.
+	const words = NODE_AND_SCRIPT.exec(command.replace(/^PHARAOH_DEPENDENCY_HOOKS=1 /, ""));
 	return words ? [words[1], words[2]].map((word) => word.replaceAll("'\\''", "'")) : [];
 }
 
@@ -345,7 +346,9 @@ export function deadPharaohHooks(client, options = {}) {
 	return settingsHandlers(client, options).flatMap(({ event, handler }) => {
 		const command = String(handler?.command ?? "");
 		let missing;
-		if (!Array.isArray(handler?.args) && portableHook(command) && PHARAOH_MARK.test(command)) {
+		// The native feed's portable entry may set PHARAOH_DEPENDENCY_HOOKS=1 after its guard.
+		const entryCommand = command.replace("; PHARAOH_DEPENDENCY_HOOKS=1 ", "; ");
+		if (!Array.isArray(handler?.args) && portableHook(entryCommand) && PHARAOH_MARK.test(command)) {
 			try {
 				accessSync(entry, constants.X_OK);
 			} catch {

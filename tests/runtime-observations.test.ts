@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -420,7 +421,18 @@ describe.skipIf(typeof process.getuid !== "function")(
 			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(original);
 			offline = false;
 			expect(await revokeRuntime("claude-code", options)).toBe(true);
-			expect(runtimeStatus("claude-code", options).consent).toBe("off");
+			// Breaks when status stops saying a revoked client was turned off on purpose.
+			expect(runtimeStatus("claude-code", options)).toMatchObject({
+				consent: "off",
+				offReason: "turned_off",
+			});
+			// Breaks when unsafe local state reads as "never enabled": a revoked user must not be
+			// told to turn analytics on because ~/.pharaoh lost its 0700 mode.
+			chmodSync(join(home, ".pharaoh"), 0o755);
+			const unsafe = runtimeStatus("claude-code", options);
+			expect(unsafe.consent).toBe("off");
+			expect(unsafe).not.toHaveProperty("offReason");
+			chmodSync(join(home, ".pharaoh"), 0o700);
 			expect(automaticRuntimeIntent("claude-code", options)).toBeNull();
 		});
 
@@ -593,7 +605,11 @@ describe.skipIf(typeof process.getuid !== "function")(
 				offline = false;
 			};
 			expect(await enable("claude-code")).toBe(false);
-			expect(runtimeStatus("claude-code", options).consent).toBe("off");
+			// A client that never enrolled says so, apart from one someone turned off.
+			expect(runtimeStatus("claude-code", options)).toMatchObject({
+				consent: "off",
+				offReason: "not_enabled",
+			});
 			expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
 		});
 

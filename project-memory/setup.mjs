@@ -24,6 +24,7 @@ import {
 	hasUserHookMode,
 	hasUserHooks,
 	portableHookReady,
+	stableNode,
 	updateHooks,
 	updateUserHooks,
 } from "./hook-config.mjs";
@@ -278,18 +279,9 @@ export async function chooseMemoryHooks({
 				diagnosticEnabled = false;
 				if (!sharedDiagnostics) delete choice.diagnostics;
 			}
-			// The memory cue comes with memory; this choice covers only the structural cues.
-			let graphEnabled = choice.graph === true && hasStructuralCueHooks(config, client, scope);
-			if (requested || choice.graph === undefined || (choice.graph === true && !graphEnabled)) {
-				const answer = await ask(
-					`Also show Pharaoh's structural hints in ${label}? When your agent greps for code, they suggest the Pharaoh query; after a codebase map, they say when an edited file differs from the mapped revision. [y/N] `,
-					false,
-				);
-				if (answer !== null) {
-					choice.graph = answer;
-					graphEnabled = answer;
-				}
-			}
+			// The structural cues come with memory, with no question; an earlier "no" stands.
+			if (requested || choice.graph !== false) choice.graph = true;
+			const graphEnabled = choice.graph;
 			if (
 				((requested && !sharedDiagnostics) || choice.diagnostics === undefined) &&
 				diagnosticsPolicyEligible(diagnosticPolicy)
@@ -436,7 +428,7 @@ export function ensureMemoryHooks(info, credentials, options = {}) {
 					home,
 					env,
 					scope,
-					node: options.node ?? process.execPath,
+					node: options.node ?? stableNode(process.execPath, env.PATH ?? ""),
 					digest,
 					target: checkout(scope?.kind === "local" ? scope.root : (options.cwd ?? process.cwd())),
 					packageRoot: options.packageRoot,
@@ -538,7 +530,8 @@ function syncHookInstallation(
 		home = homedir(),
 		env = process.env,
 		cwd = process.cwd(),
-		node = process.execPath,
+		// A PATH Node, not the Cellar path a Homebrew upgrade deletes (QA of 0.3.100, F11).
+		node = stableNode(process.execPath, env.PATH ?? ""),
 		packageRoot,
 		scope = memoryInstallScope(),
 		preserveHandlers = false,

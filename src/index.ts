@@ -446,7 +446,7 @@ const FLAG_COMMANDS: FlagCommand[] = [
 		},
 	},
 	{
-		// Install-skills mode — copy bundled skills to ~/.openclaw/skills/
+		// Install-skills mode — the Claude Code plugin and OpenClaw's MCP entry
 		applies: (args) => args.includes("--install-skills"),
 		run: async () => {
 			const { runInstallSkills } = await import("./install-skills.js");
@@ -493,10 +493,15 @@ async function runFlagCommand(args: string[]): Promise<boolean> {
 
 /** --doctor: the local setup's diagnosis, for one client with --client. */
 async function runDoctor(args: string[]): Promise<void> {
-	const { diagnoseLocalSetup, renderLocalSetupDiagnosis } = await import("./doctor.js");
+	const { diagnoseLocalSetup, heldMemoryRuntimes, renderLocalSetupDiagnosis } = await import(
+		"./doctor.js"
+	);
 	const clientFlag = args.indexOf("--client");
 	const clientName = clientFlag >= 0 ? args[clientFlag + 1] : undefined;
-	process.stdout.write(`${renderLocalSetupDiagnosis(diagnoseLocalSetup({ clientName }))}\n`);
+	const diagnosis = diagnoseLocalSetup({ clientName });
+	process.stdout.write(`${renderLocalSetupDiagnosis(diagnosis)}\n`);
+	// Scripts can tell when a stale memory runtime holds design guidance and recall back.
+	if (heldMemoryRuntimes(diagnosis.memoryRuntime).length) process.exitCode = 1;
 }
 
 /** --runtime-*: the local runtime commands; a failure says only that setup could not finish. */
@@ -692,6 +697,9 @@ async function signOut(): Promise<void> {
 	const { credentials: previousCredentials, stored } = await takeCredentialsForLogout();
 	const { clearRuntimeForCleanup } = await import("./runtime-command.js");
 	const runtimeCleaned = await clearRuntimeForCleanup(previousCredentials);
+	// Last: runtime revocation above still authenticates with this session's access token.
+	const { revokeSignIn } = await import("./auth.js");
+	const revoked = await revokeSignIn(previousCredentials);
 	clearMemoryHookChoices(false);
 	reportMemorySetup();
 	const registrations = await cleanupClientRegistrations(false);
@@ -705,7 +713,13 @@ async function signOut(): Promise<void> {
 			"Pharaoh: no credentials were stored on this machine.",
 			...(removed ? ["Pharaoh: local setup cleanup finished."] : []),
 		);
-	process.exit(registrations.ok && runtimeCleaned && localCleaned ? 0 : 1);
+	if (!revoked)
+		printLines(
+			"Pharaoh: the server didn't confirm sign-out. The sign-in was removed from this machine.",
+		);
+	const ok = registrations.ok && runtimeCleaned && localCleaned;
+	if (!ok) printLines("Pharaoh: part of the cleanup needs attention. Run --doctor to see which.");
+	process.exit(ok && revoked ? 0 : 1);
 }
 
 /** The install a person runs in a terminal (or the explicit `install` command on a pipe). */
@@ -741,7 +755,7 @@ async function runInteractiveInstall(
 	});
 }
 
-/** The install's extra overlap check: skills, hooks and plugins against the recorded Local roots. */
+/** The install's extra overlap check: hooks against the recorded Local roots. */
 async function preflightExtras(
 	scope: InstallScope,
 	targets: readonly { client: ClientId }[],
@@ -771,8 +785,8 @@ async function offerDelegationGuidance(
 }
 
 /**
- * The install's optional client setup: skills, read-tool permissions, agent
- * instruction lines and project memory. Throws when skills or instruction lines
+ * The install's optional client setup: the Claude Code plugin, read-tool permissions, agent
+ * instruction lines and project memory. Throws when the plugin or instruction lines
  * fail; permission and memory problems are reported as notes. `portable` writes
  * Claude Code's Global memory hooks as portable entries (install's probe passed).
  */
@@ -806,7 +820,7 @@ async function configureExtras(
 	if (extraFailures) throw new Error("Optional client setup needs attention.");
 }
 
-/** Install the bundled skills for these coding clients. False when any failed (its errors are notes). */
+/** Set up the plugin and remove retired skills for these coding clients. False when any failed (its errors are notes). */
 function installExtraSkills(
 	codingClients: ("claude-code" | "codex")[],
 	scope: InstallScope,
@@ -928,7 +942,7 @@ async function proxyScope(args: string[]): Promise<InstallScope | undefined> {
 }
 
 /**
- * Install skills opportunistically — must not block startup. Failures
+ * Refresh the plugin and remove retired skills opportunistically — must not block startup. Failures
  * here include network hiccups (npm registry blips) and transient fs
  * issues, neither of which should prevent the proxy serving MCP traffic.
  * Log the message so "silent" is still distinguishable from "never ran."
@@ -948,9 +962,9 @@ async function installSkillsQuietly(
 		});
 		if (clients.length) runInstallSkills(undefined, { clients, scope });
 	} catch (err) {
-		// ALLOWED-CATCH: skill install failure must not block MCP proxy startup
+		// ALLOWED-CATCH: plugin setup failure must not block MCP proxy startup
 		const msg = err instanceof Error ? err.message : String(err);
-		process.stderr.write(`Pharaoh: skill install skipped — ${msg}\n`);
+		process.stderr.write(`Pharaoh: plugin setup skipped — ${msg}\n`);
 	}
 }
 

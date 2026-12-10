@@ -44,7 +44,7 @@ function promptContext(token, compact, mayCapture, mayRecall) {
 						? "Before replying, optionally replace recall with capture (omit --compact) for one supported finding already made. Skip on read-only requests."
 						: `Before replying, optionally save one supported finding already made: ${command("capture", token)} <<'PHARAOH_MEMORY_JSON', its JSON, then PHARAOH_MEMORY_JSON. Skip on read-only requests.`,
 					'Pass {"kind":"lesson","summary":"…"} with optional detail, verification, up to six refs (path, symbol, pullRequest or commit) and recallWhen: up to three short situations a later task might be described by, in words the summary lacks. Character limits: summary 500, detail 1000, verification 300, recallWhen 60 each.',
-					"Use your own words. Omit secrets, personal details, raw prompts, source and transcripts. Capture saves a candidate.",
+					"Use your own words. Omit secrets, personal details, raw prompts, source and transcripts. Capture saves a note.",
 				]
 			: []),
 	].join("\n");
@@ -67,7 +67,7 @@ export function memoryReminder(repo, binding) {
 	return {
 		hookSpecificOutput: {
 			hookEventName: "UserPromptSubmit",
-			additionalContext: `For work in ${repo}, call pharaoh_memory_recall before source inspection when prior decisions could matter. Use specific, non-sensitive terms. Use pharaoh_memory_expand only for needed evidence and pharaoh_memory_capture for one supported candidate. Mention memory only if it changes a decision. If a recall response includes a selected feedbackRequest, submit pharaoh_memory_feedback once at a natural checkpoint in this active task (or once per session where task identity is unavailable). Report helpful, unhelpful, already-known or uncertain, exact record versions, the action supported or changed, brief evidence and an optional improvement. Include negative or missing-memory outcomes. Do not ask the user, narrate feedback, invoke another model or continue a finished/interrupted task solely for feedback.`,
+			additionalContext: `For work in ${repo}, call pharaoh_memory_recall before source inspection when prior decisions could matter. Use specific, non-sensitive terms. Use pharaoh_memory_expand only for needed evidence and pharaoh_memory_capture for one supported note. Mention memory only if it changes a decision. If a recall response includes a selected feedbackRequest, submit pharaoh_memory_feedback once at a natural checkpoint in this active task (or once per session where task identity is unavailable). Report helpful, unhelpful, already-known or uncertain, exact record versions, the action supported or changed, brief evidence and an optional improvement. Include negative or missing-memory outcomes. Do not ask the user, narrate feedback, invoke another model or continue a finished/interrupted task solely for feedback.`,
 		},
 	};
 }

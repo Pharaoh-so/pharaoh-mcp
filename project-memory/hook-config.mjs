@@ -186,7 +186,31 @@ function group(command, matcher) {
 	return { ...(matcher && { matcher }), hooks: [{ type: "command", command, timeout: 3 }] };
 }
 
-export function updateHooks(config, client, target, remove, hookPath, node = process.execPath) {
+/**
+ * The Node hooks name: a PATH node, else Homebrew's opt/<formula>/bin/node, resolving to this very
+ * binary; else this binary. A versioned Cellar path dies at the next upgrade.
+ * @param execPath - The running Node binary
+ * @param searchPath - PATH to look through
+ */
+export function stableNode(execPath = process.execPath, searchPath = process.env.PATH ?? "") {
+	try {
+		const real = realpathSync(execPath);
+		const opt = real.replace(/\/Cellar\/([^/]+)\/[^/]+(?=\/bin\/node$)/, "/opt/$1");
+		for (const candidate of [...searchPath.split(":").map((dir) => join(dir, "node")), opt]) {
+			try {
+				if (isAbsolute(candidate) && candidate !== real && realpathSync(candidate) === real)
+					return candidate;
+			} catch {
+				// ALLOWED-CATCH: skipped.
+			}
+		}
+	} catch {
+		// ALLOWED-CATCH: an unresolvable binary keeps its own path.
+	}
+	return execPath;
+}
+
+export function updateHooks(config, client, target, remove, hookPath, node = stableNode()) {
 	const marker = legacyMarker(client, target.root);
 	if (!remove && !hookPath) throw new Error("A pinned project memory hook is required.");
 	const command = remove
@@ -209,7 +233,7 @@ export function updateUserHooks(
 	config,
 	client,
 	hookPath,
-	node = process.execPath,
+	node = stableNode(),
 	graphCues = false,
 	diagnostics = false,
 	capture = true,
@@ -248,7 +272,7 @@ export function updateUserHooks(
 		}
 		// The memory cue (records that cite an edited file) is part of project memory, so
 		// its edit hook comes with the reminder. The structural cues (a Pharaoh query for a
-		// code grep, a note after the map) stay a separate choice: graphCues.
+		// code grep, a note after the map) are on by default but can be turned off: graphCues.
 		const graph = command("--graph");
 		const edit = client === "codex" ? "apply_patch" : "Edit|Write|MultiEdit";
 		if (graphCues && preserve?.graphPre !== false) additions.PreToolUse = group(graph, "^Bash$");

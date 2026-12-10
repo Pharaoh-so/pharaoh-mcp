@@ -31,6 +31,7 @@ import {
 	designOrigin,
 	designVerificationPins,
 	digest,
+	ed25519Thumbprint,
 	verifyProjection,
 } from "../src/design-projection.js";
 import { callerWorkflow, wireDesignCheckout } from "../src/design-wiring.js";
@@ -90,8 +91,9 @@ function keys(extraKeys: unknown[] = []) {
 	vi.stubGlobal("fetch", fetch);
 	return fetch;
 }
+const testPins = [ed25519Thumbprint(publicKey.export({ format: "jwk" }))];
 const verify = (token: string, run?: typeof ci, proof?: unknown, strict = false) =>
-	verifyProjection(origin, token, binding, AbortSignal.timeout(3000), run, proof, strict);
+	verifyProjection(origin, token, binding, AbortSignal.timeout(3000), run, proof, strict, testPins);
 const rejected = (result: ReturnType<typeof verify>) =>
 	expect(result).rejects.toMatchObject({ code: 2 });
 afterEach(() => {
@@ -155,6 +157,16 @@ describe("signed design evaluation boundary", () => {
 		vi.stubEnv("PHARAOH_DESIGN_REQUIRE_PQ", "0");
 		expect(designVerificationPins(false)).toBeUndefined();
 		await expect(verify(signed(payload))).resolves.toMatchObject({ revision: 1 });
+		// Even with PQ off, a key the origin serves but this package doesn't pin is refused.
+		await rejected(verifyProjection(origin, signed(payload), binding, AbortSignal.timeout(3000)));
+		// A dedicated server's key is trusted only through the explicit override.
+		vi.stubEnv("PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS", testPins[0]);
+		await expect(
+			verifyProjection(origin, signed(payload), binding, AbortSignal.timeout(3000)),
+		).resolves.toMatchObject({ revision: 1 });
+		vi.stubEnv("PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS", "short");
+		await rejected(verifyProjection(origin, signed(payload), binding, AbortSignal.timeout(3000)));
+		vi.stubEnv("PHARAOH_DESIGN_ED25519_TRUSTED_THUMBPRINTS", undefined);
 		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", "A".repeat(43));
 		expect(designVerificationPins(false)).toBe("A".repeat(43));
 		vi.stubEnv("PHARAOH_DESIGN_PQ_TRUSTED_THUMBPRINTS", undefined);

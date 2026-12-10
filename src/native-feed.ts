@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
-import { refreshNativeFeedHooks } from "../runtime/feed-hooks.mjs";
+import { recordNativeClientBuild, refreshNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import {
 	deriveFeedCohortKey,
 	feedServerOrigin,
@@ -134,6 +134,11 @@ export class NativeFeedRuntime {
 		if (this.closed || !this.started || this.metadata) return;
 		this.metadata = { name: info?.name, version: info?.version };
 		this.publish();
+		try {
+			recordNativeClientBuild(this.options.client, info, { home: this.options.home });
+		} catch {
+			// ALLOWED-CATCH: the build record only informs --doctor; the connection is unaffected.
+		}
 	}
 
 	/**

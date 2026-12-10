@@ -9,7 +9,9 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -17,8 +19,22 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
+import { stableNode } from "../project-memory/hook-config.mjs";
+import {
+	nativeFeedRegistration,
+	recordNativeClientBuild,
+	syncNativeFeedHooks,
+} from "../runtime/feed-hooks.mjs";
+import {
+	FIRST_PROMPT_HISTORY_GAPS,
+	FIRST_PROMPT_SILENCES,
+	type FirstPromptOutcome,
+	firstPromptRecord,
+	readFirstPromptOutcome,
+	recordFirstPromptOutcome,
+} from "../runtime/local-worktree-hook.mjs";
 import { diagnoseLocalSetup, renderLocalSetupDiagnosis } from "../src/doctor.js";
+import { probeHookNode } from "../src/hook-node.js";
 import { hasClaude } from "../src/setup.js";
 import { fetchLatestVersion, getPackageVersion, isNewerVersion } from "../src/version.js";
 import { activate, memoryRuntime, PACKAGE_MEMORY } from "./fixtures/memory-runtime.js";
@@ -168,9 +184,192 @@ describe("SC-2: package launch metadata is pinned to the running version", () =>
 			"Design guidance and recall: off in every client. npx @pharaoh-so/mcp@latest install refreshes the memory runtime for Claude Code.",
 		);
 		expect(stale).not.toContain(home);
+		// Scripts see the held guidance in the exit status.
+		expect(cli(["--doctor"]).status).toBe(1);
 		activate(home, { "claude-code": "b".repeat(64), codex: "b".repeat(64) });
 		expect(doctor()).toContain("Design guidance and recall: no memory runtime holds them back.");
+		expect(cli(["--doctor"]).status).toBe(0);
+		// An empty home doesn't read as healthy, and --client claude-code doesn't repeat its own hint.
+		const empty = mkdtempSync(join(tmpdir(), "pharaoh-doctor-empty-"));
+		const bare = renderLocalSetupDiagnosis(
+			diagnoseLocalSetup({ home: empty, env: {}, clientName: "claude-code" }),
+		);
+		expect(bare).toContain(
+			"Design guidance and recall: no Pharaoh memory runtime is installed here.",
+		);
+		expect(bare).not.toContain("--doctor --client claude-code");
+		rmSync(empty, { recursive: true, force: true });
 	});
+
+	/** Breaks when: --doctor stops saying why the last visual prompt got no design cue (#2118), or the
+	 * hook's record carries anything beyond its reason codes. */
+	/** Breaks when: a code is added to FirstPromptOutcome but not to the hook's lists, which would
+	 * drop it from the record, or a code reaches --doctor without words. */
+	it("records and names every first-prompt code", () => {
+		const silences: Record<NonNullable<FirstPromptOutcome["silence"]>, 0> = {
+			"no-target": 0,
+			tie: 0,
+			"non-production": 0,
+			unsupported: 0,
+			"no-facts": 0,
+			"no-analyzer": 0,
+			unverified: 0,
+			failed: 0,
+			unfinished: 0,
+		};
+		const gaps: Record<NonNullable<FirstPromptOutcome["history"]>, 0> = {
+			shallow: 0,
+			"no-default-branch": 0,
+			"no-reasons": 0,
+			unconfirmed: 0,
+		};
+		expect([...FIRST_PROMPT_SILENCES].sort()).toEqual(Object.keys(silences).sort());
+		expect([...FIRST_PROMPT_HISTORY_GAPS].sort()).toEqual(Object.keys(gaps).sort());
+		for (const silence of FIRST_PROMPT_SILENCES) {
+			recordFirstPromptOutcome(home, { client: "codex", at: 0, shown: false, silence });
+			const line = renderLocalSetupDiagnosis(diagnoseLocalSetup({ home, env: {} }));
+			expect(line).toMatch(/Last design cue \(codex, 1970-01-01 00:00 UTC\): none; [a-z]/);
+			expect(line).not.toContain("undefined");
+		}
+		// A tampered record: extra fields dropped, a shown cue with a silence or an impossible time refused.
+		const file = join(home, ".pharaoh", "local-worktree", "first-prompt.json");
+		writeFileSync(file, JSON.stringify({ client: "codex", at: 1, shown: false, extra: "x" }));
+		expect(readFirstPromptOutcome(home)).toEqual({ client: "codex", at: 1, shown: false });
+		writeFileSync(file, JSON.stringify({ client: "codex", at: 1, shown: true, silence: "tie" }));
+		expect(readFirstPromptOutcome(home)).toBeUndefined();
+		writeFileSync(file, JSON.stringify({ client: "codex", at: 9e15, shown: false }));
+		expect(readFirstPromptOutcome(home)).toBeUndefined();
+		expect(renderLocalSetupDiagnosis(diagnoseLocalSetup({ home, env: {} }))).toContain(
+			"Last design cue: no visual prompt recorded yet.",
+		);
+	});
+
+	it("--doctor says why the last visual prompt got no design cue", () => {
+		const doctor = () => renderLocalSetupDiagnosis(diagnoseLocalSetup({ home, env: {} }));
+		expect(doctor()).toContain("Last design cue: no visual prompt recorded yet.");
+		const at = Date.UTC(2026, 11, 8, 14, 5);
+		recordFirstPromptOutcome(home, { client: "codex", at, shown: false, silence: "tie" });
+		expect(doctor()).toContain(
+			"Last design cue (codex, 2026-12-08 14:05 UTC): none; more than one file matched the request. Name one by its path in the checkout.",
+		);
+		recordFirstPromptOutcome(home, {
+			client: "claude-code",
+			at,
+			shown: true,
+			history: "shallow",
+			// @ts-expect-error A path never reaches the record.
+			target: "src/secret/Page.tsx",
+		});
+		expect(doctor()).toContain(
+			"Last design cue (claude-code, 2026-12-08 14:05 UTC): shown. No recorded history: this is a shallow clone.",
+		);
+		// What the hook records: a cue that came back but wasn't shown, or no answer, is unfinished.
+		const silence = (cue: unknown, shown: boolean, outcome: object) =>
+			firstPromptRecord("codex", at, cue, shown, outcome).silence;
+		expect(silence({ text: "cue" }, true, {})).toBeUndefined();
+		expect(silence({ text: "cue" }, false, { silence: "no-facts" })).toBe("unfinished");
+		expect(silence(undefined, false, { silence: "no-facts" })).toBe("no-facts");
+		expect(silence(undefined, false, {})).toBe("unfinished");
+		expect(firstPromptRecord("codex", at, undefined, false, { history: "shallow" }).history).toBe(
+			"shallow",
+		);
+		expect(
+			readFileSync(join(home, ".pharaoh", "local-worktree", "first-prompt.json"), "utf8"),
+		).not.toContain("secret");
+	});
+
+	/** Breaks when: hooks name a versioned Cellar Node that a Homebrew upgrade deletes (QA F11). */
+	it.skipIf(process.platform === "win32")(
+		"hooks name the PATH Node that resolves to this binary",
+		() => {
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-node-")));
+			const real = join(root, "Cellar", "node@22", "22.1.0", "bin", "node");
+			mkdirSync(dirname(real), { recursive: true });
+			writeFileSync(real, "");
+			mkdirSync(join(root, "bin"));
+			symlinkSync(real, join(root, "bin", "node"));
+			expect(stableNode(real, `/nowhere:${join(root, "bin")}`)).toBe(join(root, "bin", "node"));
+			expect(stableNode(real, "/nowhere")).toBe(real);
+			// Keg-only node@22 while PATH's node is another version: Homebrew's version-free opt path.
+			const other = join(root, "Cellar", "node", "24.1.0", "bin", "node");
+			mkdirSync(dirname(other), { recursive: true });
+			writeFileSync(other, "");
+			mkdirSync(join(root, "opt"));
+			symlinkSync(join(root, "Cellar", "node@22", "22.1.0"), join(root, "opt", "node@22"));
+			mkdirSync(join(root, "elsewhere"));
+			symlinkSync(other, join(root, "elsewhere", "node"));
+			expect(stableNode(real, join(root, "elsewhere"))).toBe(
+				join(root, "opt", "node@22", "bin", "node"),
+			);
+			rmSync(root, { recursive: true, force: true });
+		},
+	);
+
+	/** A stand-in Node whose nth start prints the nth answer (the last one repeats). */
+	function fakeNode(answers: string[]): string {
+		const dir = mkdtempSync(join(home, "node-"));
+		const count = join(dir, "starts");
+		writeFileSync(count, "0");
+		const cases = answers.map((answer, n) => `${n}) printf '%s' '${answer}' ;;`).join("\n");
+		const last = `*) printf '%s' '${answers.at(-1)}' ;;`;
+		const script = join(dir, "node");
+		writeFileSync(
+			script,
+			`#!/bin/sh\nn=$(cat '${count}'); echo $((n + 1)) > '${count}'\ncase $n in\n${cases}\n${last}\nesac\n`,
+			{ mode: 0o755 },
+		);
+		return script;
+	}
+
+	/** Breaks when: the probe keeps a slow start over a faster one, or trusts an answer that isn't a start. */
+	it.skipIf(process.platform === "win32")(
+		"the hook Node probe keeps the fastest of three starts and refuses anything else",
+		() => {
+			const answer = (startMs: number) =>
+				`{"version":"22.23.5","snapshot":false,"startMs":${startMs}}`;
+			expect(probeHookNode(fakeNode([answer(90), answer(40.4), answer(70)]))).toEqual({
+				version: "22.23.5",
+				snapshot: false,
+				startMs: 40,
+			});
+			expect(probeHookNode(fakeNode([answer(30), "Segmentation fault"]))).toBeNull();
+			expect(probeHookNode(fakeNode(['{"version":"22","snapshot":"no","startMs":3}']))).toBeNull();
+			expect(probeHookNode(join(home, "missing", "node"))).toBeNull();
+		},
+	);
+
+	/** Breaks when: the doctor stops saying whether parallel agents are on, whether the feed
+	 * admits the Claude Code build the proxy last negotiated (QA of 0.3.100, finding 4), or
+	 * that the feed hook's Node has no startup snapshot. */
+	it.skipIf(process.platform === "win32")(
+		"--doctor says whether parallel agents are on and whether the last Claude Code build is admitted",
+		() => {
+			const doctor = () => renderLocalSetupDiagnosis(diagnoseLocalSetup({ home, env: {} }));
+			expect(doctor()).toContain("Parallel agents (claude-code): not set up.");
+			mkdirSync(join(home, ".claude"), { recursive: true });
+			const settingsPath = join(home, ".claude", "settings.json");
+			const registration = nativeFeedRegistration("claude-code", { home });
+			// The hook's Node answers as Homebrew's node@22 does: no startup snapshot.
+			const node = fakeNode(['{"version":"22.23.5","snapshot":false,"startMs":41.4}']);
+			syncNativeFeedHooks("claude-code", join(home, "hook.mjs"), {
+				home,
+				settingsPath,
+				registration,
+				node,
+			});
+			recordNativeClientBuild("claude-code", { name: "claude-code", version: "2.0.1" }, { home });
+			expect(doctor()).toContain(
+				"Parallel agents (claude-code): on. Last Claude Code seen: 2.0.1, not supported yet, so no notices arrive.",
+			);
+			expect(doctor()).toContain(
+				"Feed hook Node: 22.23.5, starts in 41 ms of the hook's 150 ms. It was built without a startup snapshot",
+			);
+			expect(doctor()).not.toContain(node);
+			// A newer build within the hour replaces the record, and an admitted one reads as supported.
+			recordNativeClientBuild("claude-code", { name: "claude-code", version: "2.1.337" }, { home });
+			expect(doctor()).toContain("Last Claude Code seen: 2.1.337, supported.");
+		},
+	);
 });
 
 describe("Claude CLI detection for optional plugin installation", () => {
@@ -223,6 +422,9 @@ describe("Claude CLI detection for optional plugin installation", () => {
 		expect(logout.indexOf("await takeCredentialsForLogout();")).toBeLessThan(
 			logout.indexOf("uninstallClaudePlugin();"),
 		);
+		// The session is revoked after runtime revocation, which still sends its access token.
+		expect(logout.indexOf("clearRuntimeForCleanup(")).toBeGreaterThan(-1);
+		expect(logout.indexOf("clearRuntimeForCleanup(")).toBeLessThan(logout.indexOf("revokeSignIn("));
 	});
 });
 

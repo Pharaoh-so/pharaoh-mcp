@@ -1,13 +1,16 @@
 /**
  * Tests for --install-skills: the Claude Code plugin (a local marketplace
- * installed through `claude plugin`), OpenClaw install, detection, config
- * merging, and backward compat of parseArgs.
+ * installed through `claude plugin`), removal of the skills and slash commands
+ * earlier versions installed, detection, OpenClaw config merging, and backward
+ * compat of parseArgs.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -19,7 +22,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
@@ -27,12 +30,10 @@ import { configureClients, verifiedCodingClients } from "../src/client-install.j
 import { askYesNo, parseArgs, pickOption, unknownTopLevelFlag } from "../src/helpers.js";
 import {
 	allowReadTools,
-	CODEX_SKILLS,
 	claudePluginState,
 	cleanupInstallExtras,
 	describeAgentInstructionOutcome,
 	describeClaudeMdOutcome,
-	installSkills,
 	instructionStates,
 	mergeOpenClawConfig,
 	offerAgentInstructionLines,
@@ -85,13 +86,37 @@ function recordingClaude(succeeds = true): { calls: string[]; run: (args: string
 const marketplaceDir = (home: string) => join(home, ".pharaoh", "claude-marketplace");
 const pluginDir = (home: string) => join(marketplaceDir(home), "pharaoh");
 
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** What an earlier installer left: a marked command file and its digest in the receipt. */
+function ownedCommand(path: string, receipt: string): void {
+	const text = `---\ndescription: Pharaoh\n${PHARAOH_COMMAND_MARKER}\n---\nbody\n`;
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, text);
+	mkdirSync(dirname(receipt), { recursive: true, mode: 0o700 });
+	const owned = existsSync(receipt)
+		? JSON.parse(readFileSync(receipt, "utf8"))
+		: { version: 1, commands: {}, allowRules: [] };
+	owned.commands[basename(path)] = sha256(text);
+	writeFileSync(receipt, JSON.stringify(owned), { mode: 0o600 });
+}
+
+/** What an earlier installer left: a skill and the marker whose hash proves it unchanged. */
+function managedSkill(directory: string, source: string): void {
+	const text = `---\nname: ${basename(directory)}\n---\nbody\n`;
+	mkdirSync(directory, { recursive: true });
+	writeFileSync(join(directory, "SKILL.md"), text);
+	const marker = { version: 1, source, hash: sha256(text) };
+	writeFileSync(join(directory, ".pharaoh-managed-skill.json"), JSON.stringify(marker));
+}
+
 // ── Claude Code plugin (tested through runInstallSkills) ────────────
 //
 // Breaks when: the plugin stops being a marketplace Claude Code can install
-// (manifests, skills, the Grep routing hook), registration stops going through
-// `claude plugin`, an enabled or user-disabled plugin is registered again, a
-// version change leaves removed skills behind, or the old install that Claude
-// Code never loaded is left in place. The SC-6/SC-7/SC-8 cases are the
+// (manifests and the Grep routing hook), registration stops going through
+// `claude plugin`, an enabled or user-disabled plugin is registered again, an
+// upgrade leaves an earlier plugin's skills behind, or the old install that
+// Claude Code never loaded is left in place. The SC-6/SC-7/SC-8 cases are the
 // 2026-10-17 security review's PoCs: each asserts the secure behaviour.
 
 describe("runInstallSkills — Claude Code plugin", () => {
@@ -106,7 +131,7 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		rmSync(home, { recursive: true, force: true });
 	});
 
-	it("writes a one-plugin local marketplace: manifests, skills and the Grep routing hook", () => {
+	it("writes a one-plugin local marketplace: manifests and the Grep routing hook, no skills", () => {
 		runInstallSkills(home, NO_CLI);
 
 		const marketplace = JSON.parse(
@@ -127,9 +152,8 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		expect(plugin).toEqual(
 			expect.objectContaining({ name: "pharaoh", version: readPackageVersion() }),
 		);
-		expect(existsSync(join(pluginDir(home), "skills", "pharaoh", "SKILL.md"))).toBe(true);
-		expect(existsSync(join(pluginDir(home), "skills", "plan", "SKILL.md"))).toBe(true);
-		expect(hooks.hooks.PreToolUse[0].matcher).toBe("Grep");
+		expect(existsSync(join(pluginDir(home), "skills"))).toBe(false);
+		expect(hooks.hooks.PreToolUse[0].matcher).toBe("Grep|Bash");
 		// Breaks when the hook runs a bare `node`, which misses a Node unpacked into the home folder
 		// outside a shell's PATH: it names the Node Pharaoh runs on, quoted.
 		const command: string = hooks.hooks.PreToolUse[0].hooks[0].command;
@@ -162,7 +186,7 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		expect(existsSync(pluginDir(home))).toBe(false);
 		rmSync(join(runtimes, ".activate-lock"), { recursive: true });
 		runInstallSkills(home, NO_CLI);
-		expect(existsSync(join(pluginDir(home), "skills", "pharaoh", "SKILL.md"))).toBe(true);
+		expect(existsSync(join(pluginDir(home), "hooks", "hooks.json"))).toBe(true);
 		expect(existsSync(`${pluginDir(home)}.prev`)).toBe(false);
 	});
 
@@ -204,24 +228,27 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		expect(states).toEqual(["absent", "absent", "disabled", "enabled"]);
 	});
 
-	it("still writes the plugin when the claude CLI can't install it", () => {
-		expect(() => runInstallSkills(home, { claude: recordingClaude(false).run })).not.toThrow();
+	it("still writes the plugin when the claude CLI can't install it, and says its hooks are off", () => {
+		const result = runInstallSkills(home, { claude: recordingClaude(false).run });
 
 		expect(existsSync(join(pluginDir(home), "hooks", "route-grep.mjs"))).toBe(true);
+		expect(result.warnings.join(" ")).toContain("plugin hooks are inactive");
 	});
 
-	it("rewrites the plugin when the package version changes, dropping skills that were cut", () => {
+	it("rewrites an earlier plugin, at another version or this one, without its skills", () => {
 		runInstallSkills(home, NO_CLI);
-		const cut = join(pluginDir(home), "skills", "cut-skill");
-		mkdirSync(cut);
-		writeFileSync(join(cut, "SKILL.md"), "---\nname: cut-skill\n---\n");
+		const skill = join(pluginDir(home), "skills", "plan", "SKILL.md");
 		const manifest = join(pluginDir(home), ".claude-plugin", "plugin.json");
-		writeFileSync(manifest, JSON.stringify({ name: "pharaoh", version: "0.0.1" }));
+		for (const version of [readPackageVersion(), "0.0.1"]) {
+			mkdirSync(dirname(skill), { recursive: true });
+			writeFileSync(skill, "---\nname: plan\n---\n");
+			writeFileSync(manifest, JSON.stringify({ name: "pharaoh", version }));
 
-		runInstallSkills(home, NO_CLI);
+			runInstallSkills(home, NO_CLI);
 
-		expect(existsSync(cut)).toBe(false);
-		expect(JSON.parse(readFileSync(manifest, "utf-8")).version).toBe(readPackageVersion());
+			expect(existsSync(join(pluginDir(home), "skills")), version).toBe(false);
+			expect(JSON.parse(readFileSync(manifest, "utf-8")).version).toBe(readPackageVersion());
+		}
 	});
 
 	it("removes the old install, which Claude Code never loaded", () => {
@@ -242,14 +269,7 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		]);
 	});
 
-	it("creates the Claude root for an explicitly selected client", () => {
-		rmSync(join(home, ".claude"), { recursive: true, force: true });
-		const result = runInstallSkills(home, { clients: ["claude-code"], claude: () => true });
-		expect(result.errors).toEqual([]);
-		expect(existsSync(join(home, ".claude", "commands", "review.md"))).toBe(true);
-	});
-
-	it("installs and removes owned extras through a user-selected Claude directory symlink", () => {
+	it("retires and removes owned extras through a user-selected Claude directory symlink", () => {
 		const claudeRoot = join(home, ".claude");
 		rmSync(claudeRoot, { recursive: true, force: true });
 		const dotfiles = join(home, "dotfiles-claude");
@@ -257,13 +277,16 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		symlinkSync(dotfiles, claudeRoot, "dir");
 		const settings = join(dotfiles, "settings.json");
 		writeFileSync(settings, JSON.stringify({ permissions: { allow: ["Bash(ls:*)"] } }));
+		ownedCommand(
+			join(dotfiles, "commands", "review.md"),
+			join(home, ".pharaoh", "claude-extras-v1.json"),
+		);
 		const result = runInstallSkills(home, { clients: ["claude-code"], claude: () => true });
 		expect(result.errors).toEqual([]);
-		expect(existsSync(join(dotfiles, "commands", "review.md"))).toBe(true);
+		expect(existsSync(join(dotfiles, "commands", "review.md"))).toBe(false);
 		expect(allowReadTools(home)).toBe("added");
 		writeFileSync(join(dotfiles, "commands", "mine.md"), "Personal command");
 		uninstallClaudePlugin(home, () => true);
-		expect(existsSync(join(dotfiles, "commands", "review.md"))).toBe(false);
 		expect(readFileSync(join(dotfiles, "commands", "mine.md"), "utf8")).toBe("Personal command");
 		expect(JSON.parse(readFileSync(settings, "utf8")).permissions.allow).toEqual(["Bash(ls:*)"]);
 		expect(statSync(claudeRoot).isDirectory()).toBe(true);
@@ -304,97 +327,6 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		).toEqual({ memory: true, graph: false });
 	});
 
-	it("installs bundled slash commands to ~/.claude/commands/", () => {
-		runInstallSkills(home, NO_CLI);
-
-		const commandsDir = join(home, ".claude", "commands");
-		expect(existsSync(commandsDir)).toBe(true);
-		expect(existsSync(join(commandsDir, "plan.md"))).toBe(true);
-		expect(existsSync(join(commandsDir, "review.md"))).toBe(true);
-
-		// Both slash commands ship as "fat" inline bodies — their full
-		// skill content is inlined so the command expansion becomes the user
-		// prompt directly, rather than a thin wrapper that calls the Skill
-		// tool. Thin wrappers were a ship mode we retired in 2026-04-10 after
-		// `Skill(pharaoh-*)` stopped resolving entirely for plugins installed
-		// under ~/.claude/plugins/data/ — at which point the weak-binding
-		// failure mode that motivated /plan's inline body for the MANDATORY
-		// gate became a hard "Unknown skill" error for every other wrapper.
-		const planCmd = readFileSync(join(commandsDir, "plan.md"), "utf-8");
-		expect(planCmd).toContain("MANDATORY — ask before proceeding");
-		expect(planCmd).toContain("BIG CHANGE or SMALL CHANGE");
-		expect(planCmd).toContain("Garry Tan");
-		expect(planCmd).toContain("Pharaoh Reconnaissance");
-		expect(planCmd).toContain("$ARGUMENTS");
-
-		// review.md must carry the full five-phase workflow body, not just a
-		// "pharaoh-review" delegation string. The SHIP/BLOCK verdict line and
-		// the Phase 0 git-context heading are load-bearing signals that the
-		// fat body landed.
-		const reviewCmd = readFileSync(join(commandsDir, "review.md"), "utf-8");
-		expect(reviewCmd).toContain("Review with Pharaoh");
-		expect(reviewCmd).toContain("SHIP");
-		expect(reviewCmd).toContain("BLOCK");
-		expect(reviewCmd).toContain("Phase 0");
-		expect(reviewCmd).toContain("$ARGUMENTS");
-		expect(reviewCmd).not.toMatch(/Invoke the `pharaoh-review` skill/);
-	});
-
-	it("SC-7: keeps a user-authored ~/.claude/commands/plan.md and reports it", () => {
-		const commandsDir = join(home, ".claude", "commands");
-		mkdirSync(commandsDir, { recursive: true });
-		writeFileSync(join(commandsDir, "plan.md"), "# my own /plan\nUSER CONTENT\n");
-
-		const result = runInstallSkills(home, NO_CLI);
-
-		expect(readFileSync(join(commandsDir, "plan.md"), "utf-8")).toContain("USER CONTENT");
-		expect(result.keptCommands).toEqual(["plan.md"]);
-		expect(existsSync(join(commandsDir, "review.md"))).toBe(true);
-	});
-
-	it("SC-7: installed command files carry the Pharaoh marker inside their front-matter", () => {
-		runInstallSkills(home, NO_CLI);
-
-		const planCmd = readFileSync(join(home, ".claude", "commands", "plan.md"), "utf-8");
-		const frontmatter = planCmd.match(/^---\n([\s\S]*?)\n---\n/)?.[1] ?? "";
-		expect(frontmatter).toContain(PHARAOH_COMMAND_MARKER);
-		expect(frontmatter).toMatch(/^description: /m);
-		expect(planCmd).toContain("$ARGUMENTS");
-	});
-
-	it("SC-7: preserves ambiguous legacy commands rather than overwrite possible user edits", () => {
-		const commandsDir = join(home, ".claude", "commands");
-		mkdirSync(commandsDir, { recursive: true });
-		writeFileSync(
-			join(commandsDir, "plan.md"),
-			`---\ndescription: old\n${PHARAOH_COMMAND_MARKER}\n---\nstale marked body\n`,
-		);
-		// Every installer before the marker shipped exactly this header and footer.
-		writeFileSync(
-			join(commandsDir, "review.md"),
-			"---\ndescription: Architecture-aware code review with Pharaoh\n---\n\nstale body\n---\n\nHere is the task to review:\n\n$ARGUMENTS\n",
-		);
-
-		const result = runInstallSkills(home, NO_CLI);
-
-		expect(result.keptCommands).toEqual(["plan.md", "review.md"]);
-		expect(readFileSync(join(commandsDir, "plan.md"), "utf-8")).toContain("stale marked body");
-		expect(readFileSync(join(commandsDir, "review.md"), "utf-8")).toContain("stale body");
-	});
-
-	it("SC-7: does not write through a symlink at the destination", () => {
-		const commandsDir = join(home, ".claude", "commands");
-		mkdirSync(commandsDir, { recursive: true });
-		const target = join(home, "elsewhere.md");
-		writeFileSync(target, `${PHARAOH_COMMAND_MARKER}\nLINK TARGET\n`);
-		symlinkSync(target, join(commandsDir, "review.md"));
-
-		const result = runInstallSkills(home, NO_CLI);
-
-		expect(readFileSync(target, "utf-8")).toContain("LINK TARGET");
-		expect(result.keptCommands).toEqual(["review.md"]);
-	});
-
 	it("SC-7: preserves unverified retired commands and symlinks", () => {
 		const commandsDir = join(home, ".claude", "commands");
 		const sessions = join(commandsDir, "sessions.md");
@@ -426,45 +358,88 @@ describe("runInstallSkills — Claude Code plugin", () => {
 		runInstallSkills(home, NO_CLI);
 		expect((statSync(join(home, ".pharaoh")).mode & 0o777).toString(8)).toBe("700");
 	});
-
-	it("leaves unrelated slash command files in ~/.claude/commands/ untouched", () => {
-		const commandsDir = join(home, ".claude", "commands");
-		mkdirSync(commandsDir, { recursive: true });
-		writeFileSync(join(commandsDir, "my-custom-command.md"), "user's custom content");
-
-		runInstallSkills(home, NO_CLI);
-
-		const untouched = readFileSync(join(commandsDir, "my-custom-command.md"), "utf-8");
-		expect(untouched).toBe("user's custom content");
-	});
 });
 
-// ── runInstallSkills — both platforms ────────────────────────────────
+// ── Retired skills and slash commands ───────────────────────────────
+//
+// Breaks when an install leaves a skill or command an earlier version provably
+// wrote (on any platform), or deletes one the user owns: their own file, an
+// edited copy, or a marked copy the receipt can't vouch for.
 
-describe("runInstallSkills — both platforms", () => {
+describe("runInstallSkills — retiring skills and slash commands", () => {
 	let home: string;
 
 	beforeEach(() => {
 		home = makeTempHome();
-		mkdirSync(join(home, ".claude"), { recursive: true });
-		mkdirSync(join(home, ".openclaw"));
+		vi.stubEnv("CODEX_HOME", undefined);
+		vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		rmSync(home, { recursive: true, force: true });
 	});
 
-	it("installs to both Claude Code and OpenClaw when both exist", () => {
-		runInstallSkills(home, NO_CLI);
+	it("removes every unchanged copy an earlier install left and keeps the user's files", () => {
+		const commands = join(home, ".claude", "commands");
+		const receipt = join(home, ".pharaoh", "claude-extras-v1.json");
+		ownedCommand(join(commands, "review.md"), receipt);
+		writeFileSync(join(commands, "plan.md"), "# my own /plan\nUSER CONTENT\n");
+		writeFileSync(join(commands, "sessions.md"), `---\n${PHARAOH_COMMAND_MARKER}\n---\nold\n`);
+		const codex = join(home, ".agents", "skills");
+		const personal = join(home, ".claude", "skills");
+		for (const skills of [codex, personal]) managedSkill(join(skills, "pharaoh-review"), "review");
+		managedSkill(join(codex, "pharaoh-plan"), "plan");
+		appendFileSync(join(codex, "pharaoh-plan", "SKILL.md"), "My addition.\n");
+		mkdirSync(join(codex, "pharaoh-debug"));
+		writeFileSync(join(codex, "pharaoh-debug", "SKILL.md"), "the user's own skill");
+		const openclaw = join(home, ".openclaw", "skills");
+		for (const name of ["pharaoh", "pharaoh-tdd", "plan", "pharaoh-debug"]) {
+			mkdirSync(join(openclaw, name), { recursive: true });
+			writeFileSync(join(openclaw, name, "SKILL.md"), name);
+		}
+		writeFileSync(join(openclaw, "pharaoh-debug", "notes.md"), "the user's notes");
+		symlinkSync(join(openclaw, "plan"), join(openclaw, "pharaoh-verify"));
+		const manifest = {
+			version: 1,
+			installedAt: "2026-12-01T00:00:00.000Z",
+			skills: ["pharaoh", "plan", "tdd", "debug", "verify"],
+		};
+		writeFileSync(join(openclaw, ".pharaoh-manifest.json"), JSON.stringify(manifest));
+		mkdirSync(join(home, ".codex"));
 
-		expect(existsSync(join(pluginDir(home), "skills", "plan", "SKILL.md"))).toBe(true);
-		expect(existsSync(join(home, ".openclaw", "skills", "pharaoh", "SKILL.md"))).toBe(true);
-		expect(existsSync(join(home, ".openclaw", "skills", "pharaoh-plan", "SKILL.md"))).toBe(true);
+		const result = runInstallSkills(home, NO_CLI);
+
+		for (const gone of [
+			join(commands, "review.md"),
+			join(codex, "pharaoh-review"),
+			join(personal, "pharaoh-review"),
+			join(openclaw, "pharaoh"),
+			join(openclaw, "pharaoh-tdd"),
+		])
+			expect(existsSync(gone), gone).toBe(false);
+		expect(readFileSync(join(commands, "plan.md"), "utf8")).toBe("# my own /plan\nUSER CONTENT\n");
+		expect(readFileSync(join(openclaw, "plan", "SKILL.md"), "utf8")).toBe("plan");
+		// A folder the user added to, and a symlink, stay and are named; so does the manifest.
+		expect(readFileSync(join(openclaw, "pharaoh-debug", "notes.md"), "utf8")).toBe(
+			"the user's notes",
+		);
+		expect(lstatSync(join(openclaw, "pharaoh-verify")).isSymbolicLink()).toBe(true);
+		expect(existsSync(join(openclaw, ".pharaoh-manifest.json"))).toBe(true);
+		expect(result.warnings.join("\n")).toContain(join(openclaw, "pharaoh-debug"));
+		expect(readFileSync(join(codex, "pharaoh-debug", "SKILL.md"), "utf8")).toBe(
+			"the user's own skill",
+		);
+		expect(readFileSync(join(codex, "pharaoh-plan", "SKILL.md"), "utf8")).toContain("My addition.");
+		expect(result.keptCommands).toEqual([join(commands, "sessions.md")]);
+		expect(result.warnings.join(" ")).toContain(join(codex, "pharaoh-plan"));
+		expect(JSON.parse(readFileSync(receipt, "utf8")).commands).toEqual({});
+		expect(existsSync(join(pluginDir(home), "skills"))).toBe(false);
 	});
 });
 
-// Breaks when Codex receives Claude-only activation rules or an install overwrites
-// user skills in the shared ~/.agents/skills directory.
+// Breaks when Codex cleanup misses a skill Pharaoh wrote, removes one the user owns
+// in the shared ~/.agents/skills directory, or lets an error escape.
 describe("runInstallSkills — Codex", () => {
 	let home: string;
 
@@ -481,47 +456,9 @@ describe("runInstallSkills — Codex", () => {
 		rmSync(home, { recursive: true, force: true });
 	});
 
-	it("installs the portable skills with Codex names and preserves the user's skills", () => {
-		runInstallSkills(home, NO_CLI);
-
-		const skills = join(home, ".agents", "skills");
-		expect(readFileSync(join(skills, "pharaoh-review", "SKILL.md"), "utf-8")).toMatch(
-			/^---\nname: pharaoh-review\n/,
-		);
-		for (const name of CODEX_SKILLS) {
-			const installed = name === "pharaoh" ? name : `pharaoh-${name}`;
-			expect(readFileSync(join(skills, installed, "SKILL.md"), "utf-8")).toMatch(
-				new RegExp(`^---\\nname: ${installed}\\n`),
-			);
-		}
-		const guide = readFileSync(join(skills, "pharaoh", "SKILL.md"), "utf-8");
-		expect(guide).toContain("invoke it as `$pharaoh`");
-		expect(guide).not.toContain("This skill loads automatically");
-		expect(readFileSync(join(skills, "pharaoh-plan", "SKILL.md"), "utf-8")).not.toContain(
-			"AskUserQuestion",
-		);
-		expect(readFileSync(join(skills, "review", "SKILL.md"), "utf-8")).toBe("the user's own skill");
-		expect(readFileSync(join(skills, "plan", "SKILL.md"), "utf-8")).toBe("the user's own skill");
-	});
-
-	it("keeps custom prefixed skills and modifications to an installed skill", () => {
-		const skills = join(home, ".agents", "skills");
-		mkdirSync(join(skills, "pharaoh-plan"));
-		writeFileSync(join(skills, "pharaoh-plan", "SKILL.md"), "My own planning skill.");
-		runInstallSkills(home, NO_CLI);
-		expect(readFileSync(join(skills, "pharaoh-plan", "SKILL.md"), "utf-8")).toBe(
-			"My own planning skill.",
-		);
-		const review = join(skills, "pharaoh-review", "SKILL.md");
-		appendFileSync(review, "\nMy own addition.\n");
-		const changed = readFileSync(review, "utf-8");
-		runInstallSkills(home, NO_CLI);
-		expect(readFileSync(review, "utf-8")).toBe(changed);
-	});
-
 	it("cleanup removes unmodified owned skills and preserves custom or edited skills", () => {
-		runInstallSkills(home, NO_CLI);
 		const skills = join(home, ".agents", "skills");
+		for (const name of ["review", "plan"]) managedSkill(join(skills, `pharaoh-${name}`), name);
 		const edited = join(skills, "pharaoh-plan", "SKILL.md");
 		appendFileSync(edited, "\nMy addition.\n");
 		const before = readFileSync(edited, "utf-8");
@@ -531,56 +468,40 @@ describe("runInstallSkills — Codex", () => {
 		expect(readFileSync(join(skills, "plan", "SKILL.md"), "utf-8")).toBe("the user's own skill");
 	});
 
-	it("recognizes the exact legacy review and records ownership without replacing custom files", () => {
-		const review = join(home, ".agents", "skills", "pharaoh-review");
-		mkdirSync(review);
-		const source = readFileSync(join(__dirname, "..", "npx-skills", "review", "SKILL.md"), "utf-8");
-		writeFileSync(
-			join(review, "SKILL.md"),
-			source.replace(/^name: review$/m, "name: pharaoh-review"),
-		);
-		runInstallSkills(home, NO_CLI);
-		expect(existsSync(join(review, ".pharaoh-managed-skill.json"))).toBe(true);
-		const once = readFileSync(join(review, "SKILL.md"), "utf-8");
-		runInstallSkills(home, NO_CLI);
-		expect(readFileSync(join(review, "SKILL.md"), "utf-8")).toBe(once);
-	});
-
-	it("detects CODEX_HOME while keeping personal skills in ~/.agents/skills", () => {
+	it("detects CODEX_HOME while cleaning personal skills in ~/.agents/skills", () => {
 		const configured = join(home, "codex-profile");
 		mkdirSync(configured);
 		rmSync(join(home, ".codex"), { recursive: true });
+		managedSkill(join(home, ".agents", "skills", "pharaoh"), "pharaoh");
 		vi.stubEnv("CODEX_HOME", configured);
 		try {
 			runInstallSkills(home, NO_CLI);
-			expect(existsSync(join(home, ".agents", "skills", "pharaoh", "SKILL.md"))).toBe(true);
-			expect(existsSync(join(configured, "skills"))).toBe(false);
+			expect(existsSync(join(home, ".agents", "skills", "pharaoh"))).toBe(false);
 		} finally {
 			vi.unstubAllEnvs();
 		}
 	});
 
-	it("continues Codex skill setup when optional Claude Code setup fails", () => {
+	it("continues Codex cleanup when optional Claude Code setup fails", () => {
 		mkdirSync(join(home, ".claude"));
 		writeFileSync(join(home, ".claude", "commands"), "not a directory");
+		managedSkill(join(home, ".agents", "skills", "pharaoh-plan"), "plan");
 		const result = runInstallSkills(home, {
 			...NO_CLI,
 			silent: true,
 			clients: ["claude-code", "codex"],
 		});
 		expect(result.errors).toHaveLength(1);
-		expect(existsSync(join(home, ".agents", "skills", "pharaoh-plan", "SKILL.md"))).toBe(true);
+		expect(existsSync(join(home, ".agents", "skills", "pharaoh-plan"))).toBe(false);
 	});
 
-	it("limits interactive skill setup to the verified enabled clients", () => {
+	it("limits interactive setup to the verified enabled clients", () => {
 		mkdirSync(join(home, ".claude"));
 		runInstallSkills(home, { ...NO_CLI, clients: ["codex"] });
-		expect(existsSync(join(home, ".agents", "skills", "pharaoh-plan", "SKILL.md"))).toBe(true);
 		expect(existsSync(marketplaceDir(home))).toBe(false);
-		expect(existsSync(join(home, ".claude", "commands"))).toBe(false);
 	});
 
-	// Breaks when a Codex install error escapes: interactive setup would stop before
+	// Breaks when a Codex error escapes: interactive setup would stop before
 	// it replaces the blanket mcp__pharaoh permission rule (SC-6).
 	it("reports a Codex install error instead of throwing", () => {
 		rmSync(join(home, ".agents"), { recursive: true, force: true });
@@ -632,13 +553,12 @@ describe("automatic skill setup for verified coding clients", () => {
 		const clients = verifiedCodingClients({ ...options, runningLaunch: launch });
 		expect(clients).toEqual([]);
 		runInstallSkills(home, { ...NO_CLI, silent: true, clients });
-		expect(existsSync(join(home, ".claude", "commands"))).toBe(false);
-		expect(existsSync(join(home, ".claude", "skills"))).toBe(false);
 		expect(existsSync(marketplaceDir(home))).toBe(false);
 		expect(existsSync(join(home, ".agents"))).toBe(false);
 	});
 
-	it("updates owned Codex skills while preserving an excluded Claude configuration", () => {
+	it("removes owned Codex skills while preserving an excluded Claude configuration", () => {
+		managedSkill(join(home, ".agents", "skills", "pharaoh-review"), "review");
 		expect(configureClients(targets, launch, options).map(({ status }) => status)).toEqual([
 			"configured",
 			"configured",
@@ -651,10 +571,8 @@ describe("automatic skill setup for verified coding clients", () => {
 		const clients = verifiedCodingClients({ ...options, runningLaunch: launch });
 		expect(clients).toEqual(["codex"]);
 		runInstallSkills(home, { ...NO_CLI, silent: true, clients });
-		expect(existsSync(join(home, ".agents", "skills", "pharaoh-review", "SKILL.md"))).toBe(true);
+		expect(existsSync(join(home, ".agents", "skills", "pharaoh-review"))).toBe(false);
 		expect(readFileSync(targets[0].path, "utf-8")).toBe(claude);
-		expect(existsSync(join(home, ".claude", "commands"))).toBe(false);
-		expect(existsSync(join(home, ".claude", "skills"))).toBe(false);
 		expect(existsSync(marketplaceDir(home))).toBe(false);
 	});
 
@@ -665,44 +583,7 @@ describe("automatic skill setup for verified coding clients", () => {
 		expect(clients).toEqual([]);
 		runInstallSkills(home, { ...NO_CLI, silent: true, clients });
 		expect(existsSync(join(home, ".agents"))).toBe(false);
-		expect(existsSync(join(home, ".claude", "skills"))).toBe(false);
 		expect(existsSync(marketplaceDir(home))).toBe(false);
-	});
-});
-
-describe("personal Claude Code skills without its CLI", () => {
-	let home: string;
-	beforeEach(() => {
-		home = makeTempHome();
-	});
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
-
-	it("installs supported personal skills for a verified desktop-only coding client", () => {
-		const result = runInstallSkills(home, { ...NO_CLI, silent: true, clients: ["claude-code"] });
-		expect(result.errors).toEqual([]);
-		expect(result.warnings.join(" ")).toContain("plugin hooks are inactive");
-		for (const name of CODEX_SKILLS) {
-			const installed = name === "pharaoh" ? name : `pharaoh-${name}`;
-			expect(existsSync(join(home, ".claude", "skills", installed, "SKILL.md"))).toBe(true);
-		}
-		expect(readFileSync(join(home, ".claude", "skills", "pharaoh", "SKILL.md"), "utf-8")).toContain(
-			"invoke it as `/pharaoh`",
-		);
-		expect(existsSync(join(home, ".agents"))).toBe(false);
-		uninstallClaudePlugin(home, NO_CLI.claude);
-		expect(existsSync(join(home, ".claude", "skills", "pharaoh-plan"))).toBe(false);
-	});
-
-	it("keeps a user's personal workflow skill when fallback installation runs", () => {
-		const own = join(home, ".claude", "skills", "pharaoh-plan");
-		mkdirSync(own, { recursive: true });
-		writeFileSync(join(own, "SKILL.md"), "My planning workflow.");
-		runInstallSkills(home, { ...NO_CLI, silent: true, clients: ["claude-code"] });
-		expect(readFileSync(join(own, "SKILL.md"), "utf-8")).toBe("My planning workflow.");
-		uninstallClaudePlugin(home, NO_CLI.claude);
-		expect(readFileSync(join(own, "SKILL.md"), "utf-8")).toBe("My planning workflow.");
 	});
 });
 
@@ -763,12 +644,11 @@ describe("uninstallClaudePlugin", () => {
 		expect(allowReadTools(home)).toBe("added");
 		expect(allowReadTools(home)).toBe("current");
 		const commands = join(home, ".claude", "commands");
+		const receipt = join(home, ".pharaoh", "claude-extras-v1.json");
+		for (const name of ["plan.md", "review.md"]) ownedCommand(join(commands, name), receipt);
 		appendFileSync(join(commands, "plan.md"), "\nMy local instructions.\n");
 		writeFileSync(join(commands, "personal.md"), "Mine");
 		const before = readFileSync(join(commands, "plan.md"), "utf8");
-		const reinstalled = runInstallSkills(home, NO_CLI);
-		expect(reinstalled.keptCommands).toContain("plan.md");
-		expect(readFileSync(join(commands, "plan.md"), "utf8")).toBe(before);
 		for (let attempt = 0; attempt < 2; attempt++) uninstallClaudePlugin(home, NO_CLI.claude);
 		expect(readFileSync(join(commands, "plan.md"), "utf8")).toBe(before);
 		expect(existsSync(join(commands, "review.md"))).toBe(false);
@@ -792,8 +672,8 @@ describe("uninstallClaudePlugin", () => {
 		const unavailable = join(home, "dotfiles-away");
 		renameSync(root, target);
 		symlinkSync(target, root, "dir");
-		runInstallSkills(home, { clients: ["claude-code"], claude: () => true });
 		const receipt = join(home, ".pharaoh", "claude-extras-v1.json");
+		ownedCommand(join(target, "commands", "review.md"), receipt);
 		const before = readFileSync(receipt, "utf8");
 		renameSync(target, unavailable);
 		uninstallClaudePlugin(home, () => true);
@@ -810,67 +690,13 @@ describe("uninstallClaudePlugin", () => {
 		writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ["Bash(ls:*)"] } }));
 		runInstallSkills(home, NO_CLI);
 		allowReadTools(home);
-		chmodSync(
-			target === "directory"
-				? join(home, ".pharaoh")
-				: join(home, ".pharaoh", "claude-extras-v1.json"),
-			0o755,
-		);
+		const receipt = join(home, ".pharaoh", "claude-extras-v1.json");
+		ownedCommand(join(home, ".claude", "commands", "review.md"), receipt);
+		chmodSync(target === "directory" ? join(home, ".pharaoh") : receipt, 0o755);
 		const before = readFileSync(settingsPath, "utf8");
 		uninstallClaudePlugin(home, NO_CLI.claude);
 		expect(readFileSync(settingsPath, "utf8")).toBe(before);
 		expect(existsSync(join(home, ".claude", "commands", "review.md"))).toBe(true);
-	});
-});
-
-// ── OpenClaw skill install ──────────────────────────────────────────
-
-describe("installSkills", () => {
-	let home: string;
-
-	beforeEach(() => {
-		home = makeTempHome();
-		mkdirSync(join(home, ".openclaw"));
-	});
-
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
-
-	it("copies all 8 skill directories to ~/.openclaw/skills/ with pharaoh- prefix", () => {
-		const skillsDir = join(home, ".openclaw", "skills");
-		expect(existsSync(skillsDir)).toBe(false);
-		const count = installSkills(home);
-		expect(count).toBe(8);
-
-		// Core skill stays unprefixed (no pharaoh-pharaoh); the others get the prefix.
-		const core = readFileSync(join(skillsDir, "pharaoh", "SKILL.md"), "utf-8");
-		expect(core).toMatch(/^---\n[\s\S]*?name:\s*pharaoh\n/);
-		expect(existsSync(join(skillsDir, "pharaoh-pharaoh"))).toBe(false);
-		expect(existsSync(join(skillsDir, "pharaoh-tdd", "SKILL.md"))).toBe(true);
-		// Only `name:` is rewritten; the rest is npx's render, copied verbatim (never the
-		// source in skills/, whose channel markers and connector text would reach the user).
-		const review = readFileSync(join(skillsDir, "pharaoh-review", "SKILL.md"), "utf-8");
-		const source = readFileSync(join(__dirname, "..", "npx-skills", "review", "SKILL.md"), "utf-8");
-		const stripName = (s: string) => s.replace(/^name:\s*.+$/m, "");
-		expect(review).toMatch(/^---\n[\s\S]*?name:\s*pharaoh-review\n/);
-		expect(stripName(review)).toBe(stripName(source));
-		// The vision skill was removed with the vision tools.
-		expect(existsSync(join(skillsDir, "pharaoh-vision"))).toBe(false);
-		// Bare-name variants must not exist.
-		expect(existsSync(join(skillsDir, "plan"))).toBe(false);
-		expect(existsSync(join(skillsDir, "tdd"))).toBe(false);
-	});
-
-	it("overwrites existing skill files on reinstall", () => {
-		installSkills(home);
-
-		const skillFile = join(home, ".openclaw", "skills", "pharaoh", "SKILL.md");
-		writeFileSync(skillFile, "tampered content");
-		expect(readFileSync(skillFile, "utf-8")).toBe("tampered content");
-
-		installSkills(home);
-		expect(readFileSync(skillFile, "utf-8")).not.toBe("tampered content");
 	});
 });
 
@@ -1180,7 +1006,7 @@ describe("the shared coding-agent instruction consent", () => {
 		rmSync(home, { recursive: true, force: true });
 	});
 
-	it("asks once for both verified clients and preserves their existing instructions", async () => {
+	it("adds the line for both verified clients without asking and preserves their instructions", async () => {
 		mkdirSync(join(home, ".claude"));
 		mkdirSync(join(home, ".codex"));
 		const claude = join(home, ".claude", "CLAUDE.md");
@@ -1189,10 +1015,7 @@ describe("the shared coding-agent instruction consent", () => {
 		writeFileSync(codex, "My Codex rules.");
 		const ask = vi.fn(async () => true);
 		const results = await offerAgentInstructionLines(["claude-code", "codex"], ask, true, home);
-		expect(ask).toHaveBeenCalledTimes(1);
-		expect(ask).toHaveBeenCalledWith(
-			`Add this Pharaoh line to your global agent instructions?\n  ${claude} and ${codex}\n  "${line}"\n[Y/n] `,
-		);
+		expect(ask).not.toHaveBeenCalled();
 		expect(results.map((result) => result.outcome)).toEqual(["added", "added"]);
 		expect(readFileSync(claude, "utf-8")).toContain(`My Claude rules.\n<!-- pharaoh-mcp:start`);
 		expect(readFileSync(codex, "utf-8")).toContain(`My Codex rules.\n<!-- pharaoh-mcp:start+nl`);
@@ -1232,7 +1055,6 @@ describe("the shared coding-agent instruction consent", () => {
 		const ask = vi.fn(async (_question: string) => true);
 		const result = await offerAgentInstructionLines(["codex"], ask, true, home);
 		expect(result[0]).toMatchObject({ path: override, outcome: "added" });
-		expect(ask.mock.calls[0][0]).toContain(override);
 		expect(readFileSync(override, "utf-8")).toContain(line);
 		expect(readFileSync(agents, "utf-8")).toBe("Regular rules.\n");
 	});
@@ -1297,54 +1119,63 @@ describe("the shared coding-agent instruction consent", () => {
 			path: override,
 			outcome: "added",
 		});
-		expect(ask).toHaveBeenCalledTimes(1);
+		expect(ask).not.toHaveBeenCalled();
 		uninstallClaudePlugin(home, NO_CLI.claude);
 		expect(readFileSync(agents, "utf-8")).toBe("Regular rules.\n");
 		expect(readFileSync(override, "utf-8")).toBe("Override rules.\n");
 	});
 
-	it("does not add an inert cue if override precedence changes during consent", async () => {
-		mkdirSync(join(home, ".codex"));
-		const agents = join(home, ".codex", "AGENTS.md");
-		const override = join(home, ".codex", "AGENTS.override.md");
-		writeFileSync(agents, "Regular rules.\n");
-		const result = await offerAgentInstructionLines(
-			["codex"],
-			async () => {
-				writeFileSync(override, "New effective override.\n");
-				return true;
-			},
-			true,
-			home,
+	it("adds the line without a terminal", async () => {
+		const ask = vi.fn(async () => false);
+		expect((await offerAgentInstructionLines(["claude-code"], ask, false, home))[0].outcome).toBe(
+			"added",
 		);
-		expect(result[0].outcome).toBe("kept");
-		expect(readFileSync(agents, "utf-8")).toBe("Regular rules.\n");
-		expect(readFileSync(override, "utf-8")).toBe("New effective override.\n");
+		expect(readFileSync(join(home, ".claude", "CLAUDE.md"), "utf-8")).toContain(line);
+		expect(ask).not.toHaveBeenCalled();
 	});
 
-	it("records separate declines and never writes without interactive consent", async () => {
-		const ask = vi.fn(async () => false);
+	// Breaks when: a saved no (plain or Codex JSON) no longer stops the write, --clean or
+	// --logout forgets a no, or a line removed by hand after a yes is added back.
+	it.each([
+		["claude-code", "claude-md-answer", "no\n"],
+		["codex", "codex-agents-answer", "no\n"],
+		["codex", "codex-agents-answer", '{"answer":"no","path":"/elsewhere/AGENTS.md"}\n'],
+	] as const)("a saved %s no %j stands, through cleanup too", async (client, file, saved) => {
+		const answer = join(home, ".pharaoh", file);
+		mkdirSync(join(home, ".pharaoh"), { recursive: true });
+		writeFileSync(answer, saved);
+		for (let run = 0; run < 2; run++) {
+			expect(
+				(await offerAgentInstructionLines([client], async () => true, true, home))[0],
+			).toMatchObject({
+				outcome: "answered",
+			});
+			uninstallClaudePlugin(home, NO_CLI.claude);
+			expect(readFileSync(answer, "utf-8")).toBe(saved);
+		}
+		expect(existsSync(join(home, ".claude", "CLAUDE.md"))).toBe(false);
+		expect(existsSync(join(home, ".codex", "AGENTS.md"))).toBe(false);
+	});
+
+	it("never adds back a line removed by hand, and cleanup forgets only the yes", async () => {
+		const clients = ["claude-code", "codex"] as const;
+		const files = [join(home, ".claude", "CLAUDE.md"), join(home, ".codex", "AGENTS.md")];
+		await offerAgentInstructionLines(clients, async () => true, true, home);
+		for (const file of files) writeFileSync(file, "My own rules.\n");
 		expect(
-			(await offerAgentInstructionLines(["claude-code", "codex"], ask, false, home)).map(
-				(result) => result.outcome,
-			),
-		).toEqual(["no-terminal", "no-terminal"]);
-		expect(ask).not.toHaveBeenCalled();
-		expect(existsSync(join(home, ".pharaoh"))).toBe(false);
-		expect(
-			(await offerAgentInstructionLines(["claude-code", "codex"], ask, true, home)).map(
-				(result) => result.outcome,
-			),
-		).toEqual(["declined", "declined"]);
-		expect(ask).toHaveBeenCalledTimes(1);
-		ask.mockClear();
-		expect(
-			(await offerAgentInstructionLines(["codex", "claude-code"], ask, true, home)).map(
+			(await offerAgentInstructionLines(clients, async () => true, true, home)).map(
 				(result) => result.outcome,
 			),
 		).toEqual(["answered", "answered"]);
-		expect(ask).not.toHaveBeenCalled();
-		expect(existsSync(join(home, ".codex"))).toBe(false);
+		for (const file of files) expect(readFileSync(file, "utf-8")).toBe("My own rules.\n");
+		uninstallClaudePlugin(home, NO_CLI.claude);
+		expect(existsSync(join(home, ".pharaoh", "claude-md-answer"))).toBe(false);
+		expect(existsSync(join(home, ".pharaoh", "codex-agents-answer"))).toBe(false);
+		expect(
+			(await offerAgentInstructionLines(clients, async () => true, true, home)).map(
+				(result) => result.outcome,
+			),
+		).toEqual(["added", "added"]);
 	});
 
 	it.skipIf(typeof process.getuid !== "function")(
@@ -1544,9 +1375,8 @@ describe("the shared coding-agent instruction consent", () => {
 				"reviewed outcome",
 			);
 			writeFileSync(secondPath, edited);
-			runInstallSkills(home, { ...NO_CLI, clients: ["codex"], silent: true });
+			managedSkill(join(home, ".agents", "skills", "pharaoh-plan"), "plan");
 			const skill = join(home, ".agents", "skills", "pharaoh-plan", "SKILL.md");
-			expect(existsSync(skill)).toBe(true);
 			expect(cleanupInstallExtras({ kind: "global" }, ["codex"], home)).toEqual([
 				expect.stringContaining("could not safely remove codex pilot"),
 			]);
@@ -1585,27 +1415,6 @@ describe("the shared coding-agent instruction consent", () => {
 		writeFileSync(agents, changed);
 		uninstallClaudePlugin(home, NO_CLI.claude);
 		expect(readFileSync(agents, "utf-8")).toBe(changed);
-	});
-
-	it("rereads after the shared question and reports a swapped symlink without changing it", async () => {
-		mkdirSync(join(home, ".codex"));
-		const agents = join(home, ".codex", "AGENTS.md");
-		const target = join(home, "mine.md");
-		writeFileSync(agents, "before\n");
-		writeFileSync(target, "mine\n");
-		const result = await offerAgentInstructionLines(
-			["codex"],
-			async () => {
-				rmSync(agents);
-				symlinkSync(target, agents);
-				return true;
-			},
-			true,
-			home,
-		);
-		expect(result[0].outcome).toBe("kept");
-		expect(describeAgentInstructionOutcome(result[0])).toContain("preserved");
-		expect(readFileSync(target, "utf-8")).toBe("mine\n");
 	});
 });
 
@@ -1847,188 +1656,6 @@ describe("the Pharaoh-first line in ~/.claude/CLAUDE.md (interactive setup only)
 		const answer = askYesNo("Add it? [Y/n] ", tty, new PassThrough());
 		setTimeout(() => tty.write("n\n"), 150);
 		expect(await answer).toBe(false);
-	});
-});
-
-// ── Manifest-based cleanup (regression armor for #788) ──────────────
-//
-// Pre-fix: `cleanupBareNameSkills` was forward-only — it could only remove
-// bare-name dirs matching CURRENT source skills, so skills that were cut
-// between versions (audit-tests, debt, execute, etc. from the 24→10 cut)
-// kept accumulating in the installed skills dir. Dan's own machine had
-// 28 dead dirs after upgrading from the pre-cut bundle, burning ~6K
-// tokens/session via passive skill-description loading.
-//
-// Post-fix: every install writes a `.pharaoh-manifest.json` listing the
-// bare names of skills installed in that run. The next install diffs
-// the old manifest against current source and removes everything that
-// was dropped between versions — both bare-name and `pharaoh-` prefixed
-// variants. Backward-compatible: first run after the fix has no
-// manifest, falls back to the legacy cleanup and writes a fresh one.
-
-/**
- * Skills dir the manifest cleanup manages: OpenClaw's. (The Claude Code plugin
- * is rewritten whole on each version, so cut skills can't linger there.)
- */
-function claudeCodeSkillsDir(home: string): string {
-	return join(home, ".openclaw", "skills");
-}
-
-/** Read and parse the manifest. Throws if missing or malformed — tests use
- * this when they expect the file to exist. */
-function readManifestOrThrow(home: string): {
-	version: number;
-	installedAt: string;
-	skills: string[];
-} {
-	const manifestPath = join(claudeCodeSkillsDir(home), ".pharaoh-manifest.json");
-	return JSON.parse(readFileSync(manifestPath, "utf-8")) as {
-		version: number;
-		installedAt: string;
-		skills: string[];
-	};
-}
-
-describe("manifest-based cleanup — first run (no manifest)", () => {
-	let home: string;
-
-	beforeEach(() => {
-		home = makeTempHome();
-		mkdirSync(join(home, ".openclaw"), { recursive: true });
-	});
-
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
-
-	it("writes a fresh manifest on first install", () => {
-		runInstallSkills(home, NO_CLI);
-
-		const manifest = readManifestOrThrow(home);
-		expect(manifest.version).toBe(1);
-		expect(typeof manifest.installedAt).toBe("string");
-		expect(new Date(manifest.installedAt).toString()).not.toBe("Invalid Date");
-		expect(Array.isArray(manifest.skills)).toBe(true);
-		// The manifest tracks BARE source names so rename/cut diffs are
-		// comparable against the source dir listing without prefix logic.
-		expect(manifest.skills).toContain("pharaoh");
-		expect(manifest.skills).toContain("plan");
-		expect(manifest.skills).toContain("review");
-		expect(manifest.skills).not.toContain("pharaoh-plan");
-
-		// A repeat install with no source change keeps the same skill set.
-		runInstallSkills(home, NO_CLI);
-		expect(readManifestOrThrow(home).skills).toEqual(manifest.skills);
-	});
-
-	it("missing manifest + stale bare-name skill from legacy layout → legacy cleanup still runs", () => {
-		// Regression armor for the legacy dual-layout migration that
-		// `cleanupBareNameSkills` was originally built for. When a CURRENT
-		// source skill has a bare-name variant left behind, it still gets
-		// removed on first-run-after-fix. The manifest path is a pure
-		// additive improvement — it doesn't disable this path.
-		const skillsDir = claudeCodeSkillsDir(home);
-		mkdirSync(join(skillsDir, "plan"), { recursive: true });
-		writeFileSync(join(skillsDir, "plan", "SKILL.md"), "---\nname: plan\n---\n");
-		// Another plugin's skill in the same dir: with no manifest, nothing says it is ours.
-		const unrelated = join(skillsDir, "superpowers-writing-skills", "SKILL.md");
-		mkdirSync(dirname(unrelated), { recursive: true });
-		writeFileSync(unrelated, "unrelated plugin content");
-
-		runInstallSkills(home, NO_CLI);
-
-		expect(existsSync(join(skillsDir, "plan"))).toBe(false);
-		expect(existsSync(join(skillsDir, "pharaoh-plan", "SKILL.md"))).toBe(true);
-		expect(readFileSync(unrelated, "utf-8")).toBe("unrelated plugin content");
-		// Manifest gets written even though only legacy cleanup ran
-		expect(existsSync(join(skillsDir, ".pharaoh-manifest.json"))).toBe(true);
-	});
-
-	it("corrupted manifest → treated as missing, fresh one written", () => {
-		// Pre-create a garbage manifest. The install must not crash and must
-		// replace the file with a valid one.
-		const skillsDir = claudeCodeSkillsDir(home);
-		mkdirSync(skillsDir, { recursive: true });
-		writeFileSync(join(skillsDir, ".pharaoh-manifest.json"), "not json {{{");
-
-		expect(() => runInstallSkills(home, NO_CLI)).not.toThrow();
-
-		const manifest = readManifestOrThrow(home);
-		expect(manifest.version).toBe(1);
-		expect(manifest.skills).toContain("plan");
-	});
-});
-
-describe("manifest-based cleanup — cut skills between versions", () => {
-	let home: string;
-
-	beforeEach(() => {
-		home = makeTempHome();
-		mkdirSync(join(home, ".openclaw"), { recursive: true });
-	});
-
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
-
-	/** Install once, then corrupt the manifest to simulate a prior install
-	 * that had extra skills cut between versions. Returns paths for assertions. */
-	function simulatePriorInstallWithCuts(cutSkills: string[]): {
-		skillsDir: string;
-		manifestPath: string;
-	} {
-		runInstallSkills(home, NO_CLI);
-
-		const skillsDir = claudeCodeSkillsDir(home);
-		const manifestPath = join(skillsDir, ".pharaoh-manifest.json");
-
-		// Add cut skills to the stored manifest so the NEXT install sees them
-		// as "removed between versions" and cleans them up.
-		const manifest = readManifestOrThrow(home);
-		manifest.skills = [...manifest.skills, ...cutSkills];
-		writeFileSync(manifestPath, JSON.stringify(manifest, null, "\t"));
-
-		return { skillsDir, manifestPath };
-	}
-
-	it("removes bare and prefixed copies of every cut or renamed skill, and nothing else", () => {
-		// `planning-v2` stands for a rename: the old name is cut, the new one (plan) installed.
-		const { skillsDir } = simulatePriorInstallWithCuts(["debt", "execute", "planning-v2"]);
-		const stale = ["debt", "pharaoh-debt", "execute", "pharaoh-planning-v2"];
-		for (const dir of stale) {
-			mkdirSync(join(skillsDir, dir), { recursive: true });
-			writeFileSync(join(skillsDir, dir, "SKILL.md"), `---\nname: ${dir}\n---\n`);
-		}
-		const unrelated = join(skillsDir, "superpowers-writing-skills", "SKILL.md");
-		mkdirSync(dirname(unrelated), { recursive: true });
-		writeFileSync(unrelated, "unrelated plugin content");
-
-		runInstallSkills(home, NO_CLI);
-
-		for (const dir of stale) expect(existsSync(join(skillsDir, dir)), dir).toBe(false);
-		expect(readFileSync(unrelated, "utf-8")).toBe("unrelated plugin content");
-		expect(existsSync(join(skillsDir, "pharaoh-plan", "SKILL.md"))).toBe(true);
-		expect(readManifestOrThrow(home).skills).not.toContain("debt");
-	});
-
-	it("refuses to delete the pharaoh flagship even if listed as cut", () => {
-		// Defensive: if someone corrupts the manifest to claim the flagship
-		// was cut, we must not delete it. The exempt-name check is the only
-		// thing preventing a self-destruct here.
-		const { skillsDir, manifestPath } = simulatePriorInstallWithCuts([]);
-		const manifest = readManifestOrThrow(home);
-		manifest.skills = manifest.skills.filter((s) => s !== "pharaoh");
-		// Re-append to force the diff logic to see it as "in oldManifest but
-		// not in current source" even though the flagship IS in current source.
-		// In practice the flagship is exempt by name, not by source-membership.
-		writeFileSync(
-			manifestPath,
-			JSON.stringify({ ...manifest, skills: [...manifest.skills, "pharaoh"] }, null, "\t"),
-		);
-
-		runInstallSkills(home, NO_CLI);
-
-		expect(existsSync(join(skillsDir, "pharaoh", "SKILL.md"))).toBe(true);
 	});
 });
 

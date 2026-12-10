@@ -234,6 +234,14 @@ export function describeRuntimeDisable(
 	}
 }
 
+/** Why a client's runtime analytics are off, for the human-readable status line. */
+function offReason({ client, offReason }: { client: string; offReason?: string }): string {
+	if (offReason === "turned_off") return " (turned off)";
+	if (offReason === "not_enabled")
+		return ` (not enabled on this machine: run --runtime-enable --client ${client} to turn it on)`;
+	return "";
+}
+
 /** Run one explicit consent, revocation, status or owner-profile command. */
 export async function runRuntimeCommand(args: string[]): Promise<number> {
 	const parsed = parseRuntimeArgs(args);
@@ -251,7 +259,7 @@ export async function runRuntimeCommand(args: string[]): Promise<number> {
 		else
 			for (const entry of status)
 				printLines(
-					`${entry.client}: ${entry.consent};${entry.activation ? ` selected activation ${entry.activation};` : ""} receipt coverage ${entry.receiptCoverage}; token coverage ${entry.tokenCoverage}.`,
+					`${entry.client}: ${entry.consent}${offReason(entry)};${entry.activation ? ` selected activation ${entry.activation};` : ""} receipt coverage ${entry.receiptCoverage}; token coverage ${entry.tokenCoverage}.`,
 				);
 		return 0;
 	}

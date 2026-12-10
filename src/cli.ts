@@ -287,7 +287,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		} else {
 			const credentials = originBoundRefresh(server);
 			const auth = await credentials.load();
-			if (!auth || !auth.ok) {
+			if (!auth?.ok) {
 				return authFailure(auth ? auth.action : "reauth");
 			}
 			mask.remember(auth.creds);

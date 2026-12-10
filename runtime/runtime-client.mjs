@@ -497,12 +497,16 @@ export function runtimeStatus(client, options = {}) {
 	let status;
 	let disabled;
 	let enrollment;
+	// offReason is only reported when the consent reads finished (or nothing exists yet):
+	// unreadable or unsafe state must never be read as "never enabled".
+	let choiceKnown = false;
 	try {
 		privatePath(join(options.home ?? homedir(), ".pharaoh"), true);
 		privatePath(root(options), true);
 		pending = readRuntimeJSON(join(root(options), pendingName(client, options)));
 		disabled = readChoice(client, options)?.disabled;
 		enrollment = readEnrollment(client, options);
+		choiceKnown = true;
 		privatePath(clientDirectory(client, options), true);
 		status = readRuntimeJSON(join(clientDirectory(client, options), statusName(client, options)));
 		if (
@@ -513,18 +517,22 @@ export function runtimeStatus(client, options = {}) {
 			(status.expiresAt === null || Date.parse(status.expiresAt) > time(options))
 		)
 			state = status;
-	} catch {
-		/* Doctor reports finite status only. */
+	} catch (error) {
+		/* Doctor reports finite status only. A missing runtime root means nothing was ever recorded. */
+		if (error?.code === "ENOENT") choiceKnown = true;
 	}
+	const consent =
+		state || enrollment
+			? "active"
+			: validIdentity(pending)
+				? "revocation_pending"
+				: status && !disabled
+					? "paused"
+					: "off";
 	return {
-		consent:
-			state || enrollment
-				? "active"
-				: validIdentity(pending)
-					? "revocation_pending"
-					: status && !disabled
-						? "paused"
-						: "off",
+		consent,
+		// Why consent is off: a recorded choice (--skip-runtime, --runtime-revoke) or never enabled.
+		...(consent === "off" && choiceKnown && { offReason: disabled ? "turned_off" : "not_enabled" }),
 		...((state || enrollment) && {
 			installationId: (state || enrollment).installationId,
 			generation: (state || enrollment).generation,

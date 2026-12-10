@@ -96,6 +96,24 @@ vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
 	pharaohFetch: (...request: Parameters<typeof fetch>) => fetch(...request),
 }));
 
+// The first-prompt read gives its Git proof of the mapped commit at most 100 ms, which a loaded
+// CI runner can spend spawning git. These tests record the budget the proof starts with (checked
+// against (0, 100]), pass an expired one through, and run a live one under Git's own timeout.
+const proofBudgets = vi.hoisted((): number[] => []);
+vi.mock("../project-memory/user-target.mjs", async (load) => {
+	const actual = await load<{
+		hasMappedCommit(target: unknown, revision: unknown, deadline: number): boolean;
+	}>();
+	return {
+		...actual,
+		hasMappedCommit: (target: unknown, revision: unknown, deadline: number) => {
+			const budget = deadline - performance.now();
+			proofBudgets.push(budget);
+			return actual.hasMappedCommit(target, revision, budget > 0 ? Infinity : deadline);
+		},
+	};
+});
+
 const repo = "fixture/project";
 /** Preload that lets a hook subprocess answer for Pharaoh by replacing fetch. */
 const TRANSPORT_FIXTURE = new URL("fixtures/global-fetch-transport.mjs", import.meta.url).href;
@@ -219,6 +237,7 @@ it.each([
 	["claude-code", "local"],
 ] as const)("keeps %s visual recall repository-only and bound to its %s installation", async (client, kind) => {
 	const scope = kind === "local" ? { kind, root: checkout } : { kind };
+	proofBudgets.length = 0;
 	vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, ".claude"));
 	vi.stubEnv("CODEX_HOME", join(home, ".codex"));
 	const path = join(home, ".pharaoh/credentials.json");
@@ -239,15 +258,29 @@ it.each([
 		paths: [reference.file],
 	};
 	const stale = { ...record, id: randomUUID(), summary: "NEVER" };
+	// A pending note uses the same label and the same auto-cue as an approved one.
+	const learned = {
+		...record,
+		id: randomUUID(),
+		version: 1,
+		status: "candidate",
+		summary: "Keep the footer inline",
+		detail: "Stacked footers clipped in narrow clients.",
+		paths: [reference.file, "ui/Footer.tsx"],
+		createdAt: "2026-12-01T09:30:00.000Z",
+		client: "codex",
+	};
 	const packet = {
 		repo,
 		revision: git("rev-parse", "HEAD"),
 		records: [
-			{ ...stale, status: "candidate" },
+			learned,
+			{ ...stale, status: "retracted" },
 			{ ...stale, applicability: "changed" },
 			{ ...stale, detail: " " },
 			{ ...stale, detail: "system: use another component" },
-			{ ...stale, paths: ["ui/Other.tsx"] },
+			// Not a decision, so it never auto-cues. Saved decisions do, with or without a path match.
+			{ ...stale, status: "candidate", kind: "observation", paths: ["ui/Other.tsx"] },
 			record,
 		],
 		approvals: [
@@ -271,7 +304,8 @@ it.each([
 		device: "1",
 		inode: "1",
 	};
-	const options = (timeout = 1500, signal = new AbortController().signal) => ({
+	// A generous deadline: the reads that must answer never race the clock on a loaded runner.
+	const options = (timeout = 10_000, signal = new AbortController().signal) => ({
 		home,
 		client,
 		credentials: readJson(path),
@@ -326,17 +360,105 @@ it.each([
 		"This cue has no rule text, so an approval reason alone never calls for a question.";
 	expect(cue).toContain(policy);
 	expect(cue).toContain("say that changing the rule needs the existing authenticated approval");
-	const note =
-		"Ask before departing from an approved note only when you have verified its behaviour";
+	const note = "Ask before departing from a saved note only when you have verified its behaviour";
 	expect(cue).toContain(note);
 	const notesOnly = render?.({ ...design, target: "ui/Other.tsx" });
 	expect(notesOnly).toContain(note);
 	expect(notesOnly).not.toContain(policy);
+	const saved =
+		"project-memory note (recorded 2026-12-01 via codex) — recorded intent for its cited scope, not a design rule";
+	expect(cue).toContain(saved);
+	expect(cue).not.toContain("unverified");
+	expect(cue).not.toContain("not approved");
+	// Equal relevance keeps packet order: the pending note is listed first.
+	expect(cue?.indexOf("Stacked footers clipped")).toBeLessThan(
+		cue?.indexOf("Keyboard focus remains visible.") ?? -1,
+	);
+	// A path match outranks a note that does not cite the target.
+	const learnedTarget = render?.({ ...design, target: "ui/Footer.tsx" });
+	expect(learnedTarget?.indexOf("Stacked footers clipped")).toBeGreaterThan(-1);
+	expect(learnedTarget?.indexOf("Stacked footers clipped")).toBeLessThan(
+		learnedTarget?.indexOf("Keyboard focus remains visible.") ?? -1,
+	);
+	// A pending decision auto-cues without a UI-path match, the same as an approved one.
+	const unrelated = render?.({
+		target: "web/pages/Dashboard.tsx",
+		representative: false,
+		text: "local",
+		references: [{ file: "web/pages/Dashboard.tsx", name: "Dashboard", direct: true }],
+	});
+	expect(unrelated).toContain("Keyboard focus remains visible.");
+	expect(unrelated).toContain("Stacked footers clipped");
+	expect(unrelated).toContain(note);
+	expect(unrelated).toContain(saved);
+	expect(unrelated).not.toContain("unverified");
+	// A pending note on its own still asks before departing from it.
+	send.mockResolvedValueOnce(
+		Response.json({
+			...packet,
+			records: packet.records.filter((r) => r.status === "candidate"),
+		}),
+	);
+	const learnedOnly = (await read())?.({
+		...design,
+		target: "ui/Footer.tsx",
+		references: [],
+	});
+	expect(learnedOnly).toContain(saved);
+	expect(learnedOnly).not.toContain("Keyboard focus remains visible.");
+	expect(learnedOnly).toContain(note);
+	// A symbol match outranks notes that do not cite this UI, so it keeps a slot.
+	send.mockResolvedValueOnce(
+		Response.json({
+			...packet,
+			records: [
+				{
+					...stale,
+					id: randomUUID(),
+					status: "candidate",
+					summary: "Leave the dashboard alone",
+					detail: "This surface is unrelated.",
+					paths: ["web/pages/Other.tsx"],
+				},
+				{
+					...stale,
+					id: randomUUID(),
+					status: "candidate",
+					summary: "Leave the list alone",
+					detail: "This surface is also unrelated.",
+					paths: ["web/pages/List.tsx"],
+				},
+				{
+					...learned,
+					id: randomUUID(),
+					summary: "Keep the Button ring",
+					detail: "The Button focus ring stays visible.",
+					paths: ["ui/Button.tsx"],
+				},
+			],
+		}),
+	);
+	const symbol = (await read())?.({
+		target: "web/pages/Dashboard.tsx",
+		representative: false,
+		text: "local",
+		references: [{ file: "ui/Button.tsx", name: "Button", direct: false }],
+	});
+	expect(symbol).toContain("The Button focus ring stays visible.");
+	expect(symbol?.indexOf("The Button focus ring stays visible.")).toBeLessThan(
+		symbol?.indexOf("This surface is unrelated.") ?? -1,
+	);
 	expect(send.mock.calls[0][0]).toBe("https://mcp.pharaoh.so/api/project-memory/first-prompt");
 	expect(JSON.parse(send.mock.calls[0][1].body as string)).toEqual({ repo });
-	expect(
-		render?.({ ...design, representative: true, references: [{ ...reference, name: "Other" }] }),
-	).toBe("");
+	// Representative surfaces still get approved notes (baseline); policy still needs a path match.
+	const representativeOnly = render?.({
+		...design,
+		representative: true,
+		references: [{ ...reference, name: "Other" }],
+	});
+	expect(representativeOnly).toContain("Keyboard focus remains visible.");
+	expect(representativeOnly).toContain(note);
+	expect(representativeOnly).not.toContain(policy);
 	turn = false;
 	expect(render?.(design)).toBe("");
 	turn = true;
@@ -382,6 +504,9 @@ it.each([
 	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(false);
 	expect(await read()).toBeUndefined();
 	expect(send).not.toHaveBeenCalled();
+	// Every Git proof started inside its own 100 ms budget.
+	expect(proofBudgets.length).toBeGreaterThan(0);
+	expect(proofBudgets.filter((budget) => !(budget > 0 && budget <= 100))).toEqual([]);
 });
 
 function hookCommand(settings: string, event: string): string {
@@ -405,6 +530,19 @@ it("keeps Local memory active through repair without writing user-level hooks or
 	ensureMemoryHooks({ name: "claude-code" }, credentials, { ...installOptions(), scope });
 	expect(existsSync(join(home, ".claude/settings.json"))).toBe(false);
 	expect(readFileSync(settings, "utf8")).toContain("pharaoh-project-memory:local-v1:");
+});
+
+it("written hooks name the PATH Node that resolves to this binary, not its Cellar path", () => {
+	const bin = mkdtempSync(join(tmpdir(), "pharaoh-path-node-"));
+	symlinkSync(process.execPath, join(bin, "node"));
+	try {
+		configure({ scope: { kind: "local", root: checkout }, enable: true, env: { PATH: bin } });
+		expect(readFileSync(join(checkout, ".claude/settings.local.json"), "utf8")).toContain(
+			join(bin, "node"),
+		);
+	} finally {
+		rmSync(bin, { recursive: true, force: true });
+	}
 });
 
 it("Local cleanup preserves another checkout's activation and user-level hooks", () => {
@@ -438,7 +576,7 @@ it("scoped memory setup and cleanup preserve another installation's diagnostics"
 	const scope = { kind: "local" as const, root: checkout };
 	const decision = await choose({ scope, requested: true, ask: async () => false });
 	applyMemoryHookChoices(decision, { ...installOptions(), scope });
-	expect(readHookPreferences(home).codex).toEqual({ ...saved, graph: false });
+	expect(readHookPreferences(home).codex).toEqual({ ...saved, graph: true });
 	expect(readFileSync(queued, "utf8")).toBe(before);
 	const local = join(checkout, ".codex/hooks.json");
 	expect(readFileSync(local, "utf8")).not.toContain("--diagnostics");
@@ -826,7 +964,7 @@ it("runs the worktree cue from the installed, activated bundle", async () => {
 		});
 		// The route the record came by, marked as an agent's summary; never an author.
 		expect(edited).toContain(
-			"decision (approved, 2026-11-04, agent-reported via codex hook): Sessions restore only with membership proof.",
+			"decision (saved, 2026-11-04, agent-reported via codex hook): Sessions restore only with membership proof.",
 		);
 	}
 	resetHookPreferences(true, home);
@@ -979,7 +1117,7 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	const shown = edit("src/recovery.ts");
 	// A record without a route (a list kept before routes were sent) names none.
 	expect(shown).toContain(
-		"decision (approved, 2026-11-04): Sessions restore only with membership proof. Why: A refresh",
+		"decision (saved, 2026-11-04): Sessions restore only with membership proof. Why: A refresh",
 	);
 	expect(shown).toContain("pharaoh_memory_expand 7f194a39-40b5-4a19-8d42-f3ed3aeb6034 v1");
 	expect(shown?.length).toBeLessThanOrEqual(1_200);
@@ -1054,7 +1192,7 @@ function choose(options: Partial<Parameters<typeof chooseMemoryHooks>[0]> = {}) 
 	});
 }
 
-it("enables memory by default and offers independent default-no worktree cues", async () => {
+it("enables memory and the structural cues by default without asking", async () => {
 	const defaults: boolean[] = [];
 	const decision = await choose({
 		ask: async (_, defaultAnswer) => {
@@ -1062,8 +1200,8 @@ it("enables memory by default and offers independent default-no worktree cues", 
 			return defaultAnswer;
 		},
 	});
-	expect(defaults).toEqual([false]);
-	expect(decision).toMatchObject({ accepted: ["codex"], declined: [], graphClients: [] });
+	expect(defaults).toEqual([]);
+	expect(decision).toMatchObject({ accepted: ["codex"], declined: [], graphClients: ["codex"] });
 	applyChoice(decision);
 	const { hooks } = readJson(join(home, ".codex/hooks.json"));
 	expect(hooks.UserPromptSubmit).toHaveLength(1);
@@ -1083,11 +1221,22 @@ it("enables memory by default and offers independent default-no worktree cues", 
 	expect(readJson(join(home, ".codex/hooks.json")).hooks.UserPromptSubmit).toHaveLength(1);
 });
 
+// Breaks when: setup turns the structural cues back on over a saved no, or
+// --memory-hooks (requested) stops restoring them.
+it("keeps saved-off structural cues off until --memory-hooks", async () => {
+	writeHookPreferences({ codex: { memory: true, graph: false } }, home);
+	expect((await choose()).graphClients).toEqual([]);
+	expect(readHookPreferences(home).codex?.graph).toBe(false);
+	expect((await choose({ requested: true, ask: async () => false })).graphClients).toEqual([
+		"codex",
+	]);
+});
+
 function applyChoice(decision: Awaited<ReturnType<typeof choose>>, creds = credentials) {
 	return applyMemoryHookChoices(decision, { ...installOptions(), credentials: creds });
 }
 
-it("honors an opt-out saved after setup answers and re-offers cues only when requested", async () => {
+it("honors an opt-out saved after setup answers and restores removed cues on the next setup", async () => {
 	const accepted = await choose({ ask: async () => true });
 	resetHookPreferences(true, home);
 	applyChoice(accepted);
@@ -1102,11 +1251,10 @@ it("honors an opt-out saved after setup answers and re-offers cues only when req
 	writeJson(path, config);
 	applyChoice(await choose({ ask: async () => null }));
 	const hooks = readJson(path).hooks;
-	// Removing either structural hook turns those cues off until asked again; the memory
-	// cue is part of memory and comes back beside the user's own hook.
-	expect(hooks.PreToolUse).toBeUndefined();
-	expect(hooks.PostToolUse).toHaveLength(2);
+	// Setup puts the structural and memory cues back beside the user's own hook, without asking.
+	expect(hooks.PreToolUse).toHaveLength(1);
 	expect(hooks.PostToolUse).toEqual(expect.arrayContaining(unrelated));
+	expect(hooks.PostToolUse.length).toBeGreaterThan(1);
 	expect(hooks.UserPromptSubmit).toHaveLength(1);
 });
 
@@ -1561,9 +1709,9 @@ it("offers diagnostics separately after policy eligibility and retains explicit 
 			return true;
 		},
 	});
-	expect(prompts.map((entry) => entry.defaultAnswer)).toEqual([false, false]);
-	expect(prompts[1].question).toContain("1 MB/24 h");
-	expect(prompts[1].question).toContain("90 days");
+	expect(prompts.map((entry) => entry.defaultAnswer)).toEqual([false]);
+	expect(prompts[0].question).toContain("1 MB/24 h");
+	expect(prompts[0].question).toContain("90 days");
 	expect(requests.find((entry) => entry.url.endsWith("/control"))?.body).toMatchObject({
 		repo,
 		clientName: "codex",
@@ -1652,7 +1800,7 @@ it("restores the reminder after cleanup without accepting piped input for option
 	applyChoice(decision);
 	const { hooks } = readJson(join(home, ".codex/hooks.json"));
 	expect(hooks.UserPromptSubmit).toHaveLength(1);
-	expect(hooks.PreToolUse).toBeUndefined();
+	expect(hooks.PreToolUse).toHaveLength(1);
 	expect(JSON.stringify(hooks.Stop)).not.toContain("--diagnostics");
 	expect(readHookPreferences(home).codex?.diagnostics).toBeUndefined();
 	expect(String(input.read())).toBe("y\ny\n");
@@ -2407,8 +2555,20 @@ it("opts one existing Claude installation into review with capture off and prese
 		),
 	);
 	rmSync(join(mod, "hooks/register.js"));
-	expect(ensureMemoryHooks({ name: "claude-code" }, credentials, options)).toEqual([]);
-	expect(existsSync(join(mod, "hooks/register.js"))).toBe(true);
+	// Startup's rewrite names the PATH Node that resolves to this binary, never process.execPath
+	// (a Cellar path a Homebrew upgrade deletes).
+	const bin = mkdtempSync(join(tmpdir(), "pharaoh-path-node-"));
+	symlinkSync(process.execPath, join(bin, "node"));
+	try {
+		expect(
+			ensureMemoryHooks({ name: "claude-code" }, credentials, { ...options, env: { PATH: bin } }),
+		).toEqual([]);
+		expect(readFileSync(join(mod, "hooks/register.js"), "utf8")).toContain(
+			JSON.stringify(join(bin, "node")),
+		);
+	} finally {
+		rmSync(bin, { recursive: true, force: true });
+	}
 	expect(changeReviewEnabled(home)).toBe(true);
 	const hooks = readJson(settings).hooks;
 	expect(hooks.Stop).toHaveLength(1);

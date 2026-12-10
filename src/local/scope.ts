@@ -626,7 +626,7 @@ function trackedPaths(output: string, rejectSparse = false) {
 	for (const row of output.split("\0")) {
 		if (!row) continue;
 		const match = /^(\d{6}) [a-f\d]+ ([0-3])\t([\s\S]+)$/.exec(row);
-		if (!match || match[2] !== "0" || (rejectSparse && match[1] === "040000")) return;
+		if (match?.[2] !== "0" || (rejectSparse && match[1] === "040000")) return;
 		if (match[1] === "100644" || match[1] === "100755") files.add(match[3]);
 		else nonRegular.add(match[3]);
 		if (match[1] === "160000") gitlinks.add(match[3]);
@@ -849,7 +849,7 @@ function posixInventoryNames(layout: GitLayout, deadline: number): string[] | un
 		if (prefix === undefined) return paths;
 		const path = join(layout.root, prefix);
 		const identity = posixDirectoryIdentity(path);
-		if (!identity || !identity.startsWith(`${device} `)) return;
+		if (!identity?.startsWith(`${device} `)) return;
 		if (!prefix && identity !== layout.rootIdentity) return;
 		if (prefix && lstatSync(join(path, ".git"), { throwIfNoEntry: false })) continue;
 		const directory = opendirSync(path);
@@ -983,11 +983,20 @@ export interface LocalHistory {
 	commits: LocalCommit[];
 }
 
+/** Why a checkout has no default-branch history to read: a shallow clone, or none of `DEFAULT_REFS`. */
+export type HistoryGap = "shallow" | "no-default-branch";
+
 /**
  * Resolve the default branch from refs the native reader returns. A shallow clone, a reference
- * it cannot read, or a symbolic ref outside the branch namespaces resolves to nothing.
+ * it cannot read, or a symbolic ref outside the branch namespaces resolves to nothing. `gap`
+ * hears which of the two definite causes it was.
  */
-function defaultBranch(checkout: VerifiedCheckout, reader: string, deadline: number) {
+function defaultBranch(
+	checkout: VerifiedCheckout,
+	reader: string,
+	deadline: number,
+	gap?: (why: HistoryGap) => void,
+) {
 	// POSIX only, like the first-prompt hook that reads it.
 	if (process.platform === "win32") return;
 	const layout = posixLayout(checkout.root, reader, deadline);
@@ -1003,6 +1012,7 @@ function defaultBranch(checkout: VerifiedCheckout, reader: string, deadline: num
 		);
 	const refs = read(["shallow", "packed-refs", ...DEFAULT_REFS]);
 	const packedFile = refs?.get("packed-refs");
+	if (refs?.get("shallow")?.status === 0) gap?.("shallow");
 	if (refs?.get("shallow")?.status !== 1 || !packedFile || packedFile.status > 1) return;
 	const packed = new Map<string, string>();
 	for (const line of packedFile.bytes.toString("utf8").split("\n")) {
@@ -1037,6 +1047,7 @@ function defaultBranch(checkout: VerifiedCheckout, reader: string, deadline: num
 				: packed.get(target);
 		if (resolved) return branch(target, resolved);
 	}
+	gap?.("no-default-branch");
 }
 
 /**
@@ -1065,6 +1076,7 @@ export function localHistoryHead(
  * @param reader - Verified packed reader supplied by the snapshot coordinator
  * @param path - Repository-relative path, matched literally
  * @param deadline - The read ends by this time or yields nothing
+ * @param gap - Hears why a checkout has no history to read (shallow clone, no default branch)
  * @returns Newest first, or undefined for a shallow clone, missing branch, timeout or oversized output
  */
 export function readLocalHistory(
@@ -1072,12 +1084,13 @@ export function readLocalHistory(
 	reader: string,
 	path: string,
 	deadline: number,
+	gap?: (why: HistoryGap) => void,
 ): LocalHistory | undefined {
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable || performance.now() >= deadline || /[\0\r\n]/.test(path)) return;
 	let scratch: string | undefined;
 	try {
-		const branch = defaultBranch(checkout, reader, deadline);
+		const branch = defaultBranch(checkout, reader, deadline, gap);
 		if (!branch) return;
 		scratch = mkdtempSync(join(realpathSync(tmpdir()), "pharaoh-local-history-"));
 		const gitDir = join(scratch, "git");

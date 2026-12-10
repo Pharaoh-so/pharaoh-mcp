@@ -430,7 +430,8 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		const other = join(home, "settings.json");
 		writeFileSync(other, "{}", { mode: 0o600 });
 		symlinkSync(other, settings);
-		expect(submit()).toContain("Saved worktree scope is unavailable");
+		// Linked legacy settings refuse a local grant; empty context instead of a hosted-default cue (#2120).
+		expect(submit()).toBe("");
 	});
 
 	it("grants scope only after the native probe reaches an initialized connection", () => {

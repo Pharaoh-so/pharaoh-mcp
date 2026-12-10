@@ -4,11 +4,13 @@ import type { DesignFact } from "../runtime/design-contract.mjs";
 import type {
 	FirstPromptDesign,
 	FirstPromptHistoryOptions,
+	FirstPromptOutcome,
 } from "../runtime/local-worktree-hook.mjs";
 import { designFile, nonProduction } from "./design-coverage.js";
 import { type ApplicableHistory, applicableHistory, type HistoryItem } from "./design-history.js";
 import type { VerifiedCheckout } from "./local/dispatch.js";
 import {
+	type HistoryGap,
 	listLocalCheckoutPaths,
 	localHistoryHead,
 	readLocalHistory,
@@ -73,6 +75,25 @@ function words(text: string): string[] {
 			.match(/[a-z][a-z0-9]*/g) ?? []
 	).filter((w) => !stop.has(w));
 }
+
+/** Simple English singular so "buttons" matches Button.tsx (#2117). */
+function singular(word: string): string {
+	if (word.length < 4) return word;
+	if (word.endsWith("ies")) return `${word.slice(0, -3)}y`;
+	if (/(?:ches|shes|sses|xes|zes)$/.test(word)) return word.slice(0, -2);
+	if (word.endsWith("s") && !word.endsWith("ss")) return word.slice(0, -1);
+	return word;
+}
+
+/** Prompt term ↔ file/folder word, allowing a simple plural either way. */
+function termHit(terms: Set<string>, word: string): boolean {
+	if (terms.has(word)) return true;
+	const stem = singular(word);
+	for (const term of terms) {
+		if (term === stem || singular(term) === word || singular(term) === stem) return true;
+	}
+	return false;
+}
 function directoryDistance(file: string, target: string): number {
 	const a = posix.dirname(file).split("/"),
 		b = posix.dirname(target).split("/");
@@ -135,20 +156,96 @@ function wordScore(file: string, terms: Set<string>, ui: (file: string) => boole
 	);
 }
 
+/** The files with the highest nonzero word score under `ui`, all of them when tied. */
+function bestScored(
+	files: readonly string[],
+	terms: Set<string>,
+	ui: (file: string) => boolean,
+	rendered: Rendered,
+	uiOnly: boolean,
+): string[] {
+	let best = 0;
+	let tied: string[] = [];
+	for (const file of files) {
+		if (uiOnly && rendered.get(file) === false && !palette.test(posix.basename(file))) continue;
+		const score = wordScore(file, terms, ui);
+		if (score > best) {
+			best = score;
+			tied = [file];
+		} else if (score && score === best) tied.push(file);
+	}
+	return tied;
+}
+
+/** Shared UI components the prompt names ("buttons" → components/ui/button.tsx), nearest first, at most two. */
+function namedPrimitives(prompt: string, inventory: readonly string[], target: string) {
+	const nouns = new Set(
+		words(prompt)
+			.filter((w) => !treatment.test(w))
+			.flatMap((w) => [w, singular(w)]),
+	);
+	return (
+		inventory
+			.filter(
+				(f) =>
+					f !== target &&
+					safeFile(f) &&
+					uiFile.test(f) &&
+					/(?:^|\/)(?:components?|ui)\//i.test(f) &&
+					nouns.has(posix.basename(f, posix.extname(f)).toLowerCase()),
+			)
+			// The target's own app or package first: a monorepo has a button.tsx per app.
+			.sort(
+				(a, b) => directoryDistance(a, target) - directoryDistance(b, target) || a.localeCompare(b),
+			)
+			.slice(0, 2)
+	);
+}
+
+/** A Tailwind checkout's global stylesheet: where its theme tokens live (QA F6). */
+function tailwindStylesheet(inventory: readonly string[]) {
+	if (!inventory.some((f) => /(?:^|\/)tailwind\.config\.[cm]?[jt]s$/.test(f))) return [];
+	return inventory
+		.filter(
+			(f) =>
+				safeFile(f) &&
+				/^(?:src\/)?(?:app|styles)\/(?:globals?|index|main|app)\.css$|^src\/(?:index|globals?)\.css$/.test(
+					f,
+				),
+		)
+		.slice(0, 1);
+}
+
+type Silence = NonNullable<FirstPromptOutcome["silence"]>;
+
+/** Why no target: a test, example or other non-production file would have matched, or nothing did. */
+function unmatched(files: readonly string[], terms: Set<string>, rendered: Rendered): Silence {
+	const ui = uiBy(rendered, true);
+	return files.some(
+		(f) =>
+			nonProduction.test(f) &&
+			!f.split("/").some((p) => p.startsWith(".")) &&
+			designFile.test(f) &&
+			wordScore(f, terms, ui) > 0,
+	)
+		? "non-production"
+		: "no-target";
+}
+
 /**
  * Choose by explicit target, then unique production filename, then a single representative screen.
  * A script counts as UI once `read` records its markup in `rendered`; only the few scripts that
- * could take the target by name are read.
+ * could take the target by name are read. Without a target, returns why.
  */
 async function firstPromptTarget(
 	prompt: string,
 	inventory: readonly string[],
 	rendered: Rendered,
 	read: (scripts: string[]) => Promise<void>,
-) {
-	if (!visualRequest(prompt)) return;
+): Promise<{ target: string; representative: boolean } | Silence> {
+	if (!visualRequest(prompt)) return "no-target";
 	if (/(?:^|[\s`"'(])(?:\/|~\/|[a-z]:[\\/])[^\s]+\.(?:[cm]?[jt]sx?|css|html?)\b/i.test(prompt))
-		return;
+		return "no-target";
 	const mentioned = [
 		...prompt.matchAll(
 			/(?:^|[\s`"'(])((?:[.\w@+()[\]-]+[/\\])*[.\w@+()[\]-]+\.(?:css|[cm]?[jt]sx?|html?|vue|svelte|swift|kt|dart|scss|less))(?=[\s`"',:);.!?]|$)/gi,
@@ -161,27 +258,34 @@ async function firstPromptTarget(
 		const targets = new Set<string>();
 		for (const raw of mentioned) {
 			const file = raw.startsWith("./") ? raw.slice(2) : raw;
-			if (!safeFile(file) || !designFile.test(file)) return;
+			if (nonProduction.test(file)) return "non-production";
+			if (!designFile.test(file)) return unsupportedView.test(file) ? "unsupported" : "no-target";
+			if (!safeFile(file)) return "no-target";
 			const paths = file.includes("/") ? [file] : files.filter((p) => posix.basename(p) === file);
 			if (!paths.length && !file.includes("/") && files.some((p) => posix.dirname(p) === "."))
 				paths.push(file);
+			if (paths.length > 1) return "tie";
 			if (
 				paths.length !== 1 ||
 				(!files.includes(paths[0]) &&
 					!files.some((p) => posix.dirname(p) === posix.dirname(paths[0])))
 			)
-				return;
+				return "no-target";
 			targets.add(paths[0]);
 		}
 		if (targets.size === 1) return { target: [...targets][0], representative: false };
-		return;
+		return "tie";
 	}
 	const terms = new Set(words(prompt));
+	// Name the surface before the treatment: in "improve the footer layout", "footer" picks the
+	// file and "layout" (a treatment word) must not pull in an unrelated Layout component (QA F5).
+	const nouns = new Set([...terms].filter((w) => !treatment.test(w)));
+	const scoreTerms = nouns.size && nouns.size < terms.size ? nouns : terms;
 	// Score every script as if it renders UI, then read the few that would tie or beat the best
 	// component or stylesheet. No file scores higher once its markup is known.
 	const unknownAsUi = uiBy(rendered, true);
 	const named = files.flatMap((file) => {
-		const score = wordScore(file, terms, unknownAsUi);
+		const score = wordScore(file, scoreTerms, unknownAsUi);
 		return score ? [{ file, score }] : [];
 	});
 	const floor = named.reduce((top, c) => (uiFile.test(c.file) ? Math.max(top, c.score) : top), 0);
@@ -191,22 +295,47 @@ async function firstPromptTarget(
 		.slice(0, EVIDENCE_FILES);
 	if (contenders.length) await read(contenders.map((c) => c.file));
 	const ui = uiBy(rendered);
-	const scored = named.map(({ file }) => ({ file, score: wordScore(file, terms, ui) }));
+	const scored = named.map(({ file }) => ({ file, score: wordScore(file, scoreTerms, ui) }));
 	// A visual request targets UI: once any match renders it, scripts read without markup drop out,
 	// except theme and token modules.
 	const uiOnly = scored.some((c) => c.score && ui(c.file));
-	let best = 0;
-	let tied: string[] = [];
-	for (const { file, score } of scored) {
-		if (uiOnly && rendered.get(file) === false && !palette.test(posix.basename(file))) continue;
-		if (score > best) {
-			best = score;
-			tied = [file];
-		} else if (score && score === best) tied.push(file);
+	let tied = bestScored(
+		named.map((c) => c.file),
+		scoreTerms,
+		ui,
+		rendered,
+		uiOnly,
+	);
+	// Fall back to every term when noun-only scoring found no surface.
+	if (!tied.length && scoreTerms !== terms) {
+		const fallback = files.flatMap((file) => {
+			const score = wordScore(file, terms, unknownAsUi);
+			return score ? [{ file, score }] : [];
+		});
+		const fallbackFloor = fallback.reduce(
+			(top, c) => (uiFile.test(c.file) ? Math.max(top, c.score) : top),
+			0,
+		);
+		const more = fallback
+			.filter((c) => script(c.file) && c.score >= fallbackFloor && !rendered.has(c.file))
+			.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+			.slice(0, EVIDENCE_FILES);
+		if (more.length) await read(more.map((c) => c.file));
+		const ui2 = uiBy(rendered);
+		const scored2 = fallback.map(({ file }) => ({ file, score: wordScore(file, terms, ui2) }));
+		const uiOnly2 = scored2.some((c) => c.score && ui2(c.file));
+		tied = bestScored(
+			fallback.map((c) => c.file),
+			terms,
+			ui2,
+			rendered,
+			uiOnly2,
+		);
 	}
-	if (tied.length) {
-		const first = tied[0];
-		if (tied.length > 1) {
+	const pickTied = (candidates: string[]) => {
+		if (!candidates.length) return "no-target" as const;
+		const first = candidates[0];
+		if (candidates.length > 1) {
 			const stem = (file: string) =>
 				posix.join(posix.dirname(file), posix.basename(file, posix.extname(file))).toLowerCase();
 			// One component wins a tie with its companions: a stylesheet or a script rendering UI whose
@@ -214,22 +343,34 @@ async function firstPromptTarget(
 			const companion = (file: string, lead: string) =>
 				(/\.css$/i.test(file) || rendered.get(file) === true) &&
 				(stem(file) === stem(lead) || stem(file).startsWith(`${stem(lead)}.`));
-			const leads = tied.filter(
+			const leads = candidates.filter(
 				(lead) =>
 					(/\.[jt]sx$/i.test(lead) || rendered.get(lead) === true) &&
-					tied.every((r) => r === lead || companion(r, lead)),
+					candidates.every((r) => r === lead || companion(r, lead)),
 			);
-			if (leads.length === 1) return { target: leads[0], representative: false };
-			return;
+			if (leads.length === 1) return { target: leads[0], representative: false as const };
+			return "tie" as const;
 		}
-		if (!designFile.test(first)) return;
+		if (!designFile.test(first)) return "unsupported" as const;
 		// A URL-free request for a preview of an HTML view cannot be grounded in nearby unrelated tokens.
-		return { target: first, representative: false };
+		return { target: first, representative: false as const };
+	};
+	if (tied.length) {
+		// Ambiguous exact ties stay unresolved; do not fall through to entry points or stemming.
+		return pickTied(tied);
 	}
 	const entries = files.filter((p) =>
 		/^(?:app|index|page|screen|home)\.[jt]sx$/i.test(posix.basename(p)),
 	);
 	if (entries.length === 1) return { target: entries[0], representative: true };
+	// Exact nouns missed a simple plural ("buttons" vs Button.tsx). After entry-point fallback so
+	// "homepage buttons" still targets app/page.tsx and namedPrimitives attaches Button (#2117).
+	const stemmed = new Set([...scoreTerms].flatMap((w) => [w, singular(w)]));
+	if (stemmed.size > scoreTerms.size) {
+		const plural = pickTied(bestScored(files, stemmed, uiBy(rendered), rendered, true));
+		if (plural !== "no-target") return plural;
+	}
+	return unmatched(inventory, stemmed, rendered);
 }
 
 function selection(
@@ -359,6 +500,8 @@ function formatFirstPromptFacts(
 	facts: DesignFact[],
 	snapshot: LocalSnapshot,
 	styles: string[],
+	/** Shared components the prompt names, and a Tailwind checkout's theme stylesheet. */
+	{ primitives = [], themes = [] }: { primitives?: string[]; themes?: string[] } = {},
 ) {
 	const terms = new Set(words(prompt));
 	const valid = facts.filter(
@@ -381,6 +524,15 @@ function formatFirstPromptFacts(
 			.matchAll(/var\(\s*(--[\w-]+)/g))
 			used.set(match[1], 1 + (used.get(match[1]) ?? 0));
 	}
+	// Tailwind reaches theme tokens through class names: text-muted-foreground uses --muted-foreground.
+	const classes = targetSource ? Buffer.from(targetSource).toString("utf8") : "";
+	for (const f of valid)
+		if (
+			f.kind === "token" &&
+			themes.includes(f.file) &&
+			new RegExp(`[\\w:]-${f.name.slice(2)}(?![\\w-])`).test(classes)
+		)
+			used.set(f.name, 1 + (used.get(f.name) ?? 0));
 	const reuse = new Set(
 		valid.flatMap((f) =>
 			f.kind === "caller" && f.file === target && f.declaration
@@ -394,9 +546,11 @@ function formatFirstPromptFacts(
 			(f.kind === "caller" &&
 				(f.declaration?.file === target || (!targetSource && nearby(f.file, target)))) ||
 			(f.kind === "component" &&
-				(related.has(f.file) || (!targetSource && nearby(f.file, target)))) ||
+				(related.has(f.file) ||
+					primitives.includes(f.file) ||
+					(!targetSource && nearby(f.file, target)))) ||
 			(f.kind === "token" &&
-				(nearby(f.file, target) || styles.includes(f.file)) &&
+				(nearby(f.file, target) || styles.includes(f.file) || themes.includes(f.file)) &&
 				(used.has(f.name) || (!targetSource && styleFile.test(f.file)))),
 	);
 	const targetTerms = new Set(words(posix.basename(target)));
@@ -405,31 +559,42 @@ function formatFirstPromptFacts(
 		16 * Number(f.file === target) +
 		(f.kind === "token" && used.has(f.name) ? 24 + Math.min(25, used.get(f.name) ?? 0) : 0) +
 		1000 * Number(f.kind === "component" && reuse.has(`${f.file}:${f.name}`)) +
+		// Named shared components, nearest first (primitives is in distance order).
+		(f.kind === "component" && primitives.includes(f.file) ? 500 - primitives.indexOf(f.file) : 0) +
 		9 * Number(f.declaration?.file === target || related.has(f.file)) +
-		8 * words(f.name).filter((w) => terms.has(w)).length +
-		4 * words(f.name).filter((w) => targetTerms.has(w)).length;
+		8 * words(f.name).filter((w) => termHit(terms, w)).length +
+		4 * words(f.name).filter((w) => termHit(targetTerms, w)).length;
 	const ranked = relevant
 		.map((f) => ({ f, score: rank(f) }))
 		.sort((a, b) => b.score - a.score || a.f.line - b.f.line || a.f.file.localeCompare(b.f.file))
 		.map((r) => r.f);
 	const selected: string[] = [];
 	const references: FirstPromptDesign["references"] = [];
+	// One line per token name: a theme declares each token once per color scheme.
+	const named = new Set<string>();
+	const distinct = ranked.filter(
+		(f) => f.kind !== "token" || (!named.has(f.name) && Boolean(named.add(f.name))),
+	);
 	for (const kind of ["component", "caller", "token"]) {
-		for (const f of ranked.filter((f) => f.kind === kind).slice(0, kind === "token" ? 3 : 2)) {
+		for (const f of distinct.filter((f) => f.kind === kind).slice(0, kind === "token" ? 3 : 2)) {
 			const declaration = f.declaration;
-			const ref =
+			const known =
 				declaration &&
 				safeFile(declaration.file) &&
 				snapshot.sources.has(declaration.file) &&
-				/^[\w$-]{1,100}$/.test(declaration.name)
-					? ` (uses ${declaration.name} in ${declaration.file})`
-					: "";
+				/^[\w$-]{1,100}$/.test(declaration.name);
+			// A token names the CSS constant that carries it, so the agent reuses that constant.
+			const ref = !known
+				? ""
+				: f.kind === "token"
+					? ` (in ${declaration.name})`
+					: ` (uses ${declaration.name} in ${declaration.file})`;
 			references.push({
 				file: f.file,
 				name: f.name,
 				direct: related.has(f.file) || styles.includes(f.file),
 			});
-			if (ref && declaration)
+			if (ref && declaration && f.kind !== "token")
 				references.push({
 					file: declaration.file,
 					name: declaration.name,
@@ -507,12 +672,57 @@ const RECHECK_FLOOR_MS = 500;
 const RECHECK_HEADROOM = 3;
 /** Time left between the final check and the caller's deadline, for the hook's own last checks. */
 const RETURN_MS = 100;
-/** History is read only with this much room before the final check's cutoff, */
-const HISTORY_MIN_MS = 150;
-/** for at most this long, */
+/** History is read while the analysis runs, only with this much room in its window, */
+const HISTORY_READ_MIN_MS = 150;
+/** for at most this long, ending before the first recheck's reserve. */
 const HISTORY_READ_MS = 400;
-/** leaving this much to confirm the branch hasn't moved since. */
-const REF_CHECK_MS = 80;
+/** A hosted wait leaves this much to confirm the branch hasn't moved, a loaded process spawn included. */
+const REF_CHECK_MS = 250;
+
+/** Recorded history that applies to the prompt, as read from the target's default branch. */
+interface Recorded {
+	/** The branch's commit when read. */
+	head: string;
+	applicable: ApplicableHistory;
+}
+
+/**
+ * Read and extract history for `target` by `until`. Runs while the analysis worker does, so it never
+ * throws: a failure or a late read only leaves history out, and `missing` hears why when it can tell.
+ */
+function readRecorded(
+	checkout: VerifiedCheckout,
+	reader: string,
+	target: string,
+	prompt: string,
+	snapshot: LocalSnapshot,
+	history: FirstPromptHistoryOptions,
+	until: number,
+	missing: (why: HistoryGap | "no-reasons") => void,
+): Recorded | undefined {
+	try {
+		const read = readLocalHistory(checkout, reader, target, until, missing);
+		const applicable =
+			read &&
+			performance.now() < until &&
+			applicableHistory(read, {
+				path: target,
+				prompt,
+				// Pointers are looked up in the selected files, the target's own text first.
+				sources: new Map(
+					[...snapshot.sources]
+						.sort(([a], [b]) => Number(b === target) - Number(a === target))
+						.map(([file, bytes]) => [file, Buffer.from(bytes).toString("utf8")]),
+				),
+				safe: history.safe,
+			});
+		if (read && applicable === undefined && performance.now() < until) missing("no-reasons");
+		// Extraction is local but synchronous: history that ran past its window is dropped.
+		return applicable && performance.now() < until ? { head: read.head, applicable } : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /**
  * Analyze local facts and share only the verified checkout identity with the native hook callback.
@@ -520,7 +730,9 @@ const REF_CHECK_MS = 80;
  * final recheck's reserve remains; `recall` carries its value only when a completed recheck
  * covered the time it arrived. Local guidance never waits on it past that point.
  * With `history`, reasons recorded in the target's default-branch commits are appended once a
- * branch check and the final recheck confirm them; any failure leaves them out.
+ * branch check and the final recheck confirm them; any failure leaves them out. A target with no
+ * design facts to cite is shown only for confirmed history.
+ * `report` hears why there is no cue, or why a cue carries no history, as codes without paths.
  */
 export async function readFirstPromptDesign<T>(
 	cwd: string,
@@ -529,19 +741,37 @@ export async function readFirstPromptDesign<T>(
 	deadline = performance.now() + 2100,
 	prepare?: (checkout: VerifiedCheckout, signal: AbortSignal) => Promise<T | undefined>,
 	history?: FirstPromptHistoryOptions,
+	report?: (outcome: FirstPromptOutcome) => void,
 ): Promise<(FirstPromptDesign & { recall?: T }) | undefined> {
+	const outcome: FirstPromptOutcome = {};
+	const tell = (update: FirstPromptOutcome) => {
+		Object.assign(outcome, update);
+		try {
+			report?.({ ...outcome });
+		} catch {
+			// ALLOWED-CATCH: a failed observer never changes the cue.
+		}
+	};
 	if (signal.aborted || performance.now() >= deadline || !visualRequest(prompt)) return;
 	const hostedWindow = new AbortController();
 	const close = () => hostedWindow.abort();
 	signal.addEventListener("abort", close, { once: true });
 	try {
 		const analyzer = installedLocalAnalyzer();
-		if (!analyzer?.designAnalysisV1) return;
+		if (!analyzer?.designAnalysisV1) return void tell({ silence: "no-analyzer" });
+		// What the checks the recheck repeats cost here: a history read must leave the recheck room for them.
+		const began = performance.now();
 		const origin = resolveLocalCheckout(cwd, analyzer.reader, deadline);
-		if (origin.kind !== "checkout") return;
+		// Not Git, no single GitHub origin or an unsupported worktree, unless the check ran out of time.
+		if (origin.kind !== "checkout")
+			return void tell({
+				silence: performance.now() >= deadline ? "unfinished" : "unverified",
+			});
 		const { checkout } = origin;
 		const inventory = listLocalCheckoutPaths(checkout, analyzer.reader, deadline);
-		if (!inventory || performance.now() >= deadline) return;
+		if (!inventory || performance.now() >= deadline)
+			return void tell({ silence: performance.now() >= deadline ? "unfinished" : "failed" });
+		let measured = performance.now() - began;
 		const rendered: Rendered = new Map();
 		const choice = await firstPromptTarget(prompt, inventory, rendered, async (scripts) => {
 			try {
@@ -551,7 +781,8 @@ export async function readFirstPromptDesign<T>(
 				// Scripts left unread keep their name score alone.
 			}
 		});
-		if (!choice || signal.aborted || performance.now() >= deadline) return;
+		if (typeof choice === "string") tell({ silence: choice });
+		if (typeof choice === "string" || signal.aborted || performance.now() >= deadline) return;
 		const { target, representative } = choice;
 		// The hook can start a bounded repo-only lookup while analysis runs. The target and prompt stay local.
 		let recall: T | undefined;
@@ -581,21 +812,30 @@ export async function readFirstPromptDesign<T>(
 		// Read the five neighbours known evidence ranks highest, plus the few unread scripts that would
 		// rank highest if they render UI. The five kept then rank scripts that render UI as UI and
 		// are never worse than the known five. If the larger read fails, read the known five alone.
+		const primitives = namedPrimitives(prompt, inventory, target);
+		const themes = tailwindStylesheet(inventory);
 		const known = selection(target, inventory, uiBy(rendered));
 		const unread = selection(target, inventory, uiBy(rendered, true), Number.POSITIVE_INFINITY)
 			.filter((f) => script(f) && !rendered.has(f) && !known.includes(f))
 			.slice(0, EXTRA_NEIGHBOURS);
-		let pool = [...known, ...unread, ...configPaths];
+		let pool = [...new Set([...known, ...unread, ...configPaths, ...primitives, ...themes])];
 		let preliminary: LocalSnapshot;
+		const capturing = performance.now();
 		try {
 			preliminary = await capturePromptDesignSnapshot(checkout, analyzer.reader, pool, signal);
 		} catch (error) {
 			if (signal.aborted || !unread.length) throw error;
-			pool = [...known, ...configPaths];
+			pool = [...new Set([...known, ...configPaths, ...primitives, ...themes])];
 			preliminary = await capturePromptDesignSnapshot(checkout, analyzer.reader, pool, signal);
 		}
 		noteMarkup(rendered, preliminary, pool);
-		const kept = new Set([...selection(target, pool, uiBy(rendered)), ...configPaths]);
+		measured += performance.now() - capturing;
+		const kept = new Set([
+			...selection(target, pool, uiBy(rendered)),
+			...configPaths,
+			...primitives,
+			...themes,
+		]);
 		const first = pool.filter((f) => kept.has(f));
 		const available = new Set(inventory);
 		const styles = importedStyles(target, preliminary, available);
@@ -606,14 +846,69 @@ export async function readFirstPromptDesign<T>(
 			all.length === pool.length && all.every((f, i) => f === pool[i])
 				? preliminary
 				: await capturePromptDesignSnapshot(checkout, analyzer.reader, all, signal);
-		const { facts } = await runDesignAnalysis(
+		let sent: () => void = () => undefined;
+		const delivered = new Promise<void>((resolve) => {
+			sent = resolve;
+		});
+		const analysis = runDesignAnalysis(
 			analyzer,
 			snapshot,
 			{ kind: "context", target },
 			signal,
+			sent,
 		);
-		const result = formatFirstPromptFacts(target, representative, prompt, facts, snapshot, styles);
-		if (!result || signal.aborted || performance.now() >= deadline) return;
+		// The worker runs in its own process, so once it holds its request history is read meanwhile.
+		// The synchronous read ends in time for the first recheck's reserve, measured from the same
+		// checks it repeats: a slow Git spawn costs history, never the cue.
+		await Promise.race([delivered, analysis.then(undefined, () => undefined)]);
+		const historyUntil = Math.min(
+			performance.now() + HISTORY_READ_MS,
+			deadline - RETURN_MS - Math.max(RECHECK_FLOOR_MS, RECHECK_HEADROOM * measured),
+		);
+		let missing: FirstPromptOutcome["history"] = "unconfirmed";
+		let recorded =
+			history && historyUntil - performance.now() >= HISTORY_READ_MIN_MS
+				? readRecorded(
+						checkout,
+						analyzer.reader,
+						target,
+						prompt,
+						snapshot,
+						history,
+						historyUntil,
+						(why) => {
+							missing = why;
+						},
+					)
+				: undefined;
+		const { facts } = await analysis;
+		const result = formatFirstPromptFacts(target, representative, prompt, facts, snapshot, styles, {
+			primitives,
+			themes,
+		});
+		// History stands in for facts only for a file the checkout still holds.
+		if (!result && !snapshot.sources.has(target)) recorded = undefined;
+		// No facts is the reason only when no recorded history could stand in for them.
+		if (!result && !recorded) tell({ silence: "no-facts" });
+		if (history && !recorded) tell({ history: missing });
+		if ((!result && !recorded) || signal.aborted || performance.now() >= deadline) return;
+		// A target with nothing to cite stands only on its recorded history: every path below that
+		// drops history returns nothing for it (#2118).
+		const local = result ?? {
+			text: `Pharaoh read ${target} and found no components, callers or tokens to cite.`,
+			target,
+			representative,
+			references: [],
+		};
+		const shown = <C>(cue: C) => {
+			if (result) return cue;
+			tell({ silence: "no-facts" });
+			return undefined;
+		};
+		const drop = () => {
+			recorded = undefined;
+			tell({ history: "unconfirmed" });
+		};
 		/** True when nothing changed, false when something did, undefined when it couldn't finish by `until`. */
 		const recheck = async (until: number): Promise<boolean | undefined> => {
 			const late = () => signal.aborted || performance.now() >= until;
@@ -643,7 +938,7 @@ export async function readFirstPromptDesign<T>(
 				return false;
 			return late() ? undefined : true;
 		};
-		const withRecall = () => (recall === undefined ? result : { ...result, recall });
+		const withRecall = () => (recall === undefined ? local : { ...local, recall });
 		// Complete local checks independently. A hosted read that settled by the end of this check
 		// needed no extra wait.
 		const start = performance.now();
@@ -651,30 +946,13 @@ export async function readFirstPromptDesign<T>(
 		const covered = settled;
 		// The final check starts by the cutoff: room to repeat the measured check (with headroom for a
 		// slower second run) and still return before the deadline.
-		const reserve = Math.max(RECHECK_FLOOR_MS, RECHECK_HEADROOM * (performance.now() - start));
+		const checked = performance.now() - start;
+		const reserve = Math.max(RECHECK_FLOOR_MS, RECHECK_HEADROOM * checked);
 		const cutoff = deadline - RETURN_MS - reserve;
-		let recorded: { head: string; applicable: ApplicableHistory } | undefined;
-		if (history && cutoff - performance.now() >= HISTORY_MIN_MS) {
-			const until = Math.min(performance.now() + HISTORY_READ_MS, cutoff - REF_CHECK_MS);
-			const read = readLocalHistory(checkout, analyzer.reader, target, until);
-			const applicable =
-				read &&
-				performance.now() < until &&
-				applicableHistory(read, {
-					path: target,
-					prompt,
-					// Pointers are looked up in the selected files, the target's own text first.
-					sources: new Map(
-						[...snapshot.sources]
-							.sort(([a], [b]) => Number(b === target) - Number(a === target))
-							.map(([file, bytes]) => [file, Buffer.from(bytes).toString("utf8")]),
-					),
-					safe: history.safe,
-				});
-			// Extraction is local but synchronous: history that ran past its window is dropped.
-			if (applicable && performance.now() < until) recorded = { head: read.head, applicable };
-		}
-		if (covered && !recorded) return withRecall();
+		// History needs a branch check and a final check. Without room to repeat the first check, it goes
+		// and the verified cue returns now.
+		if (recorded && deadline - RETURN_MS - performance.now() < checked) drop();
+		if (covered && !recorded) return shown(withRecall());
 		// Otherwise wait for the hosted read until the cutoff, less the branch check when history is
 		// held. Then close the hosted window, so a late answer neither blocks the recheck nor gets attached.
 		const grace = (recorded ? cutoff - REF_CHECK_MS : cutoff) - performance.now();
@@ -690,32 +968,36 @@ export async function readFirstPromptDesign<T>(
 			} finally {
 				clearTimeout(timer);
 			}
-		} else if (!recorded) return result;
+		} else if (!recorded) return shown(local);
 		const arrived = settled;
 		hostedWindow.abort();
-		// History stands only while the branch it was read from still points where it did.
+		// History stands only while the branch it was read from still points where it did. The branch
+		// check ends in time for the final check: its full reserve when a hosted answer that arrived
+		// depends on it, otherwise as long as the first check took. A late branch check drops history.
 		if (
 			recorded &&
 			localHistoryHead(
 				checkout,
 				analyzer.reader,
-				Math.min(performance.now() + REF_CHECK_MS, deadline - RETURN_MS),
+				deadline - RETURN_MS - (covered || !arrived ? checked : reserve),
 			) !== recorded.head
 		)
-			recorded = undefined;
+			drop();
 		// A changed source, new competing target or switched checkout invalidates every cue. A recheck
 		// that runs out of time proves nothing, so the local cue verified above stands on its own.
 		const verdict = await recheck(deadline - RETURN_MS);
 		if (verdict === false) return;
-		const cue = covered || (verdict && arrived) ? withRecall() : result;
-		return recorded && verdict && history
-			? {
-					...cue,
-					text: `${cue.text}\n${recordedHistory(recorded.applicable, history.offerRecord)}`,
-				}
-			: cue;
+		const cue = covered || (verdict && arrived) ? withRecall() : local;
+		if (recorded && verdict && history)
+			return {
+				...cue,
+				text: `${cue.text}\n${recordedHistory(recorded.applicable, history.offerRecord)}`,
+			};
+		if (recorded) drop();
+		return shown(cue);
 	} catch {
 		// A missing capability, failed capture or interrupted worker must never interrupt the user's request.
+		tell({ silence: signal.aborted ? "unfinished" : "failed" });
 		return;
 	} finally {
 		hostedWindow.abort();
