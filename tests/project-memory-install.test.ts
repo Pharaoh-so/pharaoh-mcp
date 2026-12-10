@@ -2838,7 +2838,7 @@ it("loads the real credential reader from the installed bundle, including its na
 	expect(installed.readCredentials(join(home, ".pharaoh/credentials.json"))?.repos).toEqual([repo]);
 });
 
-it("retains a bounded bundle size after adding the verifier and credential dependency closure", () => {
+it("rejects a bundle past its release budget", () => {
 	appendFileSync(new URL("project-memory/local.mjs", packageRoot), `\n${" ".repeat(150_000)}`);
 	expect(() => packagedMemoryBundle(packageRoot)).toThrow("bundle is oversized");
 });

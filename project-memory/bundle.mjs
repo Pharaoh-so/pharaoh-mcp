@@ -11,11 +11,15 @@ import {
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
-// Executable files encoded as base64 need more room than any one file.
+// BUNDLE_LIMIT bounds the base64 JSON of MEMORY_RUNTIME_FILES. It is a release-time tripwire,
+// not a runtime budget: the input is this package's own fixed file list, checked when the
+// package is built (stamp-build.mjs), and the hook imports each module only when an event needs
+// it, so the total costs neither hook start time nor install size. It catches a large vendored,
+// generated or minified file entering the readable hook code installed under ~/.pharaoh.
+// Measured 409,139 bytes (~306 KB of source) in Dec 2026. Raise it only with the cause stated in
+// the PR, keeping at least 10% headroom. FILE_LIMIT separately bounds re-reading each installed file.
 // These artifact bounds are independent of memory capture and diagnostic limits.
-// Includes the local review verifier, the credential reader's native sign-in closure and the
-// routing hook's shell-search parser (route-grep.mjs is bundled whole).
-const BUNDLE_LIMIT = 400 * 1024;
+export const BUNDLE_LIMIT = 448 * 1024;
 const FILE_LIMIT = 256 * 1024;
 export const LEGACY_MEMORY_RUNTIME_FILES = [
 	"execute-turn.mjs",
