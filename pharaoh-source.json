@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "3d04820138b8e28682eb06a4602b486ca632038f",
-  "payloadSha256": "dcdeb841378b8e39d7a72e77600ee824a6346ace792671a0ce14ff08ea4fd684",
+  "commit": "e129e2f768858ec77ca04f447c15377b2d7cdf6b",
+  "payloadSha256": "ad8d761b2f169c0ac7b2fd101990175e01187436f5a91b9f425064512ac48983",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -131,7 +131,7 @@
     },
     {
       "path": "project-memory/change-review-proof.mjs",
-      "sha256": "00613aca437c62eccda8dafca8a31b3d0de1121c29e57f17b1ecdf00a174c910",
+      "sha256": "ed147dc5ca13dcc0d4879739aef7674e2d8f1af79e218f26e5961cf5b91febd4",
       "mode": "100644"
     },
     {
@@ -801,7 +801,7 @@
     },
     {
       "path": "tests/change-review-proof.test.ts",
-      "sha256": "03d954f2f6c96f70189c383a84182d4800b949ad1745087a9cd4fee1011b9ac9",
+      "sha256": "dc4b4324712facfc1160cbdb3636df70be60639e770911698a1a041bcc7ead40",
       "mode": "100644"
     },
     {
