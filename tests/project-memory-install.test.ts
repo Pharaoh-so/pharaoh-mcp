@@ -2573,6 +2573,16 @@ it("opts one existing Claude installation into review with capture off and prese
 	const hooks = readJson(settings).hooks;
 	expect(hooks.Stop).toHaveLength(1);
 	expect(hooks.Stop[0].hooks[0].command).toContain("--capture");
+	// This breaks when capture's hooks fall back to 3 s: Claude Code cancelled the recorder at
+	// 2.5-3.9 s under load, so no turn ever recorded its passing check (2026-12-10).
+	expect(hooks.Stop[0].hooks[0].timeout).toBe(10);
+	const timeouts = new Set(
+		Object.values(hooks)
+			.flat()
+			.flatMap((group) => (group as { hooks: Array<{ command: string; timeout?: number }> }).hooks)
+			.map((hook) => `${hook.command.includes("--capture")}:${hook.timeout}`),
+	);
+	expect(timeouts).toEqual(new Set(["true:10", "false:3"]));
 	expect(
 		hooks.PostToolUse.some(
 			(group: { matcher?: string; hooks: Array<{ command: string }> }) =>
@@ -3000,9 +3010,15 @@ export function bindCompletionTurn(input, options) {
 	);
 	const digest = readActiveMemoryClients(home)["claude-code"];
 	if (!digest) throw new Error("Expected an installed Claude memory hook");
+	// This breaks when capture keeps the 2.4 s self-deadline of the 3 s hooks: on a loaded machine
+	// startup alone passed it, and the check was never recorded (2026-12-10). One case starts slow.
+	const slowStart =
+		promptId === undefined
+			? []
+			: ["--import", "data:text/javascript,const t=Date.now()+2600;while(Date.now()<t);"];
 	execFileSync(
 		process.execPath,
-		[join(stateRoot, digest, "pharaoh-memory-hook.mjs"), "claude-code", "--capture"],
+		[...slowStart, join(stateRoot, digest, "pharaoh-memory-hook.mjs"), "claude-code", "--capture"],
 		{
 			cwd: checkout,
 			encoding: "utf8",

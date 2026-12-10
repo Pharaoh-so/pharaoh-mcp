@@ -586,7 +586,12 @@ describe("observed native payload contracts", () => {
 		for (const name of ["codex-mcp-client", "another-client"])
 			expect(classifyFeedProfile(name, release.untested, event)).toBeNull();
 		expect(classifyFeedProfile("codex-mcp-client", "0.166.1", event)).toBeNull();
-		expect(classifyFeedProfile("codex-mcp-client", "0.174.1", event)).toBeNull();
+		// Codex admits no untested build: the patch after its newest listed version is refused.
+		const [cx, cy, cz] = TESTED_FEED_PROFILES.filter((p) => p.client === "codex")
+			.map((p) => p.version.split(".").map(Number))
+			.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2])
+			.at(-1)!;
+		expect(classifyFeedProfile("codex-mcp-client", `${cx}.${cy}.${cz + 1}`, event)).toBeNull();
 		expect(classifyFeedProfile("claude-code", release.untested, "Stop")).toBeNull();
 		expect(
 			classifyFeedProfile("claude-code", release.untested, event, "other-contract"),

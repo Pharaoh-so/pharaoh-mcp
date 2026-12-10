@@ -182,8 +182,18 @@ function replaceHooks(config, events, matches, additions, home) {
 		: { ...config, hooks };
 }
 
-function group(command, matcher) {
-	return { ...(matcher && { matcher }), hooks: [{ type: "command", command, timeout: 3 }] };
+/** Seconds a client gives one hook; past it the client cancels the hook and drops its output. */
+const HOOK_TIMEOUT = 3;
+/**
+ * Capture's recorder and Stop hooks. A passing check is recorded by the hook that runs right after
+ * it, when a test run has just loaded the machine and every PostToolUse hook starts at once; at 3 s
+ * Claude Code cancelled them (2026-12-10: 2.5-3.9 s at load ~31), so no turn proved a check and
+ * capture never asked. The hook returns as soon as it is done; the ceiling only stops a cancel.
+ */
+const CAPTURE_HOOK_TIMEOUT = 10;
+
+function group(command, matcher, timeout = HOOK_TIMEOUT) {
+	return { ...(matcher && { matcher }), hooks: [{ type: "command", command, timeout }] };
 }
 
 /**
@@ -287,8 +297,9 @@ export function updateUserHooks(
 			// Automatic capture (capture.mjs): log code edits and checks, decide at Stop.
 			const recorder = command("--capture");
 			const shell = client === "codex" ? "Bash|exec_command|functions\\.exec_command" : "Bash";
-			add("PostToolUse", group(recorder, `^(?:${edit}|${shell})$`));
-			if (client === "claude-code") add("PostToolUseFailure", group(recorder, "^Bash$"));
+			add("PostToolUse", group(recorder, `^(?:${edit}|${shell})$`, CAPTURE_HOOK_TIMEOUT));
+			if (client === "claude-code")
+				add("PostToolUseFailure", group(recorder, "^Bash$", CAPTURE_HOOK_TIMEOUT));
 		}
 		if (review && client === "claude-code")
 			add(
@@ -298,7 +309,8 @@ export function updateUserHooks(
 					"^mcp__.*__(?:get_codebase_map|get_module_context|search_functions|get_blast_radius|get_unused_code|pharaoh_recon)$",
 				),
 			);
-		if (capture || (review && client === "claude-code")) add("Stop", group(command("--capture")));
+		if (capture || (review && client === "claude-code"))
+			add("Stop", group(command("--capture"), undefined, CAPTURE_HOOK_TIMEOUT));
 	}
 	const toolEvents = TOOL_EVENTS.filter(
 		(event) =>
