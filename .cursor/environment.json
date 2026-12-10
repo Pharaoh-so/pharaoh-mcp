@@ -1,0 +1,5 @@
+{
+  "name": "pharaoh-mcp",
+  "repositoryDependencies": ["github.com/Pharaoh-so/agent-harness"],
+  "install": "[ ! -d '/agent/repos/pharaoh-mcp' ] || cd '/agent/repos/pharaoh-mcp' || exit $?\n/bin/bash .cursor/install-agent-harness.sh"
+}
