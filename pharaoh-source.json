@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "245d492c5a0dbf86294a6afec1d24634b1346416",
-  "payloadSha256": "ceb3066a3f376d5cba0a0b5cc8b094b4a9d3a64d6a8f03a58fe433bf92fcec9d",
+  "commit": "08a4a9745dcf49c8bf4449a549bd7040284e8ea5",
+  "payloadSha256": "5269ede39028b3651d91d567161a3a64bf6896fc7a7cedd8b145857defc15177",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -786,7 +786,7 @@
     },
     {
       "path": "tests/auth-flow-e2e.integration.test.ts",
-      "sha256": "9093c7858fcb61928e8807ece2082774977653e98aac0696a7e5bf5280d51b8e",
+      "sha256": "4d99add7336d888e73ddc4b649b77042823326bc6a2ffcfd95ffc8aaed0b93fd",
       "mode": "100644"
     },
     {

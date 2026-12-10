@@ -22,7 +22,7 @@
  * suspenders guard on top of gateway.ts's dependency-injection — child processes
  * bypass vi.mock entirely, so the env kill switch in auth.ts is what actually
  * prevents real browser tabs from opening. Zero browser tabs during the suite
- * is a contract, not an aspiration. See CLAUDE.md for the rationale.
+ * is a contract, not an aspiration.
  */
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -50,8 +50,8 @@ import {
 	ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { configureClients } from "../src/client-install.js";
 import { syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
+import { configureClients } from "../src/client-install.js";
 
 // Point at the package source via an absolute path so tsx can run index.ts
 // directly, no prior build required. Using pathResolve so the test passes
