@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "bc4ece8940f2c8eb2a2551d8df9fea04eee7d962",
-  "payloadSha256": "cbccc86199097e8c4cf0f01a709297c48fac031726f6e53ac39905ec196f1511",
+  "commit": "3d04820138b8e28682eb06a4602b486ca632038f",
+  "payloadSha256": "dcdeb841378b8e39d7a72e77600ee824a6346ace792671a0ce14ff08ea4fd684",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -106,7 +106,7 @@
     },
     {
       "path": "project-memory/bundle.mjs",
-      "sha256": "3b520c5cd10403feb43f201ce544b75674426fada3d8e7c2a248554d2f5c7c7d",
+      "sha256": "33d5ba7aa0763f6fc449eedeb2ca43f94e20950d89628317a15de649abb6891a",
       "mode": "100644"
     },
     {
@@ -991,7 +991,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "ff975dcfb72ad5a04f967fa2d3f373b4c806a190122bd280ba395c080b2b0177",
+      "sha256": "1494d9b5a8b0b863c0e0bc1e70e69520269b07a851880f32f61be6e6df6c2e32",
       "mode": "100644"
     },
     {
