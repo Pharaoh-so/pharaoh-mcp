@@ -444,21 +444,23 @@ export function runtimeFeedCountsTarget(client, options = {}) {
 }
 
 /**
- * Append one native session's feed counts to this client's runtime spool, only while its
+ * Append one native session's bounded counts to this client's runtime spool, only while its
  * global runtime enrollment may collect, for the same profile the session ran under, and only
  * when that enrollment was already active when the session began. The event rides the standard
  * pseudonymous envelope; its session reference is the one the runtime hook derives for the same
  * native session. Local only: the runtime hook's sender delivers it later.
+ * @param kind - feed_counts or search_followups.
+ * @param episode - Label deriving the event's episode reference, distinct per event in a session.
  * @param client - The native client the session ran in.
- * @param session - The native session id, the feed's root; it never leaves the machine.
- * @param counts - The bounded feed counts; validated with the envelope.
+ * @param session - The native session id; it never leaves the machine.
+ * @param counts - The bounded fields; validated with the envelope.
  * @param options - home, now (ms), env and readOAuthCredentials, as the runtime client takes;
- * target: the runtime target the session ran under; since: when the session's feed began (ms).
+ * target: the runtime target the session ran under; since: when the session's state began (ms).
  * @returns "queued"; "off" when not enrolled for that target since the session began,
  * disabled, revoked, signed out, full or invalid; "busy" when the spool lock is held (the
- * caller may retry at a later expiry).
+ * caller may retry later).
  */
-export function queueRuntimeFeedCounts(client, session, counts, options = {}) {
+function queueRuntimeCounts(kind, episode, client, session, counts, options) {
 	try {
 		const scope = globalScope(options);
 		const nativeSession = nativeIdentifier(session);
@@ -481,8 +483,8 @@ export function queueRuntimeFeedCounts(client, session, counts, options = {}) {
 					eventId: randomUUID(),
 					observedAt: new Date(time(options)).toISOString(),
 					sessionRef: runtimeRef(state.hashKey, "session", nativeSession),
-					episodeRef: runtimeRef(state.hashKey, "feed-counts", nativeSession),
-					kind: "feed_counts",
+					episodeRef: runtimeRef(state.hashKey, episode, nativeSession),
+					kind,
 					ancestry: "root",
 					clientBuild: state.clientBuild,
 					proxyBuild: state.proxyBuild,
@@ -500,4 +502,35 @@ export function queueRuntimeFeedCounts(client, session, counts, options = {}) {
 	} catch {
 		return "off";
 	}
+}
+
+/**
+ * Queue one native session's dependency-feed counts (see queueRuntimeCounts).
+ * @param client - The native client the session ran in.
+ * @param session - The native session id, the feed's root; it never leaves the machine.
+ * @param counts - The bounded feed counts.
+ * @param options - As queueRuntimeCounts; since: when the session's feed began (ms).
+ * @returns "queued", "off" or "busy".
+ */
+export function queueRuntimeFeedCounts(client, session, counts, options = {}) {
+	return queueRuntimeCounts("feed_counts", "feed-counts", client, session, counts, options);
+}
+
+/**
+ * Queue one native session's search follow-ups after one Pharaoh tool (see queueRuntimeCounts).
+ * @param client - The native client the session ran in.
+ * @param session - The native session id; it never leaves the machine.
+ * @param counts - tool plus the bounded search follow-up fields.
+ * @param options - As queueRuntimeCounts; since: when the session's follow-up state began (ms).
+ * @returns "queued", "off" or "busy".
+ */
+export function queueRuntimeSearchFollowups(client, session, counts, options = {}) {
+	return queueRuntimeCounts(
+		"search_followups",
+		`search-followups:${counts?.tool}`,
+		client,
+		session,
+		counts,
+		options,
+	);
 }

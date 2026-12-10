@@ -22,6 +22,7 @@
 		"runtime",
 		"!runtime/feed-dependency.source.mjs",
 		"!runtime/native-feed-hook.source.mjs",
+		"!runtime/search-followups.mjs",
 		".claude-plugin",
 		".mcp.json",
 		"inspect-tools.json",

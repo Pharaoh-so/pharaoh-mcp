@@ -28,6 +28,7 @@ import {
 	prepareNativeFeedOutput,
 	readOnlyShell,
 	recordOversizedNativeFeedBoundary,
+	recordSearchFollowup,
 	runNativeFeedHook,
 	summarizeDependencyFeed,
 } from "../runtime/native-feed-hook.mjs";
@@ -900,5 +901,73 @@ describe("dependency feed counts upload", () => {
 		f.hook({ ...f.base(C), hook_event_name: "SubagentStart", session_id: ROOT2 });
 		expect(runtime.queued()).toEqual([]);
 		expect(f.counts()).toBeUndefined();
+	});
+});
+
+/** Age every session's search follow-up state past its 30-minute TTL. */
+function expireFollowups(f: Feed) {
+	const base = join(feedRoot({ home: f.home }), "followups-v1");
+	const past = new Date(Date.now() - 31 * 60_000);
+	for (const name of readdirSync(base)) utimesSync(join(base, name), past, past);
+}
+
+// Breaks when a search after a Pharaoh answer lands in the wrong class, tool or window, when a
+// pattern, path or session id leaves the machine, or when anything is kept without enrollment.
+describe("search follow-ups upload", () => {
+	const answer = (f: Feed, tool: string) =>
+		f.tool(A, `mcp__pharaoh__${tool}`, { repo: "x" }, [{ type: "text", text: "answer" }]);
+	/** One boundary as the hook entry point runs it: the feed first, then the count. */
+	const hook = (f: Feed, payload: Record<string, unknown>) => {
+		f.hook(payload);
+		recordSearchFollowup(payload, f.options, f.now());
+	};
+	const prompt = (f: Feed, session: string) =>
+		hook(f, { hook_event_name: "UserPromptSubmit", session_id: session, cwd: f.home });
+
+	it("queues one event per tool with the searches each answer was followed by", async () => {
+		const f = await feed();
+		const runtime = await runtimeAnalytics(f);
+		f.put("src/api.ts", "export const api = 1;\n");
+		hook(f, answer(f, "get_blast_radius"));
+		hook(f, f.shell(A, 'rg -n "resolveWidget\\(" src'));
+		hook(f, f.tool(A, "Grep", { pattern: "resolveWidget", glob: "*.test.ts" }, {}));
+		hook(f, f.read(A, "src/api.ts"));
+		hook(f, f.shell(A, "git log --oneline | grep secretToken"));
+		// A grep that finds nothing exits 1: Claude Code reports it as a failure.
+		hook(f, {
+			...f.shell(A, 'grep -rn "NO_SUCH_TEXT" src'),
+			hook_event_name: "PostToolUseFailure",
+		});
+		hook(f, f.shell(A, "rg fooBarAfterFive src"));
+		hook(f, answer(f, "search_functions"));
+		f.advance(11 * 60_000);
+		hook(f, f.shell(A, "rg fooBarAfterTenMinutes src"));
+		expireFollowups(f);
+		prompt(f, ROOT2);
+		const events = (await runtime.upload()).filter((sent) => sent.kind === "search_followups");
+		const base = { testSearch: 0, callerSearch: 0, literalSearch: 0, bodyRead: 0 };
+		const none = { ...base, notSearch: 0, fileReads: 0, firstWithin60s: 0 };
+		expect(events.map(({ tool, ...rest }) => ({ tool, ...rest }))).toMatchObject([
+			{
+				tool: "get_blast_radius",
+				answers: 1,
+				...{ testSearch: 1, callerSearch: 1, literalSearch: 1, bodyRead: 0 },
+				...{ notSearch: 1, fileReads: 1, firstWithin60s: 1 },
+				ancestry: "root",
+			},
+			{ tool: "search_functions", answers: 1, ...none, ancestry: "root" },
+		]);
+		const uploaded = JSON.stringify(runtime.batches);
+		for (const secret of ["resolveWidget", "secretToken", "NO_SUCH_TEXT", "src", ROOT, f.home])
+			expect(uploaded).not.toContain(secret);
+		// The session's state left with its report.
+		expect(readdirSync(join(feedRoot({ home: f.home }), "followups-v1"))).toEqual([]);
+	});
+
+	it("keeps no state when runtime analytics is not enrolled", async () => {
+		const f = await feed();
+		hook(f, answer(f, "get_blast_radius"));
+		hook(f, f.shell(A, 'rg -n "resolveWidget\\(" src'));
+		expect(existsSync(join(feedRoot({ home: f.home }), "followups-v1"))).toBe(false);
 	});
 });

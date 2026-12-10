@@ -226,8 +226,9 @@ const NULL_SINKS = new Set(["/dev/null", "&1", "&2"]);
  * Split a shell command into simple commands, refusing anything that could write a file:
  * output redirection other than to /dev/null, substitution, background jobs or heredocs.
  * Returns null when the command is not plainly composed of quoted words and operators.
+ * A command that reads the previous one's output through a single pipe carries `piped: true`.
  */
-function shellCommands(command) {
+export function shellCommands(command) {
 	if (typeof command !== "string" || command.length > 4000) return null;
 	const commands = [[]];
 	let word = null;
@@ -277,8 +278,9 @@ function shellCommands(command) {
 				continue;
 			}
 			if (char === "&" && command[index + 1] !== "&" && command[index - 1] !== ">") return null;
+			const piped = char === "|" && command[index + 1] !== "|";
 			if ((char === "|" || char === "&") && command[index + 1] === char) index++;
-			commands.push([]);
+			commands.push(piped ? Object.assign([], { piped: true }) : []);
 			continue;
 		}
 		if (char === ">" || char === "<") {

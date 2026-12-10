@@ -3,6 +3,26 @@ export const RUNTIME_POLICY_VERSION: "runtime-v1";
 export const FEED_COUNT_FIELDS: readonly FeedCountField[];
 export const FEED_COUNT_MAX: 10000;
 export const FEED_WORKERS_MAX: 64;
+/** Pharaoh's question tools, the only names a tool call or search follow-up may carry. */
+export const RUNTIME_TOOL_NAMES: readonly RuntimeToolName[];
+export type RuntimeToolName =
+	| "get_codebase_map"
+	| "get_module_context"
+	| "search_functions"
+	| "pharaoh_recon"
+	| "get_blast_radius"
+	| "get_unused_code";
+export const SEARCH_FOLLOWUP_FIELDS: readonly SearchFollowupField[];
+/** A search_followups integer: answers, then the searches and reads that followed them. */
+export type SearchFollowupField =
+	| "answers"
+	| "testSearch"
+	| "callerSearch"
+	| "literalSearch"
+	| "bodyRead"
+	| "notSearch"
+	| "fileReads"
+	| "firstWithin60s";
 /** A feed_counts integer: agents, qualified reads, changes, suppressions, notices, follow-ups. */
 export type FeedCountField =
 	| "workers"
@@ -59,7 +79,8 @@ export interface RuntimeEvent {
 		| "tool_call"
 		| "model_request"
 		| "session_state"
-		| "feed_counts";
+		| "feed_counts"
+		| "search_followups";
 	/** Optional negotiated v2 metadata; absence remains legacy evidence. */
 	exploration?: RuntimeExplorationMetadata;
 	/** Previous ambiguous selection to invalidate, never retroactively reattribute. */
@@ -113,6 +134,24 @@ export interface RuntimeEvent {
 	followupReads?: number;
 	/** feed_counts only: notices followed by the recipient's edit of that file. */
 	followupEdits?: number;
+	/** search_followups only: the Pharaoh tool whose answers the counts follow. */
+	tool?: RuntimeToolName;
+	/** search_followups only: answers this tool gave in the session. Every count is capped at 10,000. */
+	answers?: number;
+	/** search_followups only: searches for test or spec files after an answer. */
+	testSearch?: number;
+	/** search_followups only: searches for a code symbol (definitions, callers, call sites). */
+	callerSearch?: number;
+	/** search_followups only: other code searches (strings, tables, regexes). */
+	literalSearch?: number;
+	/** search_followups only: shell prints of a code body (sed -n, head, cat, wide grep context). */
+	bodyRead?: number;
+	/** search_followups only: greps of other output or inside scripts, not code searches. */
+	notSearch?: number;
+	/** search_followups only: file reads with the client's Read tool. */
+	fileReads?: number;
+	/** search_followups only: answers whose first code search came within 60 seconds. */
+	firstWithin60s?: number;
 	tokens?: null | {
 		input: number | null;
 		cachedInput: number | null;
