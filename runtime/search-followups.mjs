@@ -316,7 +316,7 @@ function report(base, own, options, now) {
  * @param {number} now The current time in ms.
  * @param {() => boolean} [late] True once the hook has no time left to wait for a lock.
  */
-export function recordSearchFollowup(payload, options, now, late = () => false) {
+export function recordSearchFollowup(payload, options, now, late) {
 	try {
 		const session = payload?.session_id;
 		if (typeof session !== "string" || !ID.test(session)) return;

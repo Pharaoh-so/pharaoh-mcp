@@ -9,6 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	existsSync,
+	mkdtempSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -18,11 +19,12 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { setNativeFeedDependencyMode, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
-import { feedRoot } from "../runtime/feed-io.mjs";
+import { feedRoot, retryFeedLock } from "../runtime/feed-io.mjs";
 import {
 	confirmNativeFeedEmission,
 	prepareNativeFeedOutput,
@@ -63,7 +65,71 @@ const [A, B, C, D] = [
 ];
 const homes: string[] = [];
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+});
+
+describe("feed lock retry", () => {
+	const name = "cohort.lock";
+
+	function lockDirectory() {
+		const directory = mkdtempSync(join(tmpdir(), "pharaoh-feed-lock-"));
+		homes.push(directory);
+		return directory;
+	}
+
+	it.each([true, false])("retries beyond eight attempts only with a deadline (%s)", (deadline) => {
+		const directory = lockDirectory();
+		const lock = join(directory, name);
+		mkdirSync(lock, { mode: 0o700 });
+		let elapsed = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+		const wait = vi.spyOn(Atomics, "wait").mockImplementation(() => {
+			elapsed += 2;
+			if (elapsed === 16) rmSync(lock, { recursive: true });
+			return "timed-out";
+		});
+		const now = vi.fn(Date.now);
+		const run = vi.fn(() => "read recorded");
+
+		expect(
+			retryFeedLock(directory, run, name, now, deadline ? () => elapsed >= 125 : undefined),
+		).toBe(deadline ? "read recorded" : null);
+		expect(now).toHaveBeenCalledTimes(deadline ? 9 : 8);
+		expect(wait).toHaveBeenCalledTimes(deadline ? 8 : 7);
+		expect(run).toHaveBeenCalledTimes(deadline ? 1 : 0);
+	});
+
+	it.each([
+		["the caller's deadline", 25, 25],
+		["the safety ceiling", 150, Infinity],
+	])("stops after waking at %s, even if the lock is free", (_, wakeTime, deadline) => {
+		const directory = lockDirectory();
+		const lock = join(directory, name);
+		mkdirSync(lock, { mode: 0o700 });
+		let elapsed = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+		const wait = vi.spyOn(Atomics, "wait").mockImplementation(() => {
+			elapsed = wakeTime;
+			rmSync(lock, { recursive: true });
+			return "timed-out";
+		});
+		const now = vi.fn(Date.now);
+		const run = vi.fn(() => "read recorded");
+
+		expect(retryFeedLock(directory, run, name, now, () => elapsed >= deadline)).toBeNull();
+		expect(now).toHaveBeenCalledTimes(1);
+		expect(wait).toHaveBeenCalledTimes(1);
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it("allows an uncontested first attempt while late and returns its null result once", () => {
+		const now = vi.fn(Date.now);
+		const run = vi.fn(() => null);
+		expect(retryFeedLock(lockDirectory(), run, name, now, () => true)).toBeNull();
+		expect(now).toHaveBeenCalledTimes(1);
+		expect(run).toHaveBeenCalledTimes(1);
+	});
 });
 
 async function feed(
@@ -637,7 +703,8 @@ describe("dependency feed boundaries", () => {
 		f.prove();
 		const module = pathToFileURL(join(import.meta.dirname, "../runtime/native-feed-hook.mjs")).href;
 		// Each round, both processes wait at a file barrier, then run one read boundary at once.
-		const driver = `import {existsSync,readFileSync,writeFileSync} from 'node:fs';import {runNativeFeedHook,prepareNativeFeedOutput,confirmNativeFeedEmission} from ${JSON.stringify(module)};const {payloads,options,self,other}=JSON.parse(readFileSync(0,'utf8'));for(const [round,payload] of payloads.entries()){writeFileSync(self+round,'');const until=Date.now()+5000;while(!existsSync(other+round)&&Date.now()<until);const output=runNativeFeedHook(payload,{...options,startedAt:performance.now(),launch:()=>{}});if(output&&prepareNativeFeedOutput(output))confirmNativeFeedEmission(output);}`;
+		// No hook deadline (startedAt: Infinity): this proves contention, and the deadline cases prove the budget.
+		const driver = `import {existsSync,readFileSync,writeFileSync} from 'node:fs';import {runNativeFeedHook,prepareNativeFeedOutput,confirmNativeFeedEmission} from ${JSON.stringify(module)};const {payloads,options,self,other}=JSON.parse(readFileSync(0,'utf8'));for(const [round,payload] of payloads.entries()){writeFileSync(self+round,'');const until=Date.now()+5000;while(!existsSync(other+round)&&Date.now()<until);const output=runNativeFeedHook(payload,{...options,startedAt:Infinity,launch:()=>{}});if(output&&prepareNativeFeedOutput(output))confirmNativeFeedEmission(output);}`;
 		const barrier = join(f.home, "barrier-");
 		const worker = (agent: string, self: string, other: string) =>
 			new Promise<number | null>((resolve) => {
@@ -923,6 +990,26 @@ describe("search follow-ups upload", () => {
 	};
 	const prompt = (f: Feed, session: string) =>
 		hook(f, { hook_event_name: "UserPromptSubmit", session_id: session, cwd: f.home });
+
+	it("keeps eight lock attempts when search follow-ups have no deadline", async () => {
+		const f = await feed();
+		await runtimeAnalytics(f);
+		const payload = answer(f, "get_blast_radius");
+		recordSearchFollowup(payload, f.options, f.now());
+		const directory = join(feedRoot({ home: f.home }), "followups-v1");
+		const [state] = readdirSync(directory);
+		expect(state).toMatch(/\.json$/);
+		mkdirSync(join(directory, state.replace(/\.json$/, ".lock")), { mode: 0o700 });
+		let elapsed = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+		const wait = vi.spyOn(Atomics, "wait").mockImplementation(() => {
+			elapsed += 2;
+			return "timed-out";
+		});
+
+		recordSearchFollowup(payload, f.options, f.now());
+		expect(wait).toHaveBeenCalledTimes(7);
+	});
 
 	it("queues one event per tool with the searches each answer was followed by", async () => {
 		const f = await feed();
