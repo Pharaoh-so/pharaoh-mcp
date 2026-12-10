@@ -25,11 +25,13 @@ import {
 	observeRuntimeGeneration,
 	recordDeliveredLocalWorktreeAnswer,
 	releaseRuntimeGeneration,
+	runHook,
 	runtimeConversationBinding,
 	verifiedSessionRuntime,
 	verifyRuntimeSession,
 } from "../runtime/local-worktree-hook.mjs";
 import { runtimeLock } from "../runtime/runtime-storage.mjs";
+import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
 import { activate, memoryRuntime } from "./fixtures/memory-runtime.js";
 
@@ -707,5 +709,104 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(
 			consumeLocalWorktreeContext(token, args, { ...options(START + 1000), generation }),
 		).toBeUndefined();
+	});
+});
+
+// The conversation marker fences hosted memory. Only a shown design cue may set it, and words
+// the client or another agent wrapped around the prompt never ask for one (2026-12-10: briefs and
+// task notifications matched "background", and the decisions-only read marked every prompt).
+describe.skipIf(process.platform === "win32")("first-prompt conversation marker", () => {
+	let home: string;
+	let designReads: string[];
+	beforeEach(() => {
+		home = mkdtempSync(join(tmpdir(), "pharaoh-first-prompt-mark-"));
+		mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
+		writeFileSync(join(home, ".pharaoh", "credentials.json"), JSON.stringify(credentials), {
+			mode: 0o600,
+		});
+		designReads = [];
+	});
+	afterEach(() => rmSync(home, { recursive: true, force: true }));
+	const run = (prompt: string, session: string) =>
+		runHook(
+			"claude-code",
+			async () => ({
+				visualRequest,
+				readFirstPromptDesign: async (_cwd: string, designPrompt: string) => {
+					designReads.push(designPrompt);
+					return { text: "Pharaoh observed these local design references near ui/Pricing.tsx." };
+				},
+				resolveLocalCheckout: () => ({ kind: "checkout", checkout }),
+				verifiedCodingClients: () => ["claude-code"],
+				installedLocalAnalyzer: () => ({ reader: {} }),
+			}),
+			{
+				readInput: async () => ({
+					hook_event_name: "UserPromptSubmit",
+					session_id: session,
+					prompt_id: `${session}-prompt`,
+					cwd: home,
+					prompt,
+				}),
+				argv: [],
+				home,
+				// A worker's clock started long before this test; a hook process's starts with it.
+				designDeadline: performance.now() + 10_000,
+			},
+		);
+	const marked = (session: string) =>
+		sessionLocalSensitivity(conversationMemoryBinding("claude-code", session), { home });
+
+	it("leaves a non-visual prompt's conversation clear", async () => {
+		await run("Fix the first-prompt latency.", "plain");
+		expect(designReads).toEqual([]);
+		expect(marked("plain")).toBe("clear");
+	});
+
+	it("reads no design for a session brief's heading or a task notification", async () => {
+		await run(
+			"Background (from the session that started this one):\nFix the first-prompt latency.\n" +
+				"<task-notification>Background command finished</task-notification>",
+			"harness",
+		);
+		expect(designReads).toEqual([]);
+		expect(marked("harness")).toBe("clear");
+	});
+
+	it("marks the conversation when it shows the user's own design cue", async () => {
+		const result = await run("Make the pricing cards' padding roomier", "visual");
+		expect(designReads).toEqual(["Make the pricing cards' padding roomier"]);
+		expect(result?.hookSpecificOutput?.additionalContext).toContain("near ui/Pricing.tsx");
+		expect(marked("visual")).toBe("local");
+	});
+
+	it("names why memory is off: local analysis, or a marker it can't read", () => {
+		const reason = (session: string) =>
+			handleLocalWorktreeHook(
+				{ ...turn, ...memoryTool, session_id: session, tool_input: { repo: "a/b", terms: ["x"] } },
+				{
+					client: "claude-code",
+					resolveCheckout: () => ({ kind: "checkout", checkout }),
+					home,
+				},
+			)?.hookSpecificOutput.permissionDecisionReason;
+		markSessionLocal(conversationMemoryBinding("claude-code", "local-one"), { home });
+		expect(reason("local-one")).toContain("because it used local checkout analysis");
+		const damaged = conversationMemoryBinding("claude-code", "damaged-one");
+		writeFileSync(
+			join(home, ".pharaoh", "local-worktree", "conversation-v1", `${damaged?.sessionRef}.local`),
+			"damaged",
+		);
+		expect(reason("damaged-one")).toContain("couldn't confirm whether it used local checkout");
+	});
+
+	it("shows no cue when the marker can't be written", async () => {
+		const binding = conversationMemoryBinding("claude-code", "damaged");
+		const markers = join(home, ".pharaoh", "local-worktree", "conversation-v1");
+		mkdirSync(markers, { recursive: true, mode: 0o700 });
+		writeFileSync(join(markers, `${binding?.sessionRef}.local`), "damaged");
+		const result = await run("Make the pricing cards' padding roomier", "damaged");
+		expect(designReads).toHaveLength(1);
+		expect(result?.hookSpecificOutput?.additionalContext ?? "").not.toContain("ui/Pricing.tsx");
 	});
 });

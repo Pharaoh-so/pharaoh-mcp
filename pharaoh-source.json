@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "58d1f539ee3bb43229166131bd4b2313a1f76fe6",
-  "payloadSha256": "0bdd1824b1509a306eff292ced78b5859d8f95a85fca5f8a51ddc61ddaa1c800",
+  "commit": "9fdd992f12a697aba08e44f117a20802dbe7cb24",
+  "payloadSha256": "73f450e858ded74661a7501d50d212506d29bd41e0f99fb5810dd96c8e5e64d8",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "4aa04b3ef982e02020304e6ad141a54605de342abd966bac8cb97ca813af1313",
+      "sha256": "a06902f8892e9d529d9d52aa04e31644b859be9ed1e4f68f0a52f838e6cfb7ad",
       "mode": "100644"
     },
     {
@@ -376,12 +376,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "191cdfff067f3f8daa5a8009d198326af59f7625f7582523d26d605542a2f840",
+      "sha256": "f9f95ae1a69d2ce2da276c18595bd6cd05f3f8dad7075f0e577c81f0a91d823b",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "b095d4e6060516ecda3feea9a8f28b8aeca5d1689478c67e0c1f64558f1483f3",
+      "sha256": "ed52cc8d02a2e2a523a7ad6e4d07abb4553128bdb5184eee20be95a9fe6f435f",
       "mode": "100644"
     },
     {
@@ -936,7 +936,7 @@
     },
     {
       "path": "tests/local-worktree-hook.test.ts",
-      "sha256": "62d143ce6ee4fee075cee609f4dfa121314ffc7ca25d41b88469dc51ae070caf",
+      "sha256": "0c7a78ba4d576112bc666202312133353b4d69a9bd31970b6c20b425fd9e3c2e",
       "mode": "100644"
     },
     {

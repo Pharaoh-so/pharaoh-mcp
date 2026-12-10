@@ -335,3 +335,20 @@ export function recordDeliveredLocalWorktreeAnswer(
 	capturedAt: number,
 	now?: number,
 ): "recorded" | "skipped" | "unavailable";
+
+/** Answer one native hook event: the command's main path, with its I/O injectable for tests. */
+export function runHook(
+	client: string,
+	loadAnalysis: () => Promise<object>,
+	io?: {
+		/** Reads the native event; stdin by default. */
+		readInput?: () => Promise<unknown>;
+		/** The hook command's arguments after the script. */
+		argv?: string[];
+		home?: string;
+		/** When the design read must end, on `performance.now()`'s clock; 2400 in a hook process. */
+		designDeadline?: number;
+	},
+): Promise<
+	{ hookSpecificOutput?: { hookEventName?: string; additionalContext?: string } } | undefined
+>;

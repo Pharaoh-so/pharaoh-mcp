@@ -83,7 +83,15 @@ const RETRY_CUE =
 	"Verify Pharaoh scope again before sending a local query. Hosted queries use the default-branch map.";
 const RECHECK_CUE =
 	"Saved source changed after the earlier local Pharaoh blast-radius answer. That answer may be stale. When the related edits are saved, rerun the same local query before relying on it.";
-const MEMORY_REFUSAL = "Pharaoh Project Memory is unavailable for this worktree conversation.";
+/** A conversation that used local checkout analysis keeps hosted memory off (docs/VISION.md:525). */
+const MEMORY_LOCAL_REFUSAL =
+	"Pharaoh Project Memory is off for this conversation because it used local checkout analysis, which stays on this machine. A new conversation has memory again.";
+/** The conversation's marker is unreadable or can't be kept here: memory stays off for it. */
+const MEMORY_UNKNOWN_REFUSAL =
+	"Pharaoh Project Memory is off for this conversation because Pharaoh couldn't confirm whether it used local checkout analysis. A new conversation has memory again.";
+/** The call couldn't be tied to the current turn, or its record couldn't be written. */
+const MEMORY_REFUSAL =
+	"Pharaoh Project Memory couldn't confirm this call for the current turn. Retry it.";
 const deny = (reason = RETRY_CUE) => ({
 	hookSpecificOutput: {
 		hookEventName: "PreToolUse",
@@ -689,8 +697,12 @@ function claimedTool(input) {
 function preToolMemory(directory, input, options, session, turn) {
 	const { client, memoryRuntime, home, now, resolveCheckout } = options;
 	const memoryBinding = conversationMemoryBinding(client, nativeIdentifier(input.session_id));
-	if (sessionLocalSensitivity(memoryBinding, { home, storage: conversationStorage }) !== "clear")
-		return deny(MEMORY_REFUSAL);
+	const sensitivity = sessionLocalSensitivity(memoryBinding, {
+		home,
+		storage: conversationStorage,
+	});
+	if (sensitivity !== "clear")
+		return deny(sensitivity === "local" ? MEMORY_LOCAL_REFUSAL : MEMORY_UNKNOWN_REFUSAL);
 	// A known clean conversation keeps its existing hosted behavior when the
 	// user configured another transport or has no managed runtime to prove.
 	if (
@@ -1486,9 +1498,17 @@ export async function firstPromptMemory(
 const MEMORY_OPT_OUT =
 	/\b(?:skip|do not use|don['’]t use|without|disable) (?:pharaoh )?(?:project )?memory\b/gi;
 
+/** Text the client or another agent adds around the user's words: notifications, reminders, relayed
+ * messages and a session brief's heading. A word inside them never asks for a design read. */
+const HARNESS_TEXT =
+	/<(task-notification|system-reminder|side-sessions-event|ci-monitor-event|cross-session-message)\b[^>]*>[\s\S]*?<\/\1>|^Background \(from the session that started this one\):$/gm;
+/** visualRequest's own ceiling, applied before stripping so harness text never makes a prompt eligible. */
+const DESIGN_PROMPT_LIMIT = 16_384;
+
 /**
  * The first-prompt request as the hook makes it: the prompt local targeting reads, and the hosted
- * read it may start. Opt-out wording skips only that read and never picks the target. The design
+ * read it may start. Opt-out wording skips only that read and never picks the target; it is read
+ * from the whole prompt. Targeting reads only the user's own words, without harness text. The design
  * read hands `prepare` its window, which cancels the request; the renderer lives for `memory.signal`.
  * @param {string} prompt
  * @param {object} [memory] - firstPromptMemory options, when this turn may read hosted history
@@ -1496,7 +1516,7 @@ const MEMORY_OPT_OUT =
 export function firstPromptRequest(prompt, memory) {
 	const local = prompt.replace(MEMORY_OPT_OUT, " ");
 	return {
-		prompt: local,
+		prompt: prompt.length > DESIGN_PROMPT_LIMIT ? "" : local.replace(HARNESS_TEXT, " ").trim(),
 		prepare:
 			memory && local === prompt && !skipMemoryPrompt(prompt)
 				? (checkout, readWindow) => firstPromptMemory(checkout, { ...memory, readWindow })
@@ -1648,12 +1668,25 @@ const ANALYSIS = new URL("../dist/local-host.js", import.meta.url);
  * Answer one native hook event.
  * @param {string} client
  * @param {() => Promise<object>} loadAnalysis - Loads the LocalWorktreeAnalysis, only when the event needs it
+ * @param {object} [io] - The event reader, hook arguments, home and the design read's deadline on
+ *   the performance clock; the process's own by default
+ * @returns The hook output to print, if any
  */
-async function runHook(client, loadAnalysis) {
+export async function runHook(
+	client,
+	loadAnalysis,
+	{
+		readInput = readHookInput,
+		argv = process.argv.slice(2),
+		home = homedir(),
+		// Native command hooks get three seconds including startup. Keep 600ms for scheduling and return.
+		designDeadline = 2400,
+	} = {},
+) {
 	if (!CLIENTS.includes(client)) return;
-	const input = await readHookInput();
+	const input = await readInput();
 	if (!input) return;
-	const scope = runtimeScopeFromArguments(process.argv.slice(2));
+	const scope = runtimeScopeFromArguments(argv);
 	if (!scope || !runtimeScopeMatches(scope, { inputCwd: input.cwd })) return;
 	const save =
 		(input.hook_event_name === "PreToolUse" || input.hook_event_name === "PostToolUse") &&
@@ -1675,9 +1708,8 @@ async function runHook(client, loadAnalysis) {
 		typeof launcher === "string"
 			? launcher
 			: fileURLToPath(new URL("../dist/index.js", import.meta.url));
-	const home = homedir();
-	const serverIndex = process.argv.indexOf("--server");
-	const server = serverIndex < 0 ? undefined : process.argv[serverIndex + 1];
+	const serverIndex = argv.indexOf("--server");
+	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
 	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
 	const managed = () =>
 		verifiedCodingClients({
@@ -1721,8 +1753,6 @@ async function runHook(client, loadAnalysis) {
 	});
 	// Give the existing hook its turn immediately, including invalidation of previous grants.
 	// The local analyzer receives no credentials. Only the optional memory read names the verified repo.
-	// Native command hooks get three seconds including startup. Keep 600ms for scheduling and return.
-	const designDeadline = 2400;
 	if (
 		performance.now() < designDeadline &&
 		result?.hookSpecificOutput?.hookEventName === "UserPromptSubmit" &&
@@ -1756,11 +1786,7 @@ async function runHook(client, loadAnalysis) {
 			!abort.signal.aborted &&
 			nativeFeedEnabled(client, { home }) &&
 			runtimeScopeMatches(scope, { inputCwd: input.cwd }) &&
-			localWorktreeDiagnosticsReady(home, scope) &&
-			markSessionLocal(conversationMemoryBinding(client, nativeIdentifier(input.session_id)), {
-				home,
-				storage: conversationStorage,
-			});
+			localWorktreeDiagnosticsReady(home, scope);
 		try {
 			const timeout = new Promise((resolve) => {
 				timer = setTimeout(
@@ -1773,7 +1799,7 @@ async function runHook(client, loadAnalysis) {
 			});
 			const request = firstPromptRequest(input.prompt, memory);
 			let injectedHistory = false;
-			if (visualRequest(input.prompt)) {
+			if (visualRequest(request.prompt)) {
 				let outcome = {};
 				// The design read closes the hosted window itself, leaving time for its final local checks.
 				const cue = await Promise.race([
@@ -1790,7 +1816,19 @@ async function runHook(client, loadAnalysis) {
 					),
 					timeout,
 				]);
-				const shown = Boolean(cue && stillLive());
+				// Only a shown cue puts local checkout facts in the conversation, so only it marks it;
+				// a failed mark shows nothing (docs/VISION.md § local worktree analysis stays local).
+				const shown = Boolean(
+					cue &&
+						stillLive() &&
+						markSessionLocal(
+							conversationMemoryBinding(client, nativeIdentifier(input.session_id)),
+							{
+								home,
+								storage: conversationStorage,
+							},
+						),
+				);
 				if (shown) {
 					renderFirstPromptCue(result, cue, managed);
 					injectedHistory =
@@ -1824,14 +1862,18 @@ async function runHook(client, loadAnalysis) {
 			abort.abort();
 		}
 	}
-	if (result) process.stdout.write(JSON.stringify(result));
+	return result;
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
 	const [, , client, marker] = process.argv;
 	if (marker === MARKER) {
 		try {
-			await runHook(client, async () => (await import(ANALYSIS.href)).worktreeHookAnalysis);
+			const result = await runHook(
+				client,
+				async () => (await import(ANALYSIS.href)).worktreeHookAnalysis,
+			);
+			if (result) process.stdout.write(JSON.stringify(result));
 		} catch {
 			// Native payloads and local errors do not reach transcripts or diagnostics.
 		}
