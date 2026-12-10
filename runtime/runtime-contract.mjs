@@ -13,6 +13,30 @@ export const FEED_COUNT_FIELDS = Object.freeze([
 	"followupEdits",
 ]);
 export const FEED_COUNT_MAX = 10_000;
+/** Pharaoh's question tools: the runtime observer's tool calls and search follow-ups name only these. */
+export const RUNTIME_TOOL_NAMES = Object.freeze([
+	"get_codebase_map",
+	"get_module_context",
+	"search_functions",
+	"pharaoh_recon",
+	"get_blast_radius",
+	"get_unused_code",
+]);
+/**
+ * One native session's searches after one Pharaoh tool's answers, classified on the device:
+ * answers given, then each class of search or read that followed within the window, and the
+ * answers whose first code search came within a minute. Integers only, capped like feed counts.
+ */
+export const SEARCH_FOLLOWUP_FIELDS = Object.freeze([
+	"answers",
+	"testSearch",
+	"callerSearch",
+	"literalSearch",
+	"bodyRead",
+	"notSearch",
+	"fileReads",
+	"firstWithin60s",
+]);
 export const FEED_WORKERS_MAX = 64;
 export const RUNTIME_MODELS = [
 	"unknown",
@@ -59,6 +83,7 @@ const FIELDS = {
 	model_request: ["nativeCallRef", "outcome", "tokens"],
 	session_state: ["invalidateGeneration", "invalidateAll", "lifecycle"],
 	feed_counts: FEED_COUNT_FIELDS,
+	search_followups: ["tool", ...SEARCH_FOLLOWUP_FIELDS],
 };
 const ENUMS = {
 	ancestry: ["root", "child", "unknown"],
@@ -85,6 +110,7 @@ const ENUMS = {
 	profileId: RUNTIME_PROFILES,
 	model: RUNTIME_MODELS,
 	lifecycle: ["start", "switch", "end", "expired", "evicted", "ambiguous"],
+	tool: RUNTIME_TOOL_NAMES,
 };
 const TOKENS = ["input", "cachedInput", "cacheWriteInput", "output", "reasoningOutput", "total"];
 const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -100,6 +126,7 @@ const REQUIRED = {
 	model_request: ["outcome", "tokens"],
 	session_state: ["exploration", "lifecycle"],
 	feed_counts: FEED_COUNT_FIELDS,
+	search_followups: ["tool", ...SEARCH_FOLLOWUP_FIELDS],
 };
 
 function parseExploration(value) {
@@ -181,6 +208,12 @@ export function parseRuntimeEvent(raw) {
 			(!Number.isSafeInteger(raw[field]) ||
 				raw[field] < 0 ||
 				raw[field] > (field === "workers" ? FEED_WORKERS_MAX : FEED_COUNT_MAX))
+		)
+			throw new Error("invalid_runtime_event");
+	for (const field of SEARCH_FOLLOWUP_FIELDS)
+		if (
+			raw[field] !== undefined &&
+			(!Number.isSafeInteger(raw[field]) || raw[field] < 0 || raw[field] > FEED_COUNT_MAX)
 		)
 			throw new Error("invalid_runtime_event");
 	for (const field of ["clientBuild", "proxyBuild"])

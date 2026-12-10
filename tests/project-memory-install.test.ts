@@ -326,6 +326,9 @@ it.each([
 	const optedOut = firstPromptRequest("Restyle the Button without project memory", options());
 	expect(optedOut.prepare).toBeUndefined();
 	expect(optedOut.prompt).not.toMatch(/memory/);
+	// A task notification alone is not the user asking anything: no hosted read for it.
+	const notice = '<task-notification>Background command "Run tests" completed</task-notification>';
+	expect(firstPromptRequest(notice, options()).prepare).toBeUndefined();
 	// The design read closes its window before the hook renders. That cancels only the request.
 	const readWindow = new AbortController();
 	const render = await firstPromptRequest("Restyle the Button", options()).prepare?.(

@@ -11,21 +11,15 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { RUNTIME_MODELS } from "./runtime-contract.mjs";
+import { RUNTIME_MODELS, RUNTIME_TOOL_NAMES } from "./runtime-contract.mjs";
+
+export { RUNTIME_TOOL_NAMES };
 
 export const RUNTIME_META = "pharaoh/runtime";
 export const RUNTIME_CLIENTS = ["claude-code", "codex"];
 export const EVENT_TTL_MS = 86_400_000;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const BUILD = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:[-+][A-Za-z0-9.-]{1,40})?$/;
-export const RUNTIME_TOOL_NAMES = [
-	"get_codebase_map",
-	"get_module_context",
-	"search_functions",
-	"pharaoh_recon",
-	"get_blast_radius",
-	"get_unused_code",
-];
 const TOOL = new RegExp(`^mcp__pharaoh__(?:${RUNTIME_TOOL_NAMES.join("|")})$`);
 const SKILL = /^pharaoh:(pharaoh|plan|review|refactor|debug|verify|brainstorm|tdd)$/;
 const FIRST_LINE =

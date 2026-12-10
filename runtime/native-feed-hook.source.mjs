@@ -42,8 +42,10 @@ import {
 	isHostedFeedModule,
 } from "./feed-store.mjs";
 import { nativeIdentifier } from "./runtime-native.mjs";
+import { boundaryPrefix, recordSearchFollowup } from "./search-followups.mjs";
 
 export { readOnlyShell, summarizeDependencyFeed } from "./feed-dependency.source.mjs";
+export { recordSearchFollowup } from "./search-followups.mjs";
 
 const EVENTS = new Set(["SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse"]);
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -849,15 +851,23 @@ if (process.argv[1] && isEntrypoint()) {
 		if (options) options.dependencyHooks = process.env.PHARAOH_DEPENDENCY_HOOKS === "1";
 		if (length <= 65_536) {
 			if (options) options.startedAt = performance.now() - process.uptime() * 1000;
-			const output = runNativeFeedHook(
-				JSON.parse(bytes.subarray(0, length).toString("utf8")),
-				options,
-			);
+			const payload = JSON.parse(bytes.subarray(0, length).toString("utf8"));
+			const output = runNativeFeedHook(payload, options);
 			if (output && prepareNativeFeedOutput(output))
 				process.stdout.write(`${JSON.stringify(output)}\n`, (error) => {
 					if (!error) confirmNativeFeedEmission(output);
 				});
-		} else if (options && dependencyFeedMode(options.client, options)) {
+			// Counted after the feed's output is settled, so it never spends the feed's budget.
+			// It needs only runtime enrollment, not a mapped checkout or feed admission.
+			if (options) recordSearchFollowup(payload, options, Date.now());
+		} else if (options) {
+			recordSearchFollowup(
+				boundaryPrefix(bytes.subarray(0, length).toString("utf8")),
+				options,
+				Date.now(),
+			);
+		}
+		if (length > 65_536 && options && dependencyFeedMode(options.client, options)) {
 			// Too large for context, but a large Write, Edit or shell result may still change files.
 			const chunks = [bytes.subarray(0, length)];
 			let total = length;

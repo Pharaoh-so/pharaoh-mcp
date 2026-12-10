@@ -1508,17 +1508,19 @@ const DESIGN_PROMPT_LIMIT = 16_384;
 /**
  * The first-prompt request as the hook makes it: the prompt local targeting reads, and the hosted
  * read it may start. Opt-out wording skips only that read and never picks the target; it is read
- * from the whole prompt. Targeting reads only the user's own words, without harness text. The design
+ * from the whole prompt. Targeting reads only the user's own words, without harness text. A prompt
+ * that is only harness text (a task notification, a relayed event) reads no hosted history. The design
  * read hands `prepare` its window, which cancels the request; the renderer lives for `memory.signal`.
  * @param {string} prompt
  * @param {object} [memory] - firstPromptMemory options, when this turn may read hosted history
  */
 export function firstPromptRequest(prompt, memory) {
 	const local = prompt.replace(MEMORY_OPT_OUT, " ");
+	const own = local.replace(HARNESS_TEXT, " ").trim();
 	return {
-		prompt: prompt.length > DESIGN_PROMPT_LIMIT ? "" : local.replace(HARNESS_TEXT, " ").trim(),
+		prompt: prompt.length > DESIGN_PROMPT_LIMIT ? "" : own,
 		prepare:
-			memory && local === prompt && !skipMemoryPrompt(prompt)
+			memory && own && local === prompt && !skipMemoryPrompt(prompt)
 				? (checkout, readWindow) => firstPromptMemory(checkout, { ...memory, readWindow })
 				: undefined,
 	};
