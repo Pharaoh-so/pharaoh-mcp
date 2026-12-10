@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Project memory stays on in conversations that never saw local checkout facts. A conversation was locked out of memory recall, expand and capture whenever a word like "background" or "design" appeared in text Claude Code or another agent added (task notifications, reminders, a session brief's heading), and, on main since #2125, on every prompt that read recorded decisions. Now only a design cue that is actually shown locks the conversation, harness text never triggers one, and a refusal says why instead of blaming the worktree.
+- Claude Code: Project Memory's automatic capture works on a busy machine again. Its hooks had 3 seconds, and under load Claude Code cancelled them before they recorded the passing check, so no capture was ever offered. They now have 10 seconds; the other hooks keep 3.
 - Claude Code's Global native context hooks run `"$HOME/.pharaoh/bin/pharaoh-hook"` like the other Pharaoh hooks, instead of this computer's Node and launcher paths. They carry no registration: the launcher adds the one each computer's own `install` saved, so a runtime it falls back to gets it too, and a computer that never installed the feed stays silent. A `~/.claude/settings.json` synced between computers no longer runs feed hooks that fail on the other one. `install` replaces the old absolute entries, including another computer's. Codex, Windows and Local installs keep their commands.
 
 ### Removed

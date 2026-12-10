@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "9fdd992f12a697aba08e44f117a20802dbe7cb24",
-  "payloadSha256": "73f450e858ded74661a7501d50d212506d29bd41e0f99fb5810dd96c8e5e64d8",
+  "commit": "46f20e813b235a09890fc37935f3c8d43fb3aa7e",
+  "payloadSha256": "0ea66b2b6702379add5df5659c55b65e4a70465088085a1975af7b92627b5d51",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "a06902f8892e9d529d9d52aa04e31644b859be9ed1e4f68f0a52f838e6cfb7ad",
+      "sha256": "56346199af72800716f404338182e0bd887f20423012b3b3d6667d869320eeb7",
       "mode": "100644"
     },
     {
@@ -171,7 +171,7 @@
     },
     {
       "path": "project-memory/hook-config.mjs",
-      "sha256": "0cdf97e4515b4e14c1d9d7775158e85a028bb9f65ef2ddd76a44e0037907f0a5",
+      "sha256": "fa5f74c0b44d03bd19237ab7207e3a453bdf5e082ae459f457a7955f6d31e337",
       "mode": "100644"
     },
     {
@@ -206,7 +206,7 @@
     },
     {
       "path": "project-memory/pharaoh-memory-hook.mjs",
-      "sha256": "b61083d144434e1a81a47499b7625df3eec016caddd52e005941d9c771aa41b6",
+      "sha256": "da1330fb63de819cbe350dff6b46d1461565619c11dbfbf92db4476ce72f07b9",
       "mode": "100644"
     },
     {
@@ -951,7 +951,7 @@
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "1655d14bd5067e1d7f678237a23b47c60a90a0968046936f0ac6e198e294af5a",
+      "sha256": "0eb1e8678a78bd56df9901dfd7090532aec5d71cafe97290b4bd6ad85995e8ed",
       "mode": "100644"
     },
     {
@@ -986,7 +986,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "f9cce4810167e27417640d48ea848a3c77f6fead2e9e24cecf4b663d25598b37",
+      "sha256": "9e87311ff8a51ea28cd462234ffdf178ae66404011a90b0e8dfbf2fe33a8f26e",
       "mode": "100644"
     },
     {

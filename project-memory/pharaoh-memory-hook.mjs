@@ -19,9 +19,8 @@ import {
 	resolveMemoryHookTarget,
 } from "./user-target.mjs";
 
-// Leave margin inside the client's three-second hook timeout. The process
-// clock includes startup and imports, and no late network request can start.
-const deadline = 2_400;
+// Under the hook timeout (hook-config.mjs), counting startup; no late request starts.
+const deadline = process.argv[3] === "--capture" ? 9e3 : 2400;
 const exitQuietly = setTimeout(() => process.exit(0), Math.max(0, deadline - performance.now()));
 // One shared optional-review budget per native event, leaving time for existing memory behavior.
 let reviewDeadline;
