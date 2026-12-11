@@ -1,4 +1,14 @@
 import type { CheckoutEvidence, VerifiedCheckout } from "../src/local/dispatch.js";
+import type {
+	requestHandoffAuthority,
+	requestHandoffCount,
+	requestHandoffMirror,
+} from "../project-memory/memory-api.mjs";
+import type {
+	captureHandoffEvidence,
+	readHandoffCheckout,
+	resumeHandoffEvidence,
+} from "../src/local/handoff-evidence.js";
 
 /** Opaque identity of one initialized managed stdio connection. */
 export interface LocalRuntimeGeneration {
@@ -13,6 +23,8 @@ export interface LocalMemoryBinding {
 
 /** Native managed runtime identity and trusted checkout resolver. */
 interface LocalWorktreeHookOptions {
+	/** Observe the native epoch that a prompt or lifecycle boundary replaced. */
+	onReset?(nativeSession: string, epoch: string): void;
 	/** Recheck this exact prompt epoch before sharing optional project history. */
 	onPrompt?(current: () => boolean): void;
 	/** Negotiated native client family. */
@@ -208,6 +220,12 @@ export interface LocalWorktreeAnalysis {
 	): readonly string[] | undefined;
 	isLocalSourcePath(path: string): boolean;
 	installedLocalAnalyzer(): { readonly reader: string } | undefined;
+	handoffAuthority?: typeof requestHandoffAuthority;
+	handoffCount?: typeof requestHandoffCount;
+	handoffMirror?: typeof requestHandoffMirror;
+	readHandoffCheckout?: typeof readHandoffCheckout;
+	captureHandoffEvidence?: typeof captureHandoffEvidence;
+	resumeHandoffEvidence?: typeof resumeHandoffEvidence;
 	verifiedCodingClients(options: {
 		runningLaunch: { command: string; args: string[] };
 		rejectProjectOverrides: true;
@@ -346,9 +364,29 @@ export function runHook(
 		/** The hook command's arguments after the script. */
 		argv?: string[];
 		home?: string;
+		env?: NodeJS.ProcessEnv;
 		/** When the design read must end, on `performance.now()`'s clock; 2400 in a hook process. */
 		designDeadline?: number;
+		/** Recheck ownership of the Claude status-line wrapper before quota recovery. */
+		quotaCurrent?: (projectRoot?: string) => boolean;
 	},
 ): Promise<
-	{ hookSpecificOutput?: { hookEventName?: string; additionalContext?: string } } | undefined
+	| {
+			systemMessage?: string;
+			hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+	  }
+	| undefined
 >;
+
+/** Run the managed Claude status-line command with its optional private quota observer. */
+export function runQuotaCommand(
+	incumbent: string,
+	argv: string[],
+	io?: {
+		loadAnalysis?: () => Promise<object>;
+		home?: string;
+		env?: NodeJS.ProcessEnv;
+		input?: NodeJS.ReadableStream;
+		output?: NodeJS.WritableStream;
+	},
+): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;

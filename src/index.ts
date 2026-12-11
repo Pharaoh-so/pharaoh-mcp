@@ -29,6 +29,7 @@ import { createGateway } from "./gateway.js";
 import {
 	askYesNo,
 	askYesNoInTerminal,
+	DEFAULT_SERVER,
 	formatTtl,
 	parseArgs,
 	printLines,
@@ -893,7 +894,7 @@ async function runProxy(
 					credentials: outcome?.ok ? outcome.creds : undefined,
 				})
 			: undefined;
-	await installSkillsQuietly(args, scope);
+	await installSkillsQuietly(args, scope, server);
 
 	// Needs auth: either no creds file OR refresh token is terminally rejected.
 	// Both cases: start in auth-required mode, wait for the user to complete
@@ -950,17 +951,40 @@ async function proxyScope(args: string[]): Promise<InstallScope | undefined> {
 async function installSkillsQuietly(
 	args: string[],
 	scope: InstallScope | undefined,
+	server: string,
 ): Promise<void> {
 	try {
 		const { verifiedCodingClients } = await import("./setup.js");
+		const entry = runningEntry(fileURLToPath(import.meta.url));
+		const runningLaunch = { command: process.execPath, args: [entry, ...args] };
 		const clients = verifiedCodingClients({
 			scope,
-			runningLaunch: {
-				command: process.execPath,
-				args: [runningEntry(fileURLToPath(import.meta.url)), ...args],
-			},
+			runningLaunch,
 		});
 		if (clients.length) runInstallSkills(undefined, { clients, scope });
+		if (clients.length && server === DEFAULT_SERVER) {
+			const { installedLocalAnalyzer } = await import("./local/worker-host.js");
+			if (!installedLocalAnalyzer()) return;
+			const { repairLocalWorktreeHooks } = await import("../runtime/runtime-hooks.mjs");
+			const launcher = launcherInfo();
+			const hookPath =
+				launcher?.path ??
+				fileURLToPath(new URL("../runtime/local-worktree-hook.mjs", import.meta.url));
+			const projectRoot =
+				scope?.kind === "local" ? scope.root : (gitWorktreeRoot(process.cwd()) ?? process.cwd());
+			for (const client of verifiedCodingClients({
+				scope,
+				runningLaunch,
+				rejectProjectOverrides: true,
+				projectRoot,
+			}))
+				repairLocalWorktreeHooks(client, hookPath, {
+					viaLauncher: Boolean(launcher),
+					scope,
+					projectRoot,
+					primaryCwd: process.cwd(),
+				});
+		}
 	} catch (err) {
 		// ALLOWED-CATCH: plugin setup failure must not block MCP proxy startup
 		const msg = err instanceof Error ? err.message : String(err);

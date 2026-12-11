@@ -4,23 +4,45 @@ export {
 	updateRuntimeHooks,
 } from "./runtime-hook-settings.d.mts";
 
+interface LocalWorktreeHookOptions {
+	node?: string;
+	settingsPath?: string;
+	viaLauncher?: boolean;
+	home?: string;
+	env?: NodeJS.ProcessEnv;
+	scope?: { kind: "global" } | { kind: "local"; root: string };
+	/** The explicit server flag in the registered proxy launch, when present. */
+	server?: string;
+	/** Write the portable entry (Claude Code, Global, not Windows) and guard another machine's. */
+	portable?: boolean;
+	/** The checkout whose Claude settings can override the user profile. */
+	projectRoot?: string;
+	/** Claude's launch directory, even when the checkout root or current directory differs. */
+	primaryCwd?: string;
+	currentCwd?: string;
+	workspaceRoot?: string;
+}
+
 /** Install or remove the managed local-worktree hooks without changing client trust. */
 export function syncLocalWorktreeHooks(
 	client: "claude-code" | "codex",
 	hookPath: string | null,
-	options?: {
-		node?: string;
-		settingsPath?: string;
-		viaLauncher?: boolean;
-		home?: string;
-		env?: NodeJS.ProcessEnv;
-		scope?: { kind: "global" } | { kind: "local"; root: string };
-		/** The explicit server flag in the registered proxy launch, when present. */
-		server?: string;
-		/** Write the portable entry (Claude Code, Global, not Windows) and guard another machine's. */
-		portable?: boolean;
-	},
+	options?: LocalWorktreeHookOptions,
 ): void;
+
+/** Repair only an already-verified managed registration, without changing host trust. */
+export function repairLocalWorktreeHooks(
+	client: "claude-code" | "codex",
+	hookPath: string,
+	options?: LocalWorktreeHookOptions,
+): void;
+
+/** Verify the exact status command and incumbent before observing a quota payload. */
+export function claudeQuotaEntryOwned(
+	hookPath: string,
+	incumbent: string,
+	options?: LocalWorktreeHookOptions,
+): boolean;
 
 /** Add or remove the session-start update notice's one SessionStart handler. */
 export function syncUpdateNoticeHook(

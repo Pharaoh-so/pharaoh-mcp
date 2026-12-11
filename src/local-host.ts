@@ -6,12 +6,22 @@
  * So neither src/local nor runtime/ imports anything above it.
  */
 import { fileURLToPath } from "node:url";
+import {
+	requestHandoffAuthority,
+	requestHandoffCount,
+	requestHandoffMirror,
+} from "../project-memory/memory-api.mjs";
 import type { LocalWorktreeAnalysis } from "../runtime/local-worktree-hook.mjs";
 import { verifiedCodingClients } from "./client-install.js";
 import { readCredentials } from "./credentials.js";
 import { readFirstPromptDesign, visualRequest } from "./design-first-prompt.js";
 import type { InstallScope } from "./install-types.js";
 import type { LocalHost, LocalSignIn } from "./local/contracts.js";
+import {
+	captureHandoffEvidence,
+	readHandoffCheckout,
+	resumeHandoffEvidence,
+} from "./local/handoff-evidence.js";
 import {
 	fingerprintLocalSources,
 	listLocalCheckoutPaths,
@@ -74,4 +84,10 @@ export const worktreeHookAnalysis: LocalWorktreeAnalysis = {
 	isLocalSourcePath,
 	installedLocalAnalyzer,
 	verifiedCodingClients,
+	handoffAuthority: requestHandoffAuthority,
+	handoffCount: requestHandoffCount,
+	handoffMirror: requestHandoffMirror,
+	readHandoffCheckout,
+	captureHandoffEvidence,
+	resumeHandoffEvidence,
 };

@@ -1,6 +1,6 @@
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { diagnosticEventForEgress, memoryEgressDecision } from "./local.mjs";
+import { diagnosticEventForEgress, memoryEgressDecision, REPO } from "./local.mjs";
 
 export const PROJECT_MEMORY_ORIGIN = "https://mcp.pharaoh.so";
 const READY_TIMEOUT_MS = 1_200;
@@ -16,6 +16,7 @@ const TRANSPORT = new URL(
 	import.meta.url,
 );
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const HANDOFF_ID = /^[A-Za-z0-9_-]{32}$/;
 const STATUS = new Set(["candidate", "approved", "superseded", "retracted", "archived"]);
 const UNCONFIRMED_CAPTURE =
 	"Pharaoh did not confirm whether this capture was saved. Check the project memory inspector before retrying.";
@@ -45,6 +46,14 @@ export class PilotError extends Error {
 		this.rejected = rejected;
 		/** The HTTP status Pharaoh answered, when it answered. */
 		this.status = status;
+	}
+}
+
+/** The live authority endpoint explicitly denied this repository scope. */
+export class HandoffAuthorityRevoked extends PilotError {
+	constructor() {
+		super("Pharaoh Handoff access is revoked for this repository scope.", true, 404);
+		this.name = "HandoffAuthorityRevoked";
 	}
 }
 
@@ -126,6 +135,174 @@ export async function requestMemoryPolicy(repo, credentials, deadline = Infinity
 		generation: control?.enabled === true ? control.generation : undefined,
 		control,
 	};
+}
+
+/** Verify the current actor and owning plan using only the repository slug. */
+export async function requestHandoffAuthority(
+	repo,
+	credentials,
+	{
+		server = PROJECT_MEMORY_ORIGIN,
+		fetcher = pharaohFetch,
+		timeoutMs = REQUEST_TIMEOUT_MS,
+		background,
+	} = {},
+) {
+	const origin = authenticatedHandoffOrigin(repo, credentials, server);
+	const operation = "handoff/authority";
+	const response = await send(
+		fetcher,
+		operation,
+		{ repo },
+		credentials,
+		timeoutMs,
+		origin,
+		background,
+	);
+	if (!response.ok) throw await refusal(response, operation);
+	const result = await responseJson(response).catch(() => null);
+	const scope = handoffScope(result);
+	if (!scope || typeof result.canOpen !== "boolean")
+		throw new PilotError("Pharaoh returned an incomplete Handoff authorization.");
+	return { ...scope, canOpen: result.canOpen };
+}
+
+function handoffScope(value) {
+	const { actor, tenantId, installationId, githubRepoId, repoAccessEpoch } = value ?? {};
+	if (
+		![actor, installationId, githubRepoId, repoAccessEpoch].every(
+			(id) => Number.isSafeInteger(id) && id > 0,
+		) ||
+		typeof tenantId !== "string" ||
+		!tenantId.length ||
+		tenantId.length > 256
+	)
+		return;
+	return { actor, tenantId, installationId, githubRepoId, repoAccessEpoch };
+}
+
+function authenticatedHandoffOrigin(repo, credentials, server) {
+	if (typeof repo !== "string" || !REPO.test(repo))
+		throw new PilotError("Invalid Handoff repository.", true, 400);
+	const origin = handoffOrigin(server, credentials?.sse_url);
+	if (
+		!origin ||
+		typeof credentials?.access_token !== "string" ||
+		!credentials.access_token ||
+		!(Date.parse(credentials.expires_at) > Date.now())
+	)
+		throw new PilotError("A current Pharaoh sign-in is required for Handoff.", true, 401);
+	return origin;
+}
+
+function validateTaskIds(ids) {
+	if (
+		!Array.isArray(ids) ||
+		ids.length > 16 ||
+		Array.from(ids).some((id) => typeof id !== "string" || !HANDOFF_ID.test(id)) ||
+		new Set(ids).size !== ids.length
+	)
+		throw new PilotError("Invalid Handoff task identifiers.", true, 400);
+	return [...ids];
+}
+
+async function requestHandoffMetadata(
+	operation,
+	repo,
+	authority,
+	metadata,
+	credentials,
+	{
+		server = PROJECT_MEMORY_ORIGIN,
+		fetcher,
+		timeoutMs = READY_TIMEOUT_MS,
+		canSend,
+		background,
+	} = {},
+) {
+	const scope = handoffScope(authority);
+	if (!scope) throw new PilotError("Invalid Handoff authority.", true, 400);
+	const transport = fetcher ?? (await import(TRANSPORT.href)).pharaohFetch;
+	const origin = authenticatedHandoffOrigin(repo, credentials, server);
+	// Recheck the native turn, consent and physical checkout after loading TLS,
+	// directly before sending this fixed metadata envelope.
+	if (canSend?.() !== true) throw new PilotError("Handoff no longer has a current scope.", true);
+	const response = await send(
+		transport,
+		operation,
+		{ repo, scope, ...metadata },
+		credentials,
+		timeoutMs,
+		origin,
+		background,
+	);
+	if (!response.ok) throw await refusal(response, operation);
+	return responseJson(response);
+}
+
+/** Send an opaque installation manifest. No checkpoint, paths or transcript are accepted. */
+export async function requestHandoffMirror(repo, authority, manifest, credentials, options) {
+	const { installationRef, sequence, taskIds } = manifest ?? {};
+	if (
+		typeof installationRef !== "string" ||
+		!HANDOFF_ID.test(installationRef) ||
+		!Number.isSafeInteger(sequence) ||
+		sequence < 1
+	)
+		throw new PilotError("Invalid Handoff mirror manifest.", true, 400);
+	const { status } =
+		(await requestHandoffMetadata(
+			"handoff/mirror",
+			repo,
+			authority,
+			{ installationRef, sequence, taskIds: validateTaskIds(taskIds) },
+			credentials,
+			options,
+		)) ?? {};
+	if (!["mirrored", "unchanged", "stale"].includes(status))
+		throw new PilotError("Pharaoh returned an incomplete Handoff mirror result.");
+	return { status };
+}
+
+/** Count hosted task IDs and their overlap with the current local view. */
+export async function requestHandoffCount(repo, authority, taskIds, credentials, options) {
+	const localTaskIds = validateTaskIds(taskIds);
+	const { count, overlap } =
+		(await requestHandoffMetadata(
+			"handoff/count",
+			repo,
+			authority,
+			{ localTaskIds },
+			credentials,
+			options,
+		)) ?? {};
+	if (
+		!Number.isSafeInteger(count) ||
+		count < 0 ||
+		!Number.isSafeInteger(overlap) ||
+		overlap < 0 ||
+		overlap > Math.min(count, localTaskIds.length)
+	)
+		throw new PilotError("Pharaoh returned an incomplete Handoff count.");
+	return { count, overlap };
+}
+
+function handoffOrigin(server, sseUrl) {
+	try {
+		const configured = new URL(server);
+		const signedIn = new URL(sseUrl);
+		if (configured.username || configured.password || signedIn.username || signedIn.password)
+			return;
+		if (configured.origin !== signedIn.origin) return;
+		const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(configured.hostname);
+		if (
+			configured.origin === PROJECT_MEMORY_ORIGIN ||
+			(loopback && ["http:", "https:"].includes(configured.protocol))
+		)
+			return configured.origin;
+	} catch {
+		// Invalid or out-of-scope credentials cannot authorize a request.
+	}
 }
 
 function diagnosticResponseFields(result) {
@@ -230,14 +407,23 @@ function diagnosticsForEgress(payload, privacy) {
 	return events.length ? { ...payload, events } : null;
 }
 
-async function send(fetcher, operation, payload, credentials, timeoutMs) {
+async function send(
+	fetcher,
+	operation,
+	payload,
+	credentials,
+	timeoutMs,
+	origin = PROJECT_MEMORY_ORIGIN,
+	background = false,
+) {
 	try {
-		return await fetcher(`${PROJECT_MEMORY_ORIGIN}/api/project-memory/${operation}`, {
+		return await fetcher(`${origin}/api/project-memory/${operation}`, {
 			method: "POST",
 			redirect: "error",
 			headers: {
 				"Content-Type": "application/json",
 				Authorization: `Bearer ${credentials.access_token}`,
+				...(background === true && { "X-Pharaoh-Handoff-Priority": "background" }),
 			},
 			body: JSON.stringify(payload),
 			signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, Math.max(1, timeoutMs))),
@@ -260,7 +446,12 @@ async function refusal(response, operation) {
 			? new PilotError(body.message.slice(0, 500), true, 403)
 			: new PilotError(UNAVAILABLE, true);
 	}
-	await response.body?.cancel();
+	if (operation === "handoff/authority" && response.status === 404) {
+		const body = await responseJson(response).catch(() => null);
+		if (body?.error === "access_revoked") return new HandoffAuthorityRevoked();
+	} else {
+		await response.body?.cancel();
+	}
 	const known = REFUSALS.get(response.status);
 	if (known) return new PilotError(known[0], true, known[1]);
 	if (operation === "capture" && response.status >= 500) return new PilotError(UNCONFIRMED_CAPTURE);
