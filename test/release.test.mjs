@@ -620,6 +620,23 @@ test("checkout scope helpers require the complete source-bound group only once i
 	}
 });
 
+test("Handoff move is optional and requires the complete source-bound package", () => {
+	assertSourceBoundAssets(
+		[
+			"project-memory/handoff-portable.d.mts",
+			"project-memory/handoff-portable.mjs",
+			"runtime/handoff-move-command.d.mts",
+			"runtime/handoff-move-command.mjs",
+			"runtime/handoff-move-file.mjs",
+			"runtime/handoff-move.d.mts",
+			"runtime/handoff-move.mjs",
+			"runtime/handoff.d.mts",
+		],
+		/Missing Handoff move npm assets/,
+		"runtime/handoff-move-extra.mjs",
+	);
+});
+
 test("Handoff is optional until the complete source-bound package is introduced", () => {
 	const raw = [
 		"project-memory/handoff-store.d.mts",
