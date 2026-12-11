@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "d897bdee8ca2b2f94d6d1dee950a19fa851e8a66",
-  "payloadSha256": "d87e131bc7167aa085b02732ab2f4d99b80674d189197a0efce85b2d34d16fb9",
+  "commit": "5a0b119cdeffe74efe89546ad33f93edb56880f2",
+  "payloadSha256": "f3671cf5062c933ac356c34158db630ee6063f294443862c978a204ec49f5b81",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -46,7 +46,7 @@
     },
     {
       "path": "inspect-tools.json",
-      "sha256": "0b0c28c97ad1ab2b1b7a9e58dc41c3b3d61a893a0fe4fad557063bb5471509a7",
+      "sha256": "30c40e267cfe6cfc17dcd1c93829ce018e4a82491defc5e2cc5cb9754250cad0",
       "mode": "100644"
     },
     {
@@ -951,7 +951,7 @@
     },
     {
       "path": "tests/native-feed-dependency.test.ts",
-      "sha256": "efeee9a554ececd0824b21d1016faec7bcc525c80a206c5dcdfa974b896a1e88",
+      "sha256": "ffceaab5bcee49490707193dbe1c0fac9f7aa06f53034589c6e95547cbb3e65f",
       "mode": "100644"
     },
     {

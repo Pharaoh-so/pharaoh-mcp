@@ -183,7 +183,7 @@
     {
       "name": "get_blast_radius",
       "title": "Blast Radius",
-      "description": "What a change to a function, file or module reaches.\n\nCALL THIS WHEN:\n• Changing a signature, refactoring or deleting code\n• Finding a change's callers or entry points\n• Comparing callers of several functions\n\nRETURNS: Detected production callers (depth 1 is direct only). Hosted adds risk, endpoints, cron jobs and DB operations. Verified worktrees report saved-file callers and coverage.",
+      "description": "What a change to a function, file or module reaches.\n\nCALL THIS WHEN:\n• Changing a signature, refactoring or deleting code\n• Finding a change's callers or entry points\n• Comparing callers of several functions\n\nRETURNS: Detected production callers (depth 1 is direct only). Hosted adds risk, endpoints, cron jobs, DB operations, call lines and tests. Verified worktrees report saved-file callers and coverage.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -288,7 +288,7 @@
     {
       "name": "search_functions",
       "title": "Search Functions",
-      "description": "Find functions by name or concept across the whole codebase.\n\nCALL THIS WHEN:\n• Checking whether a function, helper or utility already exists\n• Finding where something is implemented (e.g. \"retry\", \"validate\", \"notify\")\n\nRETURNS: Matching functions with file path, line range, module, signature, export status and complexity. Matches name parts (camelCase, snake_case) and file paths, not comments; test code ranks last. SCREAMING_SNAKE queries, and queries no function matches, return matching constants with up to 80 characters of each value.",
+      "description": "Find functions by name or concept across the whole codebase.\n\nCALL THIS WHEN:\n• Checking whether a function, helper or utility already exists\n• Finding where something is implemented (e.g. \"retry\", \"validate\", \"notify\")\n\nRETURNS: Matching functions with file path, line range, module, signature, export status and complexity. Matches name parts (camelCase, snake_case) and file paths, not comments; test code ranks last. SCREAMING_SNAKE and unmatched queries return matching constants (values up to 80 characters).",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
