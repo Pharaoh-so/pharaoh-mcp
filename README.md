@@ -31,7 +31,11 @@ Custom and disabled Pharaoh registrations are preserved. For enabled legacy regi
 npx @pharaoh-so/mcp@latest install --migrate-legacy
 ```
 
-Verified enabled coding clients receive eight shipped skills covering Pharaoh tools, planning, review, refactoring, debugging, verification, brainstorming and TDD. Codex receives portable skill text with Codex invocation guidance. One interactive consent can add the Pharaoh-first instruction to global Claude `CLAUDE.md` and Codex global instructions, honoring their configured homes and the nonempty `AGENTS.override.md` precedence. Custom text, symlinks and malformed managed blocks are preserved. Eligible clients get project-memory reminders by default. Worktree cues and diagnostic excerpts require separate choices. Desktop Chat uses the MCP tools. Bare `npx @pharaoh-so/mcp` in an interactive terminal remains an install alias.
+Global setup adds the Pharaoh-first instruction to configured Claude Code and Codex clients without asking. See [what the installer writes](#what-the-installer-writes-on-your-machine).
+
+Pharaoh's skills and slash commands are retired.
+
+Desktop Chat uses the MCP tools. Bare `npx @pharaoh-so/mcp` in an interactive terminal remains an install alias.
 
 In your repository, ask your agent:
 
@@ -81,9 +85,11 @@ OpenClaw keeps its existing setup command:
 npx @pharaoh-so/mcp --install-skills
 ```
 
-It installs the MCP registration and skills, using a version-pinned npx command. Authorize on the agent's first Pharaoh tool call.
+It adds a version-pinned MCP registration. Authorize on the agent's first Pharaoh tool call.
 
-The same command also refreshes Pharaoh's skills for Claude Code and Codex when they are on the computer. It needs an existing `~/.openclaw/` folder to set up OpenClaw.
+Setup removes skills listed in the old OpenClaw install manifest when their folders contain only a regular `SKILL.md`. It keeps and reports symlinks and folders with other contents.
+
+The command needs an existing `~/.openclaw/` folder to set up OpenClaw. It also refreshes the Claude Code plugin and removes retired Pharaoh skills for detected Claude Code and Codex clients.
 
 ## How It Works
 
@@ -138,13 +144,15 @@ Once connected, Pharaoh provides these MCP tools:
 
 ### Memory
 
-Your agent sees these only when Project Memory is on for your account. They need the full `owner/repo` name, like `acme/web-app`. A bare repo name does not work. [How memory works](https://pharaoh.so/docs/use-pharaoh/overview#memory-tools)
+Connections with the GitHub App get the recall, expand and capture tools. Use the full `owner/repo` name of a repo tracked by the app, such as `acme/web-app`.
+
+Saving works on every plan. Reading saved notes requires the trial or Pro. [How memory works](https://pharaoh.so/docs/use-pharaoh/overview#memory-tools)
 
 | Tool | What it does |
 |------|--------------|
 | `pharaoh_memory_recall` | Finds saved notes for a repo by topic |
 | `pharaoh_memory_expand` | Opens one note with its reason and its sources |
-| `pharaoh_memory_capture` | Saves a new note as a candidate |
+| `pharaoh_memory_capture` | Saves a new note that recall can use right away |
 | `pharaoh_memory_feedback` | Reports whether a recalled note helped. It shows up only when feedback is on |
 
 ## Shell Commands
@@ -195,13 +203,11 @@ Commands use the same stored credentials and proxy dispatch as MCP clients. They
 
 ## Inspect Mode
 
-`--inspect` starts a stdio MCP server that lists Pharaoh's tools and their schemas without connecting to Pharaoh. MCP directories use it to check the package. You don't need it to use Pharaoh.
+`--inspect` prints the bundled tool catalog as JSON and exits without connecting to Pharaoh.
 
 ```bash
 npx @pharaoh-so/mcp --inspect
 ```
-
-It waits for an MCP client on stdin and exits when stdin closes, so it prints nothing in a plain terminal.
 
 ## CLI Options
 
@@ -217,13 +223,13 @@ Options:
   --server <url>    Pharaoh server URL (default: https://mcp.pharaoh.so)
   --logout          Clear credentials, MCP config, the Claude Code plugin and the CLAUDE.md line, then exit
   --clean           Remove global Pharaoh setup, preserving managed Local installations
-  --memory-hooks    Re-enable eligible memory reminders and offer optional settings
+  --memory-hooks    Re-enable eligible memory reminders and worktree cues, and offer diagnostics
   --disable-memory-hooks  Remove Pharaoh's memory hooks and remember the choice
   --disable-memory-capture  Stop saving fixes to project memory automatically
   --enable-change-review   Check completed Claude Code changes and show verified catches
   --disable-change-review  Stop automatic change review for this installation
   --undo-memory     Remove the last automatic project memory save
-  --install-skills  Reinstall the Claude Code plugin and OpenClaw skills
+  --install-skills  Reinstall the Claude Code plugin and OpenClaw's MCP entry
   --migrate-legacy  Move plain pinned NPX connections to the managed runtime during install
   --scope <scope>   Install globally (recommended) or in one local Git checkout
   --path <path>     Select the checkout for --scope local (default: current checkout)
@@ -236,6 +242,7 @@ Options:
   --disable-native-context-preview [--client <name>]  Leave the native context preview
   --doctor          Report bounded local setup markers offline; changes nothing
   --client <name>   With --doctor, select claude-code to inspect project markers
+  --inspect         Print the bundled tool catalog as JSON and exit
   --runtime-enable --client <name>  Opt in to native runtime observations (claude-code or codex)
   --runtime-revoke [--client <name>]  Turn off collection and revoke consent
   --runtime-status [--client <name>] [--json]  Read local runtime status
@@ -290,35 +297,56 @@ claude mcp add --scope user pharaoh -- npx @pharaoh-so/mcp@<version> --server ht
 - Authentication uses the [RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628) device authorization flow — no secrets are embedded in the package
 - All communication with the Pharaoh server uses HTTPS/TLS
 - The proxy never sends your code or the text of any file. Pharaoh reads your code from GitHub through its GitHub App, maps it into a knowledge graph of structural metadata (function names, file paths, dependency relationships), and deletes the clone when mapping ends.
-- When it connects, the proxy tells Pharaoh whether your `~/.claude/CLAUDE.md` holds the line setup suggests, mentions Pharaoh another way, doesn't, or is missing, and whether setup's block is still in it. In Claude Code started at a git repo's root, it does the same for that project's `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md` and `AGENTS.md`. Only these values are sent, never the files' text.
+- When it connects, the proxy tells Pharaoh whether your `~/.claude/CLAUDE.md` holds the Pharaoh-first instruction, mentions Pharaoh another way, doesn't, or is missing, and whether setup's block is still in it. In Claude Code started at a git repo's root, it does the same for that project's `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md` and `AGENTS.md`. Only these values are sent, never the files' text.
 - Tokens expire after 7 days and are refreshed automatically
 - Only use trusted server URLs — the proxy sends your auth token to the configured server
 - Installation downloads the exact proxy version and its production dependencies from the configured npm registry to prepare a managed runtime. Normal proxy connections use device authorization, token refresh and MCP over HTTPS. The MCP connection reports the client name and version and the documented Claude plugin and instruction state.
 
 ### What the installer writes on your machine
 
-`npx @pharaoh-so/mcp@latest install` prepares an exact-version runtime and independently configures detected clients. Registration points to an absolute Node executable and the managed runtime entry. Runtime versions are retained for existing registrations. The installer records ownership so later installs update only registrations that still match its records. Plugin and skill setup follows its existing per-client rules.
+`npx @pharaoh-so/mcp@latest install` prepares an exact-version runtime and independently configures detected clients. Registration points to an absolute Node executable and the managed runtime entry. Runtime versions are retained for existing registrations. The installer records ownership so later installs update only registrations that still match its records.
 
-Codex CLI and desktop installations are checked independently of Claude clients. The Codex CLI is optional: desktop-only setup can use the guarded configuration writer. Existing custom or disabled definitions are preserved. Setup enables project-memory reminders by default for eligible Claude Code and Codex clients and remembers `--disable-memory-hooks` across reinstalls. After a turn that changed code and passed a check, the agent saves the fix and its reason to project memory; `--undo-memory` removes the last save and `--disable-memory-capture` stops automatic saving. Follow your client's hook review and trust steps.
+Codex CLI and desktop installations are checked independently of Claude clients. The Codex CLI is optional: desktop-only setup can use the guarded configuration writer. Existing custom or disabled definitions are preserved.
+
+Eligible Claude Code and Codex clients get memory reminders and worktree cues by default. Setup remembers `--disable-memory-hooks` on reinstall. Diagnostic excerpts need a separate opt-in.
+
+After a turn that changed code and passed a check, the agent saves the fix and its reason to project memory. `--undo-memory` removes the last save. `--disable-memory-capture` stops automatic saving.
+
+Follow your client's hook review and trust steps.
 
 | Path | Mode | When | What |
 |------|------|------|------|
 | `~/.pharaoh/` | `0700`, set again on every start | Always | Credentials, managed runtime versions, installer ownership records and the Claude Code plugin marketplace |
 | `~/.pharaoh/credentials.json` | `0600` | After sign-in | Access token, refresh token, expiry |
-| `~/.pharaoh/claude-marketplace/` | — | `~/.claude/` exists | The one-plugin marketplace Claude Code installs as `pharaoh@pharaoh`: the skills and the Grep routing hook. Rewritten when the package version changes |
-| `~/.claude/commands/plan.md`, `review.md` | — | `~/.claude/` exists | Slash commands. A file is written only when it is absent or is Pharaoh's: it carries the front-matter comment `# managed-by: pharaoh-mcp`, or has the exact header and `$ARGUMENTS` footer of a Pharaoh command from 0.3.46 or earlier. Any other file with that name is yours: it is kept, a symlink is never followed, and the setup output names it. Rename your file to keep both. The retired `sessions.md` is deleted only while it carries the marker |
+| `~/.pharaoh/claude-marketplace/` | — | Global setup when Claude Code is detected | The `pharaoh@pharaoh` plugin routes Grep and shell `grep -r`, `rg` and `git grep` searches. Setup rewrites it when the package version changes |
 | `~/.claude.json` | — | Installation, when Claude Code is detected | Merges the user-scope `mcpServers.pharaoh` registration. Project settings, unrelated keys, custom entries and disabled entries are preserved |
 | Codex `config.toml` under `CODEX_HOME` or `~/.codex/` | — | Installation, when Codex is detected | Adds or updates an owned registration through the CLI when available, or a guarded installer-generated TOML block for desktop-only setup |
 | Claude Desktop Chat configuration | — | Installation, at verified application paths | Merges the separate `mcpServers.pharaoh` entry. Unresolved packaged-app configuration paths are reported as ambiguous |
 | `~/.claude/settings.json` | — | Optional coding-client setup, for an enabled registration and an existing file | Adds to `permissions.allow`, each by full name: `mcp__pharaoh__get_codebase_map`, `mcp__pharaoh__get_module_context`, `mcp__pharaoh__search_functions`, `mcp__pharaoh__get_blast_radius`, `mcp__pharaoh__get_unused_code`, `mcp__pharaoh__pharaoh_recon`, `mcp__pharaoh__pharaoh_account`. The setup prints a line saying what it did. The proxy never creates this file and never touches it on a start |
-| `~/.claude/CLAUDE.md` | — | Optional coding-client setup for an enabled registration, once, if you answer yes (Enter is yes) | One line telling Claude to ask Pharaoh before searching or reading files in repos Pharaoh has mapped, between `<!-- pharaoh-mcp:start … -->` and `<!-- pharaoh-mcp:end -->`. Appended to the file, or the file is created when `~/.claude/` exists without one. Installation preserves changed or malformed managed blocks and reports them for manual attention. Existing text around a new block is retained, and symlinks are preserved. A proxy start never asks or writes. `--clean` and `--logout` remove the block and leave the rest of the file byte for byte; a file that held only the block is left empty |
+| `CLAUDE.md` under `CLAUDE_CONFIG_DIR` or `~/.claude/` | — | Global setup for a configured Claude Code client | A marked block that tells Claude to ask Pharaoh before reading or searching mapped repos. User text and symlinks stay. Setup reports changed or malformed blocks it keeps |
 | `~/.pharaoh/update-notice-hook.mjs`, `update-notice.json`, `update-notice-shown/` | `0600` / `0700` | Installation, for each connected Claude Code and Codex client | The session-start update notice: the hook, the installed and latest versions (the proxy's daily check refreshes the latest), and today's marker so the line shows once a day. One `SessionStart` handler, ending `--pharaoh-update-notice-v1`, is added to `~/.claude/settings.json` and Codex's `hooks.json`; `--clean` and `--logout` remove it |
-| `~/.pharaoh/claude-md-answer` | `0600` | After you answer | `yes` or `no`, so setup asks once and a no stands. `--clean` and `--logout` delete it, so the next setup asks again |
-| `~/.agents/skills/pharaoh/` and `pharaoh-<workflow>/` | — | Codex is detected, honoring `CODEX_HOME` | Eight portable skills. Hash markers identify unmodified managed copies. Custom directories and edited copies are preserved |
-| Claude personal `skills/pharaoh/` and `skills/pharaoh-<workflow>/` | — | An enabled Claude Code client has no working plugin CLI registration | Eight personal skills with `/pharaoh` and `/pharaoh-<workflow>` names. Plugin hooks remain inactive, and the installer reports that limitation |
-| Codex `AGENTS.override.md` when nonempty, otherwise `AGENTS.md`, under `CODEX_HOME` or `~/.codex/` | — | Interactive instruction consent for a verified enabled Codex client | The same Pharaoh-first line in a marked block. Existing user text is preserved; symlinks and malformed or changed blocks are kept |
-| `~/.pharaoh/codex-agents-answer` | `0600` | After the Codex instruction choice | Remembers consent or decline separately from Claude Code. Cleanup forgets the choice |
-| `~/.openclaw/skills/`, `~/.openclaw/openclaw.json` | — | `~/.openclaw/` exists | Skills prefixed `pharaoh-`, and an `mcpServers.pharaoh` entry running `npx @pharaoh-so/mcp@<version>`. An entry that is not an `npx @pharaoh-so/mcp` command is left alone |
+| `~/.pharaoh/claude-md-answer` | `0600` | After setup adds the Claude Code line or after an earlier decline | A saved `yes` or a `no` from when setup asked. A saved answer means setup skips adding the line, so you can remove it by hand |
+| Codex `AGENTS.override.md` when nonempty, otherwise `AGENTS.md`, under `CODEX_HOME` or `~/.codex/` | — | Global setup for a configured Codex client | The same Pharaoh-first line in a marked block. User text, symlinks and malformed or changed blocks stay |
+| `~/.pharaoh/codex-agents-answer` | `0600` | After setup adds the Codex line or after an earlier decline | A saved `yes` keeps a removed line from coming back in the same file. Setup can add the line if Codex switches files. A saved `no` applies to either file |
+| `~/.openclaw/openclaw.json` | — | `--install-skills` with an existing `~/.openclaw/` | An `mcpServers.pharaoh` entry running `npx @pharaoh-so/mcp@<version>`. A custom command is kept |
+
+`--logout` removes the marked block from `~/.claude/CLAUDE.md` and unchanged blocks from the other global instruction files. Text outside the blocks stays. A file that held only the block stays empty.
+
+`--clean` does the same when no Local installs are recorded. If a Local install is on record or the record is unreadable, `--clean` keeps the global blocks and answers.
+
+When either command cleans up the global blocks, it clears saved `yes` answers and keeps saved `no` answers. The per-client `cleanup` command keeps the Codex answer file.
+
+Setup removes old Codex skills from `~/.agents/skills/pharaoh*/` and old Claude skills from `skills/pharaoh*/` under the Claude configuration directory.
+
+It also cleans up Pharaoh's old `/plan`, `/review` and `/sessions` files in Claude's `commands/` directory.
+
+- A personal skill folder goes only when it contains a `SKILL.md` and the matching Pharaoh hash marker. Setup reports edited folders it keeps. Folders without a marker stay.
+- A command goes only when its bytes match Pharaoh's record. Setup keeps and reports changed or unverified files with a Pharaoh marker or record. Other files and symlinks stay.
+- With `--scope local`, setup also keeps any of these files that Git tracks in the checkout.
+
+If Pharaoh's global Claude Code plugin still contains a `skills/` folder, setup replaces the whole plugin, including any edited files. Local setup leaves the marketplace alone.
+
+See [OpenClaw](#openclaw) for its separate skill removal rules.
 
 Versions 0.3.46 and earlier wrote one rule, `mcp__pharaoh`, on every proxy start. That prefix auto-approved every Pharaoh tool, including the ones that change your account or delete data, so a prompt injection could run them without a human prompt. The next interactive setup replaces that rule with the list above; `pharaoh_manage_repo` and any tool not listed prompt before they run. To take the blanket rule out by hand, delete `mcp__pharaoh` from `permissions.allow`.
 
