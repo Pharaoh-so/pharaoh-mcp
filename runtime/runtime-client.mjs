@@ -473,6 +473,28 @@ async function approveInstallation(state, options, stillActive) {
 	return null;
 }
 
+/** Turn a yes typed to the installer's question into an approval for one exact intent. */
+export async function requestTerminalApproval(intent, server, options = {}) {
+	server = serverOrigin(server);
+	if (!server || !validClient(intent?.client)) return null;
+	try {
+		const answer = await request(
+			server,
+			"/api/runtime/approvals",
+			{ ...control(intent), consent: "terminal" },
+			options,
+		);
+		const approval = {
+			...control(intent),
+			approvalId: answer?.approvalId,
+			expiresAt: answer?.expiresAt,
+		};
+		return validDeviceApproval(approval, intent.client, options) ? approval : null;
+	} catch {
+		return null;
+	}
+}
+
 function validDeviceApproval(approval, client, options) {
 	if (typeof approval?.expiresAt !== "string") return false;
 	const remaining = Date.parse(approval.expiresAt) - time(options);

@@ -1,6 +1,7 @@
 /** Exercise the independent consent, native reduction, profile binding and delivery boundary. */
-import { randomUUID } from "node:crypto";
+
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -16,27 +17,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-	automaticRuntimeIntent,
 	attachRuntimeTarget,
+	automaticRuntimeIntent,
 	claimRuntimeDelivery,
 	configuredRuntimeHooks,
-	disableRuntime,
 	detachRuntimeTarget,
+	disableRuntime,
 	enableRuntime,
 	flushRuntimeQueue,
-	recordRuntimeHook,
-	recordRuntimeReceipt,
-	revokeRuntime,
 	type RuntimeClient,
 	type RuntimeOAuthCredentials,
 	type RuntimeOptions,
+	recordRuntimeHook,
+	recordRuntimeReceipt,
+	refreshRuntimeBuildEvidence,
+	requestTerminalApproval,
+	revokeRuntime,
 	runtimeProfileReceipt,
 	runtimeRequestMetadata,
 	runtimeStatus,
-	refreshRuntimeBuildEvidence,
 	selectRuntimeProfile,
 } from "../runtime/runtime-client.mjs";
-import { type RuntimeEvent, RUNTIME_POLICY_VERSION } from "../runtime/runtime-contract.mjs";
+import { RUNTIME_POLICY_VERSION, type RuntimeEvent } from "../runtime/runtime-contract.mjs";
 import { EVENT_TTL_MS, RUNTIME_META } from "../runtime/runtime-native.mjs";
 import { runtimeTargetId } from "../runtime/runtime-scope.mjs";
 
@@ -72,6 +74,7 @@ describe.skipIf(typeof process.getuid !== "function")(
 		let approvalsBeforeGrant: number;
 		let browserOrigin: string;
 		let deviceRedemptions: Array<Record<string, unknown>>;
+		let terminalConsents: string[];
 
 		beforeEach(() => {
 			home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-runtime-observations-")));
@@ -85,6 +88,7 @@ describe.skipIf(typeof process.getuid !== "function")(
 			approvalsBeforeGrant = 0;
 			browserOrigin = SERVER;
 			deviceRedemptions = [];
+			terminalConsents = [];
 			options = {
 				home,
 				now: NOW,
@@ -102,6 +106,13 @@ describe.skipIf(typeof process.getuid !== "function")(
 					const body = String(init?.body);
 					const parsed = JSON.parse(body);
 					const approvalId = "a".repeat(64);
+					if (url.pathname.endsWith("/approvals") && parsed.consent === "terminal") {
+						terminalConsents.push(parsed.client);
+						return Response.json(
+							{ approvalId: DEVICE_APPROVAL, expiresAt: new Date(NOW + 600_000).toISOString() },
+							{ status: 201 },
+						);
+					}
 					if (url.pathname.endsWith("/approvals"))
 						return Response.json(
 							{
@@ -492,6 +503,24 @@ describe.skipIf(typeof process.getuid !== "function")(
 			expect(approvalUrl).toBe(`${SERVER}/setup/runtime-approval?code=${"a".repeat(64)}`);
 			expect(approvalsBeforeGrant).toBe(0);
 			expect(existsSync(settings)).toBe(true);
+		});
+
+		// Breaks when a terminal yes stops reaching the server as a terminal consent, or its
+		// approval no longer redeems through the device path.
+		it("turns a terminal yes into an approval that enrolls through the device path", async () => {
+			const intent = automaticRuntimeIntent("claude-code", options);
+			if (!intent || !signIn?.runtime_session) throw new Error("expected an eligible fixture");
+			const approval = await requestTerminalApproval(intent, SERVER, options);
+			expect(terminalConsents).toEqual(["claude-code"]);
+			expect(approval).toMatchObject({ ...intent, approvalId: DEVICE_APPROVAL });
+			expect(
+				await enableRuntime("claude-code", SERVER, join(home, "pinned", "hook.mjs"), {
+					...options,
+					deviceApproval: approval ?? undefined,
+					expectedRuntimeSession: signIn.runtime_session,
+				}),
+			).toBe(true);
+			expect(hook("claude-code", "UserPromptSubmit")).toBe(true);
 		});
 
 		it("redeems the exact device approval once without a browser and leaves other profiles alone", async () => {

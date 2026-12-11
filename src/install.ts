@@ -73,6 +73,7 @@ import {
 	attachInstalledRuntime,
 	describeRuntimeDisable,
 	enableInstalledRuntime,
+	enableRuntimeFromTerminal,
 } from "./runtime-command.js";
 import {
 	type ClientTarget,
@@ -484,6 +485,7 @@ interface InstallDependencies {
 	enableRuntime: typeof enableInstalledRuntime;
 	attachRuntime: typeof attachInstalledRuntime;
 	disableRuntime: typeof disableRuntime;
+	enableRuntimeFromTerminal: typeof enableRuntimeFromTerminal;
 }
 
 /** Install hooks only for coding clients whose enabled registration was verified. */
@@ -646,6 +648,7 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		enableRuntime: enableInstalledRuntime,
 		attachRuntime: attachInstalledRuntime,
 		disableRuntime,
+		enableRuntimeFromTerminal,
 		...options.dependencies,
 	};
 }
@@ -798,6 +801,7 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 
 	ui.progress.stop();
 	const connected = writeSummary(run);
+	await askRuntimeAnalytics(run);
 	const latest = await latestVersion;
 	if (latest && isNewerVersion(latest, getPackageVersion())) {
 		dependencies.write(`Pharaoh ${latest} is available: ${UPGRADE_COMMAND}`);
@@ -1408,6 +1412,44 @@ async function activateRuntimeAnalytics(
 		// Analytics setup failures leave the working client connection available.
 	}
 	dependencies.write(`${label}: runtime analytics not enabled: ${failure}.`);
+}
+
+/** The installer's runtime analytics question; a yes enrolls, a no saves the off choice. */
+const RUNTIME_QUESTION = "Report basic usage to Pharaoh? [Y/n] ";
+
+/**
+ * Ask once, in a terminal, whether existing connections report runtime analytics: they never saw
+ * the device sign-in's notice. A no is saved like --skip-runtime, so it isn't asked again, and
+ * nothing is sent before the answer. Nothing here changes the install's result.
+ */
+async function askRuntimeAnalytics(run: ConnectedInstall): Promise<void> {
+	const { options, dependencies, scope } = run;
+	if (!run.interactive || options.skipRuntime || options.server !== DEFAULT_SERVER) return;
+	try {
+		const intents = run.codingClients.flatMap((client) => {
+			if (run.runtimeInstallations.some((intent) => intent.client === client)) return [];
+			const intent = dependencies.runtimeIntent(client, { scope });
+			return intent && runtimeActivatable(run, client)() ? [intent] : [];
+		});
+		if (!intents.length) return;
+		dependencies.write(
+			"Shares usage data like counts, model and app versions, and session IDs. No code, prompts, instruction text or file paths are sent. To skip, answer n or use --skip-runtime. https://pharaoh.so/docs/use-pharaoh/what-we-measure#optional-runtime-analytics",
+		);
+		const answer = await dependencies.ask(RUNTIME_QUESTION);
+		if (answer === null) return;
+		for (const intent of intents) {
+			if (answer)
+				await dependencies.enableRuntimeFromTerminal(
+					options.server,
+					intent,
+					runtimeActivatable(run, intent.client),
+					{ scope },
+				);
+			else await dependencies.disableRuntime(intent.client);
+		}
+	} catch {
+		// ALLOWED-CATCH: optional analytics never changes the install's result.
+	}
 }
 
 /** Attach runtime analytics to the other managed coding clients; a failure is a note. */
