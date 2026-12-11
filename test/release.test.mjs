@@ -620,6 +620,66 @@ test("checkout scope helpers require the complete source-bound group only once i
 	}
 });
 
+test("Handoff is optional until the complete source-bound package is introduced", () => {
+	const raw = [
+		"project-memory/handoff-store.d.mts",
+		"project-memory/handoff-store.mjs",
+		"project-memory/memory-api.d.mts",
+		"runtime/handoff.mjs",
+	];
+	const evidenceSource = "src/local/handoff-evidence.ts";
+	const source = [...raw, evidenceSource];
+	const group = [...raw, "dist/local/handoff-evidence.js", "dist/local/handoff-evidence.d.ts"];
+	const packed = [...paths, ...group];
+	verifyPackPaths(paths, [], paths);
+	verifyPackPaths(packed, [], source);
+	for (const missing of group) {
+		const partial = packed.filter((path) => path !== missing);
+		assert.throws(() => verifyPackPaths(partial, [], source), /Missing Handoff npm assets/);
+	}
+	for (const missing of source) {
+		const partial = source.filter((path) => path !== missing);
+		assert.throws(
+			() => verifyPackPaths(packed, [], partial),
+			/Handoff is absent or incomplete in the verified source/,
+		);
+	}
+	assert.throws(
+		() => verifyPackPaths(paths, [], [evidenceSource]),
+		/incomplete in the verified source/,
+	);
+	assert.throws(() => verifyPackPaths(paths, [], source), /Missing Handoff npm assets/);
+	assert.throws(() => verifyPackPaths(packed, [], paths), /verified source/);
+	assert.throws(
+		() => verifyPackPaths([...packed, "dist/local/handoff-extra.js"], [], source),
+		/Unexpected npm file/,
+	);
+
+	const item = fixture(packed);
+	const verified = {
+		repository: "Pharaoh-so/pharaoh",
+		commit: sourceCommit,
+		payloadSha256: item.manifest.sourcePayloadSha256,
+		files: source.map((path) => ({ path, sha256: hash(`public ${path}`) })),
+	};
+	try {
+		const digest = item.save();
+		assert.equal(validateArtifact(item.directory, commit, digest, verified).version, version);
+		assert.throws(() => validateArtifact(item.directory, commit, digest), /verified source/);
+		for (const changed of raw) {
+			const files = verified.files.map((file) =>
+				file.path === changed ? { ...file, sha256: "0".repeat(64) } : file,
+			);
+			assert.throws(
+				() => validateArtifact(item.directory, commit, digest, { ...verified, files }),
+				/Native runtime source hash mismatch/,
+			);
+		}
+	} finally {
+		item.clean();
+	}
+});
+
 test("native context stays optional until a complete source-bound package is introduced", () => {
 	const raw = [
 		"runtime/feed-hooks.d.mts",
