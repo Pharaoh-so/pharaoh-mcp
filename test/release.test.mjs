@@ -625,6 +625,9 @@ test("Handoff is optional until the complete source-bound package is introduced"
 		"project-memory/handoff-store.d.mts",
 		"project-memory/handoff-store.mjs",
 		"project-memory/memory-api.d.mts",
+		"runtime/handoff-quota.mjs",
+		"runtime/handoff-transcript.d.mts",
+		"runtime/handoff-transcript.mjs",
 		"runtime/handoff.mjs",
 	];
 	const evidenceSource = "src/local/handoff-evidence.ts";

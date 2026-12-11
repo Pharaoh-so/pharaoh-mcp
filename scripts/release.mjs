@@ -179,6 +179,9 @@ const HANDOFF_RAW_PATHS = [
 	"project-memory/handoff-store.d.mts",
 	"project-memory/handoff-store.mjs",
 	"project-memory/memory-api.d.mts",
+	"runtime/handoff-quota.mjs",
+	"runtime/handoff-transcript.d.mts",
+	"runtime/handoff-transcript.mjs",
 	"runtime/handoff.mjs",
 ];
 const HANDOFF_SOURCE_PATHS = [...HANDOFF_RAW_PATHS, "src/local/handoff-evidence.ts"];
