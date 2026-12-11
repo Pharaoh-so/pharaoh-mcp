@@ -144,9 +144,9 @@ Once connected, Pharaoh provides these MCP tools:
 
 ### Memory
 
-Connections with the GitHub App get the recall, expand and capture tools. Use the full `owner/repo` name of a repo tracked by the app, such as `acme/web-app`.
+The recall, expand and capture tools are available by default on connections with the GitHub App. Use the full `owner/repo` name of a repo tracked by the app, such as `acme/web-app`.
 
-Saving works on every plan. Reading saved notes requires the trial or Pro. [How memory works](https://pharaoh.so/docs/use-pharaoh/overview#memory-tools)
+[How memory works and which plans can read notes](https://pharaoh.so/docs/use-pharaoh/overview#memory-tools)
 
 | Tool | What it does |
 |------|--------------|
@@ -309,6 +309,8 @@ claude mcp add --scope user pharaoh -- npx @pharaoh-so/mcp@<version> --server ht
 Codex CLI and desktop installations are checked independently of Claude clients. The Codex CLI is optional: desktop-only setup can use the guarded configuration writer. Existing custom or disabled definitions are preserved.
 
 Eligible Claude Code and Codex clients get memory reminders and worktree cues by default. Setup remembers `--disable-memory-hooks` on reinstall. Diagnostic excerpts need a separate opt-in.
+
+`install --memory-hooks` restores reminders and worktree cues. It also turns automatic saving back on for Claude Code and Codex after `--disable-memory-capture`.
 
 After a turn that changed code and passed a check, the agent saves the fix and its reason to project memory. `--undo-memory` removes the last save. `--disable-memory-capture` stops automatic saving.
 
