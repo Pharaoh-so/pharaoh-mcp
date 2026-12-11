@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	appendFileSync,
 	mkdirSync,
@@ -10,118 +11,511 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { expect, it } from "vitest";
+import { assert, expect, it, vi } from "vitest";
+import {
+	encodePortableBrief,
+	newPortableSalt,
+	type PortableBrief,
+	savedWorkState,
+} from "../project-memory/handoff-portable.mjs";
+import {
+	activeHandoffTask,
+	describeHandoff,
+	importHandoff,
+	openHandoff,
+} from "../project-memory/handoff-store.mjs";
+import { writeHookPreferences } from "../project-memory/preferences.mjs";
+import { handoffMoveConsent, runHandoff } from "../runtime/handoff.mjs";
 import { syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
 import { configureClients } from "../src/client-install.js";
+import { captureHandoffEvidence, type HandoffEvidence } from "../src/local/handoff-evidence.js";
+import { resolveLocalCheckout } from "../src/local/scope.js";
 import { handoffHookFixture } from "./fixtures/memory-runtime.js";
 
-it.skipIf(process.platform === "win32")(
+const authority = {
+	actor: 42,
+	tenantId: "fixture-tenant",
+	installationId: 3,
+	githubRepoId: 7,
+	repoAccessEpoch: 1,
+	canOpen: true,
+} satisfies Parameters<typeof handoffMoveConsent>[0]["authority"];
+const origin = "https://mcp.pharaoh.so";
+const registration = {
+	client: "codex",
+	origin,
+	scope: { kind: "global" },
+	authority,
+	branch: "main",
+} as const;
+
+function reviewedImport(
+	repo: string,
+	baseline: HandoffEvidence,
+	localEdits: PortableBrief["localEdits"],
+) {
+	if (!baseline.head) throw new Error("Expected a full fixture commit");
+	const brief: PortableBrief = {
+		version: 1,
+		salt: newPortableSalt(),
+		repo,
+		githubRepoId: authority.githubRepoId,
+		branch: "main",
+		head: baseline.head,
+		localEdits,
+		objective: "Finish the made-up color fixture",
+		reason: "The edited sample uses amber",
+		blocker: "Await the made-up swatch",
+		nextAction: "Inspect the amber sample",
+		refs: ["target.ts"],
+	};
+	return {
+		brief,
+		baseline,
+		digest: createHash("sha256").update(encodePortableBrief(brief)).digest("hex"),
+		expiresAt: Date.now() + 3_600_000,
+	};
+}
+
+it("checks consent generation, preferences and the live checkout through native protection", async () => {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-import-guard-")));
+	try {
+		const checkout = {
+			root: home,
+			repoSlug: "fixture/project",
+			worktreeId: "made-up-checkout",
+			device: "1",
+			inode: "2",
+		};
+		const move = { ...registration, home, entry: "fixture-launcher", checkout };
+		const baseline = {
+			head: "a".repeat(40),
+			branch: "main",
+			worktreeId: checkout.worktreeId,
+			version: 1 as const,
+			dirty: [],
+			gaps: [],
+			capturedAt: Date.now(),
+		};
+		let identity = { ...baseline };
+		const binding = { client: registration.client, sessionRef: "c".repeat(64) };
+		const protect = vi.fn(() => true);
+		const verifySource = vi.fn(() => false);
+		const gaps = ["caller-analysis-unavailable"] as const;
+		const options = {
+			...move,
+			binding,
+			current: () => true,
+			protect,
+			credentials: {
+				access_token: "fixture-access",
+				expires_at: new Date(Date.now() + 60_000).toISOString(),
+				sse_url: origin,
+			},
+			deadline: performance.now() + 15_000,
+			turnRef: "fixture-turn",
+			nativeTurn: "fixture-turn",
+			epoch: "fixture-epoch",
+			expiresAt: Date.now() + 60_000,
+			analysis: {
+				captureHandoffEvidence: async () => ({ ...identity, worktreeId: "switched-checkout" }),
+				handoffAuthority: async () => authority,
+				readHandoffCheckout: () => identity,
+				verifyHandoffSourceTree: verifySource,
+				resumeHandoffEvidence: async (
+					_checkout,
+					_analyzer,
+					_baseline,
+					_selector,
+					_signal,
+					confirm,
+				) => {
+					assert.isDefined(confirm);
+					await confirm();
+					return {
+						head: identity.head,
+						baselineHead: baseline.head,
+						capturedAt: baseline.capturedAt,
+						changedFunctions: [],
+						removedFunctions: [],
+						fileChanges: [],
+						callers: [],
+						gaps,
+					};
+				},
+			},
+		} satisfies Parameters<typeof runHandoff>[1];
+		const prompt = async (command: string) => {
+			const response = await runHandoff(
+				{ hook_event_name: "UserPromptSubmit", prompt: `Pharaoh handoff ${command}` },
+				options,
+			);
+			assert.isDefined(response, "Expected native output for the Handoff command");
+			return response;
+		};
+		expect(handoffMoveConsent(move)).toBeUndefined();
+		await prompt("setup");
+		await prompt("consent");
+		const grant = handoffMoveConsent(move);
+		assert.isDefined(grant);
+		expect(grant.current()).toBe(true);
+		expect(handoffMoveConsent({ ...move, authority: { ...authority, actor: 43 } })).toBeUndefined();
+		const action = vi.fn(() => 42);
+		writeHookPreferences({ codex: { capture: false } }, home);
+		expect(grant.current()).toBe(false);
+		grant.withConsent(action);
+		expect(action).not.toHaveBeenCalled();
+		expect(handoffMoveConsent({ ...move, client: "claude-code" })?.current()).toBe(true);
+		writeHookPreferences({}, home);
+		expect(grant.withConsent(action)).toBe(42);
+		grant.withConsent(() => grant.withConsent(action));
+		expect(action).toHaveBeenCalledTimes(1);
+		const input = reviewedImport(checkout.repoSlug, baseline, "unknown");
+		const saved = grant.withConsent(() => importHandoff(grant.taskScope, input, { home }));
+		assert(saved?.status === "saved", "Expected a saved import under the active consent");
+		const resume = `resume ${saved.pin}`;
+		expect(await prompt(resume)).toBe('{"status":"unavailable"}');
+		expect(verifySource).toHaveBeenCalledWith(
+			checkout,
+			undefined,
+			baseline.head,
+			expect.any(AbortSignal),
+		);
+		verifySource.mockReturnValue(true);
+		identity = { ...baseline, head: "d".repeat(40) };
+		expect(await prompt(resume)).toBe('{"status":"unavailable"}');
+		identity = { ...baseline };
+		protect.mockReturnValueOnce(false);
+		expect(await prompt(resume)).toBe('{"status":"unavailable"}');
+		for (const change of [{ head: "e".repeat(40) }, { worktreeId: "other-worktree" }]) {
+			identity = { ...baseline };
+			protect.mockImplementationOnce(() => {
+				identity = { ...baseline, ...change };
+				return true;
+			});
+			expect(await prompt(resume)).toBe('{"status":"unavailable"}');
+			expect(activeHandoffTask(grant.taskScope, binding.sessionRef, { home })).toBeUndefined();
+		}
+		identity = { ...baseline };
+		expect(JSON.parse(await prompt(resume))).toMatchObject({
+			status: "opened",
+			commitComparison: "match",
+			evidence: { gaps },
+		});
+		verifySource.mockReturnValue(false);
+		identity = { ...baseline, head: "f".repeat(40) };
+		expect(JSON.parse(await prompt(resume))).toMatchObject({
+			status: "opened",
+			commitComparison: "source-unverifiable",
+			destinationHead: identity.head,
+			evidence: { gaps },
+		});
+		const update = {
+			task: "Review the fixture",
+			nextAction: "Check its sample",
+			selector: "target.ts:target",
+		};
+		expect(await prompt(`checkpoint ${saved.taskId}\n${JSON.stringify(update)}`)).toBe(
+			'{"status":"unavailable"}',
+		);
+		expect(activeHandoffTask(grant.taskScope, binding.sessionRef, { home })?.pin).toBe(saved.pin);
+		await prompt("off");
+		await prompt("setup");
+		await prompt("consent");
+		expect(grant.current()).toBe(false);
+		grant.withConsent(action);
+		expect(action).toHaveBeenCalledTimes(1);
+	} finally {
+		rmSync(home, { force: true, recursive: true });
+	}
+});
+
+function nativeFixture(home: string) {
+	const { analyzer, run } = handoffHookFixture(home);
+	const cwd = join(home, "checkout");
+	const launcher = join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
+	mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
+	writeFileSync(launcher, "// Synthetic fixture launch identity.\n", { mode: 0o700 });
+	const launch = { command: process.execPath, args: [launcher] };
+	const options = { home, env: {} };
+	const configured = configureClients(
+		[
+			{ client: "codex", path: join(home, ".codex", "config.toml") },
+			{ client: "claude-code", path: join(home, ".claude.json") },
+		],
+		launch,
+		options,
+	);
+	expect(configured.map(({ status }) => status)).toEqual(["configured", "configured"]);
+	const incumbent = join(home, "incumbent.sh");
+	writeFileSync(incumbent, "#!/bin/sh\ncat\nexit 7\n", { mode: 0o700 });
+	const claudeSettings = join(home, ".claude", "settings.json");
+	mkdirSync(dirname(claudeSettings), { recursive: true, mode: 0o700 });
+	writeFileSync(
+		claudeSettings,
+		JSON.stringify({ statusLine: { type: "command", command: incumbent } }),
+	);
+	for (const client of ["codex", "claude-code"] as const)
+		syncLocalWorktreeHooks(client, launcher, { ...options, viaLauncher: true });
+	const installedClaude = readFileSync(claudeSettings, "utf8");
+	const installedClaudeSettings = JSON.parse(installedClaude);
+	expect(installedClaudeSettings.statusLine.command).toContain("--handoff-quota");
+	expect(installedClaudeSettings.hooks.SessionStart[0].hooks[0].command).toContain(
+		"hook' 'local-worktree' 'claude-code",
+	);
+	const hooks = JSON.parse(readFileSync(join(home, ".codex", "hooks.json"), "utf8")).hooks;
+	for (const name of ["SessionStart", "UserPromptSubmit", "Stop", "PreCompact", "PostCompact"])
+		expect(hooks[name]?.[0]?.hooks[0]?.command).toContain("hook' 'local-worktree' 'codex");
+	expect(hooks.PostToolUse).toEqual([
+		{
+			matcher: "^apply_patch$",
+			hooks: [
+				expect.objectContaining({
+					command: expect.stringContaining("hook' 'local-worktree' 'codex"),
+				}),
+			],
+		},
+	]);
+	writeFileSync(
+		join(home, ".pharaoh", "credentials.json"),
+		JSON.stringify({
+			access_token: "fixture-access",
+			refresh_token: "fixture-refresh",
+			expires_at: new Date(Date.now() + 60_000).toISOString(),
+			sse_url: "https://mcp.pharaoh.so/sse",
+		}),
+		{ mode: 0o600 },
+	);
+	mkdirSync(cwd);
+	const git = (...args: string[]) =>
+		execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+	const write = (path: string, text: string) => writeFileSync(join(cwd, path), text);
+	git("init", "-q", "-b", "main");
+	git("remote", "add", "origin", "https://github.com/example/handoff-fixture.git");
+	git("config", "user.email", "made-up@example.invalid");
+	git("config", "user.name", "Made-up Fixture");
+	write("target.ts", "export function target() { return 1; }\n");
+	write("caller.ts", "export function seededCaller() { return 1; }\n");
+	git("add", ".");
+	git("commit", "-m", "Start fixture");
+	const headA = git("rev-parse", "HEAD");
+	let turn = 0;
+	let repoAccessEpoch = 1;
+	function event(
+		input: Record<string, unknown>,
+		plan = "free",
+		actor = 42,
+		client = "codex",
+		quota = false,
+	) {
+		return run({
+			input: { cwd, ...input },
+			launcher,
+			plan,
+			actor,
+			client,
+			quota,
+			repoAccessEpoch,
+		});
+	}
+	function prompt(
+		session_id: string,
+		prompt: string,
+		plan?: string,
+		actor?: number,
+		client?: string,
+	) {
+		const id = `turn-${++turn}`;
+		return event(
+			{ hook_event_name: "UserPromptSubmit", session_id, turn_id: id, prompt_id: id, prompt },
+			plan,
+			actor,
+			client,
+		);
+	}
+	return {
+		analyzer,
+		cwd,
+		launcher,
+		headA,
+		git,
+		write,
+		prompt,
+		event,
+		claudeSettings,
+		installedClaude,
+		advanceAccessEpoch: () => {
+			repoAccessEpoch++;
+		},
+		lastTurn: () => `turn-${turn}`,
+	};
+}
+
+const nativeTest = it.skipIf(process.platform === "win32");
+
+nativeTest(
+	"delivers the reviewed import in both native clients and advances only its claimed task",
+	async () => {
+		const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-handoff-runtime-")));
+		try {
+			const { analyzer, cwd, launcher, headA, git, write, prompt, event, lastTurn } =
+				nativeFixture(home);
+			prompt("sender", "Pharaoh handoff setup");
+			prompt("sender", "Pharaoh handoff consent");
+			const local = resolveLocalCheckout(cwd, analyzer.reader);
+			if (local.kind !== "checkout") throw new Error("Missing fixture checkout");
+			const grant = handoffMoveConsent({
+				...registration,
+				home,
+				entry: launcher,
+				checkout: local.checkout,
+			});
+			assert.isDefined(grant);
+			const source = join(home, "made-up-source");
+			git("clone", "-q", cwd, source);
+			git(
+				"-C",
+				source,
+				"remote",
+				"set-url",
+				"origin",
+				"https://github.com/example/handoff-fixture.git",
+			);
+			writeFileSync(join(source, "sample.json"), '{"color":"amber"}');
+			const otherCheckout = resolveLocalCheckout(source, analyzer.reader);
+			if (otherCheckout.kind !== "checkout") throw new Error("Missing fixture source");
+			const capture = (checkout: typeof local.checkout) =>
+				captureHandoffEvidence(checkout, analyzer, AbortSignal.timeout(3000));
+			const sourceBaseline = await capture(otherCheckout.checkout);
+			const baseline = await capture(local.checkout);
+			expect(sourceBaseline.worktreeId).not.toBe(baseline.worktreeId);
+			expect(sourceBaseline.head).toBe(headA);
+			const state = savedWorkState(sourceBaseline);
+			expect(state).toBe("none-observed-in-inspected-files");
+			const input = reviewedImport(local.checkout.repoSlug, baseline, state);
+			const moved = grant.withConsent(() => importHandoff(grant.taskScope, input, { home }));
+			assert(moved?.status === "saved", "Expected a saved import under the active consent");
+			const requested = JSON.parse(prompt("new-chat", "Pharaoh handoff resume", "premium").context);
+			expect(requested).toMatchObject({ status: "pin_required", pin: moved.pin });
+			expect(JSON.stringify(requested)).not.toContain(input.brief.reason);
+			const task = {
+				task: "Made-up task about a handler",
+				nextAction: "Inspect the saved caller before editing",
+				selector: "target.ts:target",
+			};
+			write("target.ts", "export function target() { return 2; }\n");
+			const first = JSON.parse(
+				prompt("sender", `Pharaoh handoff checkpoint\n${JSON.stringify(task)}`).context,
+			);
+			expect(first).toMatchObject({ status: "saved", pin: expect.any(String) });
+			for (const client of ["codex", "claude-code"]) {
+				const result = prompt(
+					`new-${client}`,
+					`Pharaoh handoff resume ${moved.pin}`,
+					"premium",
+					42,
+					client,
+				);
+				const { salt, ...approved } = input.brief;
+				expect(JSON.parse(result.context)).toMatchObject({
+					status: "opened",
+					pin: moved.pin,
+					taskId: moved.taskId,
+					imported: approved,
+					commitComparison: "match",
+					destinationHead: headA,
+					sourceWorkWarning: expect.stringMatching(/inspected files/i),
+				});
+				expect(result.context).not.toContain(salt);
+				expect(result.context).not.toContain(task.task);
+			}
+			write(
+				"caller.ts",
+				'import { target } from "./target";\nexport function seededCaller() { return target(); }\n',
+			);
+			git("add", "caller.ts");
+			git("commit", "--only", "caller.ts", "-m", "Add the saved caller");
+			const headB = git("rev-parse", "HEAD");
+			const resumed = JSON.parse(
+				prompt(
+					"new-claude-code",
+					`Pharaoh handoff resume ${moved.pin}`,
+					"premium",
+					42,
+					"claude-code",
+				).context,
+			);
+			expect(resumed).toMatchObject({
+				status: "opened",
+				commitComparison: "different-head",
+				destinationHead: headB,
+			});
+			const path = join(cwd, "target.ts");
+			const editImport = {
+				session_id: "new-claude-code",
+				prompt_id: lastTurn(),
+				tool_use_id: "imported-edit",
+				tool_name: "Edit",
+				tool_input: { file_path: path, old_string: "return 2", new_string: "return 12" },
+			};
+			event({ ...editImport, hook_event_name: "PreToolUse" }, "premium", 42, "claude-code");
+			write("target.ts", "export function target() { return 12; }\n");
+			const advanced = JSON.parse(
+				event(
+					{ ...editImport, hook_event_name: "PostToolUse", tool_response: { filePath: path } },
+					"premium",
+					42,
+					"claude-code",
+				).context,
+			);
+			expect(advanced.status).toBe("saved");
+			expect(advanced.pin).not.toBe(moved.pin);
+			expect(openHandoff(grant.taskScope, { home, pin: advanced.pin })).toMatchObject({
+				taskId: moved.taskId,
+				checkpoint: {
+					imported: { reason: input.brief.reason, localEdits: state },
+					baseline: { head: headB },
+				},
+			});
+			expect(openHandoff(grant.taskScope, { home, pin: first.pin })).toMatchObject({
+				taskId: first.taskId,
+				checkpoint: { baseline: { head: headA } },
+			});
+			expect(
+				JSON.parse(prompt("old-pin", `Pharaoh handoff resume ${moved.pin}`, "premium").context),
+			).toEqual({ status: "unavailable" });
+			expect(
+				JSON.parse(prompt("retire-import", `Pharaoh handoff done ${advanced.pin}`).context),
+			).toEqual({ status: "retired" });
+			expect(describeHandoff(grant.taskScope, { home })).toMatchObject({
+				count: 1,
+				pin: first.pin,
+			});
+		} finally {
+			rmSync(home, { force: true, recursive: true });
+		}
+	},
+	55_000,
+);
+
+nativeTest(
 	"resumes an exact authored checkpoint after the sender exits",
 	() => {
 		const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-handoff-runtime-")));
 		try {
-			const { analyzer, run } = handoffHookFixture(home);
-			const cwd = join(home, "checkout");
-			const launcher = join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
-			mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
-			writeFileSync(launcher, "// Synthetic fixture launch identity.\n", { mode: 0o700 });
-			const launch = { command: process.execPath, args: [launcher] };
-			const options = { home, env: {} };
-			const configured = configureClients(
-				[
-					{ client: "codex", path: join(home, ".codex", "config.toml") },
-					{ client: "claude-code", path: join(home, ".claude.json") },
-				],
-				launch,
-				options,
-			);
-			expect(configured.map(({ status }) => status)).toEqual(["configured", "configured"]);
-			const incumbent = join(home, "incumbent.sh");
-			writeFileSync(incumbent, "#!/bin/sh\ncat\nexit 7\n", { mode: 0o700 });
-			const claudeSettings = join(home, ".claude", "settings.json");
-			mkdirSync(dirname(claudeSettings), { recursive: true, mode: 0o700 });
-			writeFileSync(
+			const {
+				analyzer,
+				advanceAccessEpoch,
+				cwd,
+				headA,
+				git,
+				write,
+				prompt,
+				event,
 				claudeSettings,
-				JSON.stringify({ statusLine: { type: "command", command: incumbent } }),
-			);
-			for (const client of ["codex", "claude-code"] as const)
-				syncLocalWorktreeHooks(client, launcher, { ...options, viaLauncher: true });
-			const installedClaude = readFileSync(claudeSettings, "utf8");
-			const installedClaudeSettings = JSON.parse(installedClaude);
-			expect(installedClaudeSettings.statusLine.command).toContain("--handoff-quota");
-			expect(installedClaudeSettings.hooks.SessionStart[0].hooks[0].command).toContain(
-				"hook' 'local-worktree' 'claude-code",
-			);
-			const hooks = JSON.parse(readFileSync(join(home, ".codex", "hooks.json"), "utf8")).hooks;
-			for (const name of ["SessionStart", "UserPromptSubmit", "Stop", "PreCompact", "PostCompact"])
-				expect(hooks[name]?.[0]?.hooks[0]?.command).toContain("hook' 'local-worktree' 'codex");
-			expect(hooks.PostToolUse).toEqual([
-				{
-					matcher: "^apply_patch$",
-					hooks: [
-						expect.objectContaining({
-							command: expect.stringContaining("hook' 'local-worktree' 'codex"),
-						}),
-					],
-				},
-			]);
-			writeFileSync(
-				join(home, ".pharaoh", "credentials.json"),
-				JSON.stringify({
-					access_token: "fixture-access",
-					refresh_token: "fixture-refresh",
-					expires_at: new Date(Date.now() + 60_000).toISOString(),
-					sse_url: "https://mcp.pharaoh.so/sse",
-				}),
-				{ mode: 0o600 },
-			);
-			mkdirSync(cwd);
-			const git = (...args: string[]) =>
-				execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
-			const write = (path: string, text: string) => writeFileSync(join(cwd, path), text);
-			git("init", "-q", "-b", "main");
-			git("remote", "add", "origin", "https://github.com/example/handoff-fixture.git");
-			git("config", "user.email", "made-up@example.invalid");
-			git("config", "user.name", "Made-up Fixture");
-			write("target.ts", "export function target() { return 1; }\n");
-			write("caller.ts", "export function seededCaller() { return 1; }\n");
-			git("add", ".");
-			git("commit", "-m", "Start fixture");
-			const headA = git("rev-parse", "HEAD");
-			let turn = 0;
-			let repoAccessEpoch = 1;
-			function event(
-				input: Record<string, unknown>,
-				plan = "free",
-				actor = 42,
-				client = "codex",
-				quota = false,
-			) {
-				return run({
-					input: { cwd, ...input },
-					launcher,
-					plan,
-					actor,
-					client,
-					quota,
-					repoAccessEpoch,
-				});
-			}
-			function prompt(
-				session_id: string,
-				prompt: string,
-				plan?: string,
-				actor?: number,
-				client?: string,
-			) {
-				const id = `turn-${++turn}`;
-				return event(
-					{ hook_event_name: "UserPromptSubmit", session_id, turn_id: id, prompt_id: id, prompt },
-					plan,
-					actor,
-					client,
-				);
-			}
+				installedClaude,
+				lastTurn,
+			} = nativeFixture(home);
 			expect(prompt("sender", "Pharaoh handoff consent").context).toBe(
 				'{"status":"notice_required"}',
 			);
@@ -159,7 +553,7 @@ it.skipIf(process.platform === "win32")(
 			const edit = {
 				hook_event_name: "PostToolUse",
 				session_id: "sender",
-				turn_id: `turn-${turn}`,
+				turn_id: lastTurn(),
 				tool_use_id: "edit-one",
 				tool_name: "apply_patch",
 				tool_input: { command: "*** Begin Patch\n*** Update File: target.ts\n*** End Patch" },
@@ -172,7 +566,7 @@ it.skipIf(process.platform === "win32")(
 			expect(refreshed.pin).not.toBe(first.pin);
 			expect(event(edit).context).toBe("");
 			expect(event({ ...edit, tool_use_id: "no-op" }).context).toBe("");
-			event({ hook_event_name: "Stop", session_id: "sender", turn_id: `turn-${turn}` });
+			event({ hook_event_name: "Stop", session_id: "sender", turn_id: lastTurn() });
 			write("target.ts", "export function target() { return 4; }\n");
 			expect(event({ ...edit, tool_use_id: "late" }).context).toBe("");
 			for (const plan of ["free", "trial"])
@@ -263,7 +657,7 @@ it.skipIf(process.platform === "win32")(
 			});
 			expect(Date.parse(pinned.baseline.capturedAt)).toBeLessThan(editStarted);
 			prompt("receiver", "Continue the made-up task.");
-			const compact = { session_id: "receiver", turn_id: `turn-${turn}`, trigger: "auto" };
+			const compact = { session_id: "receiver", turn_id: lastTurn(), trigger: "auto" };
 			event({ ...compact, hook_event_name: "PreCompact" });
 			event({ ...compact, hook_event_name: "PostCompact" });
 			const afterCompact = JSON.parse(prompt("locked", "Pharaoh handoff resume").context);
@@ -779,7 +1173,7 @@ it.skipIf(process.platform === "win32")(
 				});
 			}
 			git("switch", "-q", "main");
-			repoAccessEpoch++;
+			advanceAccessEpoch();
 			const reset = (body: string, plan = "premium", actor = 42) =>
 				prompt("epoch-recovery", `Pharaoh handoff ${body}`, plan, actor).context;
 			expect(reset(`resume ${first.pin}`)).toBe('{"status":"unavailable"}');

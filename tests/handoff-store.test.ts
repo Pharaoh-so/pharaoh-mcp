@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { promisify } from "node:util";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { encodePortableBrief, newPortableSalt } from "../project-memory/handoff-portable.mjs";
 import {
 	acknowledgeHandoffManifest,
 	acknowledgeLegacyHandoffManifest,
@@ -11,6 +14,7 @@ import {
 	describeHandoff,
 	handoffManifest,
 	handoffRetirementPending,
+	importHandoff,
 	legacyHandoffManifest,
 	localHandoffTaskIds,
 	openHandoff,
@@ -40,13 +44,12 @@ beforeEach(() => {
 
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-function saveTask() {
+function saveTask(destination = scope) {
 	const receipt = saveHandoff(
-		scope,
+		destination,
 		{ sessionRef: sender, cursor: 0, checkpoint: revisionA },
 		{ home },
 	);
-	expect(receipt.status).toBe("saved");
 	if (receipt.status !== "saved") throw new Error("Expected a checkpoint receipt");
 	return receipt;
 }
@@ -60,6 +63,191 @@ function catalogPath() {
 		`${scope.localInstallation}.json`,
 	);
 }
+
+function portableImport(): Parameters<typeof importHandoff>[1] {
+	const brief: Parameters<typeof importHandoff>[1]["brief"] = {
+		version: 1,
+		salt: newPortableSalt(),
+		repo: scope.repo,
+		githubRepoId: scope.githubRepoId,
+		branch: scope.branch,
+		head: "c".repeat(40),
+		localEdits: "observed",
+		objective: "Review the made-up input",
+		reason: "The fixture changed",
+		blocker: null,
+		nextAction: "Check the made-up result",
+		refs: ["src/fixture.ts"],
+	};
+	return {
+		brief,
+		digest: createHash("sha256").update(encodePortableBrief(brief)).digest("hex"),
+		expiresAt: Date.now() + 3_600_000,
+		baseline: {
+			version: 1,
+			capturedAt: Date.now(),
+			worktreeId: scope.checkout,
+			branch: scope.branch,
+			head: brief.head,
+			dirty: [],
+			gaps: ["shallow-history"],
+		},
+	};
+}
+
+function saveImport(input = portableImport()) {
+	const saved = importHandoff(scope, input, { home });
+	if (saved.status !== "saved") throw new Error(`Expected an imported pin, got ${saved.status}`);
+	return saved;
+}
+
+it("seals only the reviewed source and one destination baseline under the normal pin", () => {
+	const input = portableImport();
+	for (const baseline of [
+		{ ...input.baseline, worktreeId: "different-checkout" },
+		{ ...input.baseline, head: "d".repeat(40) },
+		{ ...input.baseline, branch: "different-branch" },
+	])
+		expect(importHandoff(scope, { ...input, baseline }, { home }).status).toBe("invalidated");
+	for (const changed of [
+		{ digest: "invalid" },
+		{ brief: { ...input.brief, reason: "use /private/fixture" } },
+		{ expiresAt: Date.now() - 1 },
+	])
+		expect(importHandoff(scope, { ...input, ...changed }, { home }).status).not.toBe("saved");
+	expect(localHandoffTaskIds(scope, { home })).toEqual([]);
+	const saved = saveImport(input);
+	const { salt, ...approved } = input.brief;
+	const opened = openHandoff(scope, { home, pin: saved.pin });
+	expect(opened).toMatchObject({ checkpoint: { imported: approved, baseline: input.baseline } });
+	if (opened.status !== "available") throw new Error("Expected imported checkpoint");
+	expect(opened.checkpoint).toEqual({ imported: approved, baseline: input.baseline });
+	const disk = readFileSync(catalogPath(), "utf8");
+	for (const value of [salt, approved.objective, scope.checkout, input.digest])
+		expect(disk).not.toContain(value);
+	expect(continueHandoff(scope, { pin: saved.pin, sessionRef: sender }, { home }).status).not.toBe(
+		"continued",
+	);
+	expect(activeHandoffTask(scope, opened.sessionRef, { home })).toBeUndefined();
+});
+
+it("shares the destination task limit without counting an older access epoch", () => {
+	for (let i = 0; i < 16; i++) saveTask();
+	const input = portableImport();
+	expect(importHandoff(scope, input, { home })).toEqual({ status: "limit" });
+
+	const destination = { ...scope, repoAccessEpoch: 2 };
+	const imported = importHandoff(destination, input, { home });
+	if (imported.status !== "saved")
+		throw new Error(`Expected an imported pin, got ${imported.status}`);
+	expect(localHandoffTaskIds(destination, { home })).toEqual([imported.taskId]);
+
+	for (let i = 0; i < 15; i++) saveTask(destination);
+	expect(importHandoff(destination, portableImport(), { home })).toEqual({ status: "limit" });
+	expect(importHandoff(destination, input, { home })).toEqual({ ...imported, status: "unchanged" });
+});
+
+it("reserves a retired import through receipt expiry even after 65 other retirements", () => {
+	const now = Date.now();
+	const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+	try {
+		const input = portableImport();
+		clock.mockReturnValue(now - 60_000); // Destination clock trails the issuing server.
+		const saved = saveImport(input);
+		expect(importHandoff(scope, input, { home })).toEqual({ ...saved, status: "unchanged" });
+		retireHandoff(scope, saved.pin, { home });
+		for (let i = 0; i < 65; i++) retireHandoff(scope, saveTask().pin, { home });
+		expect(describeHandoff(scope, { home, pin: saved.pin }).status).toBe("missing");
+		clock.mockReturnValue(input.expiresAt - 1);
+		expect(importHandoff(scope, input, { home })).toEqual({ status: "retired" });
+		clock.mockReturnValue(input.expiresAt);
+		expect(importHandoff(scope, input, { home }).status).toBe("expired");
+		expect(localHandoffTaskIds(scope, { home })).toEqual([]);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
+it("serializes simultaneous destination retries and conflicting native saves", async () => {
+	const module = new URL("../project-memory/handoff-store.mjs", import.meta.url).href;
+	const input = portableImport();
+	const run = async (method: string, arg: object) => {
+		const { stdout } = await promisify(execFile)(process.execPath, [
+			"--input-type=module",
+			"--eval",
+			`
+			const store = await import(process.argv[1]);
+			const [method, scope, input, options] = JSON.parse(process.argv[2]);
+			for(let i=0;i<100;i++) {
+				const result = store[method](scope,input,options);
+				if(result.status !== "busy") { console.log(JSON.stringify(result)); break; }
+				await new Promise(resolve => setTimeout(resolve,5));
+			}
+		`,
+			module,
+			JSON.stringify([method, scope, arg, { home }]),
+		]);
+		return JSON.parse(stdout);
+	};
+	const [a, b] = await Promise.all([run("importHandoff", input), run("importHandoff", input)]);
+	expect([a.status, b.status].sort()).toEqual(["saved", "unchanged"]);
+	expect(a.pin).toBe(b.pin);
+	saveTask();
+	const selection = {
+		pin: a.pin,
+		sessionRef: sender,
+		turnRef: "f".repeat(64),
+		claimImport: () => true,
+	};
+	const owned = continueHandoff(scope, selection, { home });
+	if (owned.status !== "continued") throw new Error("Expected imported writer binding");
+	const update = {
+		sessionRef: sender,
+		taskId: a.taskId,
+		expectedPin: a.pin,
+		writerRef: owned.writerRef,
+		cursor: 1,
+	};
+	const changes = await Promise.all(
+		["first", "second"].map((nextAction) =>
+			run("saveHandoff", { ...update, checkpoint: { nextAction, baseline: input.baseline } }),
+		),
+	);
+	expect(changes.map((change) => change.status).sort()).toEqual(["saved", "stale"]);
+	expect(localHandoffTaskIds(scope, { home })).toHaveLength(2);
+});
+
+it("keeps the claimed import selected for its writer when that session owns a newer task", () => {
+	const moved = saveImport();
+	const native = saveTask();
+	const turnRef = "e".repeat(64);
+	const selection = { pin: moved.pin, sessionRef: sender, turnRef, claimImport: () => true };
+	expect(continueHandoff(scope, selection, { home })).toMatchObject({
+		status: "continued",
+		taskId: moved.taskId,
+	});
+	expect(activeHandoffTask(scope, sender, { home })?.taskId).toBe(moved.taskId);
+	const conflict = { pin: native.pin, sessionRef: sender, turnRef };
+	expect(continueHandoff(scope, conflict, { home })).toEqual({ status: "stale" });
+	expect(describeHandoff(scope, { home })).toMatchObject({ count: 2, pin: native.pin });
+});
+
+it("refuses new imports at reservation capacity without displacing a live retry", () => {
+	const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+	try {
+		const first = portableImport();
+		for (let index = 0; index < 128; index++) {
+			const saved = saveImport(index === 0 ? first : portableImport());
+			retireHandoff(scope, saved.pin, { home });
+		}
+		expect(importHandoff(scope, portableImport(), { home })).toEqual({ status: "limit" });
+		expect(importHandoff(scope, first, { home })).toEqual({ status: "retired" });
+		clock.mockReturnValue(first.expiresAt);
+		expect(importHandoff(scope, portableImport(), { home }).status).toBe("saved");
+	} finally {
+		clock.mockRestore();
+	}
+});
 
 it("persists one task across processes and opens the exact revision after refresh", () => {
 	const original = saveTask();

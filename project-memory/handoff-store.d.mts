@@ -1,3 +1,6 @@
+import type { HandoffEvidence } from "../src/local/handoff-evidence.js";
+import type { PortableBrief } from "./handoff-portable.mjs";
+
 /** Stable locally verified installation and current server-authorized repository identity. */
 export interface HandoffScope {
 	localInstallation: string;
@@ -45,7 +48,7 @@ type OpenedHandoff<Checkpoint> = {
 	pin: string;
 	cursor: number;
 	sessionRef: string;
-	checkpoint: Checkpoint;
+	checkpoint: Checkpoint & { imported?: Omit<PortableBrief, "salt"> };
 };
 
 export interface HandoffManifest {
@@ -53,6 +56,19 @@ export interface HandoffManifest {
 	readonly sequence: number;
 	readonly taskIds: string[];
 }
+
+export function importHandoff(
+	scope: HandoffScope,
+	input: {
+		brief: PortableBrief;
+		baseline: HandoffEvidence;
+		/** SHA-256 of the canonical portable brief, including its salt. */
+		digest: string;
+		/** Server-authorized expiry in Unix milliseconds. */
+		expiresAt: number;
+	},
+	options?: StoreOptions,
+): SavedHandoff | { status: "expired" | "retired" | "invalidated" | WriteFailure };
 
 export function saveHandoff<Checkpoint extends object>(
 	scope: HandoffScope,
@@ -93,7 +109,18 @@ export function activeHandoffTask<Checkpoint = Record<string, unknown>>(
 
 export function continueHandoff(
 	scope: HandoffScope,
-	selection: { pin: string; sessionRef: string },
+	selection: {
+		pin: string;
+		sessionRef: string;
+		cardCursor?: { fileRef: string; digest: string; end: number };
+	} & (
+		| { turnRef?: string; claimImport?: never }
+		| {
+				turnRef: string;
+				/** Verify the native privacy fence and checkout synchronously under the catalog lock. */
+				claimImport: (previouslyClaimed: boolean) => boolean;
+		  }
+	),
 	options?: StoreOptions,
 ):
 	| { status: "continued"; taskId: string; pin: string; writerRef: string }
