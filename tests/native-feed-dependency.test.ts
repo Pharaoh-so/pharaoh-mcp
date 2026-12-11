@@ -9,8 +9,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	existsSync,
-	mkdtempSync,
 	mkdirSync,
+	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
@@ -644,25 +644,41 @@ describe("dependency feed boundaries", () => {
 			const env: NodeJS.ProcessEnv = { ...process.env, HOME: f.home };
 			delete env.PHARAOH_NATIVE_DEPENDENCY_FEED;
 			delete env.PHARAOH_DEPENDENCY_HOOKS;
+			// The CLI subtracts process uptime from performance.now() to charge for startup.
+			// Only startup age is synthetic, so elapsed lock waits still count.
+			const preload = join(f.home, "hook-startup-age.mjs");
+			writeFileSync(
+				preload,
+				`if (process.argv[1] === ${JSON.stringify(hookPath)}) {
+					const startupMs = Number(process.env.FIXTURE_HOOK_STARTUP_MS);
+					process.uptime = () => startupMs / 1000;
+				}`,
+			);
+			env.NODE_OPTIONS = [env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`]
+				.filter(Boolean)
+				.join(" ");
 			// Claude Code runs a hook command through a shell.
-			const fire = (payload: object) =>
-				spawnSync("/bin/sh", ["-c", command], {
+			const fire = (payload: object, startupMs = 0) => {
+				const child = spawnSync("/bin/sh", ["-c", command], {
 					input: JSON.stringify(payload),
-					env,
+					env: { ...env, FIXTURE_HOOK_STARTUP_MS: String(startupMs) },
 					encoding: "utf8",
-				}).stdout;
+					timeout: 5_000,
+				});
+				expect(child.error).toBeUndefined();
+				expect(child.status, child.stderr || String(child.signal)).toBe(0);
+				return child.stdout;
+			};
 			f.put("src/x.ts", "1\n");
 			for (const agent_id of [A, B])
 				fire({ hook_event_name: "SubagentStart", session_id: ROOT, agent_id, cwd: f.file(".") });
 			fire(f.read(A, "src/x.ts"));
 			f.put("src/x.ts", "2\n");
-			// A busy machine may defer a boundary; the pending notice waits for the next one.
-			let out = "";
-			for (let i = 0; i < 5 && !out.includes("changed on disk"); i++)
-				out += fire(f.shell(A, "pwd"));
+			const boundary = f.shell(A, "pwd");
+			if (signal) expect(fire(boundary, 200)).toBe("");
 			return {
 				registered,
-				out,
+				out: fire(boundary),
 				state: existsSync(join(feedRoot({ home: f.home }), "dependency-v1")),
 			};
 		};
