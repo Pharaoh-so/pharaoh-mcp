@@ -185,6 +185,16 @@ const HANDOFF_RAW_PATHS = [
 	"runtime/handoff-transcript.mjs",
 	"runtime/handoff.mjs",
 ];
+const HANDOFF_MOVE_PATHS = [
+	"project-memory/handoff-portable.d.mts",
+	"project-memory/handoff-portable.mjs",
+	"runtime/handoff-move-command.d.mts",
+	"runtime/handoff-move-command.mjs",
+	"runtime/handoff-move-file.mjs",
+	"runtime/handoff-move.d.mts",
+	"runtime/handoff-move.mjs",
+	"runtime/handoff.d.mts",
+];
 const HANDOFF_SOURCE_PATHS = [...HANDOFF_RAW_PATHS, "src/local/handoff-evidence.ts"];
 const HANDOFF_PACK_PATHS = [
 	...HANDOFF_RAW_PATHS,
@@ -261,6 +271,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				UPDATE_RUNTIME_PACK_PATHS.includes(path) ||
 				LOCAL_WORKTREE_PACK_PATHS.includes(path) ||
 				HANDOFF_PACK_PATHS.includes(path) ||
+				HANDOFF_MOVE_PATHS.includes(path) ||
 				WORKTREE_CUE_PACK_PATHS.includes(path) ||
 				MEMORY_DIAGNOSTIC_PACK_PATHS.includes(path) ||
 				MEMORY_CAPTURE_PACK_PATHS.includes(path) ||
@@ -290,6 +301,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Update launcher", UPDATE_LAUNCHER_PACK_PATHS, UPDATE_LAUNCHER_PACK_PATHS],
 		["Local worktree", LOCAL_WORKTREE_PACK_PATHS, LOCAL_WORKTREE_SOURCE_PATHS],
 		["Handoff", HANDOFF_PACK_PATHS, HANDOFF_SOURCE_PATHS],
+		["Handoff move", HANDOFF_MOVE_PATHS, HANDOFF_MOVE_PATHS],
 		["Install scope", INSTALL_SCOPE_PACK_PATHS, INSTALL_SCOPE_PACK_PATHS],
 		["Runtime hook settings", RUNTIME_HOOK_SETTINGS_PACK_PATHS, RUNTIME_HOOK_SETTINGS_PACK_PATHS],
 		["Design error", DESIGN_ERROR_PACK_PATHS, ["src/local/design-error.ts"]],
@@ -469,6 +481,7 @@ export function validateArtifact(directory, expectedCommit, expectedManifestHash
 		...UPDATE_RUNTIME_PACK_PATHS,
 		...LOCAL_WORKTREE_RAW_PATHS,
 		...HANDOFF_RAW_PATHS,
+		...HANDOFF_MOVE_PATHS,
 		...INSTALL_SCOPE_PACK_PATHS,
 		...CHANGE_REVIEW_PACK_PATHS,
 		...CHANGE_REVIEW_COMPLETION_PATHS,
