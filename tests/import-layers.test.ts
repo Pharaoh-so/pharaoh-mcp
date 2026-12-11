@@ -216,7 +216,11 @@ it("finds every function the hook command reads in the module it loads", async (
 				names.add((element.propertyName ?? element.name).getText());
 		ts.forEachChild(node, visit);
 	};
-	for (const file of ["runtime/local-worktree-hook.mjs", "runtime/handoff.mjs"]) {
+	for (const file of [
+		"runtime/local-worktree-hook.mjs",
+		"runtime/handoff.mjs",
+		"runtime/handoff-move-command.mjs",
+	]) {
 		const text = readFileSync(join(ROOT, file), "utf8");
 		visit(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true));
 	}
@@ -235,6 +239,7 @@ it("finds every function the hook command reads in the module it loads", async (
 		"resolveLocalCheckout",
 		"resumeHandoffEvidence",
 		"verifiedCodingClients",
+		"verifyHandoffSourceTree",
 		"visualRequest",
 	]);
 	const analysis = (await import("../src/local-host.js"))[exported as "worktreeHookAnalysis"];

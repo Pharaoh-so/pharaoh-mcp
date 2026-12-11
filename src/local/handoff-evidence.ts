@@ -116,6 +116,20 @@ function sameGitHead(before: CheckoutAtCapture, after: CheckoutAtCapture | undef
 	);
 }
 
+/** Check whether the confined reader can verify the saved commit tree in this checkout. */
+export function verifyHandoffSourceTree(
+	checkout: VerifiedCheckout,
+	analyzer: LocalAnalyzer | undefined,
+	sourceHead: string,
+	signal: AbortSignal,
+) {
+	return Boolean(
+		analyzer &&
+			!signal.aborted &&
+			readHandoffCommitTree(checkout, analyzer.reader, sourceHead, performance.now() + GIT_READ_MS),
+	);
+}
+
 function sha256(input: string | Uint8Array) {
 	return createHash("sha256").update(input).digest("hex");
 }

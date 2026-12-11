@@ -8,6 +8,7 @@ import type {
 	captureHandoffEvidence,
 	readHandoffCheckout,
 	resumeHandoffEvidence,
+	verifyHandoffSourceTree,
 } from "../src/local/handoff-evidence.js";
 
 /** Opaque identity of one initialized managed stdio connection. */
@@ -224,6 +225,7 @@ export interface LocalWorktreeAnalysis {
 	handoffCount?: typeof requestHandoffCount;
 	handoffMirror?: typeof requestHandoffMirror;
 	readHandoffCheckout?: typeof readHandoffCheckout;
+	verifyHandoffSourceTree?: typeof verifyHandoffSourceTree;
 	captureHandoffEvidence?: typeof captureHandoffEvidence;
 	resumeHandoffEvidence?: typeof resumeHandoffEvidence;
 	verifiedCodingClients(options: {

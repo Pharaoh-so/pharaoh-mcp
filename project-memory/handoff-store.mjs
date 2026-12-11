@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { privateMemoryPath } from "./bundle.mjs";
 import { memoryClientRoot } from "./client-settings.mjs";
+import { encodePortableBrief } from "./handoff-portable.mjs";
 import { atomicWrite, REPO, withLocalStateLock } from "./local.mjs";
 
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -11,6 +12,7 @@ const OPAQUE_ID = /^[A-Za-z0-9_-]{32}$/;
 const MAX_CHECKPOINT = 64 * 1024;
 const MAX_ACTIVE_TASKS = 16;
 const MAX_RETIRED_TASKS = 64;
+const MAX_IMPORT_RESERVATIONS = 128;
 const MAX_REVISIONS = 8;
 const MAX_RECENT_EVENTS = 64;
 const MAX_CATALOG = 12 * 1024 * 1024;
@@ -274,12 +276,16 @@ function writerFor(task) {
 }
 
 function openRevision(paths, task, revision) {
+	const key = readKey(paths);
+	const checkpoint = JSON.parse(openCheckpoint(key, task, revision));
+	if (isImport(task))
+		checkpoint.imported = JSON.parse(openPayload(key, importContext(task), task.imported));
 	return {
 		...receipt("available", task),
 		pin: revision.pin,
 		cursor: revision.cursor,
 		sessionRef: revision.sessionRef,
-		checkpoint: JSON.parse(openCheckpoint(readKey(paths), task, revision)),
+		checkpoint,
 	};
 }
 
@@ -314,7 +320,87 @@ function checkpointInput(input) {
 		Array.isArray(input.checkpoint)
 	)
 		throw new Error("Invalid Handoff checkpoint.");
-	return JSON.stringify(input.checkpoint);
+	// Imported facts belong to the task. A native refresh can neither replace nor create them.
+	const { imported: _source, ...checkpoint } = input.checkpoint;
+	return JSON.stringify(checkpoint);
+}
+
+function isImport(task) {
+	return task.origin?.startsWith("import:") === true;
+}
+
+function importContext(task) {
+	return Buffer.from(
+		JSON.stringify(["pharaoh/handoff/import-v1", task.scope, task.id, task.origin]),
+	);
+}
+
+/** Persist a verified portable brief and the independently captured destination evidence together. */
+export function importHandoff(
+	scope,
+	{ brief, baseline, digest, expiresAt },
+	{ home = homedir() } = {},
+) {
+	return updateStore(scope, home, (paths, catalog) => {
+		const now = Date.now();
+		// The hosted verifier bounds the receipt lifetime. This clock only checks local expiry.
+		if (!Number.isSafeInteger(expiresAt)) return { status: "invalidated" };
+		if (expiresAt <= now) return { status: "expired" };
+		const bytes = encodePortableBrief(brief);
+		const { salt: _salt, ...approved } = JSON.parse(bytes.toString("utf8"));
+		if (
+			!token(digest, DIGEST) ||
+			createHash("sha256").update(bytes).digest("hex") !== digest ||
+			approved.repo.toLowerCase() !== scope.repo.toLowerCase() ||
+			approved.githubRepoId !== scope.githubRepoId ||
+			approved.branch !== scope.branch ||
+			baseline?.version !== 1 ||
+			baseline.worktreeId !== scope.checkout ||
+			baseline.branch !== scope.branch ||
+			baseline.head !== approved.head ||
+			!Array.isArray(baseline.dirty) ||
+			!Array.isArray(baseline.gaps) ||
+			baseline.gaps.includes("worktree-changed")
+		)
+			return { status: "invalidated" };
+		const checkpoint = JSON.stringify({ baseline });
+		if (Buffer.byteLength(checkpoint) > MAX_CHECKPOINT) return { status: "limit" };
+
+		const sessionRef = createHash("sha256")
+			.update(JSON.stringify(["handoff-import-v1", paths.scopeDigest, digest]))
+			.digest("hex");
+		const origin = `import:${sessionRef}`;
+		catalog.importReservations ??= {};
+		const reservations = catalog.importReservations;
+		for (const [ref, expiry] of Object.entries(reservations))
+			if (expiry <= now) delete reservations[ref];
+		const tasks = scopedTasks(catalog, paths);
+		const replay = tasks.find((task) => task.origin === origin);
+		const reserved = reservations[sessionRef];
+		if (!reserved && Object.keys(reservations).length >= MAX_IMPORT_RESERVATIONS)
+			return { status: "limit" };
+		reservations[sessionRef] = Math.max(reserved ?? 0, expiresAt);
+		if (replay || reserved) {
+			if (reserved !== reservations[sessionRef] && !writeCatalog(paths, catalog))
+				return { status: "limit" };
+			return replay && !replay.retiredAt ? receipt("unchanged", replay) : { status: "retired" };
+		}
+		if (tasks.filter((item) => !item.retiredAt).length >= MAX_ACTIVE_TASKS)
+			return { status: "limit" };
+		const key = readKey(paths, !catalog.sequence);
+		const task = { id: opaqueId(), scope: paths.scopeDigest, origin, revisions: [], events: [] };
+		task.imported = sealPayload(key, importContext(task), JSON.stringify(approved));
+		catalog.tasks.push(task);
+		if (Date.now() >= expiresAt) return { status: "expired" };
+		return appendCheckpoint(
+			paths,
+			catalog,
+			task,
+			{ sessionRef, cursor: 0, eventId: sessionRef },
+			checkpoint,
+			key,
+		);
+	});
 }
 
 function recordCursor(task, { cursor, eventId }) {
@@ -356,6 +442,7 @@ export function admitHandoff(
 		const writer = writerFor(task);
 		const previous = turnOwner(tasks, turnRef);
 		if (
+			(isImport(task) && !task.writer) ||
 			task.revisions[0].pin !== pin ||
 			writer.sessionRef !== sessionRef ||
 			writer.ref !== writerRef ||
@@ -370,6 +457,7 @@ export function admitHandoff(
 
 function refreshCheckpoint(paths, catalog, task, input, checkpoint) {
 	if (task.retiredAt) return { status: "retired" };
+	if (isImport(task) && !task.writer) return { status: "stale" };
 	const writer = writerFor(task);
 	if (input.sessionRef !== writer.sessionRef || input.writerRef !== writer.ref)
 		return { status: "stale" };
@@ -590,11 +678,14 @@ export function activeHandoffTask(
 		const tasks = scopedTasks(readCatalog(paths), paths).filter(
 			(item) =>
 				!item.retiredAt &&
+				(!isImport(item) || item.writer) &&
 				(!taskId || item.id === taskId) &&
 				(!turnRef || item.turns?.includes(turnRef)) &&
 				writerFor(item).sessionRef === sessionRef,
 		);
-		const candidates = goalRef ? tasks : [latest(tasks)].filter(Boolean);
+		const newest = latest(tasks);
+		const selected = tasks.find((task) => task.writer?.selectedAt >= newest.revisions[0].sequence);
+		const candidates = goalRef ? tasks : [selected ?? newest].filter(Boolean);
 		for (const task of candidates) {
 			const opened = openRevision(paths, task, task.revisions[0]);
 			if (!goalRef || (opened.checkpoint.automatic && opened.checkpoint.goalRef === goalRef))
@@ -611,10 +702,10 @@ export function activeHandoffTask(
 	}
 }
 
-/** Bind a verified Premium receiver to the exact head selected by ordinary, unpinned resume. */
+/** Bind an ordinary latest task, or an explicitly pinned import after its native privacy check. */
 export function continueHandoff(
 	scope,
-	{ pin, sessionRef, turnRef, cardCursor },
+	{ pin, sessionRef, turnRef, cardCursor, claimImport },
 	{ home = homedir() } = {},
 ) {
 	if (
@@ -630,14 +721,22 @@ export function continueHandoff(
 		const { task, revision } = match;
 		if (task.retiredAt) return { status: "retired" };
 		const admitted = turnOwner(tasks, turnRef);
-		if ((admitted && admitted !== task) || task !== latest(tasks) || revision !== task.revisions[0])
+		if ((admitted && admitted !== task) || revision !== task.revisions[0])
 			return { status: "stale" };
+		if (isImport(task)) {
+			if (!turnRef || claimImport?.(Boolean(task.writer)) !== true) return { status: "stale" };
+		} else if (claimImport || task !== latest(tasks)) return { status: "stale" };
 		const writer = writerFor(task);
 		const writerRef = (writer.sessionRef === sessionRef && writer.ref) || opaqueId();
 		if (writer.ref === writerRef && (!turnRef || admitted))
 			return { ...receipt("continued", task), writerRef };
 		recordTurn(task, turnRef, cardCursor);
+		// Selecting an older import changes this writer's next ordinary turn without reordering tasks.
+		for (const other of tasks) {
+			if (other.writer?.sessionRef === sessionRef) delete other.writer.selectedAt;
+		}
 		task.writer = { sessionRef, ref: writerRef };
+		if (claimImport) task.writer.selectedAt = catalog.sequence;
 		return writeCatalog(paths, catalog)
 			? { ...receipt("continued", task), writerRef }
 			: { status: "limit" };
@@ -660,6 +759,7 @@ export function retireHandoff(scope, taskId, { home = homedir() } = {}) {
 		task.retiredAt = sequence;
 		task.revisions = task.revisions.map(({ pin, sessionRef }) => ({ pin, sessionRef }));
 		task.events = [];
+		delete task.imported;
 		delete task.writer;
 		delete task.cardTurn;
 		const retired = catalog.tasks

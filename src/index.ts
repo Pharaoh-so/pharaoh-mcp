@@ -391,6 +391,17 @@ async function refuseRuntime(args: string[], refusal: string): Promise<void> {
 
 /** Dispatch a named CLI command before interpreting flags for the interactive installer. */
 async function runSubcommand(args: string[]): Promise<boolean> {
+	if (args[0] === "handoff") {
+		const { runHandoffMoveCommand } = await import("../runtime/handoff-move-command.mjs");
+		const { worktreeHookAnalysis } = await import("./local-host.js");
+		process.exitCode = await runHandoffMoveCommand(args.slice(1), {
+			analysis: worktreeHookAnalysis,
+			version: getPackageVersion(),
+			entry: runningEntry(fileURLToPath(import.meta.url)),
+			viaLauncher: Boolean(launcherInfo()),
+		});
+		return true;
+	}
 	if (args[0] === "design") {
 		const { runDesignCommand } = await import("./design-cli.js");
 		process.exitCode = await runDesignCommand(args.slice(1));

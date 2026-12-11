@@ -110,6 +110,20 @@ type HandoffMetadataOptions = {
 	canSend(): boolean;
 };
 
+export interface HandoffReceipt {
+	expiresAt: number;
+	mac: string;
+}
+
+export function requestHandoffReceipt(
+	repo: string,
+	authority: Omit<HandoffAuthority, "canOpen">,
+	digest: string,
+	receiptOrNull: HandoffReceipt | null,
+	credentials: MemoryCredentials,
+	options: HandoffMetadataOptions,
+): Promise<HandoffReceipt>;
+
 export function requestHandoffMirror(
 	repo: string,
 	authority: Omit<HandoffAuthority, "canOpen">,

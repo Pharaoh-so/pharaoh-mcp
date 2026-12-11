@@ -17,6 +17,7 @@ const TRANSPORT = new URL(
 );
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const HANDOFF_ID = /^[A-Za-z0-9_-]{32}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 const STATUS = new Set(["candidate", "approved", "superseded", "retracted", "archived"]);
 const UNCONFIRMED_CAPTURE =
 	"Pharaoh did not confirm whether this capture was saved. Check the project memory inspector before retrying.";
@@ -238,6 +239,52 @@ async function requestHandoffMetadata(
 	);
 	if (!response.ok) throw await refusal(response, operation);
 	return responseJson(response);
+}
+
+function isSha256Hex(value) {
+	return typeof value === "string" && SHA256_HEX.test(value);
+}
+
+function parseHandoffReceipt(value) {
+	if (
+		!value ||
+		typeof value !== "object" ||
+		Array.isArray(value) ||
+		Object.keys(value).length !== 2 ||
+		!Object.hasOwn(value, "expiresAt") ||
+		!Object.hasOwn(value, "mac")
+	)
+		throw new PilotError("Invalid Handoff receipt.");
+	const { expiresAt, mac } = value;
+	if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0 || !isSha256Hex(mac))
+		throw new PilotError("Invalid Handoff receipt.");
+	return { expiresAt, mac };
+}
+
+/** Null asks for a new receipt. Verification must confirm the original receipt without extending it. */
+export async function requestHandoffReceipt(
+	repo,
+	authority,
+	digest,
+	receiptOrNull,
+	credentials,
+	options,
+) {
+	if (!isSha256Hex(digest)) throw new PilotError("Invalid Handoff digest.", true, 400);
+	const receipt = receiptOrNull === null ? null : parseHandoffReceipt(receiptOrNull);
+	const result = parseHandoffReceipt(
+		await requestHandoffMetadata(
+			"handoff/authority",
+			repo,
+			authority,
+			{ digest, receipt },
+			credentials,
+			options,
+		),
+	);
+	if (receipt && (result.expiresAt !== receipt.expiresAt || result.mac !== receipt.mac))
+		throw new PilotError("Pharaoh returned a different Handoff receipt.");
+	return result;
 }
 
 /** Send an opaque installation manifest. No checkpoint, paths or transcript are accepted. */

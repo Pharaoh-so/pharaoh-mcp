@@ -1,0 +1,71 @@
+import type { HandoffScope } from "../project-memory/handoff-store.mjs";
+import type { HandoffAuthority, requestHandoffAuthority } from "../project-memory/memory-api.mjs";
+import type { VerifiedCheckout } from "../src/local/dispatch.js";
+import type { LocalAnalyzer } from "../src/local/worker-host.js";
+import type { LocalMemoryBinding, LocalWorktreeAnalysis } from "./local-worktree-hook.mjs";
+import type { RuntimeScope } from "./runtime-scope.mjs";
+
+interface NativeCheckout {
+	client: LocalMemoryBinding["client"];
+	home: string;
+	entry: string;
+	scope: RuntimeScope;
+	checkout: VerifiedCheckout;
+}
+
+export function handoffSessionNotice(
+	options: NativeCheckout & { origin: string },
+): string | undefined;
+
+export function handoffMoveConsent(
+	options: NativeCheckout & { origin: string; authority: HandoffAuthority; branch: string },
+):
+	| {
+			taskScope: HandoffScope;
+			generation: string;
+			current(): boolean;
+			/** Run a synchronous action while the consent generation is locked. */
+			withConsent<T>(action: () => T): T | undefined;
+	  }
+	| undefined;
+
+type HandoffAnalysisPort = Pick<
+	LocalWorktreeAnalysis,
+	| "handoffAuthority"
+	| "handoffMirror"
+	| "handoffCount"
+	| "captureHandoffEvidence"
+	| "resumeHandoffEvidence"
+	| "readHandoffCheckout"
+	| "verifyHandoffSourceTree"
+>;
+
+type Fingerprints = ReadonlyArray<readonly [path: string, digest: string | null]> | undefined;
+
+interface NativeTurn extends NativeCheckout {
+	configuredServer?: string;
+	credentials: Parameters<typeof requestHandoffAuthority>[1];
+	analyzer?: LocalAnalyzer;
+	analysis: HandoffAnalysisPort;
+	binding: LocalMemoryBinding;
+	nativeTurn: string | null;
+	turnRef: string;
+	epoch: string;
+	expiresAt: number;
+	deadline: number;
+	current(): boolean;
+	protect(): boolean;
+	eligibleCheckpoint?: boolean;
+	eligibleTaskCard?: string | false | null;
+	automaticPrompt?: string;
+	automaticEdit?: boolean;
+	quota?: boolean;
+	editFingerprints?(successful: boolean): Fingerprints;
+	pendingFingerprints?(paths: readonly string[]): Fingerprints;
+	env?: NodeJS.ProcessEnv;
+}
+
+export function runHandoff(
+	input: Record<string, unknown> & { hook_event_name: string },
+	options: NativeTurn,
+): Promise<string | undefined>;

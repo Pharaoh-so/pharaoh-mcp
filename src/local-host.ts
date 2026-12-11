@@ -21,6 +21,7 @@ import {
 	captureHandoffEvidence,
 	readHandoffCheckout,
 	resumeHandoffEvidence,
+	verifyHandoffSourceTree,
 } from "./local/handoff-evidence.js";
 import {
 	fingerprintLocalSources,
@@ -90,4 +91,5 @@ export const worktreeHookAnalysis: LocalWorktreeAnalysis = {
 	readHandoffCheckout,
 	captureHandoffEvidence,
 	resumeHandoffEvidence,
+	verifyHandoffSourceTree,
 };
