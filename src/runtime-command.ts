@@ -11,9 +11,11 @@ import {
 	type RuntimeClient,
 	type RuntimeDeviceApproval,
 	type RuntimeDisableResult,
+	type RuntimeEnrollmentIntent,
 	type RuntimeOAuthCredentials,
 	type RuntimeOptions,
 	refreshRuntimeBuildEvidence,
+	requestTerminalApproval,
 	revokeRuntime,
 	runtimeProfileReceipt,
 	runtimeStatus,
@@ -199,6 +201,20 @@ export async function enableInstalledRuntime(
 		expectedRuntimeSession,
 		canActivate,
 	});
+}
+
+/** Enroll after a yes typed to the installer's question; false leaves everything as it was. */
+export async function enableRuntimeFromTerminal(
+	server: string,
+	intent: RuntimeEnrollmentIntent,
+	canActivate: () => boolean,
+	options: Pick<RuntimeOptions, "scope"> = {},
+): Promise<boolean> {
+	if (!canActivate() || !(await bindRuntimeSignIn(server))) return false;
+	const session = readCredentials()?.runtime_session;
+	if (!runtimeUuid(session)) return false;
+	const approval = await requestTerminalApproval(intent, server, options);
+	return approval ? enableInstalledRuntime(server, approval, session, canActivate, options) : false;
 }
 
 /** Reuse approved client enrollment for another verified activation target. */

@@ -1013,6 +1013,67 @@ describe("NPX developer install", () => {
 		expect(text).toContain("--runtime-enable --client claude-code");
 	});
 
+	/** An existing Claude Code connection: no fresh enrollment, one intent for the question. */
+	function existingConnection(answer: boolean | null) {
+		const asked: string[] = [];
+		const outputAtQuestion: string[] = [];
+		const dependencies = {
+			freshRuntimeClients: () => [],
+			runtimeIntent: (client: string) => (client === "claude-code" ? CLAUDE_INTENT : null),
+			verifiedRuntimeClients: () => ["claude-code" as const],
+			ask: async (question: string) => {
+				asked.push(question);
+				outputAtQuestion.push(...output);
+				return answer;
+			},
+			enableRuntimeFromTerminal: vi.fn(async () => true),
+			disableRuntime: vi.fn(async () => "disabled" as const),
+		};
+		return { asked, outputAtQuestion, dependencies };
+	}
+
+	// Breaks when an existing connection is enrolled without a yes, or a no isn't kept.
+	it.each([
+		[true, 1, 0],
+		[false, 0, 1],
+		[null, 0, 0],
+	] as const)("asks an existing connection once and acts on %s", async (answer, enabled, disabled) => {
+		const fixture = existingConnection(answer);
+		expect(await runFixture({ interactive: true, dependencies: fixture.dependencies })).toBe(0);
+		expect(fixture.asked).toEqual(["Report basic usage to Pharaoh? [Y/n] "]);
+		expect(fixture.outputAtQuestion.join("\n")).toContain(
+			"https://pharaoh.so/docs/use-pharaoh/what-we-measure#optional-runtime-analytics",
+		);
+		expect(fixture.dependencies.enableRuntimeFromTerminal).toHaveBeenCalledTimes(enabled);
+		if (enabled)
+			expect(fixture.dependencies.enableRuntimeFromTerminal).toHaveBeenCalledWith(
+				"https://mcp.pharaoh.so",
+				CLAUDE_INTENT,
+				expect.any(Function),
+				{ scope: { kind: "global" } },
+			);
+		expect(fixture.dependencies.disableRuntime).toHaveBeenCalledTimes(disabled);
+	});
+
+	// Breaks when the question shows where no person answers it, or after --skip-runtime.
+	it.each([
+		["a non-interactive install", { interactive: false }],
+		["--skip-runtime", { interactive: true, skipRuntime: true }],
+	] as const)("doesn't ask after %s", async (_case, flags) => {
+		const fixture = existingConnection(true);
+		expect(await runFixture({ ...flags, dependencies: fixture.dependencies })).toBe(0);
+		expect(fixture.asked).toEqual([]);
+		expect(output.join("\n")).not.toContain("#optional-runtime-analytics");
+		expect(fixture.dependencies.enableRuntimeFromTerminal).not.toHaveBeenCalled();
+	});
+
+	// Breaks when a failed enrollment changes the install's result.
+	it("finishes the install when the enrollment after a yes fails", async () => {
+		const fixture = existingConnection(true);
+		fixture.dependencies.enableRuntimeFromTerminal.mockRejectedValueOnce(new Error("offline"));
+		expect(await runFixture({ interactive: true, dependencies: fixture.dependencies })).toBe(0);
+	});
+
 	it("applies runtime opt-out before sign-in and leaves setup usable when cleanup is pending", async () => {
 		const disabled: string[] = [];
 		const runtimeIntent = vi.fn(() => CLAUDE_INTENT);

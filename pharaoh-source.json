@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "260b4cd18705ca01a22e1c581f2cb12dc98ed67a",
-  "payloadSha256": "ad93a44eedead976c4804052a8425894cfdcf40a92d4c2cd1eb3fd471c1c6fd5",
+  "commit": "f2463833e7f6a7f253ea412191268c513258ba5e",
+  "payloadSha256": "bf828074ffcd3c29563d7a5d7f28506c55168b5beeacc001f947b78b28370aa7",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -431,12 +431,12 @@
     },
     {
       "path": "runtime/runtime-client.d.mts",
-      "sha256": "ca25241bf50d5659d4ba94393378e51a3d54b2065e5d6118ec0dd657e503a4ec",
+      "sha256": "d7b0a5c19ec6a1256eb9066d7b6403c1bdf71f8adf795da28d4a654b77b395e0",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-client.mjs",
-      "sha256": "dbb321405ff411cfa2eea8710cde856dfe2b70f3625139c2b73db97271a7a112",
+      "sha256": "1c7d1883a29cb77211898efdc54409db5caa684f951536e2d480ae9b2449ba00",
       "mode": "100644"
     },
     {
@@ -656,7 +656,7 @@
     },
     {
       "path": "src/install.ts",
-      "sha256": "4dc9a39a9c6ca893bbe1b8ad41403c293dd018905ea9907bafccc2c9821f405c",
+      "sha256": "40c65e034ee157ca097f0b9f604b479c9aeb1717ede3a6824462cf3df4dff741",
       "mode": "100644"
     },
     {
@@ -751,7 +751,7 @@
     },
     {
       "path": "src/runtime-command.ts",
-      "sha256": "0ad1339b52cc692255e535d6f543760af42da154f22f22e638581122d4fd2830",
+      "sha256": "5b8dea229cfe60565330f8ee22517af1c6e424f3206f820bde7f848362d8cdc0",
       "mode": "100644"
     },
     {
@@ -916,7 +916,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "63a33387968ec2e96771550d65d0c9ffe2202f4eabd0f85a0c7a4589a05adbaa",
+      "sha256": "28d0e7d7d96eef1bb362e49fad61c9fdda19e6e834e4663a5528e076733c33bd",
       "mode": "100644"
     },
     {
@@ -1016,7 +1016,7 @@
     },
     {
       "path": "tests/runtime-observations.test.ts",
-      "sha256": "2139b5269b3319b66b0a839de5830507dc7146a1d14fa7c9ba24c88fbae00708",
+      "sha256": "5ea96cd11fddfbec94ad9b00793b2e81487e234177647416e3bbc59bd68105e6",
       "mode": "100644"
     },
     {

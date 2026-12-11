@@ -74,6 +74,12 @@ export function automaticRuntimeIntent(
 	client: RuntimeClient,
 	options?: RuntimeOptions,
 ): RuntimeEnrollmentIntent | null;
+/** Turn a yes typed to the installer's question into an approval for one exact intent. */
+export function requestTerminalApproval(
+	intent: RuntimeEnrollmentIntent,
+	server: string,
+	options?: RuntimeOptions,
+): Promise<RuntimeDeviceApproval | null>;
 export function runtimeRequestMetadata(
 	clientName?: string,
 	options?: RuntimeOptions,
