@@ -58,3 +58,39 @@ export function formatLocalBlastRadius(
 		},
 	};
 }
+
+/** Return complete invocation rows or an explicit, row-free local abstention. */
+export function formatOneHopCallers(
+	result: LocalAnalysisResult,
+	snapshot: LocalSnapshot,
+): CallToolResult {
+	const complete =
+		result.coverage === "complete" && (result.status === "answered" || result.status === "empty");
+	const capturedAt = new Date(snapshot.capturedAt).toISOString();
+	const status =
+		result.coverage === "complete" || result.status === "ambiguous" ? result.status : "incomplete";
+	const target = complete ? result.targets[0] : undefined;
+	const structuredContent = {
+		scope: "local",
+		mode: "one_hop_callers",
+		status,
+		coverage: result.coverage,
+		capturedAt,
+		...(target && { target: { file: target.file, name: target.name } }),
+		callers: complete
+			? result.callers.map(({ file, name, line, callLines }) => ({ file, name, line, callLines }))
+			: [],
+	};
+	return {
+		content: [
+			{
+				type: "text",
+				text: JSON.stringify(structuredContent),
+			},
+		],
+		structuredContent,
+		_meta: {
+			pharaohScope: { scope: "local", status, capturedAt, coverage: result.coverage },
+		},
+	};
+}

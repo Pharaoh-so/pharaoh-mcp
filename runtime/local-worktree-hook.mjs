@@ -50,7 +50,16 @@ const MEMORY_TOOLS = new Set([
 ]);
 const MCP_PREFIX = "mcp__pharaoh__";
 const RESET = ["SessionStart", "SessionEnd", "Stop", "StopFailure", "Interrupt", "CwdChanged"];
-const ARG_KEYS = ["repo", "entity", "entity_type", "depth", "scope", "local_context", "format"];
+const ARG_KEYS = [
+	"repo",
+	"entity",
+	"entity_type",
+	"depth",
+	"scope",
+	"local_context",
+	"format",
+	"calls_only",
+];
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const SHA = /^[a-f0-9]{64}$/;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/;
@@ -570,6 +579,7 @@ function requestDigest(args) {
 	if (keys.length > ARG_KEYS.length) return;
 	for (const key of keys) {
 		const value = args[key];
+		if (key === "calls_only" && value === true) continue;
 		if (
 			!ARG_KEYS.includes(key) ||
 			(typeof value === "string" ? value.length > 1024 : !Number.isSafeInteger(value))

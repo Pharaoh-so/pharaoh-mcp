@@ -265,7 +265,9 @@ export async function runCli(argv: string[]): Promise<void> {
 		let result: CallToolResult;
 		if (route.kind === "refused") {
 			if (route.code === "rows_require_hosted")
-				throw new UsageError("Rows require hosted scope. Use --scope hosted.");
+				throw new UsageError(
+					"Local rows require --scope local, a file-qualified function, --depth 1 and --calls-only.",
+				);
 			if (route.code === "invalid_local_request")
 				throw new UsageError("Invalid local blast-radius arguments.");
 			result = localRefusal(route.code);

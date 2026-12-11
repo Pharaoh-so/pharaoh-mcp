@@ -570,6 +570,18 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(localWorktreeClaimCurrent(claimed, delayed.now)).toBe(false);
 	});
 
+	it("binds exact one-hop invocation rows into the native worktree claim", () => {
+		const { token } = attach();
+		const args = { ...query, local_context: token, format: "rows", depth: 1, calls_only: true };
+		expect(preTool(args, START + 500)).toBeUndefined();
+		const delayed = { ...options(START + 501), generation };
+		expect(
+			consumeLocalWorktreeContext(token, { ...args, calls_only: false }, delayed),
+		).toBeUndefined();
+		expect(consumeLocalWorktreeContext(token, { ...args, depth: 2 }, delayed)).toBeUndefined();
+		expect(consumeLocalWorktreeContext(token, args, delayed)).toEqual(checkout);
+	});
+
 	it("denies a copied proof in another session and revokes pending approval on a new prompt", () => {
 		const { token } = attach();
 		const args = { ...query, local_context: token };

@@ -634,10 +634,15 @@ function trackedPaths(output: string, rejectSparse = false) {
 	return { files, nonRegular, gitlinks };
 }
 
-function windowsInventoryNames(reader: string, layout: GitLayout, deadline: number) {
+function windowsInventoryNames(
+	reader: string,
+	layout: GitLayout,
+	deadline: number,
+	savedNames: boolean,
+) {
 	const result = runWindowsReader(
 		reader,
-		["inventory", layout.root, ...layout.rootIdentity.split(" ")],
+		[savedNames ? "saved-inventory" : "inventory", layout.root, ...layout.rootIdentity.split(" ")],
 		deadline,
 		MAX_GIT_INVENTORY,
 	);
@@ -649,7 +654,8 @@ function windowsInventoryNames(reader: string, layout: GitLayout, deadline: numb
 	for (const path of paths) {
 		if (path.includes("\ufffd") || Buffer.byteLength(path) > 4096) return;
 		let prefix = "";
-		for (const part of path.split("/")) {
+		const name = savedNames && path.endsWith("/") ? path.slice(0, -1) : path;
+		for (const part of name.split("/")) {
 			if (
 				!part ||
 				/[\\:<>"|?*]|[ .]$/.test(part) ||
@@ -689,7 +695,8 @@ function windowsInventory(
 	checkout: VerifiedCheckout,
 	reader: string,
 	deadline: number,
-): string[] | undefined {
+	savedNames: boolean,
+): CheckoutInventory | undefined {
 	const layout = windowsLayout(checkout.root, reader, deadline);
 	if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
 	const windows = resolveTrustedGitWin(reader, deadline);
@@ -720,7 +727,7 @@ function windowsInventory(
 		exclude.status > 1
 	)
 		return;
-	const paths = windowsInventoryNames(reader, layout, deadline);
+	const paths = windowsInventoryNames(reader, layout, deadline, savedNames);
 	if (!paths) return;
 	const ignoreNames = paths.filter(
 		(path) => path.split("/").at(-1)?.toLowerCase() === ".gitignore",
@@ -751,6 +758,7 @@ function windowsInventory(
 			ignores,
 			deadline,
 			(args, input) => windowsGit(windows, args, deadline, MAX_GIT_INVENTORY, input),
+			savedNames,
 		);
 	} catch {
 		// A private projection failure cannot make the original paths available to Git.
@@ -758,6 +766,18 @@ function windowsInventory(
 	} finally {
 		if (scratch) rmSync(scratch, { force: true, recursive: true, maxRetries: 2, retryDelay: 20 });
 	}
+}
+
+interface CheckoutInventory {
+	paths: string[];
+	omitted: string[];
+}
+
+function underSkippedDirectory(path: string, skipped: ReadonlySet<string>): boolean {
+	for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
+		if (skipped.has(path.slice(0, end))) return true;
+	}
+	return false;
 }
 
 function projectedInventory(
@@ -769,7 +789,8 @@ function projectedInventory(
 	ignores: ReadonlyMap<string, CapturedMetadata>,
 	deadline: number,
 	runGit: (args: readonly string[], input?: Buffer) => ReturnType<typeof windowsGit>,
-): string[] | undefined {
+	savedNames: boolean,
+): CheckoutInventory | undefined {
 	const gitDir = join(scratch, "git");
 	const worktree = join(scratch, "worktree");
 	const empty = join(scratch, "empty-excludes");
@@ -812,8 +833,28 @@ function projectedInventory(
 	if (listing.error || listing.status !== 0) return;
 	const tracked = trackedPaths(listing.stdout, true);
 	if (!tracked) return;
-	const untracked = untrackedPaths(paths, tracked, settings.ignoreCase);
-	if (!untracked.length) return [...tracked.files].sort();
+	const key = (path: string) => (settings.ignoreCase ? path.toLowerCase() : path);
+	const skipped = new Set(
+		paths.filter((path) => path.endsWith("/")).map((path) => key(path.slice(0, -1))),
+	);
+	const observed = skipped.size > 0 ? paths.filter((path) => !path.endsWith("/")) : paths;
+	const trackedFiles = [...tracked.files, ...tracked.nonRegular].filter(
+		(path) => !tracked.gitlinks.has(path),
+	);
+	const trackedNames = savedNames ? new Set(trackedFiles.map(key)) : undefined;
+	// In a complete name inventory, index membership alone cannot establish that a
+	// saved path exists. Use the actual spelling and keep unsafe nonregular entries
+	// so the confined reader can flag them.
+	const presentTracked = trackedNames
+		? observed.filter((path) => trackedNames.has(key(path)))
+		: [...tracked.files];
+	// A nested checkout or symlink boundary was never walked; only report its
+	// tracked candidate names as omissions, and never ask the reader for bytes.
+	const omitted = skipped.size
+		? trackedFiles.filter((path) => underSkippedDirectory(key(path), skipped)).sort()
+		: [];
+	const untracked = untrackedPaths(observed, tracked, settings.ignoreCase);
+	if (!untracked.length) return { paths: presentTracked.sort(), omitted };
 	const directories = new Set(untracked.map((path) => dirname(join(worktree, ...path.split("/")))));
 	for (const path of directories) {
 		if (performance.now() >= deadline) return;
@@ -834,16 +875,30 @@ function projectedInventory(
 	)
 		return;
 	const excluded = new Set(ignored.stdout.split("\0"));
-	return [...tracked.files, ...untracked.filter((path) => !excluded.has(path))].sort();
+	return {
+		paths: [...presentTracked, ...untracked.filter((path) => !excluded.has(path))].sort(),
+		omitted,
+	};
 }
 
 /** Enumerate candidate names only. All selected bytes are still read by openat. */
-function posixInventoryNames(layout: GitLayout, deadline: number): string[] | undefined {
+function posixInventoryNames(
+	layout: GitLayout,
+	deadline: number,
+	savedNames: boolean,
+): string[] | undefined {
 	const paths: string[] = [];
 	let entries = 0;
 	let bytes = 0;
 	const device = layout.rootIdentity.split(" ")[0];
 	const directories = [""];
+	const remember = (name: string) => {
+		const length = Buffer.byteLength(name);
+		bytes += length + 1;
+		if (length > 4096 || bytes > MAX_GIT_INVENTORY) return false;
+		paths.push(name);
+		return true;
+	};
 	for (;;) {
 		const prefix = directories.pop();
 		if (prefix === undefined) return paths;
@@ -851,7 +906,10 @@ function posixInventoryNames(layout: GitLayout, deadline: number): string[] | un
 		const identity = posixDirectoryIdentity(path);
 		if (!identity?.startsWith(`${device} `)) return;
 		if (!prefix && identity !== layout.rootIdentity) return;
-		if (prefix && lstatSync(join(path, ".git"), { throwIfNoEntry: false })) continue;
+		if (prefix && lstatSync(join(path, ".git"), { throwIfNoEntry: false })) {
+			if (savedNames && !remember(`${prefix}/`)) return;
+			continue;
+		}
 		const directory = opendirSync(path);
 		try {
 			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
@@ -867,15 +925,18 @@ function posixInventoryNames(layout: GitLayout, deadline: number): string[] | un
 					return;
 				if (entry.isDirectory()) {
 					if (
-						!name.startsWith(".") &&
-						!SKIP_INVENTORY_DIRECTORIES.has(name) &&
-						!/[-_]dist$/.test(name)
+						savedNames ||
+						(!name.startsWith(".") &&
+							!SKIP_INVENTORY_DIRECTORIES.has(name) &&
+							!/[-_]dist$/.test(name))
 					)
 						directories.push(relative);
-				} else if (entry.isFile() || (entry.isSymbolicLink() && name !== ".gitignore")) {
-					bytes += Buffer.byteLength(relative) + 1;
-					if (bytes > MAX_GIT_INVENTORY) return;
-					paths.push(relative);
+				} else if (
+					entry.isFile() ||
+					(name !== ".gitignore" && (savedNames || entry.isSymbolicLink()))
+				) {
+					if (!remember(relative)) return;
+					if (savedNames && entry.isSymbolicLink() && !remember(`${relative}/`)) return;
 				}
 			}
 		} finally {
@@ -889,7 +950,8 @@ function posixInventory(
 	checkout: VerifiedCheckout,
 	reader: string,
 	deadline: number,
-): string[] | undefined {
+	savedNames: boolean,
+): CheckoutInventory | undefined {
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable) return;
 	let scratch: string | undefined;
@@ -922,7 +984,7 @@ function posixInventory(
 			exclude.status > 1
 		)
 			return;
-		const paths = posixInventoryNames(layout, deadline);
+		const paths = posixInventoryNames(layout, deadline, savedNames);
 		if (!paths) return;
 		const ignoreNames = paths.filter((path) => basename(path) === ".gitignore");
 		const ignores = confinedMetadata(
@@ -944,6 +1006,7 @@ function posixInventory(
 			ignores,
 			deadline,
 			(args, input) => posixGit(executable, privateRoot, args, MAX_GIT_INVENTORY, deadline, input),
+			savedNames,
 		);
 	} catch {
 		// Never recover from an unverified metadata projection by pointing Git at the checkout.
@@ -1155,6 +1218,17 @@ export function listLocalCheckoutPaths(
 ): string[] | undefined {
 	if (!reader || performance.now() >= deadline) return;
 	return process.platform === "win32"
-		? windowsInventory(checkout, reader, deadline)
-		: posixInventory(checkout, reader, deadline);
+		? windowsInventory(checkout, reader, deadline, false)?.paths
+		: posixInventory(checkout, reader, deadline, false)?.paths;
+}
+
+/** Enumerate saved names and tracked paths hidden by a separate-repository boundary. */
+export function listSavedCheckoutPaths(
+	checkout: VerifiedCheckout,
+	reader: string,
+): CheckoutInventory | undefined {
+	const deadline = performance.now() + INVENTORY_TIMEOUT_MS;
+	return process.platform === "win32"
+		? windowsInventory(checkout, reader, deadline, true)
+		: posixInventory(checkout, reader, deadline, true);
 }
