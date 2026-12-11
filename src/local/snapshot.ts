@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, posix } from "node:path";
 import { DesignError } from "./design-error.js";
 import type { VerifiedCheckout } from "./dispatch.js";
-import { listLocalCheckoutPaths, sameLocalCheckout } from "./scope.js";
+import { listLocalCheckoutPaths, listSavedCheckoutPaths, sameLocalCheckout } from "./scope.js";
 
 const MAX_FILES = 2_048;
 const MAX_PATH_BYTES = 4_096;
@@ -54,6 +54,8 @@ export interface LocalSnapshot {
 	readonly configFiles: ReadonlyMap<string, string>;
 	/** A read or content policy omitted one or more candidates. */
 	readonly incomplete: boolean;
+	/** Source-shaped inventory paths excluded before reading one-hop source. */
+	readonly omittedSources?: readonly string[];
 	/** Comparison key for before-delivery revalidation. */
 	readonly fingerprint: string;
 	/** Capture completion time, for the local answer. */
@@ -307,12 +309,23 @@ export async function captureLocalSnapshot(
 	checkout: VerifiedCheckout,
 	reader: string,
 	signal: AbortSignal,
-	mode?: "design",
+	mode?: "design" | "one-hop",
 ): Promise<LocalSnapshot> {
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
-	const inventory = listLocalCheckoutPaths(checkout, reader);
+	const saved = mode === "one-hop" ? listSavedCheckoutPaths(checkout, reader) : undefined;
+	const inventory = mode === "one-hop" ? saved?.paths : listLocalCheckoutPaths(checkout, reader);
 	if (!inventory) throw new Error("Worktree inventory unavailable");
 	const files = candidates(inventory, mode === "design");
+	const omitted = saved
+		? [
+				...new Set([
+					...saved.omitted.filter((path) => SOURCE_EXTENSIONS.has(posix.extname(path))),
+					...inventory.filter(
+						(path) => SOURCE_EXTENSIONS.has(posix.extname(path)) && !isLocalSourcePath(path),
+					),
+				]),
+			].sort()
+		: [];
 	if (files.length > MAX_FILES) {
 		// Blast-radius capture keeps the generic error. Design context names the cap and the checkout.
 		if (mode === "design")
@@ -331,7 +344,16 @@ export async function captureLocalSnapshot(
 		(items) => readConfined(reader, checkout, items, signal),
 	);
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
-	return snapshot;
+	if (omitted.length === 0) return snapshot;
+	if (omitted.length > MAX_FILES) throw new Error("Worktree exceeds the local file limit");
+	return {
+		...snapshot,
+		omittedSources: omitted,
+		fingerprint: createHash("sha256")
+			.update(snapshot.fingerprint)
+			.update(JSON.stringify(omitted))
+			.digest("hex"),
+	};
 }
 
 /** Capture the small, inventory-selected neighborhood for a native design cue.

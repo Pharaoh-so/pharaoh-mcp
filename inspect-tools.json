@@ -183,7 +183,7 @@
     {
       "name": "get_blast_radius",
       "title": "Blast Radius",
-      "description": "What a change to a function, file or module reaches.\n\nCALL THIS WHEN:\n• Changing a signature, refactoring or deleting code\n• Finding a change's callers or entry points\n• Comparing callers of several functions\n\nRETURNS: Detected production callers (depth 1 is direct only). Hosted adds risk, endpoints, cron jobs, DB operations, call lines and tests. Verified worktrees report saved-file callers and coverage.",
+      "description": "What a change to a function, file or module reaches.\n\nCALL THIS WHEN:\n• Changing a signature, refactoring or deleting code\n• Finding a change's callers or entry points\n• Comparing callers of several functions\n\nRETURNS: Production callers. Hosted adds risk, endpoints, cron, DB impact and tests. Local rows need a file-qualified function, depth 1 and calls_only=true.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -205,7 +205,7 @@
             ]
           },
           "format": {
-            "description": "rows: JSON callers, files, hops; hosted only",
+            "description": "JSON caller rows. Use local scope for saved-worktree rows.",
             "type": "string",
             "enum": [
               "text",

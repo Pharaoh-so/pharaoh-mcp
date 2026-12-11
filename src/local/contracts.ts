@@ -80,7 +80,7 @@ const REFUSAL =
 export function localRefusal(
 	code: string,
 	text = code === "rows_require_hosted"
-		? 'Rows require hosted scope. Retry with scope="hosted" and omit local_context.'
+		? "Local rows require one exact file-qualified function with depth 1 and calls_only true. Saved selectors stay local."
 		: REFUSAL,
 ): CallToolResult {
 	return {

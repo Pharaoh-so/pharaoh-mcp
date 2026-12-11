@@ -21,12 +21,14 @@ import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
 import * as projection from "../src/design-projection.js";
 import { selectBlastRoute } from "../src/local/dispatch.js";
+import { formatOneHopCallers } from "../src/local/format.js";
 import * as scope from "../src/local/scope.js";
 import * as capture from "../src/local/snapshot.js";
 import * as worker from "../src/local/worker-host.js";
 import {
 	installedLocalAnalyzer,
 	localAnalyzerInstallStatus,
+	runLocalAnalyzer,
 	runLocalExportInventory,
 } from "../src/local/worker-host.js";
 import { ProxyServer } from "../src/proxy-server.js";
@@ -242,6 +244,118 @@ process.once("message", ({ operation, files }) => {
 			});
 	});
 
+	it("routes explicitly local exact one-hop invocation rows through the verified checkout", () => {
+		const request = { ...query, scope: "local", format: "rows", depth: 1, calls_only: true };
+		expect(selectBlastRoute(name, request, local, noMarker)).toEqual({
+			kind: "local",
+			checkout,
+			query: { entity: query.entity, entityType: "function", depth: 1, oneHop: true },
+		});
+		const proof = "a".repeat(43);
+		expect(
+			selectBlastRoute(name, { ...request, local_context: proof }, hosted, () => checkout),
+		).toMatchObject({ kind: "local" });
+		for (const prefix of ["work", "Example/Work"]) {
+			expect(
+				selectBlastRoute(
+					name,
+					{ ...request, entity: `${prefix}:${query.entity}` },
+					local,
+					noMarker,
+				),
+			).toMatchObject({ kind: "local", query: { entity: query.entity } });
+		}
+		expect(selectBlastRoute(name, { ...request, local_context: proof }, hosted, noMarker)).toEqual({
+			kind: "refused",
+			code: "unverified_worktree",
+		});
+		for (const fields of [
+			{ depth: 2 },
+			{ calls_only: false },
+			{ entity: "privateEdit" },
+			{ entity: "../scratch.ts:privateEdit" },
+			{ entity_type: "file" },
+			{ and_targets: ["src/other.ts:other"] },
+		]) {
+			expect(selectBlastRoute(name, { ...request, ...fields }, local, noMarker).kind).toBe(
+				"refused",
+			);
+		}
+	});
+
+	it("preserves ambiguity for colliding saved declarations without exposing caller rows", () => {
+		const snapshot = {
+			sources: new Map(),
+			configFiles: new Map(),
+			capturedAt: 0,
+			incomplete: false,
+			fingerprint: "saved",
+		};
+		const answer = formatOneHopCallers(
+			{ status: "ambiguous", coverage: "incomplete", depth: 1, targets: [], callers: [] },
+			snapshot,
+		);
+		expect(answer.structuredContent).toMatchObject({
+			status: "ambiguous",
+			coverage: "incomplete",
+			callers: [],
+		});
+		expect(answer._meta?.pharaohScope).toMatchObject({ status: "ambiguous" });
+	});
+
+	it("rejects invocation evidence outside captured saved lines", async () => {
+		const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-one-hop-worker-")));
+		try {
+			const entry = join(scratch, "fixture.mjs");
+			const target = {
+				uid: "example/work:src/local.ts:privateEdit",
+				name: "privateEdit",
+				file: "src/local.ts",
+				module: "src",
+			};
+			const result = {
+				status: "answered",
+				coverage: "complete",
+				depth: 1,
+				targets: [target],
+				callers: [
+					{
+						...target,
+						uid: "example/work:src/local.ts:caller",
+						name: "caller",
+						depth: 1,
+						line: 2,
+						callLines: [3],
+					},
+				],
+			};
+			writeFileSync(
+				entry,
+				`process.once("message", () => {
+					process.send(${JSON.stringify({ result })}, () => process.disconnect());
+				});`,
+			);
+			const analyze = (source: string) =>
+				runLocalAnalyzer(
+					{ root: scratch, entry, reader: entry, oneHopCallersV1: true },
+					{
+						sources: new Map([[target.file, Buffer.from(source)]]),
+						configFiles: new Map(),
+						incomplete: false,
+						capturedAt: Date.now(),
+						fingerprint: "saved",
+					},
+					"example/work",
+					{ entity: query.entity, entityType: "function", depth: 1, oneHop: true },
+					new AbortController().signal,
+				);
+			await expect(analyze("target\ncaller\ncall site")).resolves.toEqual(result);
+			await expect(analyze("target\ncaller")).rejects.toThrow("Local analysis unavailable");
+		} finally {
+			rmSync(scratch, { recursive: true, force: true });
+		}
+	});
+
 	it("preserves initial hosted access for a hosted client or a different full repo", () => {
 		const rows = { ...query, format: "rows" };
 		expect(selectBlastRoute(name, rows, hosted, noMarker)).toEqual({ kind: "hosted" });
@@ -351,8 +465,9 @@ process.once("message", ({ operation, files }) => {
 			const rows = await client.callTool({ name, arguments: { ...query, format: "rows" } });
 			expect(rows).toMatchObject({ isError: true, _meta: { errorCode: "rows_require_hosted" } });
 			expect(rows.content).toEqual([
-				{ type: "text", text: expect.stringMatching(/scope="hosted".*omit local_context/) },
+				{ type: "text", text: expect.stringMatching(/depth 1 and calls_only true/) },
 			]);
+			expect(JSON.stringify(rows.content)).not.toContain('scope="hosted"');
 			expect(forwarded).toBe(0);
 		} finally {
 			await client.close().finally(() => proxy.stop());

@@ -48,6 +48,8 @@ export interface LocalAnalyzer {
 	readonly savedExportInventoryV1?: true;
 	/** Deterministic design discovery and evaluation over captured bytes. */
 	readonly designAnalysisV1?: true;
+	/** Exact invocation evidence from the one-hop worker protocol. */
+	readonly oneHopCallersV1?: true;
 }
 
 /** Transient confined bytes and the digest computed from those same bytes. */
@@ -83,6 +85,12 @@ interface Location {
 	module: string;
 }
 
+interface CallerLocation extends Location {
+	depth: number;
+	line?: number;
+	callLines?: number[];
+}
+
 /** Validated worker result for local presentation only. */
 export interface LocalAnalysisResult {
 	/** Distinguishes missing and incomplete from a known empty result. */
@@ -94,7 +102,7 @@ export interface LocalAnalysisResult {
 	/** Selected targets, or the candidates for an ambiguous selector. */
 	targets: Location[];
 	/** Known callers and their shortest positive distances. */
-	callers: Array<Location & { depth: number }>;
+	callers: CallerLocation[];
 }
 
 function regular(path: string): boolean {
@@ -180,6 +188,63 @@ function validResult(value: unknown): value is LocalAnalysisResult {
 				row.depth <= depth,
 		)
 	);
+}
+
+function countLines(bytes: Uint8Array): number {
+	let lines = 1;
+	for (const byte of bytes) if (byte === 10) lines++;
+	return lines;
+}
+
+function validOneHopResult(
+	value: unknown,
+	snapshot: LocalSnapshot,
+	repoName: string,
+	entity: string,
+): value is LocalAnalysisResult {
+	if (!validResult(value) || value.depth !== 1) return false;
+	if (value.status !== "answered" && value.status !== "empty") return value.callers.length === 0;
+	const target = value.targets[0];
+	if (
+		value.coverage !== "complete" ||
+		snapshot.incomplete ||
+		value.targets.length !== 1 ||
+		!target ||
+		!snapshot.sources.has(target.file) ||
+		target.uid !== `${repoName}:${target.file}:${target.name}` ||
+		(target.uid !== entity && target.uid !== `${repoName}:${entity}`) ||
+		(value.status === "empty") !== (value.callers.length === 0)
+	) {
+		return false;
+	}
+	const lineCounts = new Map<string, number>();
+	const identities = new Set<string>();
+	for (const { uid, file, name, line, callLines } of value.callers) {
+		const bytes = snapshot.sources.get(file);
+		if (!bytes || uid !== `${repoName}:${file}:${name}` || identities.has(uid)) return false;
+		identities.add(uid);
+		let maxLine = lineCounts.get(file);
+		if (maxLine === undefined) {
+			maxLine = countLines(bytes);
+			lineCounts.set(file, maxLine);
+		}
+		if (
+			typeof line !== "number" ||
+			!Number.isSafeInteger(line) ||
+			line < 1 ||
+			line > maxLine ||
+			!Array.isArray(callLines) ||
+			callLines.length === 0
+		) {
+			return false;
+		}
+		let last = 0;
+		for (const callLine of callLines) {
+			if (!Number.isSafeInteger(callLine) || callLine <= last || callLine > maxLine) return false;
+			last = callLine;
+		}
+	}
+	return true;
 }
 
 function linuxReaderSupported(): boolean {
@@ -362,6 +427,9 @@ function findInstalledAnalyzer(
 					...(installed.pharaohCapabilities?.savedExportInventoryV1 === true
 						? { savedExportInventoryV1: true as const }
 						: {}),
+					...(installed.pharaohCapabilities?.oneHopCallersV1 === true
+						? { oneHopCallersV1: true as const }
+						: {}),
 				};
 		}
 	} catch {
@@ -414,10 +482,15 @@ export async function runLocalAnalyzer(
 	query: Query,
 	signal: AbortSignal,
 ): Promise<LocalAnalysisResult> {
+	if (query.oneHop && analyzer.oneHopCallersV1 !== true)
+		throw new Error("The installed analyzer does not support one-hop caller rows.");
 	return runBoundedWorker(
 		analyzer,
 		{ input: savedInput(snapshot, repoName), query },
-		validResult,
+		query.oneHop
+			? (value): value is LocalAnalysisResult =>
+					validOneHopResult(value, snapshot, repoName, query.entity)
+			: validResult,
 		signal,
 	);
 }
@@ -428,6 +501,7 @@ function savedInput(snapshot: LocalSnapshot, repoName: string) {
 		sources: snapshot.sources,
 		configFiles: snapshot.configFiles,
 		incomplete: snapshot.incomplete,
+		...(snapshot.omittedSources && { omittedSources: snapshot.omittedSources }),
 	};
 }
 

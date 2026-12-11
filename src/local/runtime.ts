@@ -26,7 +26,7 @@ import {
 	localRefusal,
 } from "./contracts.js";
 import type { BlastRoute, CheckoutEvidence, VerifiedCheckout } from "./dispatch.js";
-import { formatLocalBlastRadius } from "./format.js";
+import { formatLocalBlastRadius, formatOneHopCallers } from "./format.js";
 import { resolveLocalCheckout } from "./scope.js";
 import { captureLocalSnapshot } from "./snapshot.js";
 import { installedLocalAnalyzer, type LocalAnalyzer, runLocalAnalyzer } from "./worker-host.js";
@@ -42,6 +42,12 @@ async function answerLocal(
 	onDelivery: (settle: LocalDelivery) => void,
 	expectedSignIn?: Credentials,
 ): Promise<CallToolResult> {
+	if (route.query.oneHop && analyzer.oneHopCallersV1 !== true) {
+		return localRefusal(
+			"local_analyzer_upgrade_required",
+			"The installed local analyzer does not support one-hop caller rows. Update Pharaoh to use this format. Ordinary local callers and impact queries are still available.",
+		);
+	}
 	let authorization: ReturnType<typeof createLocalAuthorization> | undefined;
 	let permit:
 		| Awaited<ReturnType<ReturnType<typeof createLocalAuthorization>["reserve"]>>
@@ -50,19 +56,30 @@ async function answerLocal(
 	try {
 		signal.throwIfAborted();
 		const { checkout, query } = route;
+		const capture = () =>
+			captureLocalSnapshot(checkout, analyzer.reader, signal, query.oneHop ? "one-hop" : undefined);
 		authorization = createLocalAuthorization({ server, signIn, expectedSignIn });
 		permit = await authorization.reserve(checkout.repoSlug, signal);
 		// A stale capture never earns an answer. Try once more if a save races a query.
 		for (let attempt = 0; attempt < 2; attempt++) {
 			signal.throwIfAborted();
-			const snapshot = await captureLocalSnapshot(checkout, analyzer.reader, signal);
+			const snapshot = await capture();
 			if (snapshot.sources.size === 0) {
 				return localRefusal(
 					"unsupported_worktree",
 					"No supported saved source files were captured.",
 				);
 			}
-			const result = await runLocalAnalyzer(analyzer, snapshot, checkout.repoSlug, query, signal);
+			const result =
+				query.oneHop && snapshot.incomplete
+					? {
+							status: "incomplete" as const,
+							coverage: "incomplete" as const,
+							depth: 1,
+							targets: [],
+							callers: [],
+						}
+					: await runLocalAnalyzer(analyzer, snapshot, checkout.repoSlug, query, signal);
 			if (expectedSignIn && !localWorktreeClaimCurrent(checkout)) {
 				return localRefusal(
 					"native_scope_changed",
@@ -80,8 +97,11 @@ async function answerLocal(
 				settled = true;
 			}
 			// A save can land during the last authorization round trip.
-			const checked = await captureLocalSnapshot(checkout, analyzer.reader, signal);
-			if (snapshot.fingerprint !== checked.fingerprint) {
+			const checked = await capture();
+			if (
+				snapshot.fingerprint !== checked.fingerprint ||
+				(query.oneHop && snapshot.incomplete !== checked.incomplete)
+			) {
 				if (settled) break;
 				continue;
 			}
@@ -95,7 +115,9 @@ async function answerLocal(
 					"The active worktree turn changed. Make a fresh local call.",
 				);
 			}
-			const answer = formatLocalBlastRadius(result, snapshot);
+			const answer = query.oneHop
+				? formatOneHopCallers(result, snapshot)
+				: formatLocalBlastRadius(result, snapshot);
 			if (hasAnswer) {
 				const currentAuthorization = authorization;
 				const currentPermit = permit;
@@ -208,11 +230,14 @@ export function createLocalBlastRuntime(
 					binding: localWorktreeBinding(client, entry, signIn.read(), host.scope),
 				});
 			if (!verified) return localRefusal("unverified_worktree");
+			const callerRows = analyzer.oneHopCallersV1
+				? " For exact local invocation rows use scope local, a file-qualified function, depth 1, calls_only true and format rows."
+				: "";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Pharaoh can analyze saved files in this worktree. For callers or impact in ${verified.checkout.repoSlug}, call get_blast_radius with local_context "${verified.token}". Use depth 1 for direct callers. Choose scope hosted for the default branch.`,
+						text: `Pharaoh can analyze saved files in this worktree. For callers or impact in ${verified.checkout.repoSlug}, call get_blast_radius with local_context "${verified.token}".${callerRows} Choose scope hosted for an independent default-branch query.`,
 					},
 				],
 			};
