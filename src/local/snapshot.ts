@@ -310,9 +310,11 @@ export async function captureLocalSnapshot(
 	reader: string,
 	signal: AbortSignal,
 	mode?: "design" | "one-hop",
+	savedInventory?: ReturnType<typeof listSavedCheckoutPaths>,
 ): Promise<LocalSnapshot> {
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
-	const saved = mode === "one-hop" ? listSavedCheckoutPaths(checkout, reader) : undefined;
+	const saved =
+		mode === "one-hop" ? (savedInventory ?? listSavedCheckoutPaths(checkout, reader)) : undefined;
 	const inventory = mode === "one-hop" ? saved?.paths : listLocalCheckoutPaths(checkout, reader);
 	if (!inventory) throw new Error("Worktree inventory unavailable");
 	const files = candidates(inventory, mode === "design");

@@ -1,0 +1,127 @@
+import type { memoryEgressDecision } from "./local.mjs";
+
+export const PROJECT_MEMORY_ORIGIN: "https://mcp.pharaoh.so";
+
+export class PilotError extends Error {
+	constructor(message: string, rejected?: boolean, status?: number);
+	readonly rejected: boolean;
+	readonly status: number | undefined;
+}
+
+type RequestCredentials = { access_token: string; expires_at?: string; sse_url?: string };
+type MemoryCredentials = Required<RequestCredentials>;
+type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
+type RefreshHelper<Credentials = MemoryCredentials> = {
+	originBoundRefresh(server: string): {
+		load(): Promise<{ ok: true; creds: Credentials } | { ok: false }>;
+	};
+};
+
+export function refreshHelper(): Promise<RefreshHelper>;
+
+type DiagnosticControl = { enabled: boolean; generation: string; policyVersion: string };
+type DiagnosticPolicy = {
+	enabled: boolean;
+	contentEnabled: boolean;
+	policyVersion: string;
+	retentionDays: number;
+	generation?: string;
+	noticeSentAt: string | null;
+	effectiveAt: string | null;
+	noticeSatisfied: boolean;
+	noticeReady: boolean;
+	disabledReason: string | null;
+};
+type Readiness = {
+	revision: string | null;
+	diagnosticsPolicy?: DiagnosticPolicy;
+	diagnosticsControl?: DiagnosticControl | null;
+};
+
+export function requestMemoryReadiness<Metadata extends boolean = false>(
+	repo: string,
+	credentials?: MemoryCredentials | null,
+	deadline?: number,
+	clientName?: string,
+	metadata?: Metadata,
+): Promise<(Metadata extends true ? Readiness : string | null) | undefined>;
+
+export function requestMemoryPolicy(
+	repo: string,
+	credentials?: MemoryCredentials | null,
+	deadline?: number,
+	clientName?: string,
+): Promise<(DiagnosticPolicy & { control?: DiagnosticControl | null }) | undefined>;
+
+export function requireMemoryEgress(...args: Parameters<typeof memoryEgressDecision>): void;
+
+type MemoryRecord = { id: string } & Record<string, unknown>;
+type MemoryAnswers = {
+	recall: { records: MemoryRecord[] } & Record<string, unknown>;
+	anchored: { records: MemoryRecord[] };
+	forget: { forgotten: boolean };
+	expand: { record: MemoryRecord; current: { version: number; status: string } } & Record<
+		string,
+		unknown
+	>;
+	capture: { record: { id: string; status: unknown; version?: number } } & Record<string, unknown>;
+};
+export function requestMemory<Operation extends string>(
+	operation: Operation,
+	payload: unknown,
+	options?: {
+		fetcher?: Fetcher;
+		helper?: RefreshHelper<RequestCredentials>;
+		credentials?: RequestCredentials;
+		client?: string;
+		binding?: Parameters<typeof memoryEgressDecision>[0];
+		home?: string;
+		timeoutMs?: number;
+	},
+): Promise<Operation extends keyof MemoryAnswers ? MemoryAnswers[Operation] : unknown>;
+
+/** Content-free receipt for this actor's current mapped-repository access. */
+export interface HandoffAuthority {
+	actor: number;
+	tenantId: string;
+	installationId: number;
+	githubRepoId: number;
+	repoAccessEpoch: number;
+	canOpen: boolean;
+}
+
+export class HandoffAuthorityRevoked extends PilotError {
+	constructor();
+	readonly rejected: true;
+	readonly status: 404;
+}
+
+export function requestHandoffAuthority(
+	repo: string,
+	credentials: MemoryCredentials,
+	options?: { server?: string; fetcher?: Fetcher; timeoutMs?: number; background?: boolean },
+): Promise<HandoffAuthority>;
+
+type HandoffMetadataOptions = {
+	server?: string;
+	fetcher?: Fetcher;
+	timeoutMs?: number;
+	background?: boolean;
+	canSend(): boolean;
+};
+
+export function requestHandoffMirror(
+	repo: string,
+	authority: Omit<HandoffAuthority, "canOpen">,
+	manifest: { installationRef: string; sequence: number; taskIds: string[] },
+	credentials: MemoryCredentials,
+	options: HandoffMetadataOptions,
+): Promise<{ status: "mirrored" | "unchanged" | "stale" }>;
+
+export function requestHandoffCount(
+	repo: string,
+	authority: Omit<HandoffAuthority, "canOpen">,
+	localTaskIds: string[],
+	credentials: MemoryCredentials,
+	options: HandoffMetadataOptions,
+): Promise<{ count: number; overlap: number }>;

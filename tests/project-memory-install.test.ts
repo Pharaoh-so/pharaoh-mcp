@@ -3242,19 +3242,28 @@ it("converges synced settings to portable hooks whichever machine installs first
 	const { env, settings, commands } = synced();
 	const other = join(home, "machine-b");
 	mkdirSync(other, { mode: 0o700 });
+	const hookCount = 18;
 	const ends: string[] = [];
 	for (const first of [other, home]) {
 		const second = first === home ? other : home;
 		rmSync(settings, { force: true });
-		// An older release on the first machine: commands that name its own Node and paths.
+		// The first machine initially writes the current hooks with its own Node and paths.
 		installOn(first, env, false);
 		installOn(second, env, true);
-		expect(guardedPharaohHooks("claude-code", { home: second, env })).toBe(15);
+		expect(guardedPharaohHooks("claude-code", { home: second, env })).toBe(hookCount);
 		installOn(first, env, true);
 		ends.push(readFileSync(settings, "utf8"));
 	}
 	expect(ends[1]).toBe(ends[0]);
 	expect(commands().map((command) => command.startsWith(`${PORTABLE} '`))).toEqual(
-		Array(15).fill(true),
+		Array(hookCount).fill(true),
+	);
+	expect(commands("PreCompact")).toEqual([WORKTREE]);
+	expect(commands("PostCompact")).toEqual([WORKTREE]);
+	expect(readJson(settings).hooks.PostToolUse).toContainEqual(
+		expect.objectContaining({
+			matcher: "^(?:TaskCreate|TaskUpdate)$",
+			hooks: [expect.objectContaining({ command: WORKTREE })],
+		}),
 	);
 });

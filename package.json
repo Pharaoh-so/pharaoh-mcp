@@ -64,6 +64,7 @@
 		"node": "^22.20.0 || >=24.5.0"
 	},
 	"dependencies": {
+		"@babel/parser": "7.29.9",
 		"@modelcontextprotocol/sdk": "^1.26.0",
 		"sigstore": "3.1.0",
 		"smol-toml": "1.9.0"

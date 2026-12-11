@@ -296,21 +296,33 @@ export function updateWorktreeCueState(directory, update, now = Date.now()) {
 
 /** Update one bounded private state file under a lock; `update` returns { state, context }. */
 export function updateLocalState(directory, name, update, now = Date.now()) {
+	return withLocalStateLock(
+		directory,
+		name,
+		() => {
+			const path = join(directory, name);
+			const file = lstatSync(path, { throwIfNoEntry: false });
+			if (file && file.uid !== process.getuid?.()) return;
+			const before = file ? readJson(path) : undefined;
+			if (file && before === undefined) return;
+			const change = update(before);
+			if (!change) return;
+			const data = JSON.stringify(change.state);
+			if (Buffer.byteLength(data) > 8192) return;
+			atomicWrite(path, data);
+			return change.context;
+		},
+		now,
+	);
+}
+
+/** Serialize a Project Memory state update across independent native processes. */
+export function withLocalStateLock(directory, name, update, now = Date.now()) {
 	makePrivateDirectory(directory);
 	const release = acquireLocalLock(directory, join(directory, `${name}.lock`), now);
 	if (!release) return;
 	try {
-		const path = join(directory, name);
-		const file = lstatSync(path, { throwIfNoEntry: false });
-		if (file && file.uid !== process.getuid?.()) return;
-		const before = file ? readJson(path) : undefined;
-		if (file && before === undefined) return;
-		const change = update(before);
-		if (!change) return;
-		const data = JSON.stringify(change.state);
-		if (Buffer.byteLength(data) > 8192) return;
-		atomicWrite(path, data);
-		return change.context;
+		return update();
 	} finally {
 		release();
 	}

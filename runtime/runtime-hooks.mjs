@@ -5,7 +5,7 @@
  * Observer sync/update live in runtime-hook-settings.mjs so the installed bundle stays closed.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	accessSync,
 	chmodSync,
@@ -14,12 +14,14 @@ import {
 	lstatSync,
 	mkdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import {
 	guardedHook,
 	portableHook,
@@ -30,19 +32,31 @@ import {
 } from "../project-memory/hook-config.mjs";
 import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import {
+	claudeQuotaIncumbent,
+	composeClaudeQuotaStatusLine,
+	QUOTA_MARKER,
+} from "./handoff-quota.mjs";
+import {
 	readHookSettings,
 	syncRuntimeHooks as syncRuntimeHooksCore,
 	writeHookSettings as writeHookSettingsCore,
 } from "./runtime-hook-settings.mjs";
 import { runtimeScopeArguments, runtimeSettingsPath } from "./runtime-scope.mjs";
+import {
+	ensurePrivateDirectory,
+	privatePath,
+	readRuntimeJSON,
+	runtimeLock,
+	writeRuntimeJSON,
+} from "./runtime-storage.mjs";
 import { UPDATE_NOTICE_HOOK, UPDATE_NOTICE_MARKER } from "./update-notice.mjs";
 
+export { supportsAutomaticRuntimeHooks, updateRuntimeHooks } from "./runtime-hook-settings.mjs";
 export {
 	runtimeScopeFromArguments,
 	runtimeScopeMatches,
 	runtimeSettingsPath,
 } from "./runtime-scope.mjs";
-export { supportsAutomaticRuntimeHooks, updateRuntimeHooks } from "./runtime-hook-settings.mjs";
 
 const shellWord = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 
@@ -68,9 +82,222 @@ function writeHookSettings(path, config, next, exists, identity, windows = false
 }
 
 const LOCAL_MARKER = "--pharaoh-local-worktree-v1";
+const HANDOFF_BOUNDARIES = ["PreCompact", "PostCompact"];
+const CLAUDE_TASK_CARDS = "^(?:TaskCreate|TaskUpdate)$";
+const HANDOFF_OWNERSHIP_BYTES = 32_768;
 const LOCAL_MCP_TOOLS =
 	"^mcp__pharaoh__(?:get_blast_radius|pharaoh_local_worktree_status|pharaoh_memory_(?:recall|expand|capture|feedback))$";
 const powerShellWord = (value) => `'${String(value).replaceAll("'", "''")}'`;
+const editMatcher = (client) =>
+	client === "claude-code" ? "^(?:Edit|Write|MultiEdit)$" : "^apply_patch$";
+
+const quotaWrapper = (value) => typeof value === "string" && value.includes(QUOTA_MARKER);
+
+function validQuotaOwner(quota, home) {
+	return (
+		claudeQuotaIncumbent(quota?.original, home) &&
+		quotaWrapper(quota.command) &&
+		(quota.pending === undefined || quota.pending === quota.original || quotaWrapper(quota.pending))
+	);
+}
+
+function worktreeOwnership(path, options) {
+	const home = options.home ?? homedir();
+	const directory = memoryClientRoot(home);
+	const name = `handoff-hooks-${createHash("sha256").update(path).digest("hex")}.json`;
+	const receipt = join(directory, name);
+	return {
+		read() {
+			if (!lstatSync(receipt, { throwIfNoEntry: false })) return { version: 1 };
+			for (const parent of [dirname(directory), directory]) privatePath(parent, true);
+			const record = readRuntimeJSON(receipt, HANDOFF_OWNERSHIP_BYTES);
+			if (
+				record?.version !== 1 ||
+				typeof record.compaction !== "boolean" ||
+				(record.cardTasks !== undefined && typeof record.cardTasks !== "boolean") ||
+				(record.quota !== undefined && !validQuotaOwner(record.quota, home))
+			)
+				throw new Error("Invalid saved-worktree ownership receipt.");
+			return record;
+		},
+		commit(operation) {
+			for (const parent of [dirname(directory), directory]) ensurePrivateDirectory(parent);
+			return runtimeLock(
+				directory,
+				() =>
+					operation((record) => writeRuntimeJSON(directory, name, record, HANDOFF_OWNERSHIP_BYTES)),
+				Date.now(),
+				60_000,
+				`${name}.lock`,
+			);
+		},
+	};
+}
+
+function quotaOverridden(path, { scope, projectRoot, primaryCwd, currentCwd, workspaceRoot } = {}) {
+	try {
+		const managed =
+			process.platform === "darwin"
+				? "/Library/Application Support/ClaudeCode"
+				: "/etc/claude-code";
+		if (
+			["managed-settings.json", "managed-settings.d"].some((file) =>
+				lstatSync(join(managed, file), { throwIfNoEntry: false }),
+			)
+		)
+			return true;
+		const roots = new Set(
+			[scope?.root, projectRoot, primaryCwd, currentCwd, workspaceRoot]
+				.filter(Boolean)
+				.map((root) => realpathSync(root)),
+		);
+		return [...roots].some((root) =>
+			["settings.json", "settings.local.json"].some((file) => {
+				const candidate = join(root, ".claude", file);
+				return (
+					candidate !== path &&
+					Object.hasOwn(readHookSettings("claude-code", candidate).config, "statusLine")
+				);
+			}),
+		);
+	} catch {
+		// If the effective status line is unknown, leave it unchanged.
+		return true;
+	}
+}
+
+function quotedCommandNode(command, prefix = "") {
+	if (typeof command !== "string" || !command.startsWith(prefix)) return;
+	const word = /^'(?:[^']|'\\'')*'(?= )/.exec(command.slice(prefix.length))?.[0];
+	const path = word?.slice(1, -1).replaceAll("'\\''", "'");
+	if (path && isAbsolute(path)) return path;
+}
+
+function sameNode(left, right) {
+	if (!left || !right) return false;
+	if (left === right) return true;
+	try {
+		return realpathSync(left) === realpathSync(right);
+	} catch {
+		return false;
+	}
+}
+
+function quotaComposition(statusLine, hookPath, options) {
+	return composeClaudeQuotaStatusLine(statusLine, {
+		node: options.node ?? process.execPath,
+		adapter: hookPath,
+		home: options.home,
+		entryArgs: [...(options.viaLauncher ? ["hook", "local-worktree"] : []), "claude-code"],
+		scopeArgs: [
+			...(options.server ? ["--server", options.server] : []),
+			...runtimeScopeArguments(options.scope),
+		],
+	});
+}
+
+function verifiedQuotaNode(statusLine, hookPath, options, quota) {
+	const node = quotedCommandNode(quota?.command, 'if [ "$(');
+	if (
+		sameNode(node, options.node ?? process.execPath) &&
+		quotaComposition({ ...statusLine, command: quota.original }, hookPath, { ...options, node })
+			?.command === quota.command
+	)
+		return node;
+}
+
+/** The running status adapter must still be the exact command the managed settings writer owns. */
+export function claudeQuotaEntryOwned(hookPath, incumbent, options = {}) {
+	try {
+		const path = runtimeSettingsPath("claude-code", options);
+		const { config } = readHookSettings("claude-code", path, undefined, true);
+		const { quota } = worktreeOwnership(path, options).read();
+		const statusLine = config.statusLine;
+		if (
+			config.disableAllHooks === true ||
+			statusLine?.type !== "command" ||
+			!quota ||
+			quota.command !== statusLine.command ||
+			quotaOverridden(path, options)
+		)
+			return false;
+		return (
+			claudeQuotaIncumbent(quota.original, options.home) === incumbent &&
+			Boolean(verifiedQuotaNode(statusLine, hookPath, options, quota))
+		);
+	} catch {
+		return false;
+	}
+}
+
+function ownedStatusLine(statusLine, quota) {
+	return (
+		quota &&
+		statusLine?.type === "command" &&
+		typeof statusLine.command === "string" &&
+		(statusLine.command === quota.command ||
+			(statusLine.command === quota.pending && quota.pending !== quota.original))
+	);
+}
+
+function reconcileWorktreeSettings(
+	client,
+	path,
+	config,
+	next,
+	hookPath,
+	options,
+	ownership,
+	commit,
+) {
+	const statusLine = config.statusLine;
+	const { quota } = ownership;
+	if (client !== "claude-code") {
+		commit(next);
+		return { version: 1, compaction: Boolean(hookPath) };
+	}
+	if (!hookPath) {
+		commit(
+			ownedStatusLine(statusLine, quota)
+				? { ...next, statusLine: { ...statusLine, command: quota.original } }
+				: next,
+		);
+		return { version: 1, compaction: false };
+	}
+	const pending =
+		statusLine?.type === "command" &&
+		typeof quota?.pending === "string" &&
+		statusLine.command === quota.pending;
+	if (
+		(quota && !ownedStatusLine(statusLine, quota) && !pending) ||
+		quotaOverridden(path, options)
+	) {
+		commit(next);
+		return { ...ownership, compaction: true };
+	}
+	const original = quota?.original ?? statusLine?.command;
+	const node = verifiedQuotaNode(statusLine, hookPath, options, quota) ?? options.node;
+	const wrapped = quotaComposition({ ...statusLine, command: original }, hookPath, {
+		...options,
+		node,
+	});
+	if (!wrapped) {
+		commit(next);
+		return { ...ownership, compaction: true };
+	}
+	const record = { version: 1, compaction: true, quota: { command: wrapped.command, original } };
+	commit(
+		{ ...next, statusLine: wrapped },
+		wrapped.command === statusLine.command
+			? undefined
+			: {
+					...record,
+					compaction: Boolean(ownership.compaction),
+					quota: { ...record.quota, pending: statusLine.command },
+				},
+	);
+	return record;
+}
 
 /** A handler this hook family wrote: its command ends with the marker, or (Windows) its args do. */
 function ownsHandler(handler, marker, script) {
@@ -129,11 +356,19 @@ function markedHandler(client, hookPath, node, marker, mode = [], scope, server,
  * (a write of portable entries), another machine's stay in place, guarded.
  * @returns The settings as read, their hooks without ours, and whether any changed
  */
-function settingsWithoutHandlers(client, path, adding, marker, script, home) {
+function settingsWithoutHandlers(
+	client,
+	path,
+	adding,
+	marker,
+	script,
+	home,
+	parseForStatus = false,
+) {
 	const { config, exists, identity } = readHookSettings(
 		client,
 		path,
-		adding ? undefined : marker,
+		adding || parseForStatus ? undefined : marker,
 		true,
 	);
 	if (adding && client === "claude-code" && config.disableAllHooks === true)
@@ -164,11 +399,73 @@ function settingsWithoutHandlers(client, path, adding, marker, script, home) {
 	return { config, exists, identity, hooks, changed };
 }
 
+function commitWorktreeSettings(client, path, old, hookPath, options, plan) {
+	const { config, exists, identity } = old;
+	const write = (next) =>
+		writeHookSettings(
+			path,
+			config,
+			next,
+			exists,
+			identity,
+			process.platform === "win32",
+			options.scope,
+		);
+	if (process.platform === "win32" || (options.settingsPath && !options.home))
+		return write(plan({}));
+	const receipt = worktreeOwnership(path, options);
+	let written = false;
+	try {
+		receipt.commit((save) => {
+			const previous = receipt.read();
+			const planned = plan(previous);
+			const current = reconcileWorktreeSettings(
+				client,
+				path,
+				config,
+				planned,
+				hookPath,
+				options,
+				previous,
+				(next, prepared) => {
+					if (prepared) save(prepared);
+					write(next);
+					written = true;
+				},
+			);
+			if (client === "claude-code")
+				current.cardTasks = Boolean(
+					hookPath &&
+						(previous.cardTasks ||
+							planned.hooks.PostToolUse?.some(
+								(group) =>
+									group.matcher === CLAUDE_TASK_CARDS &&
+									group.hooks.some((handler) =>
+										ownsHandler(handler, LOCAL_MARKER, "local-worktree-hook.mjs"),
+									),
+							)),
+				);
+			if (JSON.stringify(previous) !== JSON.stringify(current)) save(current);
+		});
+	} catch {
+		// A broken quota receipt or concurrent update cannot block ordinary hooks.
+	}
+	if (!written) write(plan({ compaction: true }));
+}
+
 /** Merge or remove only Pharaoh's local-readiness hooks; native trust remains with the client. */
 export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
 	if (hookPath) ensureLocalPrivatePaths(options.scope, [path]);
 	const home = hookPath ? portableHookHome(client, options.scope, options) : undefined;
+	let parseForStatus = false;
+	if (!hookPath && client === "claude-code" && process.platform !== "win32") {
+		try {
+			parseForStatus = Boolean(worktreeOwnership(path, options).read().quota);
+		} catch {
+			// An unverified receipt cannot authorize restoring any user setting.
+		}
+	}
 	const { config, exists, identity, hooks, ...removal } = settingsWithoutHandlers(
 		client,
 		path,
@@ -176,6 +473,7 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 		LOCAL_MARKER,
 		"local-worktree-hook.mjs",
 		home,
+		parseForStatus,
 	);
 	let changed = removal.changed;
 	if (hookPath) {
@@ -201,7 +499,7 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 						"CwdChanged",
 					]
 				: ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "Interrupt", "SessionEnd"];
-		for (const event of events) {
+		for (const event of [...events, ...HANDOFF_BOUNDARIES]) {
 			const matcher = event === "PreToolUse" ? LOCAL_MCP_TOOLS : undefined;
 			hooks[event] = [
 				...(hooks[event] ?? []),
@@ -211,22 +509,122 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 				},
 			];
 		}
-		const editMatcher = client === "claude-code" ? "^(?:Edit|Write|MultiEdit)$" : "^apply_patch$";
 		for (const event of ["PreToolUse", "PostToolUse"]) {
-			hooks[event] = [...(hooks[event] ?? []), { matcher: editMatcher, hooks: [handler] }];
+			hooks[event] = [...(hooks[event] ?? []), { matcher: editMatcher(client), hooks: [handler] }];
 		}
+		if (client === "claude-code")
+			hooks.PostToolUse.push({ matcher: CLAUDE_TASK_CARDS, hooks: [handler] });
 		changed = true;
 	}
-	if (!changed) return;
-	writeHookSettings(
-		path,
-		config,
-		{ ...config, hooks },
-		exists,
-		identity,
-		process.platform === "win32",
-		options.scope,
+	if (!changed && !parseForStatus) return;
+	commitWorktreeSettings(client, path, { config, exists, identity }, hookPath, options, () => ({
+		...config,
+		hooks,
+	}));
+}
+
+/** Add new boundaries on upgrade only to an exact already-installed worktree profile. */
+export function repairLocalWorktreeHooks(client, hookPath, options = {}) {
+	if (!handoffHooksRegistered(client, hookPath, options)) return;
+	const path = runtimeSettingsPath(client, options);
+	const old = readHookSettings(client, path, undefined, true);
+	const { config } = old;
+	const expected = expectedWorktreeHandlers(client, hookPath, options);
+	const handler = registeredWorktreeHandler(config, expected, "UserPromptSubmit");
+	if (!handler) return;
+	const node = quotedCommandNode(handler.command) ?? options.node;
+	commitWorktreeSettings(client, path, old, hookPath, { ...options, node }, (receipt) => {
+		const hooks = { ...config.hooks };
+		if (!receipt.compaction && !HANDOFF_BOUNDARIES.some((event) => Object.hasOwn(hooks, event)))
+			for (const event of HANDOFF_BOUNDARIES) hooks[event] = [{ hooks: [handler] }];
+		if (
+			client === "claude-code" &&
+			!receipt.cardTasks &&
+			!hooks.PostToolUse.some((group) => group.matcher === CLAUDE_TASK_CARDS)
+		)
+			hooks.PostToolUse = [...hooks.PostToolUse, { matcher: CLAUDE_TASK_CARDS, hooks: [handler] }];
+		return { ...config, hooks };
+	});
+}
+
+function expectedWorktreeHandlers(client, hookPath, { home, scope, viaLauncher, server }) {
+	const mode = viaLauncher ? ["hook", "local-worktree"] : [];
+	const expected = [
+		markedHandler(client, hookPath, process.execPath, LOCAL_MARKER, mode, scope, server),
+	];
+	if (viaLauncher && portableHookHome(client, scope, { portable: true, home }))
+		expected.push(
+			markedHandler(
+				client,
+				hookPath,
+				process.execPath,
+				LOCAL_MARKER,
+				mode,
+				scope,
+				server,
+				"local-worktree",
+			),
+		);
+	return expected;
+}
+
+function matchesHandler(entry, expected) {
+	return (
+		entry?.enabled !== false &&
+		expected.some(
+			(handler) =>
+				entry?.type === handler.type &&
+				JSON.stringify(entry.args) === JSON.stringify(handler.args) &&
+				sameWorktreeCommand(entry.command, handler.command, handler.args),
+		)
 	);
+}
+
+function sameWorktreeCommand(actual, expected, args) {
+	if (actual === expected) return true;
+	if (typeof actual !== "string") return false;
+	if (args && isAbsolute(actual) && isAbsolute(expected)) return sameNode(actual, expected);
+	const actualNode = quotedCommandNode(actual);
+	const expectedNode = quotedCommandNode(expected);
+	return (
+		sameNode(actualNode, expectedNode) &&
+		actual.slice(shellWord(actualNode).length) === expected.slice(shellWord(expectedNode).length)
+	);
+}
+
+function registeredWorktreeHandler(config, expected, event, matcher) {
+	return config.hooks?.[event]
+		?.filter(
+			(group) => group && group.enabled !== false && (group.matcher || undefined) === matcher,
+		)
+		.flatMap((group) => group.hooks ?? [])
+		.find((entry) => matchesHandler(entry, expected));
+}
+
+/** Registration check only. The native host still decides whether each hook runs. */
+export function handoffHooksRegistered(client, hookPath, options) {
+	try {
+		const { event, taskCard } = options;
+		const path = runtimeSettingsPath(client, options);
+		const { config } = readHookSettings(client, path, undefined, true);
+		if (config.disableAllHooks === true) return false;
+		const expected = expectedWorktreeHandlers(client, hookPath, options);
+		const has = (event, matcher) =>
+			Boolean(registeredWorktreeHandler(config, expected, event, matcher));
+		return (
+			[
+				"UserPromptSubmit",
+				"Stop",
+				client === "claude-code" ? "StopFailure" : "Interrupt",
+				...(HANDOFF_BOUNDARIES.includes(event) ? [event] : []),
+			].every((event) => has(event)) &&
+			(!taskCard || (client === "claude-code" && has("PostToolUse", CLAUDE_TASK_CARDS))) &&
+			has("PostToolUse", editMatcher(client)) &&
+			has("PreToolUse", editMatcher(client))
+		);
+	} catch {
+		return false;
+	}
 }
 
 /**

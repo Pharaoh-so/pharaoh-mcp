@@ -1169,10 +1169,13 @@ async function installHooks(run: ConnectedInstall): Promise<void> {
 function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): void {
 	const { options, dependencies, scope, launcher, configuredLaunch, codingClients } = run;
 	const hookPath = launcher ?? join(managedProxyRoot, "runtime", "local-worktree-hook.mjs");
+	const projectRoot =
+		scope.kind === "local" ? scope.root : (gitWorktreeRoot(process.cwd()) ?? process.cwd());
 	const verified = dependencies.verifiedRuntimeClients({
 		scope,
 		runningLaunch: configuredLaunch,
 		rejectProjectOverrides: true,
+		projectRoot,
 	});
 	for (const client of verified) {
 		if (!codingClients.includes(client)) continue;
@@ -1181,6 +1184,8 @@ function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): voi
 				node: configuredLaunch.command,
 				viaLauncher: launcher !== null,
 				scope,
+				projectRoot,
+				primaryCwd: process.cwd(),
 				portable: run.portable,
 				...(options.server !== DEFAULT_SERVER ? { server: options.server } : {}),
 			});

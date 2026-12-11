@@ -859,8 +859,10 @@ export function handleLocalWorktreeHook(input, options) {
 			if (
 				current &&
 				(!turn || current.turn === turn || event === "SessionStart" || event === "CwdChanged")
-			)
+			) {
 				resetEpoch(directory, session, turn);
+				options.onReset?.(nativeSession, current.epoch);
+			}
 		}
 		// SessionStart and ordinary UserPromptSubmit stay silent when local scope is unavailable
 		// (#2120). Empty additionalContext (not the old hosted-default sentence) so clients still
@@ -869,7 +871,9 @@ export function handleLocalWorktreeHook(input, options) {
 		if (event === "SessionStart") return context(event, "");
 		if (event === "UserPromptSubmit") {
 			if (!session || !directory) return context(event, "");
+			const prior = currentEpoch(directory, session);
 			const epoch = resetEpoch(directory, session, turn);
+			if (prior) options.onReset?.(nativeSession, prior.epoch);
 			options.onPrompt?.(() => currentEpoch(directory, session)?.epoch === epoch);
 			if (binding && turn) {
 				const cue = newGrant(directory, input, { ...options, binding, now }, session, turn, epoch);
@@ -1676,6 +1680,161 @@ export function renderFirstPromptCue(result, cue, managed) {
  */
 const ANALYSIS = new URL("../dist/local-host.js", import.meta.url);
 
+async function handoffTurn(input, options) {
+	const {
+		client,
+		home,
+		scope,
+		entry,
+		server,
+		credentials,
+		analyzer,
+		analysis,
+		binding,
+		managed,
+		launcher,
+		deadline,
+		eligibleCheckpoint,
+		automaticPrompt,
+		automaticEdit,
+		eligibleTaskCard,
+		quotaCurrent,
+		env,
+	} = options;
+	const nativeSession = nativeIdentifier(input.session_id);
+	const nativeTurn = nativeIdentifier(client === "codex" ? input.turn_id : input.prompt_id);
+	if (
+		!analyzer ||
+		!binding ||
+		!nativeSession ||
+		(!nativeTurn && (!quotaCurrent || input.prompt_id != null))
+	)
+		return;
+	try {
+		const evidence = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+		if (evidence.kind !== "checkout") return;
+		const { checkout } = evidence;
+		const directory = privateDirectory(home, false);
+		const session = hash(JSON.stringify([client, nativeSession]));
+		const epoch = currentEpoch(directory, session);
+		const turn = nativeTurn ? hash(nativeTurn) : epoch?.turn;
+		const grant = readGrants(directory, Date.now()).find(
+			(item) =>
+				item.session === session &&
+				item.turn === turn &&
+				item.epoch === epoch?.epoch &&
+				item.binding === binding &&
+				sameCheckout(item.checkout, checkout),
+		);
+		if (!grant) return;
+		const { handoffHooksRegistered } = await import("./runtime-hooks.mjs");
+		const hookPath = launcher ?? fileURLToPath(import.meta.url);
+		const registered = () =>
+			handoffHooksRegistered(client, hookPath, {
+				home,
+				scope,
+				server,
+				env,
+				event: input.hook_event_name,
+				taskCard: eligibleTaskCard,
+				viaLauncher: Boolean(launcher),
+			});
+		const current = () => {
+			if (
+				performance.now() >= deadline ||
+				grant.expiresAt <= Date.now() ||
+				(quotaCurrent && !quotaCurrent(checkout.root)) ||
+				!managed() ||
+				!registered() ||
+				!localWorktreeDiagnosticsReady(home, scope) ||
+				legacyMemoryHooksMayRun(client, checkout.root, conversationStorage) ||
+				currentEpoch(directory, session)?.epoch !== grant.epoch
+			)
+				return false;
+			const retained = readGrants(directory, Date.now()).find((item) => item.token === grant.token);
+			if (!retained || (retained.attachment && !attachmentAlive(retained.attachment))) return false;
+			const saved = readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536);
+			return (
+				saved?.access_token === credentials.access_token &&
+				saved?.refresh_token === credentials.refresh_token &&
+				saved?.sse_url === credentials.sse_url
+			);
+		};
+		const { runHandoff } = await import("./handoff.mjs");
+		const pendingFingerprints = (paths) => {
+			if (
+				!current() ||
+				!paths.length ||
+				paths.length > MAX_EDIT_FILES ||
+				paths.some(
+					(path) =>
+						typeof path !== "string" ||
+						path.length > 384 ||
+						/[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029:]/u.test(path) ||
+						!analysis.isLocalSourcePath(path),
+				)
+			)
+				return;
+			const fingerprints = analysis.fingerprintLocalSources(
+				checkout,
+				analyzer.reader,
+				paths,
+				deadline,
+			);
+			if (fingerprints?.size === paths.length)
+				return paths.map((path) => [path, fingerprints.get(path)]);
+		};
+		const editFingerprints = (successful) => {
+			if (!automaticEdit) return;
+			const paths = [
+				...savePaths(
+					input,
+					{
+						client,
+						isSourcePath: analysis.isLocalSourcePath,
+					},
+					checkout,
+					grant,
+					new Map(),
+					successful,
+				).keys(),
+			].sort();
+			return pendingFingerprints(paths);
+		};
+		const message = await runHandoff(input, {
+			client,
+			home,
+			scope,
+			entry,
+			configuredServer: server,
+			credentials,
+			analyzer,
+			analysis,
+			checkout,
+			binding: grant.memoryBinding,
+			nativeTurn,
+			turnRef: grant.turn,
+			epoch: grant.epoch,
+			expiresAt: grant.expiresAt,
+			current,
+			protect: () =>
+				current() && markSessionLocal(grant.memoryBinding, { home, storage: conversationStorage }),
+			deadline,
+			eligibleCheckpoint,
+			automaticPrompt,
+			automaticEdit,
+			eligibleTaskCard,
+			editFingerprints,
+			pendingFingerprints,
+			quota: Boolean(quotaCurrent),
+			env,
+		});
+		if (message && current()) return message;
+	} catch {
+		// An unavailable Handoff command leaves the rest of the native hook usable.
+	}
+}
+
 /**
  * Answer one native hook event.
  * @param {string} client
@@ -1691,6 +1850,8 @@ export async function runHook(
 		readInput = readHookInput,
 		argv = process.argv.slice(2),
 		home = homedir(),
+		env = process.env,
+		quotaCurrent,
 		// Native command hooks get three seconds including startup. Keep 600ms for scheduling and return.
 		designDeadline = 2400,
 	} = {},
@@ -1698,12 +1859,23 @@ export async function runHook(
 	if (!CLIENTS.includes(client)) return;
 	const input = await readInput();
 	if (!input) return;
+	if (quotaCurrent) {
+		const { freshClaudeQuota } = await import("./handoff-quota.mjs");
+		if (client !== "claude-code" || !quotaCurrent() || !freshClaudeQuota(input)) return;
+	}
 	const scope = runtimeScopeFromArguments(argv);
 	if (!scope || !runtimeScopeMatches(scope, { inputCwd: input.cwd })) return;
+	const eligibleTaskCard =
+		client === "claude-code" &&
+		input.hook_event_name === "PostToolUse" &&
+		["TaskCreate", "TaskUpdate"].includes(input.tool_name) &&
+		nativeIdentifier(input.tool_use_id);
 	const save =
+		!eligibleTaskCard &&
 		(input.hook_event_name === "PreToolUse" || input.hook_event_name === "PostToolUse") &&
 		!claimedTool(input);
 	if (save && !nativeEditPaths(input, client, false).length) return;
+	const analysis = await loadAnalysis();
 	const {
 		visualRequest,
 		readFirstPromptDesign,
@@ -1713,7 +1885,7 @@ export async function runHook(
 		isLocalSourcePath,
 		verifiedCodingClients,
 		installedLocalAnalyzer,
-	} = await loadAnalysis();
+	} = analysis;
 	// What registrations name: the stable launcher when it started this hook, as for the proxy.
 	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
 	const entry =
@@ -1751,10 +1923,56 @@ export async function runHook(
 						listLocalCheckoutPaths(checkout, analyzer.reader, deadline),
 				}
 			: undefined;
+	const handoffPrompt =
+		input.hook_event_name === "UserPromptSubmit" &&
+		typeof input.prompt === "string" &&
+		/^\s*pharaoh handoff\b/i.test(input.prompt);
+	const handoffEdit =
+		input.hook_event_name === "PostToolUse" && nativeEditPaths(input, client).length > 0;
+	const automaticPrompt =
+		input.hook_event_name === "UserPromptSubmit" &&
+		!handoffPrompt &&
+		typeof input.prompt === "string" &&
+		input.prompt.replace(MEMORY_OPT_OUT, " ") === input.prompt
+			? firstPromptRequest(input.prompt).prompt
+			: undefined;
+	const automaticEdit = save;
+	const handoffBoundary = ["Stop", "PreCompact", "PostCompact"].includes(input.hook_event_name);
+	const handoffOptions = {
+		client,
+		home,
+		env,
+		scope,
+		entry,
+		server,
+		credentials,
+		analyzer: verified && analyzer,
+		analysis,
+		binding,
+		launcher: typeof launcher === "string" ? launcher : undefined,
+		managed,
+		deadline: designDeadline,
+		eligibleCheckpoint: handoffEdit || handoffBoundary,
+		eligibleTaskCard,
+		automaticPrompt,
+		automaticEdit,
+		quotaCurrent,
+	};
+	if (quotaCurrent) {
+		if (analysis.handoffAuthority) await handoffTurn(input, handoffOptions);
+		return;
+	}
+	// Save while the closing turn is still bound. Its ordinary reset runs even after a refusal.
+	if (analysis.handoffAuthority && input.hook_event_name === "Stop")
+		await handoffTurn(input, handoffOptions);
 	let currentTurn;
+	let invalidated;
 	const result = handleLocalWorktreeHook(input, {
 		onPrompt: (check) => {
 			currentTurn = check;
+		},
+		onReset: (nativeSession, epoch) => {
+			if (analysis.handoffAuthority && registered) invalidated = { nativeSession, epoch };
 		},
 		client,
 		binding,
@@ -1763,6 +1981,73 @@ export async function runHook(
 		home,
 		...saveOptions,
 	});
+	if (invalidated) {
+		const binding = conversationMemoryBinding(client, invalidated.nativeSession);
+		if (binding) {
+			const { discardHandoffDraft } = await import("./handoff-pending.mjs");
+			discardHandoffDraft(home, binding.sessionRef, invalidated.epoch);
+		}
+	}
+	if (
+		analysis.handoffAuthority &&
+		input.hook_event_name !== "Stop" &&
+		(handoffPrompt ||
+			handoffEdit ||
+			handoffBoundary ||
+			automaticPrompt ||
+			automaticEdit ||
+			eligibleTaskCard)
+	) {
+		if (registered && handoffPrompt && /^\s*pharaoh handoff checkpoint\b/i.test(input.prompt)) {
+			const nativeSession = nativeIdentifier(input.session_id);
+			if (nativeSession)
+				markSessionLocal(conversationMemoryBinding(client, nativeSession), {
+					home,
+					storage: conversationStorage,
+				});
+		}
+		const message = await handoffTurn(input, handoffOptions);
+		if (handoffPrompt) return context(input.hook_event_name, message ?? '{"status":"unavailable"}');
+		if (message)
+			return context(
+				input.hook_event_name,
+				[result?.hookSpecificOutput?.additionalContext, message].filter(Boolean).join("\n"),
+			);
+	}
+	if (input.hook_event_name === "SessionStart" && verified && analysis.handoffAuthority) {
+		try {
+			const origin = new URL(server ?? PROJECT_MEMORY_ORIGIN).origin;
+			if (new URL(credentials?.sse_url).origin === origin) {
+				const { handoffHooksRegistered } = await import("./runtime-hooks.mjs");
+				const hookPath = launcher ?? fileURLToPath(import.meta.url);
+				const evidence = resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+				if (
+					evidence.kind === "checkout" &&
+					registered &&
+					handoffHooksRegistered(client, hookPath, {
+						home,
+						scope,
+						server,
+						env,
+						viaLauncher: Boolean(launcher),
+					})
+				) {
+					const { handoffSessionNotice } = await import("./handoff.mjs");
+					const systemMessage = handoffSessionNotice({
+						client,
+						home,
+						scope,
+						entry,
+						origin,
+						checkout: evidence.checkout,
+					});
+					if (systemMessage) return { ...result, systemMessage };
+				}
+			}
+		} catch {
+			// An optional notice must leave native startup usable.
+		}
+	}
 	// Give the existing hook its turn immediately, including invalidation of previous grants.
 	// The local analyzer receives no credentials. Only the optional memory read names the verified repo.
 	if (
@@ -1877,9 +2162,68 @@ export async function runHook(
 	return result;
 }
 
+export async function runQuotaCommand(
+	incumbent,
+	argv,
+	{
+		loadAnalysis = async () => (await import(ANALYSIS.href)).worktreeHookAnalysis,
+		home = homedir(),
+		env = process.env,
+		input: statusInput,
+		output,
+	} = {},
+) {
+	const { runClaudeHandoffQuotaEntry } = await import("./handoff-quota.mjs");
+	return runClaudeHandoffQuotaEntry([incumbent, ...argv], {
+		input: statusInput,
+		output,
+		async observe(input) {
+			const { claudeQuotaEntryOwned } = await import("./runtime-hooks.mjs");
+			const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
+			const hookPath = launcher ?? fileURLToPath(import.meta.url);
+			const scope = runtimeScopeFromArguments(argv);
+			if (!scope) return;
+			const serverIndex = argv.indexOf("--server");
+			await runHook("claude-code", loadAnalysis, {
+				argv,
+				home,
+				env,
+				readInput: async () => input,
+				quotaCurrent: (projectRoot = input.cwd) =>
+					claudeQuotaEntryOwned(hookPath, incumbent, {
+						home,
+						env,
+						projectRoot,
+						primaryCwd: process.cwd(),
+						currentCwd: input.cwd,
+						workspaceRoot: input.workspace?.project_dir,
+						scope,
+						viaLauncher: Boolean(launcher),
+						server: serverIndex < 0 ? undefined : argv[serverIndex + 1],
+					}),
+			});
+		},
+	});
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
 	const [, , client, marker] = process.argv;
-	if (marker === MARKER) {
+	if (client === "claude-code" && marker === "--handoff-quota-probe") {
+		const { QUOTA_READY } = await import("./handoff-quota.mjs");
+		if (lstatSync(ANALYSIS, { throwIfNoEntry: false })?.isFile()) process.stdout.write(QUOTA_READY);
+	} else if (client === "claude-code" && marker === "--handoff-quota") {
+		const [incumbent, ...argv] = process.argv.slice(4);
+		const exit = await runQuotaCommand(incumbent, argv);
+		if (exit.signal) {
+			if (exit.signal === "SIGPIPE") {
+				// Node ignores SIGPIPE by default. Closing a signal watcher restores the OS default.
+				const reset = () => {};
+				process.on("SIGPIPE", reset);
+				process.off("SIGPIPE", reset);
+			}
+			process.kill(process.pid, exit.signal);
+		} else process.exitCode = exit.code;
+	} else if (marker === MARKER) {
 		try {
 			const result = await runHook(
 				client,

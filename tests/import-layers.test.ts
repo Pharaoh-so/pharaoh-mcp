@@ -112,6 +112,73 @@ it("imports between directories run one way", () => {
 	expect(cycle(graphOf(dirname))).toEqual([]);
 });
 
+it("declares every Project Memory client export and its Handoff refusal class", async () => {
+	const api = await import("../project-memory/memory-api.mjs");
+	const file = join(ROOT, "project-memory/memory-api.d.mts");
+	const program = ts.createProgram([file], { noResolve: true, noLib: true, types: [] });
+	const checker = program.getTypeChecker();
+	const declaration = program.getSourceFile(file);
+	const module = declaration && checker.getSymbolAtLocation(declaration);
+	if (!module) throw new Error("Missing Project Memory client declarations");
+	const exports = checker.getExportsOfModule(module);
+	expect(
+		exports
+			.filter((symbol) => symbol.flags & ts.SymbolFlags.Value)
+			.map((symbol) => symbol.name)
+			.sort(),
+	).toEqual(Object.keys(api).sort());
+	const refusal = exports.find((symbol) => symbol.name === "HandoffAuthorityRevoked");
+	if (!refusal) throw new Error("Missing Handoff refusal class");
+	const bases = checker.getDeclaredTypeOfSymbol(refusal).getBaseTypes();
+	expect(bases?.map((base) => base.symbol.name)).toEqual([
+		Object.getPrototypeOf(api.HandoffAuthorityRevoked).name,
+	]);
+});
+
+it("accepts existing token-only requests and keeps credential validation on bound operations", () => {
+	const fixture = join(ROOT, "project-memory/credential-probe.mts");
+	const options: ts.CompilerOptions = {
+		module: ts.ModuleKind.NodeNext,
+		target: ts.ScriptTarget.ES2022,
+		strict: true,
+		skipLibCheck: true,
+		types: [],
+	};
+	const host = ts.createCompilerHost(options);
+	const read = host.readFile.bind(host);
+	host.readFile = (file) =>
+		file === fixture
+			? `
+				import { requestMemory, requestMemoryReadiness, requestHandoffAuthority } from "./memory-api.mjs";
+				const repo = "example/fixture";
+				const token = { access_token: "fixture-token" };
+				const full = { ...token, expires_at: "fixture-expiry", sse_url: "https://example.invalid" };
+				requestMemory("recall", { repo }, { credentials: token });
+				requestMemory("recall", { repo }, {
+					credentials: { access_token: "fixture-token", expires_at: "fixture-expiry", sse_url: "https://example.invalid" },
+				});
+				requestMemory("recall", { repo }, {
+					helper: { originBoundRefresh: () => ({ load: async () => ({ ok: true, creds: token }) }) },
+				});
+				requestMemory("recall", { repo }, {
+					helper: { originBoundRefresh: () => ({ load: async () => ({ ok: true, creds: full }) }) },
+				});
+				requestMemoryReadiness(repo, full);
+				requestHandoffAuthority(repo, full);
+				// @ts-expect-error These calls validate the expiry and origin.
+				requestMemoryReadiness(repo, token);
+				// @ts-expect-error Handoff requires bound credentials.
+				requestHandoffAuthority(repo, token);
+			`
+			: read(file);
+	const program = ts.createProgram([fixture], options, host);
+	expect(
+		ts
+			.getPreEmitDiagnostics(program)
+			.map(({ messageText }) => ts.flattenDiagnosticMessageText(messageText, "\n")),
+	).toEqual([]);
+});
+
 it("reaches the build by path only where runtime/ means to, and those sources exist", () => {
 	// The one deliberate exception to the import graph: the hook's analysis
 	// (src/local-host.ts), loaded by path, and the entry registrations name (src/index.ts).
@@ -133,38 +200,45 @@ it("reaches Pharaoh only through the hybrid-only transport; npm and GitHub keep 
 });
 
 it("finds every function the hook command reads in the module it loads", async () => {
-	const hook = "runtime/local-worktree-hook.mjs";
-	const text = readFileSync(join(ROOT, hook), "utf8");
-	const tree = ts.createSourceFile(hook, text, ts.ScriptTarget.Latest, true);
 	let exported: string | undefined;
-	const names: string[] = [];
+	const names = new Set<string>();
 	const visit = (node: ts.Node) => {
-		// `(await import(ANALYSIS.href)).<export>` and `const { ... } = await loadAnalysis()`
-		if (
-			ts.isPropertyAccessExpression(node) &&
-			/import\(ANALYSIS\.href\)/.test(node.expression.getText())
-		)
-			exported = node.name.text;
+		if (ts.isPropertyAccessExpression(node)) {
+			if (/import\(ANALYSIS\.href\)/.test(node.expression.getText())) exported = node.name.text;
+			if (node.expression.getText() === "analysis") names.add(node.name.text);
+		}
 		if (
 			ts.isVariableDeclaration(node) &&
 			ts.isObjectBindingPattern(node.name) &&
-			node.initializer?.getText() === "await loadAnalysis()"
+			/^(await loadAnalysis\(\)|analysis)$/.test(node.initializer?.getText() ?? "")
 		)
-			for (const element of node.name.elements) names.push(element.name.getText());
+			for (const element of node.name.elements)
+				names.add((element.propertyName ?? element.name).getText());
 		ts.forEachChild(node, visit);
 	};
-	visit(tree);
+	for (const file of ["runtime/local-worktree-hook.mjs", "runtime/handoff.mjs"]) {
+		const text = readFileSync(join(ROOT, file), "utf8");
+		visit(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true));
+	}
 	expect(exported).toBe("worktreeHookAnalysis");
-	expect(names.sort()).toEqual([
+	expect([...names].sort()).toEqual([
+		"captureHandoffEvidence",
 		"fingerprintLocalSources",
+		"handoffAuthority",
+		"handoffCount",
+		"handoffMirror",
 		"installedLocalAnalyzer",
 		"isLocalSourcePath",
 		"listLocalCheckoutPaths",
 		"readFirstPromptDesign",
+		"readHandoffCheckout",
 		"resolveLocalCheckout",
+		"resumeHandoffEvidence",
 		"verifiedCodingClients",
 		"visualRequest",
 	]);
 	const analysis = (await import("../src/local-host.js"))[exported as "worktreeHookAnalysis"];
-	expect(names.filter((name) => typeof Reflect.get(analysis, name) !== "function")).toEqual([]);
+	expect([...names].filter((name) => typeof Reflect.get(analysis, name) !== "function")).toEqual(
+		[],
+	);
 });

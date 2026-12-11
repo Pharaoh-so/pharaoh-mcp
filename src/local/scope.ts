@@ -75,6 +75,7 @@ function posixGit(
 	maxBuffer = MAX_GIT_METADATA,
 	deadline = performance.now() + GIT_TIMEOUT_MS,
 	input?: Buffer,
+	encoding: BufferEncoding = "utf8",
 ) {
 	return spawnSync(
 		executable,
@@ -91,7 +92,7 @@ function posixGit(
 				GIT_TERMINAL_PROMPT: "0",
 			},
 			input,
-			encoding: "utf8",
+			encoding,
 			stdio: [input ? "pipe" : "ignore", "pipe", "pipe"],
 			timeout: boundedTimeout(deadline),
 			killSignal: "SIGKILL",
@@ -623,15 +624,18 @@ function trackedPaths(output: string, rejectSparse = false) {
 	const files = new Set<string>();
 	const nonRegular = new Set<string>();
 	const gitlinks = new Set<string>();
+	const entries = new Map<string, string>();
 	for (const row of output.split("\0")) {
 		if (!row) continue;
-		const match = /^(\d{6}) [a-f\d]+ ([0-3])\t([\s\S]+)$/.exec(row);
-		if (match?.[2] !== "0" || (rejectSparse && match[1] === "040000")) return;
-		if (match[1] === "100644" || match[1] === "100755") files.add(match[3]);
-		else nonRegular.add(match[3]);
-		if (match[1] === "160000") gitlinks.add(match[3]);
+		const match = /^(\d{6}) ([a-f\d]+) ([0-3])\t([\s\S]+)$/.exec(row);
+		if (match?.[3] !== "0" || (rejectSparse && match[1] === "040000")) return;
+		const [, mode, sha, , path] = match;
+		entries.set(path, `${mode} ${sha}`);
+		if (mode === "100644" || mode === "100755") files.add(path);
+		else nonRegular.add(path);
+		if (mode === "160000") gitlinks.add(path);
 	}
-	return { files, nonRegular, gitlinks };
+	return { files, nonRegular, gitlinks, entries };
 }
 
 function windowsInventoryNames(
@@ -771,6 +775,7 @@ function windowsInventory(
 interface CheckoutInventory {
 	paths: string[];
 	omitted: string[];
+	indexEntries: ReadonlyMap<string, string>;
 }
 
 function underSkippedDirectory(path: string, skipped: ReadonlySet<string>): boolean {
@@ -854,7 +859,8 @@ function projectedInventory(
 		? trackedFiles.filter((path) => underSkippedDirectory(key(path), skipped)).sort()
 		: [];
 	const untracked = untrackedPaths(observed, tracked, settings.ignoreCase);
-	if (!untracked.length) return { paths: presentTracked.sort(), omitted };
+	if (!untracked.length)
+		return { paths: presentTracked.sort(), omitted, indexEntries: tracked.entries };
 	const directories = new Set(untracked.map((path) => dirname(join(worktree, ...path.split("/")))));
 	for (const path of directories) {
 		if (performance.now() >= deadline) return;
@@ -878,6 +884,7 @@ function projectedInventory(
 	return {
 		paths: [...presentTracked, ...untracked.filter((path) => !excluded.has(path))].sort(),
 		omitted,
+		indexEntries: tracked.entries,
 	};
 }
 
@@ -1024,7 +1031,202 @@ const MAX_REF_BYTES = 1_024 * 1_024;
 /** The default branch, in order: the remote's HEAD, then main, then master. */
 const DEFAULT_REFS = ["refs/remotes/origin/HEAD", "refs/heads/main", "refs/heads/master"];
 const OBJECT_NAME = /^([0-9a-f]{40}|[0-9a-f]{64})\n?$/;
-const REF_NAME = /^refs\/(?:heads|remotes\/origin)(?:\/[\w-][\w.-]{0,99}){1,8}$/;
+const REF_NAME = /^refs\/(?:heads|remotes\/origin)(?:\/[\w+@-][\w.+@-]{0,99}){1,8}$/;
+
+/** The checked-out ref, separate from the default-branch history ref. */
+export interface HandoffGitHead {
+	readonly branch: string | null;
+	readonly head: string | null;
+	readonly shallow: boolean;
+}
+
+function readPackedRefs(contents: string): ReadonlyMap<string, string> {
+	const packed = new Map<string, string>();
+	for (const line of contents.split("\n")) {
+		const match = /^([0-9a-f]{40}|[0-9a-f]{64}) (refs\/\S+)$/.exec(line);
+		if (match) packed.set(match[2], match[1]);
+	}
+	return packed;
+}
+
+/** Read worktree HEAD and its branch through the identity-checked reader. */
+export function readHandoffGitHead(
+	checkout: VerifiedCheckout,
+	reader: string,
+	deadline: number,
+): HandoffGitHead | undefined {
+	if (performance.now() >= deadline || !sameLocalCheckout(checkout, reader)) return;
+	try {
+		const layout =
+			process.platform === "win32"
+				? windowsLayout(checkout.root, reader, deadline)
+				: posixLayout(checkout.root, reader, deadline);
+		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+		const marker = gitMarker(
+			confinedMetadata(reader, layout.gitDir, layout.gitIdentity, ["HEAD"], deadline)?.get("HEAD"),
+		);
+		if (!marker) return;
+		const detached = OBJECT_NAME.exec(marker)?.[1];
+		const ref = /^ref: (refs\/heads\/.+)$/.exec(marker)?.[1];
+		if (!detached && (!ref || !REF_NAME.test(ref) || ref.includes(".."))) return;
+		const entries = confinedMetadata(
+			reader,
+			layout.commonDir,
+			layout.commonIdentity,
+			ref ? ["shallow", "packed-refs", ref] : ["shallow"],
+			deadline,
+			MAX_REF_BYTES * 2,
+		);
+		if (!entries || [...entries.values()].some(({ status }) => status > 1)) return;
+		const shallow = entries.get("shallow")?.status === 0;
+		if (!ref) return { branch: null, head: detached ?? null, shallow };
+		const loose = entries.get(ref);
+		const packed = entries.get("packed-refs");
+		if (!loose || !packed) return;
+		const head =
+			loose.status === 0
+				? OBJECT_NAME.exec(loose.bytes.toString("utf8"))?.[1]
+				: (readPackedRefs(packed.bytes.toString("utf8")).get(ref) ?? null);
+		if (head === undefined) return;
+		return { branch: ref.slice("refs/heads/".length), head, shallow };
+	} catch {
+		// A changing or unreadable ref cannot prove a checkout branch.
+		return undefined;
+	}
+}
+
+function withLocalObjects<T>(
+	objects: string,
+	head: string,
+	read: (scratch: string, gitDir: string) => T,
+): T | undefined {
+	if (/[\r\n]/.test(objects)) return;
+	const scratch = mkdtempSync(join(realpathSync(tmpdir()), "pharaoh-local-history-"));
+	try {
+		const gitDir = join(scratch, "git");
+		mkdirSync(join(gitDir, "objects", "info"), { recursive: true, mode: 0o700 });
+		mkdirSync(join(gitDir, "refs"), { mode: 0o700 });
+		const write = (name: string, contents: string) =>
+			writeFileSync(join(gitDir, name), contents, { flag: "wx", mode: 0o600 });
+		const sha256 = head.length === 64;
+		write("HEAD", "ref: refs/heads/history\n");
+		write(
+			"config",
+			`[core]\nrepositoryformatversion=${sha256 ? 1 : 0}\nbare=true\n${sha256 ? "[extensions]\nobjectformat=sha256\n" : ""}`,
+		);
+		write(join("objects", "info", "alternates"), `${objects}\n`);
+		return read(scratch, gitDir);
+	} finally {
+		rmSync(scratch, { force: true, recursive: true });
+	}
+}
+
+/** Compare Git's immutable tree to the confined index and saved source bytes. */
+export function readHandoffCommitTree(
+	checkout: VerifiedCheckout,
+	reader: string,
+	head: string,
+	deadline: number,
+): ReadonlyMap<string, string> | undefined {
+	const executable = GIT_LOCATIONS.find(existsSync);
+	if (!executable || !OBJECT_NAME.test(head) || performance.now() >= deadline) return;
+	try {
+		const layout = posixLayout(checkout.root, reader, deadline);
+		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+		return withLocalObjects(join(layout.commonDir, "objects"), head, (scratch, gitDir) => {
+			const result = posixGit(
+				executable,
+				scratch,
+				[`--git-dir=${gitDir}`, "ls-tree", "-r", "-z", head],
+				MAX_GIT_INVENTORY,
+				deadline,
+			);
+			if (result.error || result.status !== 0 || (result.stdout && !result.stdout.endsWith("\0")))
+				return;
+			const entries = new Map<string, string>();
+			for (const entry of result.stdout.split("\0")) {
+				if (!entry) continue;
+				const match = /^(\d{6}) (?:blob|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t([\s\S]+)$/.exec(
+					entry,
+				);
+				if (!match || match[3].includes("\ufffd")) return;
+				entries.set(match[3], `${match[1]} ${match[2]}`);
+			}
+			return entries;
+		});
+	} catch {
+		// Missing objects or an unsupported layout yield an explicit history gap.
+		return undefined;
+	}
+}
+
+/** Read only selected, bounded blobs from the same isolated object store as the tree reader. */
+export function readHandoffBlobs(
+	checkout: VerifiedCheckout,
+	reader: string,
+	objectIds: ReadonlySet<string>,
+	maxBlobBytes: number,
+	deadline: number,
+): ReadonlyMap<string, Buffer> | undefined {
+	if (!objectIds.size) return new Map();
+	const ids = [...objectIds];
+	const first = ids[0];
+	const executable = GIT_LOCATIONS.find(existsSync);
+	if (
+		!executable ||
+		performance.now() >= deadline ||
+		ids.some((id) => id.length !== first.length || OBJECT_NAME.exec(id)?.[1] !== id)
+	)
+		return;
+	try {
+		const layout = posixLayout(checkout.root, reader, deadline);
+		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+		return withLocalObjects(join(layout.commonDir, "objects"), first, (scratch, gitDir) => {
+			const read = (mode: string, names: readonly string[], encoding: BufferEncoding) =>
+				posixGit(
+					executable,
+					scratch,
+					[`--git-dir=${gitDir}`, "cat-file", mode],
+					MAX_CONFINED_METADATA,
+					deadline,
+					Buffer.from(`${names.join("\n")}\n`),
+					encoding,
+				);
+			const check = read("--batch-check", ids, "utf8");
+			if (check.error || check.status !== 0) return;
+			const headers = check.stdout.split("\n");
+			if (headers.length !== ids.length + 1 || headers.at(-1) !== "") return;
+			const accepted = new Map<string, number>();
+			let total = 0;
+			for (const [i, id] of ids.entries()) {
+				const match = /^([0-9a-f]+) blob (\d+)$/.exec(headers[i]);
+				if (match?.[1] !== id) continue;
+				const size = Number(match[2]);
+				const frameBytes = headers[i].length + size + 2;
+				if (size > maxBlobBytes || total + frameBytes > MAX_CONFINED_METADATA) continue;
+				accepted.set(id, size);
+				total += frameBytes;
+			}
+			const blobs = new Map<string, Buffer>();
+			if (!accepted.size || performance.now() >= deadline) return blobs;
+			// Latin-1 carries each byte intact through the bounded Git runner.
+			const batch = read("--batch", [...accepted.keys()], "latin1");
+			if (batch.error || batch.status !== 0 || batch.stdout.length !== total) return;
+			let offset = 0;
+			for (const [id, size] of accepted) {
+				const header = `${id} blob ${size}\n`;
+				if (!batch.stdout.startsWith(header, offset)) return;
+				const start = offset + header.length;
+				offset = start + size + 1;
+				if (batch.stdout[offset - 1] !== "\n") return;
+				blobs.set(id, Buffer.from(batch.stdout.slice(start, offset - 1), "latin1"));
+			}
+			return blobs;
+		});
+	} catch {
+		return undefined;
+	}
+}
 
 /** One default-branch commit that touched the requested path. */
 interface LocalCommit {
@@ -1077,11 +1279,7 @@ function defaultBranch(
 	const packedFile = refs?.get("packed-refs");
 	if (refs?.get("shallow")?.status === 0) gap?.("shallow");
 	if (refs?.get("shallow")?.status !== 1 || !packedFile || packedFile.status > 1) return;
-	const packed = new Map<string, string>();
-	for (const line of packedFile.bytes.toString("utf8").split("\n")) {
-		const match = /^([0-9a-f]{40}|[0-9a-f]{64}) (refs\/\S+)$/.exec(line);
-		if (match) packed.set(match[2], match[1]);
-	}
+	const packed = readPackedRefs(packedFile.bytes.toString("utf8"));
 	const objects = join(layout.commonDir, "objects");
 	if (/[\r\n]/.test(objects)) return;
 	const branch = (name: string, sha: string) => ({
@@ -1151,42 +1349,30 @@ export function readLocalHistory(
 ): LocalHistory | undefined {
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable || performance.now() >= deadline || /[\0\r\n]/.test(path)) return;
-	let scratch: string | undefined;
 	try {
 		const branch = defaultBranch(checkout, reader, deadline, gap);
 		if (!branch) return;
-		scratch = mkdtempSync(join(realpathSync(tmpdir()), "pharaoh-local-history-"));
-		const gitDir = join(scratch, "git");
-		mkdirSync(join(gitDir, "objects", "info"), { recursive: true, mode: 0o700 });
-		mkdirSync(join(gitDir, "refs"), { mode: 0o700 });
-		const write = (name: string, contents: string) =>
-			writeFileSync(join(gitDir, name), contents, { flag: "wx", mode: 0o600 });
-		const sha256 = branch.head.length === 64;
-		write("HEAD", "ref: refs/heads/history\n");
-		write(
-			"config",
-			`[core]\nrepositoryformatversion=${sha256 ? 1 : 0}\nbare=true\n${sha256 ? "[extensions]\nobjectformat=sha256\n" : ""}`,
+		const result = withLocalObjects(branch.objects, branch.head, (scratch, gitDir) =>
+			posixGit(
+				executable,
+				scratch,
+				[
+					`--git-dir=${gitDir}`,
+					"--literal-pathspecs",
+					"log",
+					"--no-merges",
+					`-n${HISTORY_COMMITS}`,
+					"-z",
+					"--format=%H%x1f%cs%x1f%B",
+					branch.head,
+					"--",
+					path,
+				],
+				MAX_HISTORY_OUTPUT,
+				deadline,
+			),
 		);
-		write(join("objects", "info", "alternates"), `${branch.objects}\n`);
-		const result = posixGit(
-			executable,
-			scratch,
-			[
-				`--git-dir=${gitDir}`,
-				"--literal-pathspecs",
-				"log",
-				"--no-merges",
-				`-n${HISTORY_COMMITS}`,
-				"-z",
-				"--format=%H%x1f%cs%x1f%B",
-				branch.head,
-				"--",
-				path,
-			],
-			MAX_HISTORY_OUTPUT,
-			deadline,
-		);
-		if (result.error || result.status !== 0 || performance.now() >= deadline) return;
+		if (!result || result.error || result.status !== 0 || performance.now() >= deadline) return;
 		const commits: LocalCommit[] = [];
 		for (const record of result.stdout.split("\0")) {
 			if (!record) continue;
@@ -1199,8 +1385,6 @@ export function readLocalHistory(
 	} catch {
 		// Missing objects, a partial clone or a failed scaffold leave no history, never a guess.
 		return undefined;
-	} finally {
-		if (scratch) rmSync(scratch, { force: true, recursive: true });
 	}
 }
 
@@ -1226,8 +1410,9 @@ export function listLocalCheckoutPaths(
 export function listSavedCheckoutPaths(
 	checkout: VerifiedCheckout,
 	reader: string,
+	deadline = performance.now() + INVENTORY_TIMEOUT_MS,
 ): CheckoutInventory | undefined {
-	const deadline = performance.now() + INVENTORY_TIMEOUT_MS;
+	if (performance.now() >= deadline) return;
 	return process.platform === "win32"
 		? windowsInventory(checkout, reader, deadline, true)
 		: posixInventory(checkout, reader, deadline, true);
