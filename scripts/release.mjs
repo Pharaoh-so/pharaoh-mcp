@@ -175,6 +175,22 @@ const LOCAL_WORKTREE_PACK_PATHS = [
 	...LOCAL_WORKTREE_MODULES.flatMap((name) => [`dist/local/${name}.js`, `dist/local/${name}.d.ts`]),
 	...LOCAL_WORKTREE_RAW_PATHS,
 ];
+const HANDOFF_RAW_PATHS = [
+	"project-memory/handoff-store.d.mts",
+	"project-memory/handoff-store.mjs",
+	"project-memory/memory-api.d.mts",
+	"runtime/handoff-pending.mjs",
+	"runtime/handoff-quota.mjs",
+	"runtime/handoff-transcript.d.mts",
+	"runtime/handoff-transcript.mjs",
+	"runtime/handoff.mjs",
+];
+const HANDOFF_SOURCE_PATHS = [...HANDOFF_RAW_PATHS, "src/local/handoff-evidence.ts"];
+const HANDOFF_PACK_PATHS = [
+	...HANDOFF_RAW_PATHS,
+	"dist/local/handoff-evidence.js",
+	"dist/local/handoff-evidence.d.ts",
+];
 const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 export const hash = (bytes, algorithm = "sha256") =>
 	createHash(algorithm).update(bytes).digest("hex");
@@ -244,6 +260,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				RELEASE_EVIDENCE_PATHS.includes(path) ||
 				UPDATE_RUNTIME_PACK_PATHS.includes(path) ||
 				LOCAL_WORKTREE_PACK_PATHS.includes(path) ||
+				HANDOFF_PACK_PATHS.includes(path) ||
 				WORKTREE_CUE_PACK_PATHS.includes(path) ||
 				MEMORY_DIAGNOSTIC_PACK_PATHS.includes(path) ||
 				MEMORY_CAPTURE_PACK_PATHS.includes(path) ||
@@ -272,6 +289,7 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Update notice", UPDATE_NOTICE_PACK_PATHS, UPDATE_NOTICE_PACK_PATHS],
 		["Update launcher", UPDATE_LAUNCHER_PACK_PATHS, UPDATE_LAUNCHER_PACK_PATHS],
 		["Local worktree", LOCAL_WORKTREE_PACK_PATHS, LOCAL_WORKTREE_SOURCE_PATHS],
+		["Handoff", HANDOFF_PACK_PATHS, HANDOFF_SOURCE_PATHS],
 		["Install scope", INSTALL_SCOPE_PACK_PATHS, INSTALL_SCOPE_PACK_PATHS],
 		["Runtime hook settings", RUNTIME_HOOK_SETTINGS_PACK_PATHS, RUNTIME_HOOK_SETTINGS_PACK_PATHS],
 		["Design error", DESIGN_ERROR_PACK_PATHS, ["src/local/design-error.ts"]],
@@ -450,6 +468,7 @@ export function validateArtifact(directory, expectedCommit, expectedManifestHash
 		...RELEASE_EVIDENCE_PATHS,
 		...UPDATE_RUNTIME_PACK_PATHS,
 		...LOCAL_WORKTREE_RAW_PATHS,
+		...HANDOFF_RAW_PATHS,
 		...INSTALL_SCOPE_PACK_PATHS,
 		...CHANGE_REVIEW_PACK_PATHS,
 		...CHANGE_REVIEW_COMPLETION_PATHS,
