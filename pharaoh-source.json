@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "ae73eced7c294638a3dfc4defaae2a0ad628b0c3",
-  "payloadSha256": "6bd30b8ba305d373fd8ae19489ee902c5c518e4f9433d2b7e1a54f9cfe5db1ad",
+  "commit": "c97cc57a46acbb5e4d91e59d2ef3647c3a39b657",
+  "payloadSha256": "5cee908a97e93024e52db070714c610869157b94e414b8d7d8f6b36681b2844d",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -416,7 +416,7 @@
     },
     {
       "path": "runtime/handoff-pending.mjs",
-      "sha256": "e4537f706ed6cc3eda651ebbe30111f12ca5ec94ec22096fdcf3233df909c576",
+      "sha256": "893620319fa0758329053636ec6f03785b724ec9c7149a55f868a719a19724c4",
       "mode": "100644"
     },
     {
@@ -1001,7 +1001,7 @@
     },
     {
       "path": "tests/handoff-automatic.test.ts",
-      "sha256": "3aa602f24a730f0d072ebbdb4e62835766a5abba4bc61882ac15c61f1205cc73",
+      "sha256": "9a7412a8c908d0b73e266d46b2ae0ed129a252a42abb4781fb995cd5687bc211",
       "mode": "100644"
     },
     {
@@ -1011,7 +1011,7 @@
     },
     {
       "path": "tests/handoff-machine-move.test.ts",
-      "sha256": "59f433a1fd9f3d3a446bd0afe35b8f24a053345e91e5c0117218365599e7637e",
+      "sha256": "f9cafcc40aae104f1dced8509b9516608f22ad99b025cafd0a7def75836a4e8e",
       "mode": "100644"
     },
     {
