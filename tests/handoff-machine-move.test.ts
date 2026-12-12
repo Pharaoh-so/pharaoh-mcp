@@ -121,7 +121,7 @@ function invoke(machine: Machine, runner: string, args: object) {
 	);
 }
 
-function chat(machine: Machine, client: Client, session_id: string) {
+function chat(machine: Machine, client: Client, session_id: string, authorityDelay = 0) {
 	let turn = 0;
 	const event = (hook_event_name: string, fields: object, plan = "premium") => {
 		const turnId = `turn-${turn}`;
@@ -135,8 +135,11 @@ function chat(machine: Machine, client: Client, session_id: string) {
 		};
 		const runner =
 			machine.machine === "source" ? "handoff-machine-runner.mjs" : "handoff-hook-runner.mjs";
-		return invoke(machine, runner, { input, client, actor: 42, plan, hostedMode: "ready" })
-			.context as string;
+		const args = { input, client, actor: 42, plan, hostedMode: "ready", authorityDelay };
+		const reply = invoke(machine, runner, args);
+		if (authorityDelay && hook_event_name !== "PreToolUse")
+			expect(reply.authorityRequests).toBeGreaterThanOrEqual(2);
+		return reply.context as string;
 	};
 	const prompt = (prompt: string, plan?: string) => {
 		turn++;
@@ -344,7 +347,8 @@ if (process.platform === "win32") {
 				count: 2,
 				pin: newer.pin,
 			});
-			const receiver = chat(destination, client, "made-up-fresh-parcel");
+			// At measured network latency the confirmation alone used to overrun the design cue deadline.
+			const receiver = chat(destination, client, "made-up-fresh-parcel", 1_350);
 			const opened = JSON.parse(receiver.prompt(resume));
 			expect(opened).toMatchObject({
 				status: "opened",

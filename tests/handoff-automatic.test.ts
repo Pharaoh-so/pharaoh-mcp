@@ -237,9 +237,9 @@ it("keeps a short authored objective and an explicitly labeled next action", () 
 	expect(isHandoffContinuation("Continue without editing any files.")).toBe(false);
 });
 
-it.skipIf(process.platform === "win32")(
-	"creates the first Handoff from an ordinary Codex prompt and a matched successful edit before interruption",
-	() => {
+it.skipIf(process.platform === "win32").each([0, 2_300])(
+	"recovers an automatic Codex save after interruption with %i ms per access check",
+	(delay) => {
 		const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-handoff-auto-")));
 		try {
 			const { run } = handoffHookFixture(home);
@@ -285,8 +285,12 @@ it.skipIf(process.platform === "win32")(
 			git("commit", "-m", "Start fixture");
 			git("commit", "--allow-empty", "-m", "Keep a local-only commit");
 			const captureHead = git("rev-parse", "HEAD");
-			const event = (input: object, plan = "free", actor = 42, hostedMode?: string) =>
-				run({ client: "codex", launcher, plan, actor, hostedMode, input: { cwd, ...input } });
+			const event = (input: object, plan = "free", actor = 42, hostedMode?: string) => {
+				// Delay the denied and accepted saves and recovery. Keep the local probes fast.
+				const authorityDelay = hostedMode ? delay : 0;
+				const args = { client: "codex", launcher, plan, actor, hostedMode, authorityDelay };
+				return run({ ...args, input: { cwd, ...input } });
+			};
 			let turn = 0;
 			const sender = "sender-ordinary";
 			const receiver = "receiver-fresh";
@@ -378,6 +382,17 @@ it.skipIf(process.platform === "win32")(
 			expect(runEdit("PostToolUse", "changed").context).toBe("");
 			expect(summary()).toEqual({ status: "locked", count: 1, pin });
 			event({ ...edit, hook_event_name: "Interrupt" });
+			if (delay) {
+				const fresh = prompt("fresh-premium", resume, "premium", "ready");
+				expect(fresh).toMatchObject({ authorityRequests: 3, hostedRequests: ["mirror"] });
+				expect(JSON.parse(fresh.context)).toMatchObject({
+					status: "opened",
+					pin,
+					task: objective,
+					observedChanges: [{ path: "target.ts", change: "modified" }],
+				});
+				return;
+			}
 			const replay = hosted();
 			expect(replay.hostedRequests).toEqual(["mirror", "count"]);
 			const locked = (count: number) => ({

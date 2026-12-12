@@ -21,6 +21,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import {
 	guardedHook,
@@ -29,6 +30,7 @@ import {
 	portableHookHome,
 	portableHookPath,
 	settleOwnedHandlers,
+	updateUserHooks,
 } from "../project-memory/hook-config.mjs";
 import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
 import {
@@ -82,6 +84,20 @@ function writeHookSettings(path, config, next, exists, identity, windows = false
 }
 
 const LOCAL_MARKER = "--pharaoh-local-worktree-v1";
+// Post-edit capture and resume each verify live access again after collecting evidence.
+const HANDOFF_HOOK_SECONDS = 9;
+const RESUME_HOOK_SECONDS = 20;
+
+// Absolute process deadlines leave time for the native client to receive the
+// result. Only an explicit resume may spend extra time analyzing saved work.
+export function handoffDeadline(input) {
+	return input.hook_event_name === "UserPromptSubmit" &&
+		typeof input.prompt === "string" &&
+		/^pharaoh handoff resume(?: [\w-]{16,64})?$/i.test(input.prompt.trim())
+		? RESUME_HOOK_SECONDS * 1000 - 1000
+		: HANDOFF_HOOK_SECONDS * 1000 - 600;
+}
+
 const HANDOFF_BOUNDARIES = ["PreCompact", "PostCompact"];
 const CLAUDE_TASK_CARDS = "^(?:TaskCreate|TaskUpdate)$";
 const HANDOFF_OWNERSHIP_BYTES = 32_768;
@@ -379,24 +395,25 @@ function settingsWithoutHandlers(
 	)
 		throw new Error("Invalid native hook configuration.");
 
-	const hooks = { ...(config.hooks ?? {}) };
+	const owns = (handler) => ownsHandler(handler, marker, script);
+	return { config, exists, identity, ...settledHookGroups(config.hooks, owns, home) };
+}
+
+function settledHookGroups(installed, owns, home) {
+	const hooks = { ...installed };
 	let changed = false;
 	for (const [event, groups] of Object.entries(hooks)) {
 		if (!Array.isArray(groups)) throw new Error("Invalid native hook configuration.");
 		hooks[event] = groups.flatMap((group) => {
 			if (!Array.isArray(group?.hooks)) throw new Error("Invalid native hook configuration.");
-			const kept = settleOwnedHandlers(
-				group.hooks,
-				(handler) => ownsHandler(handler, marker, script),
-				home,
-			);
+			const kept = settleOwnedHandlers(group.hooks, owns, home);
 			if (!kept) return [group];
 			changed = true;
 			return kept.length ? [{ ...group, hooks: kept }] : [];
 		});
 		if (groups.length && !hooks[event].length) delete hooks[event];
 	}
-	return { config, exists, identity, hooks, changed };
+	return { hooks, changed };
 }
 
 function commitWorktreeSettings(client, path, old, hookPath, options, plan) {
@@ -453,6 +470,127 @@ function commitWorktreeSettings(client, path, old, hookPath, options, plan) {
 	if (!written) write(plan({ compaction: true }));
 }
 
+function handoffSlots(client) {
+	return [
+		["UserPromptSubmit"],
+		["Stop"],
+		...HANDOFF_BOUNDARIES.map((event) => [event]),
+		["PreToolUse", editMatcher(client)],
+		["PostToolUse", editMatcher(client)],
+		...(client === "claude-code" ? [["PostToolUse", CLAUDE_TASK_CARDS]] : []),
+	];
+}
+
+function handoffGroup(handler, event, matcher) {
+	const timeout = event === "UserPromptSubmit" ? RESUME_HOOK_SECONDS : HANDOFF_HOOK_SECONDS;
+	return {
+		...(matcher && { matcher }),
+		hooks: [{ ...handler, timeout }],
+	};
+}
+
+// Claude on Windows runs Node directly, so the script and scope live in args.
+function sameWorktreeHandler(entry, candidate) {
+	return (
+		isDeepStrictEqual(entry?.args, candidate.args) &&
+		sameWorktreeCommand(entry?.command, candidate.command, candidate.args)
+	);
+}
+
+// A registration match alone permits extra user options. Only one exact
+// factory group may migrate or serve as a template for a new boundary.
+function factoryGroup(groups, expected, matcher, timeout) {
+	if (!Array.isArray(groups)) return;
+	const matches = groups.filter(
+		(group) =>
+			group?.matcher === matcher &&
+			Array.isArray(group?.hooks) &&
+			group.hooks.some((entry) =>
+				expected.some((candidate) => sameWorktreeHandler(entry, candidate)),
+			),
+	);
+	if (matches.length !== 1) return;
+	const group = matches[0];
+	const command = group.hooks[0]?.command;
+	for (const candidate of expected) {
+		if (!sameWorktreeHandler(group.hooks[0], candidate)) continue;
+		const factory = {
+			...(matcher && { matcher }),
+			hooks: [{ ...candidate, command, timeout }],
+		};
+		if (isDeepStrictEqual(group, factory)) return group;
+	}
+}
+
+function repairHandoffTimeouts(installed, client, expected) {
+	const hooks = { ...installed };
+	for (const [event, matcher] of handoffSlots(client)) {
+		const groups = hooks[event];
+		const legacy = factoryGroup(groups, expected, matcher, 3);
+		if (!legacy) continue;
+		hooks[event] = groups.map((group) =>
+			group === legacy ? handoffGroup(group.hooks[0], event, matcher) : group,
+		);
+	}
+	return hooks;
+}
+
+// Build the two supported graph matcher variants in memory. Enabling every
+// optional group here only enumerates factory shapes, never writes settings.
+function portableMemoryMatcher(home) {
+	const profiles = [false, true].map(
+		(graphCues) =>
+			updateUserHooks(
+				{},
+				"claude-code",
+				portableHookPath(home),
+				process.execPath,
+				graphCues,
+				true,
+				true,
+				{ kind: "global" },
+				true,
+				undefined,
+				{ home, portable: true },
+			).hooks,
+	);
+	return (event, group) =>
+		profiles.some((profile) =>
+			profile[event]?.some((factory) => isDeepStrictEqual(group, factory)),
+		);
+}
+
+// An existing portable entry can coexist with several machines' predecessors.
+// Retire just this machine's guards, preserving the user's edits and removals.
+function reinstalledWorktreeHooks(hooks, handler, home) {
+	const current = Object.values(hooks ?? {}).some((groups) =>
+		groups.some((group) => group.hooks.some((entry) => sameWorktreeHandler(entry, handler))),
+	);
+	if (!current) return;
+	if (!home) return hooks;
+	const predecessor = (entry) =>
+		guardedHook(entry?.command) && ownsHandler(entry, LOCAL_MARKER, "local-worktree-hook.mjs");
+	const settled = settledHookGroups(hooks, predecessor, home).hooks;
+	// The memory installer appends its groups before worktree setup. Restore
+	// their original order only across adjacent, unedited portable slots.
+	const factoryMemory = portableMemoryMatcher(home);
+	for (const [event, matcher] of handoffSlots("claude-code").reverse()) {
+		const groups = settled[event];
+		const timeout = event === "UserPromptSubmit" ? RESUME_HOOK_SECONDS : HANDOFF_HOOK_SECONDS;
+		const group =
+			factoryGroup(groups, [handler], matcher, timeout) ??
+			factoryGroup(groups, [handler], matcher, 3);
+		if (!group) continue;
+		for (let index = groups.indexOf(group) + 1; index < groups.length; index++) {
+			const next = groups[index];
+			if (!factoryMemory(event, next)) break;
+			groups[index - 1] = next;
+			groups[index] = group;
+		}
+	}
+	return settled;
+}
+
 /** Merge or remove only Pharaoh's local-readiness hooks; native trust remains with the client. */
 export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
@@ -487,33 +625,21 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 			options.server,
 			home && "local-worktree",
 		);
-		const events =
-			client === "claude-code"
-				? [
-						"SessionStart",
-						"UserPromptSubmit",
-						"PreToolUse",
-						"Stop",
-						"StopFailure",
-						"SessionEnd",
-						"CwdChanged",
-					]
-				: ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "Interrupt", "SessionEnd"];
-		for (const event of [...events, ...HANDOFF_BOUNDARIES]) {
-			const matcher = event === "PreToolUse" ? LOCAL_MCP_TOOLS : undefined;
-			hooks[event] = [
-				...(hooks[event] ?? []),
-				{
-					...(matcher && { matcher }),
-					hooks: [handler],
-				},
-			];
+		const installed = reinstalledWorktreeHooks(config.hooks, handler, home);
+		if (installed) {
+			const old = { config, exists, identity };
+			return upgradeWorktreeHooks(client, path, old, hookPath, options, [handler], installed);
 		}
-		for (const event of ["PreToolUse", "PostToolUse"]) {
-			hooks[event] = [...(hooks[event] ?? []), { matcher: editMatcher(client), hooks: [handler] }];
+		const resets = client === "claude-code" ? ["StopFailure", "CwdChanged"] : ["Interrupt"];
+		for (const event of ["SessionStart", "SessionEnd", ...resets])
+			hooks[event] = [...(hooks[event] ?? []), { hooks: [handler] }];
+		hooks.PreToolUse = [
+			...(hooks.PreToolUse ?? []),
+			{ matcher: LOCAL_MCP_TOOLS, hooks: [handler] },
+		];
+		for (const [event, matcher] of handoffSlots(client)) {
+			hooks[event] = [...(hooks[event] ?? []), handoffGroup(handler, event, matcher)];
 		}
-		if (client === "claude-code")
-			hooks.PostToolUse.push({ matcher: CLAUDE_TASK_CARDS, hooks: [handler] });
 		changed = true;
 	}
 	if (!changed && !parseForStatus) return;
@@ -523,27 +649,57 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 	}));
 }
 
-/** Add new boundaries on upgrade only to an exact already-installed worktree profile. */
+/** Repair Handoff on an installed profile. Native trust remains with the client. */
 export function repairLocalWorktreeHooks(client, hookPath, options = {}) {
 	if (!handoffHooksRegistered(client, hookPath, options)) return;
 	const path = runtimeSettingsPath(client, options);
 	const old = readHookSettings(client, path, undefined, true);
-	const { config } = old;
 	const expected = expectedWorktreeHandlers(client, hookPath, options);
-	const handler = registeredWorktreeHandler(config, expected, "UserPromptSubmit");
-	if (!handler) return;
+	upgradeWorktreeHooks(client, path, old, hookPath, options, expected);
+}
+
+function upgradeWorktreeHooks(
+	client,
+	path,
+	old,
+	hookPath,
+	options,
+	expected,
+	installed = old.config.hooks,
+) {
+	const { config, exists, identity } = old;
+	if (config.disableAllHooks === true) return;
+	const hooks = repairHandoffTimeouts(installed, client, expected);
+	const prompt = factoryGroup(hooks.UserPromptSubmit, expected, undefined, RESUME_HOOK_SECONDS);
+	if (!prompt || !worktreeRegistered(config, expected, client, options)) {
+		// A customized or partial install can still have untouched slots. Only
+		// migrate those timeouts. Do not add a handler, quota adapter or receipt.
+		return writeHookSettings(
+			path,
+			config,
+			{ ...config, hooks },
+			exists,
+			identity,
+			process.platform === "win32",
+			options.scope,
+		);
+	}
+	const handler = prompt.hooks[0];
 	const node = quotedCommandNode(handler.command) ?? options.node;
 	commitWorktreeSettings(client, path, old, hookPath, { ...options, node }, (receipt) => {
-		const hooks = { ...config.hooks };
-		if (!receipt.compaction && !HANDOFF_BOUNDARIES.some((event) => Object.hasOwn(hooks, event)))
-			for (const event of HANDOFF_BOUNDARIES) hooks[event] = [{ hooks: [handler] }];
+		const next = { ...hooks };
+		if (!receipt.compaction && !HANDOFF_BOUNDARIES.some((event) => Object.hasOwn(next, event)))
+			for (const event of HANDOFF_BOUNDARIES) next[event] = [handoffGroup(handler, event)];
 		if (
 			client === "claude-code" &&
 			!receipt.cardTasks &&
-			!hooks.PostToolUse.some((group) => group.matcher === CLAUDE_TASK_CARDS)
+			!next.PostToolUse.some((group) => group.matcher === CLAUDE_TASK_CARDS)
 		)
-			hooks.PostToolUse = [...hooks.PostToolUse, { matcher: CLAUDE_TASK_CARDS, hooks: [handler] }];
-		return { ...config, hooks };
+			next.PostToolUse = [
+				...next.PostToolUse,
+				handoffGroup(handler, "PostToolUse", CLAUDE_TASK_CARDS),
+			];
+		return { ...config, hooks: next };
 	});
 }
 
@@ -571,12 +727,7 @@ function expectedWorktreeHandlers(client, hookPath, { home, scope, viaLauncher, 
 function matchesHandler(entry, expected) {
 	return (
 		entry?.enabled !== false &&
-		expected.some(
-			(handler) =>
-				entry?.type === handler.type &&
-				JSON.stringify(entry.args) === JSON.stringify(handler.args) &&
-				sameWorktreeCommand(entry.command, handler.command, handler.args),
-		)
+		expected.some((handler) => entry?.type === handler.type && sameWorktreeHandler(entry, handler))
 	);
 }
 
@@ -601,27 +752,30 @@ function registeredWorktreeHandler(config, expected, event, matcher) {
 		.find((entry) => matchesHandler(entry, expected));
 }
 
+function worktreeRegistered(config, expected, client, { event, taskCard }) {
+	if (config.disableAllHooks === true) return false;
+	const has = (event, matcher) =>
+		Boolean(registeredWorktreeHandler(config, expected, event, matcher));
+	return (
+		[
+			"UserPromptSubmit",
+			"Stop",
+			client === "claude-code" ? "StopFailure" : "Interrupt",
+			...(HANDOFF_BOUNDARIES.includes(event) ? [event] : []),
+		].every((event) => has(event)) &&
+		(!taskCard || (client === "claude-code" && has("PostToolUse", CLAUDE_TASK_CARDS))) &&
+		has("PostToolUse", editMatcher(client)) &&
+		has("PreToolUse", editMatcher(client))
+	);
+}
+
 /** Registration check only. The native host still decides whether each hook runs. */
 export function handoffHooksRegistered(client, hookPath, options) {
 	try {
-		const { event, taskCard } = options;
 		const path = runtimeSettingsPath(client, options);
 		const { config } = readHookSettings(client, path, undefined, true);
-		if (config.disableAllHooks === true) return false;
 		const expected = expectedWorktreeHandlers(client, hookPath, options);
-		const has = (event, matcher) =>
-			Boolean(registeredWorktreeHandler(config, expected, event, matcher));
-		return (
-			[
-				"UserPromptSubmit",
-				"Stop",
-				client === "claude-code" ? "StopFailure" : "Interrupt",
-				...(HANDOFF_BOUNDARIES.includes(event) ? [event] : []),
-			].every((event) => has(event)) &&
-			(!taskCard || (client === "claude-code" && has("PostToolUse", CLAUDE_TASK_CARDS))) &&
-			has("PostToolUse", editMatcher(client)) &&
-			has("PreToolUse", editMatcher(client))
-		);
+		return worktreeRegistered(config, expected, client, options);
 	} catch {
 		return false;
 	}

@@ -227,6 +227,40 @@ describe("NPX developer install", () => {
 		});
 	}
 
+	it("migrates exact Codex handlers on reinstall and preserves disabled, customized and removed slots", async () => {
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("USERPROFILE", home);
+		vi.stubEnv("CODEX_HOME", join(home, ".codex"));
+		const config = join(home, ".codex", "config.toml");
+		const path = join(home, ".codex", "hooks.json");
+		const install = () =>
+			installWith({
+				discover: () => [{ client: "codex", path: config }],
+				localAnalyzer: () => ({ root: home, entry: "fixture", reader: "fixture" }),
+				updateNotice: async () => {},
+				nativeFeedHooks: () => {},
+			});
+		expect(await install()).toBe(0);
+		const { hooks } = readJson(path);
+		hooks.UserPromptSubmit[0].hooks[0].timeout = 5;
+		hooks.PreToolUse[1].hooks[0].enabled = false;
+		delete hooks.PostToolUse;
+		hooks.Stop[0].hooks[0].timeout = 3;
+		hooks.Stop.push({ hooks: [{ type: "command", command: "user-hook" }] });
+		writeJson(path, { hooks });
+		const before = readFileSync(path, "utf8");
+		const registered = readFileSync(config, "utf8");
+		for (const flag of ["hooks", "codex_hooks"]) {
+			writeFileSync(config, `${registered}\n[features]\n${flag} = false\n`);
+			expect(await install()).toBe(0);
+			expect(readFileSync(path, "utf8")).toBe(before);
+		}
+		writeFileSync(config, registered);
+		expect(await install()).toBe(0);
+		hooks.Stop[0].hooks[0].timeout = 9;
+		expect(readJson(path)).toEqual({ hooks });
+	});
+
 	it("requires an explicit Global install for the delegation pilot", () => {
 		expect(validateInstallArguments(["--native-delegation"])).toContain("--scope global");
 		expect(validateInstallArguments(["--scope", "local", "--native-delegation"])).toContain(

@@ -21,10 +21,12 @@ import {
 } from "../runtime/handoff-quota.mjs";
 import {
 	claudeQuotaEntryOwned,
+	handoffDeadline,
 	handoffHooksRegistered,
 	repairLocalWorktreeHooks,
 	syncLocalWorktreeHooks,
 } from "../runtime/runtime-hooks.mjs";
+import { handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
 
 const fixture = () => mkdtempSync(join(realpathSync(tmpdir()), "pharaoh-quota-fixture-"));
 const NOW = 1_797_000_000_000;
@@ -35,6 +37,95 @@ const usage = (usedPercentage: number, resetsAt = (NOW + 60_000) / 1000) => ({
 	prompt_id: "550e8400-e29b-41d4-a716-446655440000",
 	cwd: "/made-up-checkout",
 	rate_limits: { five_hour: { used_percentage: usedPercentage, resets_at: resetsAt } },
+});
+
+it("reserves analysis time for explicit Handoff resume only", () => {
+	const deadline = (prompt: string, hook_event_name = "UserPromptSubmit") =>
+		handoffDeadline({ hook_event_name, prompt });
+	expect(deadline("Pharaoh handoff resume")).toBe(19_000);
+	expect(deadline("Pharaoh handoff resume selected-pin-1234")).toBe(19_000);
+	expect(deadline("Fix the parcel counter.")).toBe(8_400);
+	expect(deadline("Pharaoh handoff resume later")).toBe(8_400);
+	expect(deadline("Pharaoh handoff resume", "PostToolUse")).toBe(8_400);
+});
+
+it.each([
+	"removed",
+	"disabled",
+	"customized",
+	"memory matcher",
+	"memory timeout",
+])("keeps the %s choice when reinstalling Claude hooks", (choice) => {
+	const home = fixture();
+	try {
+		const env = { CLAUDE_CONFIG_DIR: join(home, "shared") };
+		const path = join(env.CLAUDE_CONFIG_DIR, "settings.json");
+		const read = () => JSON.parse(readFileSync(path, "utf8"));
+		const save = (value: object) => writeFileSync(path, JSON.stringify(value));
+		const windows = process.platform === "win32";
+		const guard = !windows && !choice.startsWith("memory ");
+		const install = (home: string, portable = true) => {
+			mkdirSync(home, { recursive: true, mode: 0o700 });
+			const script = join(
+				home,
+				".pharaoh",
+				windows ? "local-worktree-hook.mjs" : "launcher-v1.mjs",
+			);
+			syncLocalWorktreeHooks("claude-code", script, { home, env, viaLauncher: !windows, portable });
+		};
+		const origin = join(home, "first");
+		if (windows) handoffFixtureAnalyzer();
+		if (guard) {
+			install(origin, false);
+			const old = read().hooks.Stop[0].hooks[0];
+			const peer = { ...old, command: old.command.replace(origin, join(home, "peer")) };
+			const user = { type: "command", command: "user-hook" };
+			save({ hooks: { Stop: [{ hooks: [old, user, peer] }] } });
+			install(join(home, "bridge"));
+		} else install(origin);
+		const expected = read();
+		const { Stop, SessionStart, PostToolUse } = expected.hooks;
+		if (guard) {
+			expect(Stop[0].hooks[0].command).toContain("[ -f ");
+			expect(Stop[0].hooks[2].command).toContain("[ -f ");
+		}
+		if (windows) {
+			const entry = Stop[0].hooks[0];
+			expect(entry.command).toBe(process.execPath);
+			expect(entry.args[0]).toBe(join(origin, ".pharaoh", "local-worktree-hook.mjs"));
+			entry.timeout = 3;
+			Stop.push({ hooks: [{ ...entry, args: [join(origin, "other-script.mjs")] }] });
+		}
+		if (choice === "removed") delete expected.hooks.SessionStart;
+		if (choice === "disabled") SessionStart[0].hooks[0].enabled = false;
+		if (choice === "customized") PostToolUse[0].hooks[0].timeout = 6;
+		if (choice.startsWith("memory ")) {
+			// Freeze the installed 0.3.113 group so a change to the factory cannot mask an upgrade bug.
+			const graph = {
+				matcher: "^(?:Edit|Write|MultiEdit)$",
+				hooks: [
+					{
+						type: "command",
+						command:
+							"[ -x \"$HOME/.pharaoh/bin/pharaoh-hook\" ] || exec cat >/dev/null; \"$HOME/.pharaoh/bin/pharaoh-hook\" 'memory' 'claude-code' '--graph' # pharaoh-project-memory:user-v1",
+						timeout: 3,
+					},
+				],
+			};
+			if (choice === "memory matcher") graph.matcher = "^Edit$";
+			else graph.hooks[0].timeout = 17;
+			PostToolUse.push(graph);
+		}
+		save(expected);
+		if (guard) Stop[0].hooks.shift();
+		if (windows) Stop[0].hooks[0].timeout = 9;
+		install(origin);
+		expect(read()).toEqual(expected);
+		install(origin);
+		expect(read()).toEqual(expected);
+	} finally {
+		rmSync(home, { force: true, recursive: true });
+	}
 });
 
 it.skipIf(process.platform === "win32")(
@@ -65,32 +156,57 @@ it.skipIf(process.platform === "win32")(
 			expect(claudeQuotaEntryOwned(hook, incumbent, options)).toBe(true);
 			repairLocalWorktreeHooks("claude-code", hook, options);
 			expect(read()).toEqual(installed);
+			const legacy = read();
+			const { UserPromptSubmit, PreToolUse, PostToolUse, Stop, SessionStart } = legacy.hooks;
+			expect(SessionStart[0].hooks[0].timeout).toBe(3);
+			expect(PreToolUse[0].hooks[0].timeout).toBe(3);
+			expect(UserPromptSubmit[0].hooks[0].timeout).toBe(20);
+			UserPromptSubmit[0].hooks[0].timeout = 3;
+			for (const group of [PreToolUse[1], ...PostToolUse, Stop[0]]) {
+				expect(group.hooks[0].timeout).toBe(9);
+				group.hooks[0].timeout = 3;
+			}
+			// Claude on Windows uses the same executable and matcher for distinct script arguments.
+			const siblings = ["audit.mjs", "format.mjs"].map((script) => {
+				const group = structuredClone(PostToolUse[0]);
+				group.hooks[0].args = [join(home, script)];
+				return group;
+			});
+			PostToolUse.unshift(...siblings);
+			save(legacy);
+			repairLocalWorktreeHooks("claude-code", hook, options);
+			const upgraded = read();
+			expect(upgraded.hooks.PostToolUse.splice(0, siblings.length)).toEqual(siblings);
+			expect(upgraded).toEqual(installed);
+			save(installed);
+			const custom = read();
+			const edited = custom.hooks;
+			edited.UserPromptSubmit[0].hooks[0].timeout = 5;
+			Object.assign(edited.PostToolUse[1].hooks[0], { enabled: false, timeout: 3 });
+			Object.assign(edited.Stop[0].hooks[0], { statusMessage: "Custom message", timeout: 3 });
+			edited.PreCompact[0].hooks[0].timeout = 3;
+			edited.PreCompact.push(structuredClone(edited.PreCompact[0]));
+			save(custom);
+			repairLocalWorktreeHooks("claude-code", hook, options);
+			expect(read()).toEqual(custom);
 
 			syncLocalWorktreeHooks("claude-code", null, options);
-			const matcher = "^(?:TaskCreate|TaskUpdate)$";
-			const hooks = {
-				...installed.hooks,
-				PostToolUse: installed.hooks.PostToolUse.filter(
-					(group: { matcher: string }) => group.matcher !== matcher,
-				),
-			};
+			const taskCards = () =>
+				handoffHooksRegistered("claude-code", hook, { ...options, taskCard: true });
+			const hooks = structuredClone(installed.hooks);
+			hooks.PostToolUse.pop();
 			delete hooks.PreCompact;
 			delete hooks.PostCompact;
 			save({ hooks, statusLine });
-			expect(handoffHooksRegistered("claude-code", hook, { ...options, taskCard: true })).toBe(
-				false,
-			);
+			expect(taskCards()).toBe(false);
 			repairLocalWorktreeHooks("claude-code", hook, options);
-			expect(read().hooks.PostCompact[0].hooks[0].command).toBe(command);
-			expect(
-				read().hooks.PostToolUse.find((group: { matcher: string }) => group.matcher === matcher)
-					.hooks[0].command,
-			).toBe(command);
-			expect(handoffHooksRegistered("claude-code", hook, { ...options, taskCard: true })).toBe(
-				true,
-			);
-			expect(read().statusLine.command).toBe(installed.statusLine.command);
-			const removed = { ...read(), hooks: { ...read().hooks, PostToolUse: hooks.PostToolUse } };
+			const restored = read();
+			expect(restored.hooks.PostCompact[0].hooks[0]).toMatchObject({ command, timeout: 9 });
+			expect(restored).toEqual(installed);
+			expect(taskCards()).toBe(true);
+			repairLocalWorktreeHooks("claude-code", hook, options);
+			expect(read()).toEqual(restored);
+			const removed = { ...restored, hooks: { ...restored.hooks, PostToolUse: hooks.PostToolUse } };
 			save(removed);
 			repairLocalWorktreeHooks("claude-code", hook, options);
 			expect(read()).toEqual(removed);

@@ -987,6 +987,7 @@ async function installSkillsQuietly(
 				scope,
 				runningLaunch,
 				rejectProjectOverrides: true,
+				requireWorktreeHooks: true,
 				projectRoot,
 			}))
 				repairLocalWorktreeHooks(client, hookPath, {

@@ -1693,7 +1693,7 @@ async function handoffTurn(input, options) {
 		binding,
 		managed,
 		launcher,
-		deadline,
+		quotaDeadline,
 		eligibleCheckpoint,
 		automaticPrompt,
 		automaticEdit,
@@ -1711,6 +1711,8 @@ async function handoffTurn(input, options) {
 	)
 		return;
 	try {
+		const { handoffHooksRegistered, handoffDeadline } = await import("./runtime-hooks.mjs");
+		const deadline = quotaCurrent ? quotaDeadline : handoffDeadline(input);
 		const evidence = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
 		if (evidence.kind !== "checkout") return;
 		const { checkout } = evidence;
@@ -1727,7 +1729,7 @@ async function handoffTurn(input, options) {
 				sameCheckout(item.checkout, checkout),
 		);
 		if (!grant) return;
-		const { handoffHooksRegistered } = await import("./runtime-hooks.mjs");
+
 		const hookPath = launcher ?? fileURLToPath(import.meta.url);
 		const registered = () =>
 			handoffHooksRegistered(client, hookPath, {
@@ -1852,7 +1854,7 @@ export async function runHook(
 		home = homedir(),
 		env = process.env,
 		quotaCurrent,
-		// Native command hooks get three seconds including startup. Keep 600ms for scheduling and return.
+		// Design cues and the quota adapter keep their original share of three seconds.
 		designDeadline = 2400,
 	} = {},
 ) {
@@ -1951,7 +1953,7 @@ export async function runHook(
 		binding,
 		launcher: typeof launcher === "string" ? launcher : undefined,
 		managed,
-		deadline: designDeadline,
+		quotaDeadline: designDeadline,
 		eligibleCheckpoint: handoffEdit || handoffBoundary,
 		eligibleTaskCard,
 		automaticPrompt,
