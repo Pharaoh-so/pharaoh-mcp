@@ -195,6 +195,14 @@ const HANDOFF_MOVE_PATHS = [
 	"runtime/handoff-move.mjs",
 	"runtime/handoff.d.mts",
 ];
+const HANDOFF_CATALOG_PATHS = [
+	"runtime/handoff-tasks.mjs",
+	"runtime/handoff-tasks.d.mts",
+	"runtime/handoff-picker.mjs",
+	"runtime/handoff-picker.d.mts",
+];
+const HANDOFF_CHAT_PATHS = ["handoff-app.html"];
+const HANDOFF_MANAGER_PATHS = ["runtime/handoff-manager.mjs", "runtime/handoff-workers.mjs"];
 const HANDOFF_SOURCE_PATHS = [...HANDOFF_RAW_PATHS, "src/local/handoff-evidence.ts"];
 const HANDOFF_PACK_PATHS = [
 	...HANDOFF_RAW_PATHS,
@@ -272,6 +280,9 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 				LOCAL_WORKTREE_PACK_PATHS.includes(path) ||
 				HANDOFF_PACK_PATHS.includes(path) ||
 				HANDOFF_MOVE_PATHS.includes(path) ||
+				HANDOFF_CATALOG_PATHS.includes(path) ||
+				HANDOFF_CHAT_PATHS.includes(path) ||
+				HANDOFF_MANAGER_PATHS.includes(path) ||
 				WORKTREE_CUE_PACK_PATHS.includes(path) ||
 				MEMORY_DIAGNOSTIC_PACK_PATHS.includes(path) ||
 				MEMORY_CAPTURE_PACK_PATHS.includes(path) ||
@@ -302,6 +313,9 @@ export function verifyPackPaths(paths, packageFiles = [], sourcePaths) {
 		["Local worktree", LOCAL_WORKTREE_PACK_PATHS, LOCAL_WORKTREE_SOURCE_PATHS],
 		["Handoff", HANDOFF_PACK_PATHS, HANDOFF_SOURCE_PATHS],
 		["Handoff move", HANDOFF_MOVE_PATHS, HANDOFF_MOVE_PATHS],
+		["Handoff catalog", HANDOFF_CATALOG_PATHS, HANDOFF_CATALOG_PATHS],
+		["Handoff chat", HANDOFF_CHAT_PATHS, HANDOFF_CHAT_PATHS],
+		["Handoff manager", HANDOFF_MANAGER_PATHS, HANDOFF_MANAGER_PATHS],
 		["Install scope", INSTALL_SCOPE_PACK_PATHS, INSTALL_SCOPE_PACK_PATHS],
 		["Runtime hook settings", RUNTIME_HOOK_SETTINGS_PACK_PATHS, RUNTIME_HOOK_SETTINGS_PACK_PATHS],
 		["Design error", DESIGN_ERROR_PACK_PATHS, ["src/local/design-error.ts"]],
@@ -482,6 +496,9 @@ export function validateArtifact(directory, expectedCommit, expectedManifestHash
 		...LOCAL_WORKTREE_RAW_PATHS,
 		...HANDOFF_RAW_PATHS,
 		...HANDOFF_MOVE_PATHS,
+		...HANDOFF_CATALOG_PATHS,
+		...HANDOFF_CHAT_PATHS,
+		...HANDOFF_MANAGER_PATHS,
 		...INSTALL_SCOPE_PACK_PATHS,
 		...CHANGE_REVIEW_PACK_PATHS,
 		...CHANGE_REVIEW_COMPLETION_PATHS,
