@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "83e6d6aa3fd462d62422b262ccd562ae059f85fa",
-  "payloadSha256": "0af0a32efb2dfdc5d5c906820e7d03be3c90105bdea742c9b33a2ac9a7cdbe9e",
+  "commit": "28effa196574bc0b513d61cef834a50ca0992204",
+  "payloadSha256": "42cd1d782b3311b06a2a853f882e90d78a13cbe2e5f0441e654f5a3a99c38515",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -456,12 +456,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "c512fa83e27708f23ce450fd42270b47d57f91127182c98df6a1a8f0202ebcc6",
+      "sha256": "dd280492dad61b6746118f2f2695cfc917883f9bab15c740b2a1ecf871d041d4",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "988d9b78de91821e4a8c4791ee209dc632cd7d2bbcf2b580cc126919060ccd5b",
+      "sha256": "b3f9340ab22aa77ade7304685dc8f42594b662bf76dcd4ab0211bdeaf96c8b47",
       "mode": "100644"
     },
     {
@@ -931,7 +931,7 @@
     },
     {
       "path": "tests/fixtures/memory-runtime.ts",
-      "sha256": "2900388fc9086062e7904d20682ccbecd3e281f6d4aa13721da9ffe4c07a9003",
+      "sha256": "0755cd3c8e2ffaa6bba3a111c6097ea3a4050ee280bca54ec40188b9c0149ea8",
       "mode": "100644"
     },
     {
@@ -1091,7 +1091,7 @@
     },
     {
       "path": "tests/local-worktree-hook.test.ts",
-      "sha256": "b40fa74a01654cc20b0038291eaefdfa71942ec16e828b39940564d52fbaee0e",
+      "sha256": "a227cdc4dd84f4660ba3db41fcab28371eca22e8b7c3e44e5cd29833f430a3ea",
       "mode": "100644"
     },
     {

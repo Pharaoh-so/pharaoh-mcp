@@ -46,7 +46,7 @@ import {
 import { runtimeLock } from "../runtime/runtime-storage.mjs";
 import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
-import { activate, memoryRuntime } from "./fixtures/memory-runtime.js";
+import { activate, claudeHookFixture, memoryRuntime } from "./fixtures/memory-runtime.js";
 
 const START = Date.now();
 const APPROVAL_MS = 30 * 60_000;
@@ -81,6 +81,14 @@ const memoryTool = {
 	tool_name: "mcp__pharaoh__pharaoh_memory_recall",
 	tool_use_id: "native-memory-call",
 };
+const claudeSources = ["local", "user"] as const;
+const otherServers = (source: string) => [
+	...[source === "local" ? "user" : "local", "project", undefined, "unknown"].map((source) => ({
+		name: "pharaoh",
+		source,
+	})),
+	{ name: "other", source },
+];
 type HookOptions = Parameters<typeof handleLocalWorktreeHook>[1];
 
 describe.skipIf(process.platform === "win32")("native local-worktree proof", () => {
@@ -219,7 +227,7 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 	}
 
 	beforeEach(() => {
-		home = mkdtempSync(join(tmpdir(), "pharaoh-local-proof-"));
+		home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-local-proof-")));
 		evidence = { kind: "checkout", checkout };
 		const current = options();
 		generation = observeRuntimeGeneration(current.client, current.binding, checkout, current);
@@ -509,6 +517,67 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(submit()).toBe("");
 	});
 
+	it.each(claudeSources)("honors Claude's installed %s server on both saved calls", (source) => {
+		const local = source === "local";
+		const { root, sibling, profile, run, connect } = claudeHookFixture(home, local, credentials);
+		const other = connect(sibling);
+		const connection = connect();
+		const mcp_server = { name: "pharaoh", source };
+		const rejectOtherServers = (input: object) => {
+			for (const mcp_server of otherServers(source)) {
+				const result = handleLocalWorktreeHook({ ...input, mcp_server }, connection);
+				expect(result?.hookSpecificOutput.permissionDecision).toBe("deny");
+			}
+		};
+		mkdirSync(join(root, "src"));
+		for (const prompt_id of ["first", "second"]) {
+			const caller = `export function ${prompt_id}() { return localOnly(); }`;
+			writeFileSync(join(root, "src/edited.ts"), `export function localOnly() {}\n${caller}\n`);
+			const identity = { ...turn, prompt_id, cwd: root };
+			const output = run({ ...identity, hook_event_name: "UserPromptSubmit" });
+			const challenge = getChallenge(JSON.parse(output).hookSpecificOutput.additionalContext);
+			if (prompt_id === "first") {
+				const tool_input = { repo: query.repo, terms: ["stable"] };
+				const recall = () =>
+					consumeNativeMemoryCall(connection.generation, "pharaoh_memory_recall", tool_input);
+				expect(run({ ...identity, ...memoryTool, mcp_server, tool_input })).toBe("");
+				expect(nativeMemoryCallCurrent(recall())).toBe(true);
+				expect(recall()).toBeUndefined();
+			}
+			const tool_use_id = `probe-${prompt_id}`;
+			const probe = { ...identity, ...status, mcp_server, tool_use_id, tool_input: { challenge } };
+			rejectOtherServers(probe);
+			const attach = () => verifyRuntimeSession(connection.generation, challenge);
+			if (local) {
+				expect(run(probe, sibling)).toBe("");
+				expect(attach()).toBeUndefined();
+				expect(run({ ...probe, cwd: sibling })).toBe("");
+				expect(attach()).toBeUndefined();
+			}
+			expect(run(probe)).toBe("");
+			expect(verifyRuntimeSession(other.generation, challenge)).toBeUndefined();
+			const ready = attach();
+			if (!ready) throw new Error("Claude status could not attach");
+			const args = { ...query, local_context: ready.token, scope: "local" };
+			const blast = { ...identity, ...tool, mcp_server, tool_use_id: prompt_id, tool_input: args };
+			const claim = (runtime = connection) =>
+				consumeLocalWorktreeContext(ready.token, args, runtime);
+			rejectOtherServers(blast);
+			expect(run(blast)).toBe("");
+			expect(claim(other)).toBeUndefined();
+			const claimed = claim();
+			expect(claimed).toEqual(ready.checkout);
+			expect(claimed && localWorktreeClaimCurrent(claimed)).toBe(true);
+			expect(claim()).toBeUndefined();
+			if (local && prompt_id === "second") {
+				writeFileSync(profile, "{}");
+				const denied = run({ ...blast, tool_use_id: "unregistered" });
+				expect(JSON.parse(denied).hookSpecificOutput.permissionDecision).toBe("deny");
+				expect(claim()).toBeUndefined();
+			}
+		}
+	});
+
 	it("grants scope only after the native probe reaches an initialized connection", () => {
 		const cue = prompt();
 		expect(cue).not.toContain(checkout.root);
@@ -524,14 +593,20 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 	});
 
 	it.each([
-		"claude-code",
-		"codex",
-	] as const)("proves ordinary %s memory before readiness without altering arguments or permissions", (client) => {
+		["claude-code", "global"],
+		["claude-code", "local"],
+		["codex", "global"],
+		["codex", "local"],
+	] as const)("proves ordinary %s memory before readiness on a %s install", (client, kind) => {
+		const scope = kind === "local" ? { kind, root: checkout.root } : undefined;
+		const source = scope ? "local" : "user";
+		setMemoryInstallScope(scope);
 		const unsigned = {
 			...options(),
 			client,
+			scope,
 			binding: undefined,
-			memoryRuntime: nativeMemoryRuntimeBinding(client, launch),
+			memoryRuntime: nativeMemoryRuntimeBinding(client, launch, scope),
 		};
 		const identity = { ...turn, turn_id: "turn-one" };
 		handleLocalWorktreeHook({ ...identity, hook_event_name: "UserPromptSubmit" }, unsigned);
@@ -544,30 +619,24 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		const request = {
 			...identity,
 			...memoryTool,
-			mcp_server: client === "claude-code" ? memoryTool.mcp_server : undefined,
+			mcp_server: client === "claude-code" ? { name: "pharaoh", source } : undefined,
 			tool_input: args,
 		};
-		expect(
-			consumeNativeMemoryCall(connection, "pharaoh_memory_recall", args, { now: START }),
-		).toBeUndefined();
+		const consume = (input = args) =>
+			consumeNativeMemoryCall(connection, "pharaoh_memory_recall", input, unsigned);
+		expect(consume()).toBeUndefined();
+		if (client === "claude-code") {
+			for (const mcp_server of otherServers(source)) {
+				expect(handleLocalWorktreeHook({ ...request, mcp_server }, unsigned)).toBeUndefined();
+				expect(consume()).toBeUndefined();
+			}
+		}
 		expect(handleLocalWorktreeHook(request, unsigned)).toBeUndefined();
-		expect(
-			consumeNativeMemoryCall(
-				connection,
-				"pharaoh_memory_recall",
-				{ ...args, terms: ["other"] },
-				{ now: START },
-			),
-		).toBeUndefined();
-		const reordered = { diagnostics: args.diagnostics, terms: args.terms, repo: args.repo };
-		const proof = consumeNativeMemoryCall(connection, "pharaoh_memory_recall", reordered, {
-			now: START,
-		});
+		expect(consume({ ...args, terms: ["other"] })).toBeUndefined();
+		const proof = consume({ diagnostics: args.diagnostics, terms: args.terms, repo: args.repo });
 		expect(nativeMemoryCallCurrent(proof, { now: START })).toBe(true);
 		expect(runtimeConversationBinding(connection)).toBeUndefined();
-		expect(
-			consumeNativeMemoryCall(connection, "pharaoh_memory_recall", args, { now: START }),
-		).toBeUndefined();
+		expect(consume()).toBeUndefined();
 		expect(handleLocalWorktreeHook(request, unsigned)?.hookSpecificOutput.permissionDecision).toBe(
 			"deny",
 		);
@@ -886,16 +955,20 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		expect(await ask("unverified", deep)).toBe("");
 	});
 
-	it("names why memory is off: local analysis, or a marker it can't read", () => {
-		const reason = (session: string) =>
-			handleLocalWorktreeHook(
-				{ ...turn, ...memoryTool, session_id: session, tool_input: { repo: "a/b", terms: ["x"] } },
-				{
-					client: "claude-code",
-					resolveCheckout: () => ({ kind: "checkout", checkout }),
-					home,
-				},
-			)?.hookSpecificOutput.permissionDecisionReason;
+	it.each(claudeSources)("denies %s memory for sensitive or unreadable sessions", (source) => {
+		const mcp_server = { name: "pharaoh", source };
+		const tool_input = { repo: "a/b", terms: ["x"] };
+		const reason = (session_id: string) => {
+			const input = { ...turn, ...memoryTool, mcp_server, session_id, tool_input };
+			const result = handleLocalWorktreeHook(input, {
+				client: "claude-code",
+				scope: source === "local" ? { kind: "local", root: checkout.root } : undefined,
+				resolveCheckout: () => ({ kind: "checkout", checkout }),
+				home,
+			});
+			expect(result?.hookSpecificOutput.permissionDecision).toBe("deny");
+			return result?.hookSpecificOutput.permissionDecisionReason;
+		};
 		markSessionLocal(conversationMemoryBinding("claude-code", "local-one"), { home });
 		expect(reason("local-one")).toContain("because it used local checkout analysis");
 		const damaged = conversationMemoryBinding("claude-code", "damaged-one");

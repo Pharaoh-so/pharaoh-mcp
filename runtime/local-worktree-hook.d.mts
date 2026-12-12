@@ -10,6 +10,7 @@ import type {
 	resumeHandoffEvidence,
 	verifyHandoffSourceTree,
 } from "../src/local/handoff-evidence.js";
+import type { RuntimeScope } from "./runtime-scope.mjs";
 
 /** Opaque identity of one initialized managed stdio connection. */
 export interface LocalRuntimeGeneration {
@@ -30,6 +31,8 @@ interface LocalWorktreeHookOptions {
 	onPrompt?(current: () => boolean): void;
 	/** Negotiated native client family. */
 	client: "claude-code" | "codex";
+	/** Verified launch scope. Omitted for legacy Global callers. */
+	scope?: RuntimeScope;
 	/** Local hash of the exact managed runtime and current sign-in. */
 	binding?: string;
 	/** Stable identity of the exact managed launch for ordinary native memory calls. */

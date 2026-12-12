@@ -16,8 +16,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
-import { onTestFinished } from "vitest";
+import { expect, onTestFinished } from "vitest";
 import { memoryActivePath, memoryClientRoot } from "../../project-memory/client-settings.mjs";
+import { memorySettingsPath, setMemoryInstallScope } from "../../project-memory/install-scope.mjs";
+import {
+	localWorktreeBinding,
+	nativeMemoryRuntimeBinding,
+	observeRuntimeGeneration,
+	releaseRuntimeGeneration,
+} from "../../runtime/local-worktree-hook.mjs";
+import { syncLocalWorktreeHooks } from "../../runtime/runtime-hooks.mjs";
+import { runtimeScopeArguments } from "../../runtime/runtime-scope.mjs";
+import { configureClients } from "../../src/client-install.js";
+import { resolveLocalCheckout } from "../../src/local/scope.js";
 import { installedLocalAnalyzer } from "../../src/local/worker-host.js";
 
 /** This package's project-memory files, which the hook compares runtimes against. */
@@ -43,9 +54,7 @@ export function handoffFixtureAnalyzer() {
 	return { analyzer, proxyRoot };
 }
 
-/** Compile the current host once, then start a fresh Node process for each native event. */
-export function handoffHookFixture(home: string) {
-	const { analyzer, proxyRoot } = handoffFixtureAnalyzer();
+function buildHookHost(home: string) {
 	const source = fileURLToPath(new URL("../../", import.meta.url));
 	const installed = join(home, "hook-fixture");
 	const dist = join(installed, "dist");
@@ -58,9 +67,17 @@ export function handoffHookFixture(home: string) {
 		platform: "node",
 		target: "node22",
 	});
-	for (const name of ["package.json", "node_modules", "runtime", "project-memory"]) {
+	for (const name of ["package.json", "node_modules", "project-memory"]) {
 		symlinkSync(join(source, name), join(installed, name));
 	}
+	return { source, installed, dist };
+}
+
+/** Compile the current host once, then start a fresh Node process for each native event. */
+export function handoffHookFixture(home: string) {
+	const { analyzer, proxyRoot } = handoffFixtureAnalyzer();
+	const { source, installed, dist } = buildHookHost(home);
+	symlinkSync(join(source, "runtime"), join(installed, "runtime"));
 	const runner = fileURLToPath(new URL("./handoff-hook-runner.mjs", import.meta.url));
 	const run = (event: Record<string, unknown>) =>
 		JSON.parse(
@@ -72,6 +89,73 @@ export function handoffHookFixture(home: string) {
 			}),
 		);
 	return { analyzer, run };
+}
+
+/** Run Claude's registered command with its real argv, stdin and checkout, in a made-up home. */
+export function claudeHookFixture(
+	home: string,
+	local: boolean,
+	credentials: { refresh_token: string; sse_url: string },
+) {
+	const client = "claude-code";
+	const { analyzer } = handoffFixtureAnalyzer();
+	const { source, installed, dist } = buildHookHost(home);
+	// Node resolves the hook's analysis module relative to the real script path.
+	cpSync(join(source, "runtime"), join(installed, "runtime"), { recursive: true });
+	cpSync(analyzer.root, join(home, "local-analyzer"), { recursive: true });
+	const root = join(home, "checkout");
+	const sibling = join(home, "sibling");
+	const env = { HOME: home, PATH: process.env.PATH };
+	for (const cwd of [root, sibling]) {
+		mkdirSync(cwd);
+		const git = (...args: string[]) => execFileSync("git", args, { cwd, env });
+		git("init", "-q");
+		git("remote", "add", "origin", "https://github.com/example/work.git");
+	}
+	const scopeFor = (root: string) =>
+		local ? { kind: "local" as const, root } : { kind: "global" as const };
+	const scope = scopeFor(root);
+	const entry = join(dist, "index.js");
+	const path = join(home, ".claude.json");
+	const launch = { command: process.execPath, args: [entry, ...runtimeScopeArguments(scope)] };
+	const options = { home, env, scope };
+	const [registration] = configureClients([{ client, path, cli: "claude" }], launch, options);
+	expect(registration.status).toBe("configured");
+	writeFileSync(join(home, ".pharaoh", "credentials.json"), JSON.stringify(credentials), {
+		mode: 0o600,
+	});
+	syncLocalWorktreeHooks(client, join(installed, "runtime/local-worktree-hook.mjs"), options);
+	const settings = memorySettingsPath(client, home, env, scope);
+	const { hooks } = JSON.parse(readFileSync(settings, "utf8"));
+	function run(input: Record<string, unknown>, cwd = root) {
+		const groups = hooks[String(input.hook_event_name)];
+		const group = groups.find(
+			({ matcher }: { matcher?: string }) =>
+				!matcher || new RegExp(matcher).test(String(input.tool_name)),
+		);
+		return execFileSync("/bin/sh", ["-c", group.hooks[0].command], {
+			cwd,
+			env,
+			encoding: "utf8",
+			timeout: 5_000,
+			input: JSON.stringify(input),
+		});
+	}
+	function connect(cwd = root) {
+		const scope = scopeFor(cwd);
+		setMemoryInstallScope(scope);
+		const resolveCheckout = (path: string) => resolveLocalCheckout(path, analyzer.reader);
+		const evidence = resolveCheckout(cwd);
+		if (evidence.kind !== "checkout") throw new Error("Unverified fixture checkout");
+		const binding = localWorktreeBinding(client, entry, credentials, scope);
+		const memoryRuntime = nativeMemoryRuntimeBinding(client, entry, scope);
+		const options = { home, resolveCheckout, memoryRuntime };
+		const generation = observeRuntimeGeneration(client, binding, evidence.checkout, options);
+		if (!generation) throw new Error("Unverified fixture connection");
+		onTestFinished(() => releaseRuntimeGeneration(generation));
+		return { ...options, client, binding, generation, scope } as const;
+	}
+	return { root, sibling, profile: path, run, connect };
 }
 
 /**
