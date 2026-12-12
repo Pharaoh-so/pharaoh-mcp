@@ -9,8 +9,8 @@ npm can include features that don't fit the Directory. In that case, prepare
 a curated candidate ref. Submit only `plugins/pharaoh` and keep local installer
 hooks out of that folder.
 
-Compare the bundle with the last published commit in the portal. For each
-update, set a valid version in `plugin.json` above the published version.
+For updates, compare the bundle with the last published commit in the portal
+and set a valid version in `plugin.json` above the published version.
 Record the final commit's full SHA.
 
 ## Review the exact commit
@@ -18,11 +18,12 @@ Record the final commit's full SHA.
 1. In GitHub Actions, open [Claude directory review](../.github/workflows/claude-directory-review.yml).
    Choose **Run workflow** on `main`.
 
-2. Enter the final SHA in `candidate` (required). For updates, supply the
-   last published SHA in `prior` (optional). Start the run.
+2. Enter the final SHA in `candidate` (required). Leave the optional `prior`
+   field blank for a first submission. For an update, enter the last published SHA.
+   Start the run.
 
 3. Download the JSON artifact and open `claude-directory.json`. Verify the
-   candidate and prior SHAs, reviewer commit, plugin tree ID, validator version,
+   candidate SHA, reviewer commit, plugin tree ID, validator version,
    and current [policy](../.github/claude-directory/policy.json) and
    [rubric](../.github/claude-directory/review.md) versions from trusted `main`.
 
@@ -30,7 +31,9 @@ The read-only workflow cannot control who moves a branch or tag.
 
 | Report | Action |
 | --- | --- |
-| Wrong commit, missing evidence or failed check | Hold the update. Keep one report with the file, rule, evidence, owner and fix. |
+| First submission | Expect no `report.prior` field and an `impact.kind` of `"no-comparison"`. Continue to specialist review if all other checks pass. |
+| Update | Hold the update unless `report.prior` identifies the supplied SHA and the report includes a valid fingerprint comparison. |
+| Wrong commit, missing required evidence or failed check | Hold the submission. Keep one report with the file, rule, evidence, owner and fix. |
 | Matching fingerprints | Skip version-only releases. Check findings for repository attributes that affect the archive. |
 | Different fingerprints | Inspect the changed files and resolve warnings before specialist review. |
 
