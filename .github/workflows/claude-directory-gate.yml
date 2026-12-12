@@ -1,0 +1,121 @@
+name: Review Claude Directory release
+
+on:
+  pull_request:
+    branches: [claude-directory]
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    uses: Pharaoh-so/pharaoh-mcp/.github/workflows/claude-directory-review.yml@e0657555844fac8ef3d01d7294715f79e982d089
+    with:
+      candidate: ${{ github.event.pull_request.head.sha }}
+      prior: ${{ github.event.pull_request.base.sha }}
+
+  # Only a ruleset that pins this workflow outside the PR (or an independent App)
+  # can enforce it. A check name alone does not identify the workflow.
+  gate:
+    name: Claude Directory release gate
+    needs: review
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # A skipped required job can count as green. Never skip this job.
+      - name: Require a successful review
+        env:
+          RESULT: ${{ needs.review.result }}
+        run: test "$RESULT" = success
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: claude-directory-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/receipts
+      - name: Load only the trusted verifier from public main
+        working-directory: ${{ runner.temp }}
+        run: |
+          git clone --no-checkout --branch main https://github.com/Pharaoh-so/pharaoh-mcp.git verifier
+          cd verifier
+          git restore --source=HEAD --worktree -- scripts/review-claude-directory.mjs .github/claude-directory/{policy.json,review.md}
+      - name: Match the report to this pull request
+        working-directory: ${{ runner.temp }}/verifier
+        env:
+          CANDIDATE: ${{ github.event.pull_request.head.sha }}
+          PRIOR: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PIN: e0657555844fac8ef3d01d7294715f79e982d089
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { execFileSync } from "node:child_process";
+          import { readdirSync, readFileSync } from "node:fs";
+          import { join } from "node:path";
+          import { review } from "./scripts/review-claude-directory.mjs";
+
+          const { RUNNER_TEMP, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, CANDIDATE, PRIOR, PIN } = process.env;
+          const receipts = join(RUNNER_TEMP, "receipts");
+          const names = readdirSync(receipts);
+          assert.equal(names.length, 1, "Expected exactly one review for this attempt");
+          const prefix = `claude-directory-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-`;
+          assert.match(names[0], new RegExp(`^${prefix}[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$`));
+          const report = JSON.parse(readFileSync(join(receipts, names[0], "claude-directory.json")));
+          assert.equal(report.artifact, names[0]);
+          assert.equal(report.workflow, PIN);
+          assert.equal(report.status, "pass");
+          assert.deepEqual(report.findings, []);
+          assert.ok(!Object.hasOwn(report, "failure") && !Object.hasOwn(report, "priorFailure"));
+          assert.match(report.reviewer, /^[0-9a-f]{40}$/);
+          assert.equal(execFileSync("git", ["cat-file", "-t", report.reviewer], { encoding: "utf8" }).trim(), "commit");
+          // npm may have advanced main. Its reviewed inputs must still be identical.
+          execFileSync("git", ["merge-base", "--is-ancestor", report.reviewer, "HEAD"]);
+          execFileSync("git", ["diff", "--quiet", report.reviewer, "HEAD", "--",
+            "scripts/review-claude-directory.mjs", ".github/claude-directory/policy.json",
+            ".github/claude-directory/review.md", ".github/workflows/claude-directory-review.yml"]);
+
+          const v = report.validator;
+          assert.equal(v.status, "pass");
+          assert.equal(v.exitCode, 0);
+          assert.equal(v.directory.profile, "directory");
+          assert.equal(v.directory.incomplete, false);
+          assert.equal(v.directory.failure, null);
+          for (const items of [v.errors, v.warnings, v.directory.findings, v.directory.undecided]) {
+            assert.deepEqual(items, []);
+          }
+          // Recompute the two inventories and their fingerprints from Git. Reuse only
+          // the pinned workflow's CLI verdict, so the validator runs once per review.
+          const expected = review({ candidate: CANDIDATE, prior: PRIOR, validate(_blobs, policy) {
+            assert.equal(v.platform, "linux-x64");
+            assert.equal(v.version, policy.version);
+            assert.equal(v.integrity, policy.integrity[v.platform]);
+            return { status: v.status };
+          } });
+          assert.equal(expected.status, "pass", expected.failure);
+          for (const key of ["scriptSha256", "rules", "rubric", "impact"]) {
+            assert.deepEqual(report[key], expected[key], key);
+          }
+          for (const key of ["candidate", "prior"]) {
+            assert.match(report[key].fingerprint, /^[0-9a-f]{64}$/);
+            for (const field of ["sha", "tree", "pluginTree", "files", "directories", "version", "fingerprint"]) {
+              assert.deepEqual(report[key][field], expected[key][field], `${key}.${field}`);
+            }
+          }
+          // Update the caller through reviewed main before promoting it.
+          const caller = ".github/workflows/claude-directory-gate.yml";
+          const entry = ref => execFileSync("git", ["ls-tree", ref, "--", caller], { encoding: "utf8" });
+          const trusted = entry("HEAD");
+          assert.match(trusted, /^100644 blob /);
+          assert.equal(entry(CANDIDATE), trusted, "Promotion caller differs from public main");
+          // A rerun reuses the original event. Reject it if either public ref moved.
+          const head = `refs/pull/${process.env.PR_NUMBER}/head`;
+          const base = "refs/heads/claude-directory";
+          const current = execFileSync("git", ["ls-remote", "--refs", "--exit-code", "origin", head, base],
+            { encoding: "utf8" }).trim().split("\n");
+          assert.deepEqual(current.sort(), [`${CANDIDATE}\t${head}`, `${PRIOR}\t${base}`].sort(),
+            "PR head or release branch moved. Request a new pull request event.");
+          NODE

@@ -3,10 +3,12 @@ name: Claude directory review
 on:
   pull_request:
     paths:
+      - .github/workflows/claude-directory-gate.yml
       - .github/workflows/claude-directory-review.yml
       - .github/claude-directory/**
       - scripts/review-claude-directory.mjs
       - test/claude-directory.test.mjs
+      - test/claude-directory-gate.test.mjs
   workflow_dispatch:
     inputs:
       candidate:
@@ -42,7 +44,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
-      - run: node --test test/claude-directory.test.mjs
+      - run: node --test test/claude-directory.test.mjs test/claude-directory-gate.test.mjs
 
   directory:
     if: github.event_name != 'pull_request' || inputs.candidate != '' || !startsWith(github.workflow_ref, 'Pharaoh-so/pharaoh-mcp/.github/workflows/claude-directory-review.yml@')
