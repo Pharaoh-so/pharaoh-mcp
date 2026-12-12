@@ -620,6 +620,59 @@ test("checkout scope helpers require the complete source-bound group only once i
 	}
 });
 
+const handoffCatalog = [
+	"runtime/handoff-tasks.mjs",
+	"runtime/handoff-tasks.d.mts",
+	"runtime/handoff-picker.mjs",
+	"runtime/handoff-picker.d.mts",
+];
+const handoffChat = ["handoff-app.html"];
+const handoffManager = ["runtime/handoff-manager.mjs", "runtime/handoff-workers.mjs"];
+
+test("Handoff catalog and picker ship together from verified source", () => {
+	assertSourceBoundAssets(
+		handoffCatalog,
+		/Missing Handoff catalog npm assets/,
+		"runtime/handoff-picker-extra.mjs",
+	);
+});
+
+test("Handoff chat ships only the verified app", () => {
+	assertSourceBoundAssets(handoffChat, /Missing Handoff chat npm assets/, "handoff-app-extra.html");
+});
+
+test("Handoff manager and workers ship together from verified source", () => {
+	assertSourceBoundAssets(
+		handoffManager,
+		/Missing Handoff manager npm assets/,
+		"runtime/handoff-workers-extra.mjs",
+	);
+});
+
+test("Handoff groups can ship independently and cannot hide a missing group", () => {
+	for (const groups of [
+		[],
+		[handoffCatalog],
+		[handoffChat],
+		[handoffManager],
+		[handoffCatalog, handoffChat],
+		[handoffCatalog, handoffManager],
+		[handoffChat, handoffManager],
+		[handoffCatalog, handoffChat, handoffManager],
+	]) {
+		const complete = [...paths, ...groups.flat()];
+		verifyPackPaths(complete, [], complete);
+		for (const group of groups) {
+			const partial = complete.filter((path) => !group.includes(path));
+			assert.throws(
+				() => verifyPackPaths(complete, [], partial),
+				/incomplete in the verified source/,
+			);
+			assert.throws(() => verifyPackPaths(partial, [], complete), /Missing Handoff .* npm assets/);
+		}
+	}
+});
+
 test("Handoff move is optional and requires the complete source-bound package", () => {
 	assertSourceBoundAssets(
 		[
