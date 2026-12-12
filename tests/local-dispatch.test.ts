@@ -216,17 +216,29 @@ process.once("message", ({ operation, files }) => {
 		}
 	});
 
-	it("defaults to local for a matching checkout and accepts a verified native claim", () => {
-		const route = {
-			kind: "local",
-			checkout,
-			query: { entity: "src/local.ts:privateEdit", entityType: "function", depth: 3 },
-		};
-		expect(selectBlastRoute(name, query, local, noMarker)).toEqual(route);
-		expect(selectBlastRoute(name, { ...query, format: "text" }, local, noMarker)).toEqual(route);
-		expect(
-			selectBlastRoute(name, { ...query, local_context: "a".repeat(43) }, hosted, () => checkout),
-		).toEqual(route);
+	const proof = "a".repeat(43);
+	const rowsRequest = { ...query, scope: "local", format: "rows", depth: 1, calls_only: true };
+	const textQuery = { entity: query.entity, entityType: "function", depth: 3 };
+	describe.each([
+		[query, textQuery],
+		[{ ...query, format: "text" }, textQuery],
+		[rowsRequest, { ...textQuery, depth: 1, oneHop: true }],
+	])("local routing for %j", (request, expected) => {
+		const route = { kind: "local", checkout, query: expected };
+		const refused = { kind: "refused", code: "invalid_local_request" };
+		it.each([
+			["", route],
+			["work:", route],
+			["example/work:", route],
+			["Example/Work:", route],
+			["other:", refused],
+			["other/work:", refused],
+		])("checks prefix %j for CLI and verified MCP", (prefix, result) => {
+			const args = { ...request, entity: prefix + query.entity };
+			const cli = selectBlastRoute(name, args, local, noMarker);
+			const mcp = selectBlastRoute(name, { ...args, local_context: proof }, hosted, () => checkout);
+			expect({ cli, mcp }).toEqual({ cli: result, mcp: result });
+		});
 	});
 
 	it("refuses rows, every caller-set option and calls_only for a verified local checkout", () => {
@@ -244,28 +256,10 @@ process.once("message", ({ operation, files }) => {
 			});
 	});
 
-	it("routes explicitly local exact one-hop invocation rows through the verified checkout", () => {
-		const request = { ...query, scope: "local", format: "rows", depth: 1, calls_only: true };
-		expect(selectBlastRoute(name, request, local, noMarker)).toEqual({
-			kind: "local",
-			checkout,
-			query: { entity: query.entity, entityType: "function", depth: 1, oneHop: true },
-		});
-		const proof = "a".repeat(43);
+	it("refuses unverified or invalid local one-hop rows", () => {
 		expect(
-			selectBlastRoute(name, { ...request, local_context: proof }, hosted, () => checkout),
-		).toMatchObject({ kind: "local" });
-		for (const prefix of ["work", "Example/Work"]) {
-			expect(
-				selectBlastRoute(
-					name,
-					{ ...request, entity: `${prefix}:${query.entity}` },
-					local,
-					noMarker,
-				),
-			).toMatchObject({ kind: "local", query: { entity: query.entity } });
-		}
-		expect(selectBlastRoute(name, { ...request, local_context: proof }, hosted, noMarker)).toEqual({
+			selectBlastRoute(name, { ...rowsRequest, local_context: proof }, hosted, noMarker),
+		).toEqual({
 			kind: "refused",
 			code: "unverified_worktree",
 		});
@@ -277,7 +271,7 @@ process.once("message", ({ operation, files }) => {
 			{ entity_type: "file" },
 			{ and_targets: ["src/other.ts:other"] },
 		]) {
-			expect(selectBlastRoute(name, { ...request, ...fields }, local, noMarker).kind).toBe(
+			expect(selectBlastRoute(name, { ...rowsRequest, ...fields }, local, noMarker).kind).toBe(
 				"refused",
 			);
 		}

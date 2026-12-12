@@ -10,7 +10,11 @@ import {
 	requestHandoffCount,
 	requestHandoffMirror,
 } from "../../project-memory/memory-api.mjs";
-import { runHook, runQuotaCommand } from "../../runtime/local-worktree-hook.mjs";
+import {
+	handleLocalWorktreeHook,
+	runHook,
+	runQuotaCommand,
+} from "../../runtime/local-worktree-hook.mjs";
 
 const { worktreeHookAnalysis } = process.argv[2]
 	? await import(pathToFileURL(process.argv[2]).href)
@@ -30,6 +34,7 @@ const {
 	proxyRoot,
 	repoAccessEpoch = 1,
 } = JSON.parse(readFileSync(0, "utf8"));
+
 const analyzer = worktreeHookAnalysis.installedLocalAnalyzer(
 	proxyRoot ?? process.env.PHARAOH_HANDOFF_FIXTURE_PROXY,
 );
@@ -43,6 +48,8 @@ const expectedPriority =
 const hostedRequests = [];
 let hostedCount;
 let callerSnapshotTime;
+let deliveryRace;
+let invalidated = false;
 const hostedFile = join(home, ".pharaoh", "fixture-handoff-hosted.json");
 const scope = {
 	actor,
@@ -100,6 +107,22 @@ const loadAnalysis = async () => ({
 		worktreeHookAnalysis.resolveLocalCheckout(cwd, reader ?? analyzer.reader, deadline),
 	verifiedCodingClients: (options) =>
 		worktreeHookAnalysis.verifiedCodingClients({ ...options, home, env: {} }),
+	readHandoffCheckout(...args) {
+		const live = worktreeHookAnalysis.readHandoffCheckout(...args);
+		// Invalidate after the synchronous open completes, before handoffTurn delivers it.
+		if (deliveryRace && !invalidated) {
+			invalidated = true;
+			queueMicrotask(() => {
+				if (plan === "expired-analysis") performance.now = () => Number.MAX_SAFE_INTEGER;
+				else
+					handleLocalWorktreeHook(
+						{ ...input, turn_id: "new-turn", prompt_id: "new-turn", prompt: "Made-up new turn" },
+						{ home, client },
+					);
+			});
+		}
+		return live;
+	},
 	async resumeHandoffEvidence(...args) {
 		if (plan === "changed-during-analysis") {
 			const path = join(input.cwd, "target.ts");
@@ -119,6 +142,7 @@ const loadAnalysis = async () => ({
 			}
 		}
 		const evidence = await worktreeHookAnalysis.resumeHandoffEvidence(...args);
+		deliveryRace = ["expired-analysis", "superseded-analysis"].includes(plan);
 		if (plan === "fixture-timestamp-analysis")
 			return { ...evidence, capturedAt: Date.UTC(2030, 0, 1) };
 		callerSnapshotTime = evidence.capturedAt;
@@ -126,6 +150,7 @@ const loadAnalysis = async () => ({
 			execFileSync("git", ["switch", "-qc", "fixture-churn"], { cwd: input.cwd });
 		if (plan === "new-head-after-analysis") {
 			const result = await runHook(client, loadAnalysis, {
+				handoffFetch,
 				home,
 				env: {},
 				argv: [],
@@ -157,37 +182,46 @@ const loadAnalysis = async () => ({
 					fetcher: hostedFetch("count"),
 				})
 		: undefined,
-	handoffAuthority: (repo, credentials, options) =>
-		requestHandoffAuthority(repo, credentials, {
-			...options,
-			fetcher: async (url, request) => {
-				authorityRequests++;
-				if (authorityDelay) await delay(authorityDelay, undefined, { signal: request.signal });
-				assert.equal(String(url), "https://mcp.pharaoh.so/api/project-memory/handoff/authority");
-				assert.equal(request.redirect, "error");
-				assert.deepEqual(JSON.parse(request.body), { repo: "example/handoff-fixture" });
-				assert.equal(request.headers.Authorization, "Bearer fixture-access");
-				assert.equal(request.headers["X-Pharaoh-Handoff-Priority"], expectedPriority);
-				if (
-					plan === "access-revoked" ||
-					(plan === "confirmation-revoked" && authorityRequests === 2)
-				)
-					return Response.json({ error: "access_revoked" }, { status: 404 });
-				if (plan === "authority-unavailable") return new Response(null, { status: 503 });
-				if (plan === "revoked") return new Response(null, { status: 404 });
-				if (plan === "confirmation-unavailable" && authorityRequests === 2)
-					return new Response(null, { status: 503 });
-				return Response.json({
-					...scope,
-					canOpen:
-						plan === "premium" ||
-						plan === "trial" ||
-						plan === "confirmation-revoked" ||
-						plan.includes("-analysis"),
-				});
-			},
-		}),
+	handoffAuthority(repo, credentials, options) {
+		assert.equal(typeof options.fetcher, "function");
+		const fetcher = quota ? handoffFetch : options.fetcher;
+		return requestHandoffAuthority(repo, credentials, { ...options, fetcher });
+	},
 });
+
+async function handoffFetch(url, request) {
+	authorityRequests++;
+	if (authorityDelay) await delay(authorityDelay, undefined, { signal: request.signal });
+	assert.equal(String(url), "https://mcp.pharaoh.so/api/project-memory/handoff/authority");
+	assert.equal(request.redirect, "error");
+	assert.deepEqual(JSON.parse(request.body), { repo: "example/handoff-fixture" });
+	assert.equal(request.headers.Authorization, "Bearer fixture-access");
+	assert.equal(request.headers["X-Pharaoh-Handoff-Priority"], expectedPriority);
+	if (plan === "timeout") throw new DOMException("made-up private error", "TimeoutError");
+	if (plan === "rejected") return new Response(null, { status: 401 });
+	if (plan === "limited" || (plan === "limited-analysis" && authorityRequests === 2))
+		return new Response(null, { status: 429 });
+	if (plan === "private-error")
+		return Response.json(
+			{ error: "locked", message: "made-up private error in /private/fixture" },
+			{ status: 403 },
+		);
+	if (plan === "access-revoked" || (plan === "confirmation-revoked" && authorityRequests === 2))
+		return Response.json({ error: "access_revoked" }, { status: 404 });
+	if (plan === "authority-unavailable") return new Response(null, { status: 503 });
+	if (plan === "incomplete") return Response.json({ ...scope });
+	if (plan === "revoked") return new Response(null, { status: 404 });
+	if (plan === "confirmation-unavailable" && authorityRequests === 2)
+		return new Response(null, { status: 503 });
+	return Response.json({
+		...scope,
+		canOpen:
+			plan === "premium" ||
+			plan === "trial" ||
+			plan === "confirmation-revoked" ||
+			plan.includes("-analysis"),
+	});
+}
 let result;
 if (quota) {
 	const chunks = [];
@@ -208,6 +242,7 @@ if (quota) {
 	assert.deepEqual(Buffer.concat(chunks), bytes);
 } else {
 	result = await runHook(client, loadAnalysis, {
+		handoffFetch,
 		home,
 		env: {},
 		readInput: async () => input,
@@ -216,6 +251,7 @@ if (quota) {
 	});
 }
 
+if (["expired-analysis", "superseded-analysis"].includes(plan)) assert(invalidated);
 process.stdout.write(
 	JSON.stringify({
 		denied: result?.hookSpecificOutput?.permissionDecisionReason,

@@ -128,7 +128,7 @@ function parseQuery(
 		const parts = entity.split(":");
 		if (parts.length === 3 && matchesCheckout(parts[0], checkout)) parts.shift();
 		if (parts.length !== 2 || !repoRelativePath(parts[0]) || !parts[1]) return undefined;
-		if (oneHop) selector = parts.join(":");
+		selector = parts.join(":");
 	}
 	if (oneHop && !entity.includes(":")) return undefined;
 	return {
