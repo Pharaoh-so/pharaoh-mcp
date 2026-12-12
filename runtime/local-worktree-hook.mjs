@@ -710,6 +710,12 @@ function claimedTool(input) {
 		return "blast";
 }
 
+// Claude reports the registration source. A Global launch can also run inside a checkout.
+function matchesClaudeServer(server, scope) {
+	const source = scope?.kind === "local" ? "local" : "user";
+	return server?.name === "pharaoh" && server.source === source;
+}
+
 function preToolMemory(directory, input, options, session, turn) {
 	const { client, memoryRuntime, home, now, resolveCheckout } = options;
 	const memoryBinding = conversationMemoryBinding(client, nativeIdentifier(input.session_id));
@@ -723,8 +729,7 @@ function preToolMemory(directory, input, options, session, turn) {
 	// user configured another transport or has no managed runtime to prove.
 	if (
 		!SHA.test(memoryRuntime ?? "") ||
-		(client === "claude-code" &&
-			(input.mcp_server?.name !== "pharaoh" || input.mcp_server?.source !== "user"))
+		(client === "claude-code" && !matchesClaudeServer(input.mcp_server, options.scope))
 	)
 		return;
 	const evidence = typeof input.cwd === "string" ? resolveCheckout(input.cwd) : undefined;
@@ -779,8 +784,7 @@ function preTool(directory, input, options, session, turn) {
 		typeof token !== "string" ||
 		!TOKEN.test(token) ||
 		(probe ? Object.keys(args).length !== 1 : !digest || args.scope === "hosted") ||
-		(client === "claude-code" &&
-			(input.mcp_server?.name !== "pharaoh" || input.mcp_server?.source !== "user"))
+		(client === "claude-code" && !matchesClaudeServer(input.mcp_server, options.scope))
 	)
 		return deny();
 
@@ -2015,6 +2019,7 @@ export async function runHook(
 			if (analysis.handoffAuthority && registered) invalidated = { nativeSession, epoch };
 		},
 		client,
+		scope,
 		binding,
 		memoryRuntime: registered ? nativeMemoryRuntimeBinding(client, entry, scope) : undefined,
 		resolveCheckout: resolveLocalCheckout,
