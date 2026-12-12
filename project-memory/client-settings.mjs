@@ -3,6 +3,8 @@
  * read. A leaf: it imports only Node built-ins, so preferences.mjs and
  * user-target.mjs can share it without importing each other.
  */
+
+import { createHash } from "node:crypto";
 import {
 	closeSync,
 	constants,
@@ -13,18 +15,26 @@ import {
 	readFileSync,
 	readSync,
 } from "node:fs";
-import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export const MEMORY_HOOK_CLIENTS = ["claude-code", "codex"];
 
 export function readHookSettings(path, storage) {
+	try {
+		return readSettings(path, storage, 512 * 1024);
+	} catch (error) {
+		if (error.code === "ENOENT") return {};
+		throw error;
+	}
+}
+
+function readSettings(path, storage, limit) {
 	let fd;
 	try {
 		if (storage) storage.privatePath(dirname(path), true);
 		const info = storage ? storage.privatePath(path, false) : lstatSync(path);
-		if (!info.isFile() || (!storage && info.uid !== process.getuid?.()) || info.size > 512 * 1024)
+		if (!info.isFile() || (!storage && info.uid !== process.getuid?.()) || info.size > limit)
 			throw new Error("Expected a regular owner-controlled hook settings file.");
 		if (!storage) return JSON.parse(readFileSync(path, "utf8"));
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -35,9 +45,6 @@ export function readHookSettings(path, storage) {
 		const length = readSync(fd, bytes, 0, bytes.length, 0);
 		if (length !== opened.size) throw new Error("Hook settings changed during inspection.");
 		return JSON.parse(bytes.toString("utf8", 0, length));
-	} catch (error) {
-		if (error.code === "ENOENT") return {};
-		throw error;
 	} finally {
 		if (fd !== undefined) closeSync(fd);
 	}
@@ -55,7 +62,44 @@ export function memoryActivePath(root, scope) {
 }
 
 export function readActiveMemoryClients(home = homedir(), scope) {
-	return readActivePath(memoryClientRoot(home), memoryActivePath(memoryClientRoot(home), scope));
+	return readActivePath(memoryActivePath(memoryClientRoot(home), scope));
+}
+
+/** Startup and delivery must never treat one bad entry as an absent client. */
+export function readMemoryActivations(home = homedir(), scope) {
+	const root = memoryClientRoot(home);
+	return {
+		global: readActivePath(memoryActivePath(root), true),
+		local: scope?.kind === "local" ? readActivePath(memoryActivePath(root, scope), true) : {},
+	};
+}
+
+/** The verified checkout can transition its existing Global and Local receipts
+ * one launch at a time. Neither launch can change the other scope's hooks.
+ * Every unopened checkout must remain compatible with a Global change. */
+export function assertMemoryActivationCompatible(home, scope, next, transition) {
+	const root = memoryClientRoot(home);
+	const checkoutPath =
+		transition && memoryActivePath(root, { kind: "local", root: transition.root });
+	const check = (other, localPath) => {
+		for (const client of MEMORY_HOOK_CLIENTS) {
+			if (!next[client] || !other[client] || next[client] === other[client]) continue;
+			const previous = transition?.active[client];
+			if (previous && previous !== next[client] && localPath === checkoutPath) continue;
+			throw new Error("Global and Local memory runtimes would differ.");
+		}
+	};
+	if (scope?.kind === "local")
+		return check(readActivePath(memoryActivePath(root), true), memoryActivePath(root, scope));
+	if (!lstatSync(root, { throwIfNoEntry: false })) return;
+	privatePreferencesPath(root, true);
+	for (const name of readdirSync(root)) {
+		if (!name.startsWith("active-local-") || !name.endsWith(".json")) continue;
+		if (!/^active-local-[a-f0-9]{64}\.json$/.test(name))
+			throw new Error("Unknown Local memory activation.");
+		const path = join(root, name);
+		check(readActivePath(path, true, true), path);
+	}
 }
 
 /** Whether another installation shares this client's diagnostic consent and queue. */
@@ -66,31 +110,30 @@ export function hasOtherActiveMemoryClient(client, home = homedir(), scope) {
 		return readdirSync(root).some((name) => {
 			if (!/^(?:active|active-local-[a-f0-9]{64})\.json$/.test(name)) return false;
 			const path = join(root, name);
-			return path !== current && Boolean(readActivePath(root, path)[client]);
+			return path !== current && Boolean(readActivePath(path)[client]);
 		});
 	} catch {
 		return false;
 	}
 }
 
-function readActivePath(root, path) {
+function readActivePath(path, strict = false, required = false) {
 	try {
-		const directory = lstatSync(root);
-		if (!directory.isDirectory() || directory.uid !== process.getuid?.() || directory.mode & 0o077)
-			return {};
-		const file = lstatSync(path);
-		if (!file.isFile() || file.uid !== process.getuid?.() || file.mode & 0o077 || file.size > 512)
-			return {};
-		const active = JSON.parse(readFileSync(path, "utf8"));
-		return Object.fromEntries(
-			MEMORY_HOOK_CLIENTS.flatMap((client) => {
-				const digest = active?.[client];
-				return typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest)
-					? [[client, digest]]
-					: [];
-			}),
+		const active = readSettings(path, { privatePath: privatePreferencesPath }, 512);
+		if (!active || typeof active !== "object" || Array.isArray(active))
+			throw new Error("Unknown memory activation format.");
+		const entries = Object.entries(active);
+		const valid = entries.filter(
+			([client, digest]) =>
+				MEMORY_HOOK_CLIENTS.includes(client) &&
+				typeof digest === "string" &&
+				/^[a-f0-9]{64}$/.test(digest),
 		);
-	} catch {
+		if (strict && (!entries.length || valid.length !== entries.length))
+			throw new Error("Invalid memory activation entry.");
+		return Object.fromEntries(valid);
+	} catch (error) {
+		if (strict && (required || error.code !== "ENOENT")) throw error;
 		return {};
 	}
 }

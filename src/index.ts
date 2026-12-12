@@ -50,7 +50,12 @@ import { handleRefreshFailure, tryMidSessionRefresh } from "./lifecycle.js";
 import { updateMemoryHint } from "./memory-hint.js";
 import { NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
-import { type ProxyServer, startInAuthRequiredMode, startInSseMode } from "./proxy-server.js";
+import {
+	managedMemoryRepair,
+	type ProxyServer,
+	startInAuthRequiredMode,
+	startInSseMode,
+} from "./proxy-server.js";
 import { loadAndRefresh } from "./refresh.js";
 import { getPackageVersion, launcherInfo, runningEntry } from "./version.js";
 
@@ -895,6 +900,20 @@ async function runProxy(
 	const scope = await proxyScope(args);
 	setMemoryInstallScope(scope);
 	const outcome = await loadAndRefresh(server);
+	// Direct registrations keep the existing single-client installer. Only
+	// the signed launcher can establish a release to repair across clients.
+	const memoryRepair = launcherInfo()
+		? managedMemoryRepair({
+				server,
+				serverArgv,
+				args,
+				entry: fileURLToPath(import.meta.url),
+				feedClient,
+				feedRegistration,
+				scope,
+			})
+		: undefined;
+	await memoryRepair?.run(outcome?.ok ? outcome.creds : null);
 	const nativeFeed =
 		feedClient && feedRegistration
 			? new NativeFeedRuntime({
@@ -911,7 +930,7 @@ async function runProxy(
 	// Both cases: start in auth-required mode, wait for the user to complete
 	// device flow, then swap to SSE via the onAuthorized callback.
 	if (outcome === null || (!outcome.ok && outcome.action === "reauth")) {
-		await serveUntilAuthorized(server, scope, nativeFeed);
+		await serveUntilAuthorized(server, scope, nativeFeed, memoryRepair);
 		return;
 	}
 
@@ -923,7 +942,7 @@ async function runProxy(
 		handleRefreshFailure(outcome.action, outcome.message);
 		return; // unreachable — handleRefreshFailure calls process.exit
 	}
-	await serveSignedIn(outcome.creds, server, scope, nativeFeed);
+	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair);
 }
 
 /**
@@ -1013,6 +1032,7 @@ async function serveUntilAuthorized(
 	server: string,
 	scope: InstallScope | undefined,
 	nativeFeed: NativeFeedRuntime | undefined,
+	memoryRepair?: ReturnType<typeof managedMemoryRepair>,
 ): Promise<void> {
 	// The callback closure captures `proxy` via the destructured `const`
 	// binding declared below. The closure is only invoked once authorization
@@ -1021,6 +1041,7 @@ async function serveUntilAuthorized(
 	const { proxy } = await startInAuthRequiredMode(server, {
 		nativeFeed,
 		scope,
+		memoryRepair,
 		onAuthorized: async (creds) => {
 			printLines("Pharaoh: authenticated — swapping to SSE backend.");
 			await useSse(proxy, creds);
@@ -1040,17 +1061,18 @@ async function serveSignedIn(
 	server: string,
 	scope: InstallScope | undefined,
 	nativeFeed: NativeFeedRuntime | undefined,
+	memoryRepair?: ReturnType<typeof managedMemoryRepair>,
 ): Promise<void> {
 	printLines(`Pharaoh: token valid for ${formatTtl(creds.expires_at)} — connecting`);
 	activeCreds = creds;
-	const proxy = await startInSseMode(creds, scope, nativeFeed);
-	proxy.setMemoryCredentials(creds);
+	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair);
+	if (!memoryRepair) await proxy.setMemoryCredentials(creds);
 	// Sign-ins from before project memory have no hint: ask once, in the background.
 	void updateMemoryHint(server, {
 		background: true,
-		onPartial: (partial) => proxy.setMemoryCredentials(partial),
+		onPartial: (partial) => void proxy.setMemoryCredentials(partial),
 	})
-		.then((updated) => updated && proxy.setMemoryCredentials(updated))
+		.then((updated) => (updated ? proxy.setMemoryCredentials(updated) : undefined))
 		// ALLOWED-CATCH: the memory check is optional; MCP keeps working without it
 		.catch(() => {});
 	await waitForProxyLifetime(proxy, server);
@@ -1167,7 +1189,7 @@ async function useSse(proxy: ProxyServer, creds: Credentials): Promise<void> {
 	await proxy.setBackend(createSseBackend(creds.sse_url, creds.access_token));
 	activeCreds = creds;
 	proxy.setNativeFeedCredentials(creds);
-	proxy.setMemoryCredentials(creds);
+	await proxy.setMemoryCredentials(creds);
 }
 
 /**
@@ -1176,6 +1198,7 @@ async function useSse(proxy: ProxyServer, creds: Credentials): Promise<void> {
  * reauth and first-missing-creds recovery.
  */
 async function swapToAuthRequired(proxy: ProxyServer, server: string): Promise<void> {
+	await proxy.setMemoryCredentials(null);
 	const gateway = createGateway({ server });
 	const authBackend = new AuthRequiredBackend(gateway, async () => {
 		const fresh = gateway.getCredentials();

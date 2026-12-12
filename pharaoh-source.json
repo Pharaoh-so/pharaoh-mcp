@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "c97cc57a46acbb5e4d91e59d2ef3647c3a39b657",
-  "payloadSha256": "5cee908a97e93024e52db070714c610869157b94e414b8d7d8f6b36681b2844d",
+  "commit": "83e6d6aa3fd462d62422b262ccd562ae059f85fa",
+  "payloadSha256": "0af0a32efb2dfdc5d5c906820e7d03be3c90105bdea742c9b33a2ac9a7cdbe9e",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -21,7 +21,7 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "221677d9d99b31153a0c439aa986bd9cab8f741fe2aa218243512d0e476b2185",
+      "sha256": "68881a6a99af72da3a2bacf3558230a5b028fe118ddef08c37fc901def294bb4",
       "mode": "100644"
     },
     {
@@ -51,7 +51,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "a0a5f24dc7908a5d2b3d9fb7c9688234d47d33d0bb4daa8018d3851e6a8c7705",
+      "sha256": "ca0320cf6853d37e61b45c6f13a726c867d0e0a7f37f95a7f76d807159473000",
       "mode": "100644"
     },
     {
@@ -86,7 +86,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "667bcd2af40a01ce8d3d5bdb156b7312feeaf420c0ac901ef03887af55279127",
+      "sha256": "afe32a1e68a29d3b91040e495195c2467598bfed784f8cf536b05449fc90b132",
       "mode": "100644"
     },
     {
@@ -121,7 +121,7 @@
     },
     {
       "path": "project-memory/change-review-plugin.mjs",
-      "sha256": "4b17928e594eca28d24f1a86205e51580ac0be69b8ef309bedc347cbd0d2be46",
+      "sha256": "358f1b2a7c9842df163fcab3fc591c8cad38bab7153c8e655c947460725720a9",
       "mode": "100644"
     },
     {
@@ -146,7 +146,7 @@
     },
     {
       "path": "project-memory/client-settings.mjs",
-      "sha256": "37092c3d4960fa900c949d1c87d28b5e052ccd371e08141ad9ab2e5966fb20a5",
+      "sha256": "6d911b9daf9f824039819b7f49f9f7c9afa0ecc87f70144cebe4a6a1235efd51",
       "mode": "100644"
     },
     {
@@ -191,7 +191,7 @@
     },
     {
       "path": "project-memory/hook-config.mjs",
-      "sha256": "fa5f74c0b44d03bd19237ab7207e3a453bdf5e082ae459f457a7955f6d31e337",
+      "sha256": "3f61f915c1d759c361565d5397023b45e1291c72e0a6df740710208bf1597e02",
       "mode": "100644"
     },
     {
@@ -246,17 +246,17 @@
     },
     {
       "path": "project-memory/preferences.mjs",
-      "sha256": "ba4128ea9e454c8b89597386746e74a0ea6c1c5f18507b07d9e926821a217377",
+      "sha256": "330cd8d69fa5ae4a80ca5f92bca55f68e230713fbb7f3b5dfb295d6d14ef336c",
       "mode": "100644"
     },
     {
       "path": "project-memory/setup.d.mts",
-      "sha256": "ea5c9a94e1c647626b1a4a44e6913aecef7f57c5f305b7f013998afb7c20a907",
+      "sha256": "b5f377dc1f77742963e0e1e15a318808c79e420b35c8e99655194782a15a25bf",
       "mode": "100644"
     },
     {
       "path": "project-memory/setup.mjs",
-      "sha256": "a1fcd46c4b5e4041dee05ab232efb6b4c5de9d74e6965258b439b678d4cf3086",
+      "sha256": "07f0d3bb550c77566b3eb006dd44853a9ab2903c43f74d2ffe91887723ccf825",
       "mode": "100644"
     },
     {
@@ -461,7 +461,7 @@
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "b677588c3175acb4d93f3ab38ceee2002ca13850b6981c6cc860c21a1cbf889c",
+      "sha256": "988d9b78de91821e4a8c4791ee209dc632cd7d2bbcf2b580cc126919060ccd5b",
       "mode": "100644"
     },
     {
@@ -641,7 +641,7 @@
     },
     {
       "path": "src/client-install.ts",
-      "sha256": "b219786a7c9b56a48ed54b4642075f2c4a4890be5ef97ffb45226d19942b9b44",
+      "sha256": "7fdd187726a0bc94adfcbe3aa0ea8afa6b145e32ea69d5373b7e54b320d8faa2",
       "mode": "100644"
     },
     {
@@ -711,7 +711,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "843b7671cead26645212d6a5eee0c54ae020fbef4970807576a176133857145d",
+      "sha256": "5332980047ec4dad0c0ad4bc534702abf892831212fd7375632dff5afa9b5bed",
       "mode": "100644"
     },
     {
@@ -821,7 +821,7 @@
     },
     {
       "path": "src/proxy-server.ts",
-      "sha256": "af26e283f3d214b4402d380c28537578de477e3677da4e71483926414fe3fbf3",
+      "sha256": "b835f51222ef0a07b23762c8c7696d36999727d92e09caf2b12c566e67745766",
       "mode": "100644"
     },
     {
@@ -1091,7 +1091,7 @@
     },
     {
       "path": "tests/local-worktree-hook.test.ts",
-      "sha256": "cd17757939d0f255d53d0c5b6ba216fcdb5a19706ce8fee1bcfca6206280329d",
+      "sha256": "b40fa74a01654cc20b0038291eaefdfa71942ec16e828b39940564d52fbaee0e",
       "mode": "100644"
     },
     {
@@ -1141,7 +1141,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "ce5b70773ab2d5f1d3b762b6d23bea7ec707c2de80f689de8ecf053221d8ec43",
+      "sha256": "c70b324728ed2d33b7a4c770b88ecb4e00d8af6b4b31d4af0c07a38cee07e5b7",
       "mode": "100644"
     },
     {
