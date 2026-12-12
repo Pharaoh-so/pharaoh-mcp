@@ -1703,13 +1703,16 @@ async function handoffTurn(input, options) {
 	} = options;
 	const nativeSession = nativeIdentifier(input.session_id);
 	const nativeTurn = nativeIdentifier(client === "codex" ? input.turn_id : input.prompt_id);
-	if (
-		!analyzer ||
-		!binding ||
-		!nativeSession ||
-		(!nativeTurn && (!quotaCurrent || input.prompt_id != null))
-	)
+	if (!analyzer || !nativeSession || (!nativeTurn && (!quotaCurrent || input.prompt_id != null)))
 		return;
+	if (!binding) {
+		if (options.handoffPrompt && !credentials?.refresh_token)
+			return JSON.stringify({
+				status: "unavailable",
+				message: "Sign in to Pharaoh on this device, then try again.",
+			});
+		return;
+	}
 	try {
 		const { handoffHooksRegistered, handoffDeadline } = await import("./runtime-hooks.mjs");
 		const deadline = quotaCurrent ? quotaDeadline : handoffDeadline(input);
@@ -1814,6 +1817,7 @@ async function handoffTurn(input, options) {
 			analysis,
 			checkout,
 			binding: grant.memoryBinding,
+			handoffFetch: options.handoffFetch,
 			nativeTurn,
 			turnRef: grant.turn,
 			epoch: grant.epoch,
@@ -1850,6 +1854,7 @@ export async function runHook(
 	loadAnalysis,
 	{
 		readInput = readHookInput,
+		handoffFetch,
 		argv = process.argv.slice(2),
 		home = homedir(),
 		env = process.env,
@@ -1954,6 +1959,8 @@ export async function runHook(
 		launcher: typeof launcher === "string" ? launcher : undefined,
 		managed,
 		quotaDeadline: designDeadline,
+		handoffPrompt,
+		handoffFetch,
 		eligibleCheckpoint: handoffEdit || handoffBoundary,
 		eligibleTaskCard,
 		automaticPrompt,
@@ -2009,7 +2016,16 @@ export async function runHook(
 				});
 		}
 		const message = await handoffTurn(input, handoffOptions);
-		if (handoffPrompt) return context(input.hook_event_name, message ?? '{"status":"unavailable"}');
+		// A lost grant or stale turn must never deliver the earlier reply, even its status.
+		if (handoffPrompt)
+			return context(
+				input.hook_event_name,
+				message ??
+					JSON.stringify({
+						status: "unavailable",
+						message: "Send the Handoff command again in a new turn.",
+					}),
+			);
 		if (message)
 			return context(
 				input.hook_event_name,

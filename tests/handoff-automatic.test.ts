@@ -245,11 +245,14 @@ native(
 native.each([
 	{ client: "codex", reader: "claude-code", tier: "free", delay: 0 },
 	{ client: "claude-code", reader: "codex", tier: "trial", delay: 0 },
-	{ client: "codex", reader: "codex", tier: "free", delay: 0 },
+	{ client: "codex", reader: "claude-code", tier: "free", delay: 1350 },
+	{ client: "claude-code", reader: "codex", tier: "trial", delay: 1350 },
+	{ client: "codex", reader: "codex", tier: "free", delay: 0, access: true },
+	{ client: "codex", reader: "codex", tier: "free", delay: 0, access: false },
 	{ client: "codex", reader: "codex", tier: "free", delay: 2_300 },
 ])(
-	"recovers the first interrupted $tier edit from $client in $reader with $delay ms per check",
-	({ client, reader, tier, delay }) => {
+	"recovers the first interrupted $tier edit from $client in $reader with $delay ms per check (case %$)",
+	({ client, reader, tier, delay, access }) => {
 		const home = temporaryHome();
 		const checkout = checkoutFixture(home, "linked");
 		const { send, cwd, sibling, headA: captureHead } = checkout;
@@ -264,7 +267,7 @@ native.each([
 		writeFileSync(hookSettings, JSON.stringify(settings));
 		const event = (input: object, plan = tier, actor = 42, hostedMode?: string, host = client) => {
 			// Delay the denied and accepted saves and recovery. Keep the local probes fast.
-			const authorityDelay = hostedMode ? delay : 0;
+			const authorityDelay = hostedMode || crossClient ? delay : 0;
 			return send(input, { client: host, plan, actor, hostedMode, authorityDelay });
 		};
 		let turn = 0;
@@ -283,8 +286,8 @@ native.each([
 			return event({ ...input, ...turnId(host, ++turn) }, plan, 42, mode, host);
 		}
 
-		const atSibling = (text: string, mode = "ready") =>
-			prompt("sibling-session", text, "free", mode, sibling);
+		const atSibling = (text: string, mode = "ready", plan = "free") =>
+			prompt("sibling-session", text, plan, mode, sibling);
 		const enableSibling = () => {
 			expect(atSibling("Pharaoh handoff setup").context).toContain("handoff consent");
 			expect(JSON.parse(atSibling("Pharaoh handoff consent").context)).toEqual({
@@ -292,6 +295,21 @@ native.each([
 			});
 		};
 		const resume = "Pharaoh handoff resume";
+		const unavailable = {
+			status: "unavailable",
+			message: "Send the Handoff command again in a new turn.",
+		};
+		const empty = {
+			status: "missing",
+			count: 0,
+			message: expect.stringContaining("No saved tasks here"),
+		};
+		const localLock = (count: number, pin: string) => ({
+			status: "locked",
+			count,
+			pin,
+			message: `With Pro or an active trial, send Pharaoh handoff resume ${pin} here.`,
+		});
 		const summary = () => JSON.parse(prompt(receiver, resume, "free").context);
 		const hosted = (mode = "ready") => prompt(receiver, resume, "free", mode);
 		const notice = event({ hook_event_name: "SessionStart", session_id: sender });
@@ -338,11 +356,11 @@ native.each([
 			return event({ ...input, ...response, ...overrides }, plan, actor, hostedMode);
 		}
 		if (!crossClient) {
-			expect(summary()).toEqual({ status: "missing", count: 0 });
+			expect(summary()).toEqual(empty);
 			expect(runEdit("PostToolUse", "unmatched").context).toBe("");
 			runEdit("PreToolUse", "noop");
 			expect(runEdit("PostToolUse", "noop").context).toBe("");
-			expect(summary()).toEqual({ status: "missing", count: 0 });
+			expect(summary()).toEqual(empty);
 		}
 		expect(runEdit("PreToolUse", "changed").authorityRequests).toBe(1);
 		write(2);
@@ -366,7 +384,7 @@ native.each([
 					.denied;
 			expect(recall(sender, client)).toBeUndefined();
 			event({ ...edit, hook_event_name: claude ? "StopFailure" : "Interrupt" });
-			const fresh = prompt("fresh-reader", resume, readerPlan);
+			const fresh = prompt("fresh-reader", delay ? `${resume} ${pin}` : resume, readerPlan);
 			expect(JSON.parse(fresh.context)).toMatchObject({
 				...recoveredTask,
 				pin,
@@ -374,6 +392,10 @@ native.each([
 				nextActionSource: "authored",
 			});
 			expect(recall("fresh-reader", reader)).toContain("used local checkout analysis");
+			if (readerPlan === "trial" && delay) {
+				const pro = prompt("fresh-pro", `${resume} ${pin}`, "premium");
+				expect(JSON.parse(pro.context)).toMatchObject({ ...recoveredTask, pin, nextAction });
+			}
 			const session_id = "account-switch";
 			const switched = (hook_event_name: string, prompt?: string) => {
 				const input = { session_id, hook_event_name, prompt, ...turnId(client, ++turn) };
@@ -383,12 +405,13 @@ native.each([
 			expect(startup.authorityRequests).toBe(0);
 			expect(startup.systemMessage).toContain("If this account has access");
 			expect(startup.systemMessage).toContain(resume);
-			expect(JSON.parse(switched("UserPromptSubmit", resume).context)).toEqual({
-				status: "unavailable",
-			});
-			expect(summary()).toEqual({ status: "locked", count: 1, pin });
+			expect(JSON.parse(switched("UserPromptSubmit", resume).context)).toEqual(unavailable);
+			expect(summary()).toEqual(localLock(1, pin));
 			const other = prompt("sibling-reader", `${resume} ${pin}`, "premium", undefined, sibling);
-			expect(JSON.parse(other.context)).toEqual({ status: "missing", count: 0 });
+			expect(JSON.parse(other.context)).toEqual({
+				...empty,
+				message: expect.stringContaining("pin"),
+			});
 			return;
 		}
 		expect(runEdit("PostToolUse", "changed", { turn_id: "other-turn" }).context).toBe("");
@@ -402,7 +425,7 @@ native.each([
 			authorityRequests: 2,
 			hostedRequests: [],
 		});
-		expect(summary()).toEqual({ status: "missing", count: 0 });
+		expect(summary()).toEqual(empty);
 		const unavailableMirror = retry("free", "mirror-offline");
 		expect(unavailableMirror.context).toMatch(/"status":"saved","pin":"[\w-]+"/);
 		expect(unavailableMirror.hostedRequests).toEqual(["mirror"]);
@@ -413,7 +436,7 @@ native.each([
 		const resumePin = `${resume} ${pin}`;
 		const openPin = () => JSON.parse(prompt(receiver, resumePin, "premium").context);
 		expect(runEdit("PostToolUse", "changed").context).toBe("");
-		expect(summary()).toEqual({ status: "locked", count: 1, pin });
+		expect(summary()).toEqual(localLock(1, pin));
 		event({ ...edit, hook_event_name: "Interrupt" });
 		if (delay) {
 			const fresh = prompt("fresh-premium", resume, "premium", "ready");
@@ -424,9 +447,7 @@ native.each([
 		const replay = hosted();
 		expect(replay.hostedRequests).toEqual(["mirror", "count"]);
 		const locked = (count: number) => ({
-			status: "locked",
-			count,
-			pin,
+			...localLock(count, pin),
 			sources: { local: 1, hosted: count, overlap: 1 },
 		});
 		expect(JSON.parse(replay.context)).toEqual(locked(1));
@@ -449,6 +470,20 @@ native.each([
 		expect(JSON.parse(combined.context)).toEqual(locked(2));
 		writeFileSync(hostedState, JSON.stringify(recorded));
 		enableSibling();
+		if (access) {
+			for (const plan of ["free", "expired-trial", "trial", "premium"]) {
+				const canOpen = plan === "premium" || plan === "trial";
+				const remote = atSibling(resume, "ready", plan);
+				expect(JSON.parse(remote.context)).toEqual({
+					status: canOpen ? "missing" : "locked",
+					count: 1,
+					sources: { local: 0, hosted: 1, overlap: 0 },
+					message: canOpen
+						? "Send Pharaoh handoff resume in the original checkout where you saved the task."
+						: "With Pro or an active trial, send Pharaoh handoff resume in the original checkout where you saved the task.",
+				});
+			}
+		}
 		const checkpoint = (task: string, nextAction: string) =>
 			`Pharaoh handoff checkpoint\n${JSON.stringify({ task, nextAction, selector: "target.ts:target" })}`;
 		const siblingTask = checkpoint("Fix a made-up sibling objective.", "Run its example.");
@@ -457,51 +492,57 @@ native.each([
 		expect(JSON.parse(atSibling("Pharaoh handoff off").context)).toEqual({ status: "disabled" });
 		const afterOff = hosted();
 		expect(afterOff.hostedRequests).toEqual(["mirror", "count"]);
-		expect(JSON.parse(afterOff.context)).toMatchObject({ status: "locked", count: 1, pin });
+		expect(JSON.parse(afterOff.context)).toMatchObject(localLock(1, pin));
 		const hostedIds = Object.values(readHosted()).flatMap((manifest) => manifest.taskIds);
 		expect(hostedIds).not.toContain(siblingSaved.taskId);
 
-		const preferenceFile = join(memoryClientRoot(home), "hook-preferences-v1.json");
-		for (const preference of [{ memory: false }, { capture: false }]) {
-			writeFileSync(
-				preferenceFile,
-				JSON.stringify({ version: 1, clients: { codex: preference } }),
-				{ mode: 0o600 },
-			);
-			for (const command of [
-				checkpoint("Made-up disabled update.", "Check the fixture."),
-				`Pharaoh handoff done ${pin}`,
-				resume,
-			]) {
-				expect(prompt(receiver, command, "premium", "ready")).toMatchObject({
-					context: '{"status":"unavailable"}',
-					authorityRequests: 0,
-					hostedRequests: [],
-				});
+		if (access) {
+			const preferenceFile = join(memoryClientRoot(home), "hook-preferences-v1.json");
+			for (const preference of [{ memory: false }, { capture: false }]) {
+				writeFileSync(
+					preferenceFile,
+					JSON.stringify({ version: 1, clients: { codex: preference } }),
+					{ mode: 0o600 },
+				);
+				for (const command of [
+					checkpoint("Made-up disabled update.", "Check the fixture."),
+					`Pharaoh handoff done ${pin}`,
+					resume,
+				]) {
+					expect(prompt(receiver, command, "premium", "ready")).toMatchObject({
+						context: JSON.stringify(unavailable),
+						authorityRequests: 0,
+						hostedRequests: [],
+					});
+				}
 			}
-		}
-		rmSync(preferenceFile);
-		for (const revision of [pin, "x".repeat(32)]) {
-			const read = (plan: string) =>
-				JSON.parse(prompt(receiver, `${resume} ${revision}`, plan).context);
-			for (const plan of ["authority-unavailable", "revoked"])
-				expect(read(plan)).toEqual({ status: "unavailable" });
-			expect(read("access-revoked")).toEqual({ status: "revoked" });
-		}
-		for (const hostedMode of [undefined, "ready"]) {
-			const deniedDuringResume = prompt(receiver, resumePin, "confirmation-revoked", hostedMode);
-			expect(deniedDuringResume.authorityRequests).toBe(2);
-			expect(JSON.parse(deniedDuringResume.context)).toEqual({ status: "revoked" });
-			if (hostedMode) expect(deniedDuringResume.hostedRequests).toEqual([]);
-		}
-		const catalog = join(memoryClientRoot(home), "handoff-v1");
-		const key = readdirSync(catalog).find((name) => name.endsWith(".key"));
-		if (!key) throw new Error("Expected a synthetic Handoff checkpoint key");
-		chmodSync(join(catalog, key), 0o644);
-		try {
-			expect(openPin()).toEqual({ status: "invalidated" });
-		} finally {
-			chmodSync(join(catalog, key), 0o600);
+			rmSync(preferenceFile);
+			const revoked = { status: "revoked", message: expect.stringContaining("revoked") };
+			for (const revision of [pin, "x".repeat(32)]) {
+				const read = (plan: string) =>
+					JSON.parse(prompt(receiver, `${resume} ${revision}`, plan).context);
+				expect(read("authority-unavailable")).toEqual(unavailable);
+				expect(read("revoked")).toEqual({
+					status: "unavailable",
+					message: expect.stringContaining("account and access"),
+				});
+				expect(read("access-revoked")).toEqual(revoked);
+			}
+			for (const hostedMode of [undefined, "ready"]) {
+				const deniedDuringResume = prompt(receiver, resumePin, "confirmation-revoked", hostedMode);
+				expect(deniedDuringResume.authorityRequests).toBe(2);
+				expect(JSON.parse(deniedDuringResume.context)).toEqual(revoked);
+				if (hostedMode) expect(deniedDuringResume.hostedRequests).toEqual([]);
+			}
+			const catalog = join(memoryClientRoot(home), "handoff-v1");
+			const key = readdirSync(catalog).find((name) => name.endsWith(".key"));
+			if (!key) throw new Error("Expected a synthetic Handoff checkpoint key");
+			chmodSync(join(catalog, key), 0o644);
+			try {
+				expect(openPin()).toEqual({ status: "invalidated" });
+			} finally {
+				chmodSync(join(catalog, key), 0o600);
+			}
 		}
 		const context = prompt(receiver, resume, "premium").context;
 		const opened = JSON.parse(context);
@@ -522,13 +563,15 @@ native.each([
 			"fingerprint",
 		])
 			expect(context).not.toContain(excluded);
+		// After the refusal cases, the original task must still open intact.
+		if (access) return;
 		const done = prompt(receiver, `Pharaoh handoff done ${opened.pin}`, "free", "mirror-offline");
 		expect(JSON.parse(done.context).status).toBe("retired");
 		expect(openPin()).toMatchObject({ status: "retired", count: 0 });
 		const staleHosted = hosted("mirror-offline");
 		expect(staleHosted.hostedRequests).toEqual(["mirror", "count"]);
 		expect(staleHosted.hostedCount).toBe(1);
-		expect(JSON.parse(staleHosted.context)).toEqual({ status: "missing", count: 0 });
+		expect(JSON.parse(staleHosted.context)).toEqual(empty);
 		const recoveredHosted = hosted();
 		expect(JSON.parse(recoveredHosted.context)).toMatchObject({
 			status: "missing",
@@ -537,13 +580,13 @@ native.each([
 		});
 		expect(Object.values(readHosted())).toEqual([{ sequence: 3, taskIds: [] }]);
 		expect(runEdit("PostToolUse", "changed").context).toBe("");
-		expect(summary()).toEqual({ status: "missing", count: 0 });
+		expect(summary()).toEqual(empty);
 		// A replay can receive a new grant epoch for the same native turn. Its durable origin stays retired.
 		event({ ...edit, hook_event_name: "UserPromptSubmit", prompt: objective });
 		runEdit("PreToolUse", "replayed-turn");
 		write(3);
 		expect(runEdit("PostToolUse", "replayed-turn").context).toBe("");
-		expect(summary()).toEqual({ status: "missing", count: 0 });
+		expect(summary()).toEqual(empty);
 		prompt(sender, `${objective}\nNext action: Run the focused test.`);
 		const routes = ["app/(admin)/page.tsx", "app/users/[id]/page.tsx"];
 		for (const path of routes) mkdirSync(dirname(join(cwd, path)), { recursive: true });
@@ -591,7 +634,7 @@ native.each([
 		write(5);
 		const second = JSON.parse(runEdit("PostToolUse", "second-goal", otherTurn).context);
 		expect(second.status).toBe("saved");
-		expect(summary()).toEqual({ status: "locked", count: 2, pin: second.pin });
+		expect(summary()).toEqual(localLock(2, second.pin));
 		expect(JSON.parse(prompt(sender, `Pharaoh handoff withdraw ${second.pin}`).context)).toEqual({
 			status: "retired",
 		});
@@ -605,7 +648,7 @@ native.each([
 		runEdit("PreToolUse", "delayed-second", otherTurn);
 		write(6);
 		expect(runEdit("PostToolUse", "delayed-second", otherTurn).context).toBe("");
-		expect(summary()).toEqual({ status: "locked", count: 1, pin: authored.pin });
+		expect(summary()).toEqual(localLock(1, authored.pin));
 		prompt(sender, "We need to add a made-up follow-up check.");
 		const beforeOff = { turn_id: `turn-${turn}` };
 		runEdit("PreToolUse", "before-off", beforeOff);
@@ -627,7 +670,7 @@ native.each([
 		enableSibling();
 		const siblingReplay = atSibling(resume);
 		// A sibling's successful mirror cannot reconcile this checkout's pending retirement.
-		const siblingSummary = { status: "locked", count: 1, pin: siblingSaved.pin };
+		const siblingSummary = localLock(1, siblingSaved.pin);
 		expect(JSON.parse(siblingReplay.context)).toEqual(siblingSummary);
 		const multiCheckout = hosted();
 		expect(JSON.parse(multiCheckout.context)).toMatchObject({

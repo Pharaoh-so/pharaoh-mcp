@@ -21,7 +21,11 @@ import {
 	saveHandoff,
 } from "../project-memory/handoff-store.mjs";
 import { sessionLocalSensitivity } from "../project-memory/local.mjs";
-import { HandoffAuthorityRevoked, PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
+import {
+	HandoffAuthorityRevoked,
+	PilotError,
+	PROJECT_MEMORY_ORIGIN,
+} from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
 import {
 	discardHandoffCheckoutDrafts,
@@ -35,6 +39,7 @@ import {
 	mergeHandoffTranscript,
 	projectHandoffCards,
 } from "./handoff-transcript.mjs";
+import { pharaohFetch } from "./pharaoh-tls.mjs";
 import { nativeIdentifier, runtimeUuid } from "./runtime-native.mjs";
 import {
 	ensurePrivateDirectory,
@@ -46,30 +51,116 @@ import {
 
 const NOTICE = [
 	"Pharaoh Handoff can save your task after a verified edit. The task and Git evidence stay on this device.",
-	"Pharaoh sends the repo name and opaque task metadata to check access, plan, and counts. An authorized Premium session can reopen the task on this checkout.",
+	"Pharaoh sends the repo name and opaque task metadata to check access, plan, and counts. With Pro or an active trial, you can reopen the task on this checkout if you still have access.",
 	"Send Pharaoh handoff consent to enable it, then Pharaoh handoff resume to reopen a saved task.",
 ].join("\n\n");
+const RETRY = "Send the Handoff command again in a new turn.";
+const SETUP =
+	"Send Pharaoh handoff setup in this session and read the notice before sending Pharaoh handoff consent.";
+const SYNTAX =
+	"Send Pharaoh handoff setup or Pharaoh handoff resume. To open a specific revision, add a space and its 32-character pin after resume.";
+const CHECKPOINT =
+	"Start with Pharaoh handoff checkpoint. For updates, keep the same task ID after checkpoint on the first line. Put JSON with task, nextAction and selector (file:function) on the next line.";
 const CARD_GAP = "card-evidence-unavailable";
 const CARD_ID = /^[A-Za-z0-9_-]{32}$/;
 const FULL_HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const digest = (parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
+function accessGuidance(error, sent, transportFailed) {
+	if (transportFailed) return "Check your connection and try again in a new turn.";
+	if (!(error instanceof PilotError)) return RETRY;
+	switch (error.status) {
+		case 401:
+			// The client can also report 401 before sending a signed request.
+			return sent
+				? "Pharaoh rejected this sign-in. Sign in again and retry."
+				: "Sign in to Pharaoh on this device, then try again.";
+		case 404:
+			// A neutral refusal does not establish that the repo exists.
+			return "Check your Pharaoh account and access, then try again.";
+		case 429:
+			return "Pharaoh reached its request limit. Wait a moment and try again.";
+		default:
+			return RETRY;
+	}
+}
+
+// Build the restricted reply from the count and opaque pin only. Never echo
+// an unrecognized pin, or point a reader at a different task after a miss.
+function resumeSummary(selected, totals, canOpen, requestedPin) {
+	if (selected.status === "available") {
+		return {
+			status: "locked",
+			...totals,
+			pin: selected.pin,
+			message: `With Pro or an active trial, send Pharaoh handoff resume ${selected.pin} here.`,
+		};
+	}
+	if (selected.status !== "missing") return { status: selected.status, ...totals };
+	if (requestedPin) {
+		return {
+			status: "missing",
+			...totals,
+			message:
+				"Check the pin from the original checkout. There, send Pharaoh handoff resume followed by a space and the saved pin.",
+		};
+	}
+	if (totals.count === 0) {
+		return {
+			status: "missing",
+			...totals,
+			message:
+				"No saved tasks here. Check the original checkout or make a verified edit to save a task.",
+		};
+	}
+	return {
+		status: canOpen === true ? "missing" : "locked",
+		...totals,
+		message:
+			canOpen === true
+				? "Send Pharaoh handoff resume in the original checkout where you saved the task."
+				: "With Pro or an active trial, send Pharaoh handoff resume in the original checkout where you saved the task.",
+	};
+}
+
 function command(input) {
 	if (input.hook_event_name !== "UserPromptSubmit" || typeof input.prompt !== "string") return;
-	const match =
-		/^pharaoh handoff (setup|consent|off|checkpoint|resume|done|withdraw|suggest-card|withdraw-card)(?: ([\w-]{16,64}))?(?:\r?\n([\s\S]+))?$/i.exec(
-			input.prompt.trim(),
-		);
-	if (!match) return;
-	const [, name, pin, body] = match;
-	const operation = name.toLowerCase();
-	const card = ["suggest-card", "withdraw-card"].includes(operation);
-	if (card && (!pin || !body)) return;
-	if (body && operation !== "checkpoint" && !card) return;
-	if (pin && !card && !["checkpoint", "resume", "done", "withdraw"].includes(operation)) return;
-	if ((operation === "checkpoint" && !body) || (["done", "withdraw"].includes(operation) && !pin))
-		return;
-	return { operation, pin, body };
+	const prompt = input.prompt.trim();
+	if (!/^pharaoh handoff\b/i.test(prompt)) return;
+	const match = /^pharaoh handoff ([\w-]+)(?: ([\w-]{32}))?(?:\r?\n([\s\S]+))?$/i.exec(prompt);
+	// Keep syntax and recovery together. Only known actions can appear in a reply.
+	const operation = /^pharaoh handoff ([\w-]+)(?=\s|$)/i.exec(prompt)?.[1].toLowerCase();
+	const [, , pin, body] = match ?? [];
+	const request = { operation, pin, body };
+	switch (operation) {
+		case "setup":
+		case "consent":
+		case "off":
+			return match && !pin && !body
+				? request
+				: { syntax: `Send Pharaoh handoff ${operation} on its own.` };
+		case "checkpoint":
+			return match && body ? request : { syntax: CHECKPOINT };
+		case "resume":
+			return match && !body ? request : { syntax: SYNTAX };
+		case "done":
+		case "withdraw":
+			return pin && !body
+				? request
+				: {
+						syntax: `Send Pharaoh handoff ${operation} followed by a space and the 32-character pin.`,
+					};
+		case "suggest-card":
+		case "withdraw-card": {
+			if (pin && body) return request;
+			const field = operation === "suggest-card" ? "card text" : "card ID";
+			return {
+				syntax: `Send Pharaoh handoff ${operation} followed by a space and the 32-character pin. Put the ${field} on the next line.`,
+			};
+		}
+		default:
+			return { syntax: SYNTAX };
+	}
 }
 
 function authoredTask(body) {
@@ -209,7 +300,7 @@ export function handoffSessionNotice({ client, home, scope, entry, origin, check
 	const localInstallation = installationFor(entry, origin, scope);
 	const saved = choiceAt(home, localInstallation, checkout.worktreeId).read();
 	if (saved !== undefined && !activeChoice(saved)) return;
-	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Premium, send Pharaoh handoff resume.";
+	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume.";
 }
 
 function scopeFor(authority, localInstallation, checkout, branch) {
@@ -305,6 +396,7 @@ export async function runHandoff(input, options) {
 		credentials,
 		analyzer,
 		analysis,
+		handoffFetch = pharaohFetch,
 		checkout,
 		binding,
 		current,
@@ -321,6 +413,12 @@ export async function runHandoff(input, options) {
 		epoch,
 		expiresAt,
 	} = options;
+	if (request?.syntax) {
+		return quoted({
+			status: "unavailable",
+			message: checkout && binding && current() ? request.syntax : RETRY,
+		});
+	}
 	const objective = screenHandoffPrompt(automaticPrompt);
 	const continuation = isHandoffContinuation(automaticPrompt);
 	if (
@@ -335,8 +433,18 @@ export async function runHandoff(input, options) {
 		return;
 	const respond = (value) => request && (typeof value === "string" ? value : quoted(value));
 	let authorityRevoked = false;
+	let failure = RETRY;
 	const unavailable = () =>
-		respond({ status: authorityRevoked && current() ? "revoked" : "unavailable" });
+		authorityRevoked && current()
+			? respond({
+					status: "revoked",
+					message:
+						"Handoff access was revoked. Ask an admin to restore access before trying again.",
+				})
+			: respond({
+					status: "unavailable",
+					message: failure !== RETRY && current() ? failure : RETRY,
+				});
 	if (!checkout || !binding || !current() || !analysis?.handoffAuthority) return unavailable();
 	try {
 		const origin = new URL(configuredServer ?? PROJECT_MEMORY_ORIGIN).origin;
@@ -373,9 +481,10 @@ export async function runHandoff(input, options) {
 		if (operation === "setup" && !saved?.owner) return setup();
 		if (
 			operation === "consent" &&
+			!activeChoice(saved) &&
 			(saved?.status !== "noticed" || saved.sessionRef !== binding.sessionRef)
 		)
-			return respond({ status: "notice_required" });
+			return respond({ status: "notice_required", message: SETUP });
 		// Boundaries, unmatched edits and quota callbacks cannot start a task.
 		const firstUse =
 			saved === undefined &&
@@ -384,19 +493,37 @@ export async function runHandoff(input, options) {
 				operation === "resume" ||
 				(operation === "checkpoint" && !request.pin && authoredTask(request.body)));
 		if (!firstUse && !activeChoice(saved) && operation !== "setup" && operation !== "consent")
-			return respond({ status: "consent_required" });
+			return respond({ status: "consent_required", message: SETUP });
 		const signal = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
 		const background = request === undefined;
 		const authorize = async () => {
 			if (authorityRevoked || !allowed() || !current() || signal.aborted) return;
+			// The memory client normalizes transport failures and unusable replies to
+			// the same error. Only a failed fetch warrants connection advice.
+			let sent = false;
+			let transportFailed = false;
+			const fetcher = async (url, init) => {
+				try {
+					sent = true;
+					return await handoffFetch(url, init);
+				} catch (error) {
+					transportFailed = true;
+					throw error;
+				}
+			};
 			try {
 				return await analysis.handoffAuthority(checkout.repoSlug, credentials, {
+					fetcher,
 					server: configuredServer,
 					background,
 					timeoutMs: Math.max(1, Math.floor(deadline - performance.now())),
 				});
 			} catch (error) {
-				if (!(error instanceof HandoffAuthorityRevoked)) throw error;
+				if (!(error instanceof HandoffAuthorityRevoked)) {
+					// The evidence reader can catch a failed confirmation before we reply.
+					failure = accessGuidance(error, sent, transportFailed);
+					throw error;
+				}
 				authorityRevoked = true;
 			}
 		};
@@ -421,10 +548,18 @@ export async function runHandoff(input, options) {
 			return (
 				choice.update((write) => {
 					const latest = choice.read();
-					if (!current() || !allowed() || signal.aborted) return unavailable();
-					if (latest?.status !== "noticed" || latest.sessionRef !== binding.sessionRef)
+					if (!current() || !allowed() || signal.aborted || quoted(latest) !== quoted(saved))
 						return unavailable();
-					if (latest.owner && latest.owner !== owner) return respond({ status: "notice_required" });
+					if (latest.owner && latest.owner !== owner)
+						return respond({ status: "notice_required", message: SETUP });
+					if (activeChoice(saved)) {
+						// Automatic recovery is already active. Never turn it into affirmative consent.
+						if (latest.owner !== owner || latest.generation !== saved.generation)
+							return unavailable();
+						return respond({ status: "enabled" });
+					}
+					if (latest.status !== "noticed" || latest.sessionRef !== binding.sessionRef)
+						return unavailable();
 					write({ status: "enabled", owner, generation: randomUUID() });
 					return respond({ status: "enabled" });
 				}) ?? unavailable()
@@ -638,12 +773,8 @@ export async function runHandoff(input, options) {
 					),
 			);
 			if (updated?.status === "saved") await mirror({ afterConfirmedWrite: true });
-			if (authorityRevoked) return unavailable();
-			return respond(
-				updated?.status === "saved"
-					? { ...updated, cardId }
-					: (updated ?? { status: "unavailable" }),
-			);
+			if (authorityRevoked || !updated) return unavailable();
+			return respond(updated.status === "saved" ? { ...updated, cardId } : updated);
 		}
 		if (operation === "resume") {
 			const reconciled = await mirror();
@@ -652,13 +783,7 @@ export async function runHandoff(input, options) {
 			if (selected.status !== "available" || authority.canOpen !== true) {
 				const totals = await counts(selected.count, reconciled);
 				if (!stillEnabled() || !sameCheckout()) return unavailable();
-				if (
-					authority.canOpen !== true &&
-					(selected.status === "available" ||
-						(!request.pin && selected.status === "missing" && totals.count > 0))
-				)
-					return respond({ status: "locked", ...totals, pin: selected.pin });
-				return respond({ ...selected, ...totals });
+				return respond(resumeSummary(selected, totals, authority.canOpen, request.pin));
 			}
 			const opened = openHandoff(taskScope, { home, pin: selected.pin });
 			if (opened.status !== "available") return respond({ status: opened.status });
@@ -957,7 +1082,8 @@ export async function runHandoff(input, options) {
 					(prior && { ...prior.checkpoint.authored, goalRef: prior.checkpoint.goalRef }))) ?? {};
 		const authored = fields.task ? fields : undefined;
 		const imported = prior?.checkpoint.imported;
-		if (!authored && (request || !imported)) return respond({ status: "invalid_checkpoint" });
+		if (!authored && (request || !imported))
+			return respond({ status: "invalid_checkpoint", message: CHECKPOINT });
 		const event =
 			checkpointEvent === "PostToolUse"
 				? call || nativeIdentifier(input.tool_use_id)
@@ -1089,7 +1215,7 @@ export async function runHandoff(input, options) {
 			return savedRevision?.status === "saved" && input.hook_event_name === "PostToolUse"
 				? quoted({ status: "saved", pin: savedRevision.pin })
 				: undefined;
-		return respond(savedRevision ?? { status: "unavailable" });
+		return savedRevision ? respond(savedRevision) : unavailable();
 	} catch {
 		// A failed optional save never interrupts a tool or exposes private failure details.
 		return unavailable();

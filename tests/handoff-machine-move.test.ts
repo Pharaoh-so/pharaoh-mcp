@@ -336,11 +336,19 @@ if (process.platform === "win32") {
 				`checkpoint\n${JSON.stringify(b)}`,
 			);
 			expect(newer.status).toBe("saved");
-			expect(chat(destination, client, "made-up-count").command("resume", "free")).toMatchObject({
+			const locked = (pin: string) => ({
 				status: "locked",
 				count: 2,
-				pin: newer.pin,
+				pin,
+				sources: { local: 2, hosted: 2, overlap: 2 },
+				message: `With Pro or an active trial, send Pharaoh handoff resume ${pin} here.`,
 			});
+			for (const plan of ["free", "expired-trial"]) {
+				const reader = chat(destination, client, `made-up-${plan}`);
+				expect(reader.command(`resume ${importedPin}`, plan)).toEqual(locked(importedPin));
+			}
+			const summary = chat(destination, client, "made-up-count");
+			expect(summary.command("resume", "free")).toEqual(locked(newer.pin));
 			// At measured network latency the confirmation alone used to overrun the design cue deadline.
 			const receiver = chat(destination, client, "made-up-fresh-parcel", 1_350);
 			const opened = JSON.parse(receiver.prompt(resume));
