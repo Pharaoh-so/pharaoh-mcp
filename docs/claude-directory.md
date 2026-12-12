@@ -1,110 +1,95 @@
 # Claude Directory runbook
 
-**Review the exact plugin commit before submitting it to the Claude Directory.**
-The manual reviewer is read-only.
+**Push manually only when the update gives Claude users a clear benefit.**
+This guide leaves the release configuration unchanged.
 
-mcp.pharaoh.so needs a separate [hosted connector review](https://claude.com/docs/connectors/building/after-publishing)
-with a signed-in test account.
+## Prepare the candidate
 
-## Run a manual review
+npm can include features that don't fit the Directory. In that case, prepare
+a curated candidate ref. Submit only `plugins/pharaoh` and keep local installer
+hooks out of that folder.
+
+Compare the bundle with the last published commit in the portal. For each
+update, set a valid version in `plugin.json` above the published version.
+Record the final commit's full SHA.
+
+## Review the exact commit
 
 1. In GitHub Actions, open [Claude directory review](../.github/workflows/claude-directory-review.yml).
    Choose **Run workflow** on `main`.
 
-2. Enter the full commit SHA in `candidate` (required). To compare releases,
-   enter the last published SHA in `prior` (optional). Start the run.
+2. Enter the final SHA in `candidate` (required). For updates, supply the
+   last published SHA in `prior` (optional). Start the run.
 
-3. Download the JSON artifact and open `claude-directory.json`. Match the
-   commits to your inputs. Save the report even on failure. Check the reviewer
-   commit, plugin tree ID, validator version, and versions of the
-   [policy](../.github/claude-directory/policy.json) and
-   [rubric](../.github/claude-directory/review.md) from trusted `main`.
+3. Download the JSON artifact and open `claude-directory.json`. Verify the
+   candidate and prior SHAs, reviewer commit, plugin tree ID, validator version,
+   and current [policy](../.github/claude-directory/policy.json) and
+   [rubric](../.github/claude-directory/review.md) versions from trusted `main`.
 
-## Read the report
+The read-only workflow cannot control who moves a branch or tag.
 
-| Finding | Action |
+| Report | Action |
 | --- | --- |
-| Missing evidence, wrong commit or incomplete checks | Hold the candidate. Resolve the gap and run a fresh review. |
-| A rule blocks a file | Read the cited rule and inspect the file at the reported commit. Fix the cause and review the new SHA. |
-| Local checks pass | Read the warnings and complete the rubric. Record evidence for each open question before portal review. |
-| Matching fingerprints | Skip publication. A version bump alone leaves the fingerprint unchanged. |
-| Different fingerprints or no prior release | Inspect the full bundle. A change can affect users even when the version stays the same. |
+| Wrong commit, missing evidence or failed check | Hold the update. Keep one report with the file, rule, evidence, owner and fix. |
+| Matching fingerprints | Skip version-only releases. Check findings for repository attributes that affect the archive. |
+| Different fingerprints | Inspect the changed files and resolve warnings before specialist review. |
 
-The fingerprint covers paths, modes and bytes in `plugins/pharaoh`.
+The fingerprint covers file paths, modes and bytes.
 plugin.json contributes everything except its valid version value.
 
-Read the findings even on a match. Repository attributes can change what
-goes into the archive.
+## Get independent approval
 
-For the human review, check intent, consent, privacy, rights, disclosures and
-external instructions. Verify that reviewers can access sample data and run
-three working examples.
+Require a passing manual workflow, passing CI and fresh approval from an
+independent specialist for the final SHA. Repeat all three if the commit,
+policy or rubric changes.
 
-After listing, [Policy §3.H](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy)
-requires you to notify Anthropic of material changes to functionality, tool or
+The specialist checks the final files against the current rubric for intent,
+consent, privacy, rights, disclosures and external instructions. Verify test
+account access with sample data and three working examples.
+
+mcp.pharaoh.so needs a separate [hosted connector review](https://claude.com/docs/connectors/building/after-publishing)
+with a signed-in test account.
+
+After listing, notify Anthropic of material changes to functionality, tool or
 capability descriptions, data practices, or connected endpoints.
+[Policy §3.H](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy)
+applies even when only the hosted service changes.
 
-## When the rules change
+## Select the approved commit in the portal
+
+The portal can still detect new commits on `main` until you switch.
+To isolate Claude releases, an authorized operator can use a Git tag.
+
+1. Wait for reviews, publication requests and appeals to close. Switching
+   cancels a pending publication request and can invalidate an appeal.
+
+2. Create a new Claude-specific tag at the approved commit. Verify its SHA.
+   Never move or reuse the tag.
+
+3. In **Settings**, select the new tag under
+   [Tracked branch or tag](https://claude.com/docs/plugins/submit#change-the-tracked-branch-or-tag).
+   Save and check the portal scan for that SHA.
+
+Anthropic controls the separate [Auto-publish setting](https://claude.com/docs/plugins/submit#publish-a-passing-version)
+on **Overview**.
+
+By default, request publication of each passing version with **Publish** or
+**Publish update**. An Anthropic reviewer publishes it. Verify the live
+version and commit in the portal.
+
+## Policy changes, refusals and rollback
 
 Check the [Terms](https://support.claude.com/en/articles/13145338-anthropic-software-directory-terms),
 Policy and [checklist](https://claude.com/docs/plugins/pre-submission-checklist).
 
-policy.json distinguishes Anthropic's requirements from stricter project rules.
-review.md covers human judgment. Review and version changes to either file
-independently on `main`.
+policy.json separates Anthropic's requirements from project rules.
+review.md guides the specialist.
 
-Recheck the published commit and pending candidates even if the files match.
-Save a clean report without publishing. Hold any candidate with new findings.
+When either changes, recheck published and pending commits even if the files
+match. Save the findings without publishing.
 
-## Portal publication and appeals
+For a refusal, save the portal's wording and SHA. Compare the refused commit
+and proposed fix under the same rules.
 
-Anthropic controls the [Auto-publish setting](https://claude.com/docs/plugins/submit#publish-a-passing-version)
-on **Overview**.
-
-By default, select **Publish** to ask an Anthropic reviewer to publish each
-passing version. Verify the live version and commit in the portal.
-
-While approval or an appeal is pending, hold publication and keep the tracked
-branch or tag fixed. Record the decision before resuming.
-
-Keep the portal's wording with the refused SHA. If the cause is unclear,
-record it as unknown. Compare the refused commit and proposed fix under
-the same current rules.
-
-## Proposed weekly check (inactive)
-
-Weekly checks and early manual runs could only advance a reviewed candidate.
-Activation requires separate approval.
-
-1. Compare against the last published version. Keep intentional differences
-   in explicitly curated Claude files. Local installer hooks stay out of the
-   Claude bundle.
-
-2. Prepare the final artifact with its own version for the protected
-   `claude-directory` branch. npm releases and merges to `main` must keep
-   working during a Claude reviewer outage.
-
-3. Require passing CI and independent review of that exact artifact against
-   the latest policy and rubric. Before advancing the branch, verify the commit,
-   parent, rules and approval still match. Rerun checks and review on any
-   mismatch. Never bypass either check.
-
-### Blocked candidates
-
-Keep one report per blocked candidate with the file, evidence, rule, owner
-and next action. Retry only transient errors, up to a preset limit.
-
-Match blocks by effective bundle content, reviewer, rules and relevant inputs
-such as archive attributes. For the same block, skip retries, alerts and releases
-even if the npm SHA or version changes.
-
-Run a fresh review when any of those inputs change or an operator requests
-a recheck with new evidence.
-
-### Rollback under the proposal
-
-Hold scheduled and early runs. Review the last known good files as a fresh
-candidate under current rules. All release checks and appeal holds apply.
-
-After publication, verify the restored release in the portal and keep it
-selected until a reviewed replacement is ready.
+To roll back, restore the last known good files with a new, higher version.
+Repeat the full review and approval process before submitting the new commit.
