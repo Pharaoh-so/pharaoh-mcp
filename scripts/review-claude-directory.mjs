@@ -51,9 +51,28 @@ function priorCommit(repo, ref) {
 
 function inventory(repo, snapshot, limits, issue) {
 	const id = snapshot.sha;
+	check(sha.test(id), "Expected a full commit ID");
+	// A fork PR head can be absent from all the public branches and tags.
+	// Fetch only the requested object, without changing the trusted main ref.
+	try {
+		git(repo, ["cat-file", "-e", id]);
+	} catch {
+		git(repo, [
+			"fetch",
+			"--quiet",
+			"--no-tags",
+			"--no-write-fetch-head",
+			"--no-recurse-submodules",
+			"https://github.com/Pharaoh-so/pharaoh-mcp.git",
+			id,
+		]);
+	}
+	const resolved = git(repo, ["rev-parse", "--verify", `${id}^{commit}`])
+		.toString()
+		.trim();
 	check(
-		sha.test(id) && git(repo, ["cat-file", "-t", id]).toString() === "commit\n",
-		"Expected a full commit ID",
+		resolved === id && git(repo, ["cat-file", "-t", id]).toString() === "commit\n",
+		"Expected a commit object",
 	);
 	snapshot.tree = git(repo, ["rev-parse", `${id}^{tree}`])
 		.toString()
@@ -70,6 +89,13 @@ function inventory(repo, snapshot, limits, issue) {
 	const directory = entries.find((entry) => entry.path === plugin);
 	check(directory?.type === "tree", "Plugin folder is missing or has an unsafe mode");
 	snapshot.pluginTree = directory.oid;
+	snapshot.directories = [];
+	for (const [index, { path, type }] of entries.entries()) {
+		if (type !== "tree" || !path.startsWith(`${plugin}/`)) continue;
+		const folder = path.slice(plugin.length + 1);
+		snapshot.directories.push(folder);
+		if (!entries[index + 1]?.path.startsWith(`${path}/`)) issue("empty-directory", folder);
+	}
 	snapshot.files = entries
 		.filter(({ path, type }) => type !== "tree" && path.startsWith(`${plugin}/`))
 		.map(({ path, mode, oid, size }) => ({ file: path.slice(plugin.length + 1), mode, oid, size }));
@@ -255,7 +281,7 @@ function scan(repo, snapshot, policy, issue) {
 	}
 	for (const file of files) if (!blobs.has(file)) issue("missing-file", file);
 	if (snapshot.version && blobs.size === snapshot.files.length)
-		snapshot.fingerprint = digest(JSON.stringify(hashes));
+		snapshot.fingerprint = digest(JSON.stringify([snapshot.directories, hashes]));
 	return blobs;
 }
 
@@ -377,23 +403,39 @@ export function validateBundle(blobs, config, installer = install) {
 }
 
 function impact(current, previous) {
-	if (!current?.fingerprint || !previous?.fingerprint) return { kind: "no-comparison" };
-	const files = (snapshot) => new Map(snapshot.files.map(({ file, oid }) => [file, oid]));
+	if (!current?.files || !previous?.files) return { kind: "no-comparison" };
+	const files = (snapshot) =>
+		new Map(snapshot.files.map(({ file, mode, oid }) => [file, `${mode}:${oid}`]));
 	const before = files(previous);
 	const after = files(current);
-	return {
-		kind:
-			current.fingerprint !== previous.fingerprint
-				? "content-changed"
-				: current.pluginTree === previous.pluginTree
-					? "unchanged"
-					: "version-only",
-		added: [...after.keys()].filter((file) => !before.has(file)),
-		removed: [...before.keys()].filter((file) => !after.has(file)),
-		modified: [...after.keys()].filter(
-			(file) => before.has(file) && before.get(file) !== after.get(file),
-		),
-	};
+	const addedDirectories = current.directories.filter(
+		(folder) => !previous.directories.includes(folder),
+	);
+	const removedDirectories = previous.directories.filter(
+		(folder) => !current.directories.includes(folder),
+	);
+	const added = [...after.keys()].filter((file) => !before.has(file));
+	const removed = [...before.keys()].filter((file) => !after.has(file));
+	const modified = [...after.keys()].filter(
+		(file) => before.has(file) && before.get(file) !== after.get(file),
+	);
+	let kind = "no-comparison";
+	if (current.fingerprint && previous.fingerprint) {
+		if (current.pluginTree === previous.pluginTree) kind = "unchanged";
+		else if (
+			current.version !== previous.version &&
+			current.fingerprint === previous.fingerprint &&
+			modified.length === 1 &&
+			modified[0] === manifest &&
+			!added.length &&
+			!removed.length &&
+			!addedDirectories.length &&
+			!removedDirectories.length
+		)
+			kind = "version-only";
+		else kind = "content-changed";
+	}
+	return { kind, added, removed, modified, addedDirectories, removedDirectories };
 }
 
 export function review({

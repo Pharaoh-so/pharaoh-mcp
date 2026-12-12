@@ -81,6 +81,7 @@ jobs:
         run: |
           node scripts/review-claude-directory.mjs "$CANDIDATE" "$PRIOR" > "$RUNNER_TEMP/review.json"
       - name: Preserve failure evidence
+        id: evidence
         if: always()
         working-directory: ${{ runner.temp }}
         env:
@@ -90,12 +91,15 @@ jobs:
           if ! jq -e '.status' review.json >/dev/null 2>&1; then
             jq -n '{status:"incomplete", failure:"Reviewer setup or execution failed. Check the run log.", candidate:{sha:env.CANDIDATE}}' > review.json
           fi
-          jq '.workflow = env.WORKFLOW_SHA' review.json > claude-directory.json
+          uuid=$(node -p 'require("node:crypto").randomUUID()')
+          artifact="claude-directory-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$uuid"
+          printf 'name=%s\n' "$artifact" >> "$GITHUB_OUTPUT"
+          jq --arg artifact "$artifact" '.workflow = env.WORKFLOW_SHA | .artifact = $artifact' review.json > claude-directory.json
           jq -r '"**Local review** " + .status + ". Open the JSON artifact for evidence. Specialist and portal checks remain open."' claude-directory.json >> "$GITHUB_STEP_SUMMARY"
       - name: Save the report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: claude-directory-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.evidence.outputs.name }}
           path: ${{ runner.temp }}/claude-directory.json
           if-no-files-found: error

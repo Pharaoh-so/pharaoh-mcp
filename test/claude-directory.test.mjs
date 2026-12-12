@@ -317,3 +317,113 @@ test("commands and fetched instructions need evidence even inside the five allow
 	assert.equal(findings(result, "remote-instruction").length, 1);
 	assert.equal(result.validator.status, "pass");
 });
+
+test("the public .114 to .115 change edits only the version value", () => {
+	const result = run("6f3b1d390cab0dc639b6c4cc04770f9e35d9bff2", current);
+	assert.equal(result.candidate.version, "0.3.115");
+	assert.equal(result.prior.version, "0.3.114");
+	assert.equal(result.impact.kind, "version-only");
+	assert.equal(result.candidate.fingerprint, result.prior.fingerprint);
+});
+
+test("a mode-only edit still reports the file without a safe fingerprint", () => {
+	const changed = fixture({ [readme]: ["100755", original(readme)] });
+	for (const result of [run(changed, current), run(current, changed)]) {
+		assert.deepEqual(result.impact.modified, ["README.md"]);
+		assert.notEqual(result.status, "pass");
+		assert.notEqual(result.impact.kind, "version-only");
+	}
+});
+
+test("a Git tree with an empty folder differs even without file edits", () => {
+	const empty = git(["mktree"], "");
+	const tree = (source, name, oid) => {
+		const rows = git(["ls-tree", `${current}:${source}`])
+			.split("\n")
+			.filter((row) => !row.endsWith(`\t${name}`));
+		rows.push(`040000 tree ${oid}\t${name}`);
+		return git(["mktree"], `${rows.join("\n")}\n`);
+	};
+	const pluginTree = tree("plugins/pharaoh", "extra", empty);
+	const plugins = tree("plugins", "pharaoh", pluginTree);
+	const root = tree("", "plugins", plugins);
+	const changed = git([
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"commit-tree",
+		root,
+		"-m",
+		"Made-up empty subtree",
+	]);
+	const result = run(changed, current);
+	assert.notEqual(result.candidate.pluginTree, result.prior.pluginTree);
+	assert.equal(result.impact.kind, "content-changed");
+	assert.deepEqual(result.impact.addedDirectories, ["extra"]);
+	assert.deepEqual(run(current, changed).impact.removedDirectories, ["extra"]);
+	assert.notEqual(result.candidate.fingerprint, result.prior.fingerprint);
+	assert.equal(result.status, "blocked");
+});
+
+test("fetch exact missing candidate and prior from a public-style pull request ref", () => {
+	const clone = mkdtempSync(join(repo, "clone-"));
+	git(["clone", "-qn", "--no-local", repo, clone]);
+	// Only this throwaway clone redirects the public URL to the local fixture.
+	git([
+		"-C",
+		clone,
+		"config",
+		`url.file://${repo}.insteadOf`,
+		"https://github.com/Pharaoh-so/pharaoh-mcp.git",
+	]);
+	const candidate = fixture({ [readme]: `${original(readme)}Example candidate\n` });
+	const prior = fixture({ [readme]: `${original(readme)}Example comparison\n` });
+	for (const [index, id] of [candidate, prior].entries()) {
+		git(["update-ref", `refs/pull/${index + 1}/head`, id]);
+		assert.equal(spawnSync("git", ["-C", clone, "cat-file", "-e", id]).status, 1);
+	}
+	const result = run(candidate, prior, { repo: clone });
+	assert.equal(result.status, "pass", JSON.stringify(result));
+	assert.equal(result.candidate.sha, candidate);
+	assert.equal(result.prior.sha, prior);
+	assert.deepEqual(result.impact.modified, ["README.md"]);
+	for (const id of [candidate, prior])
+		assert.equal(git(["-C", clone, "cat-file", "-t", id]), "commit");
+});
+
+test("two invocations preserve retrievable evidence for one candidate with different priors", () => {
+	const workflow = readFileSync(".github/workflows/claude-directory-review.yml", "utf8");
+	const step = workflow
+		.split("name: Preserve failure evidence")[1]
+		.split("      - name: Save the report")[0];
+	const script = step.split("run: |")[1];
+	const artifacts = new Map();
+	for (const prior of [previous, parent]) {
+		const cwd = mkdtempSync(join(repo, "evidence-"));
+		const output = join(cwd, "output");
+		const env = {
+			PATH: process.env.PATH,
+			GITHUB_RUN_ID: "123",
+			GITHUB_RUN_ATTEMPT: "1",
+			GITHUB_OUTPUT: output,
+			GITHUB_STEP_SUMMARY: join(cwd, "summary"),
+			WORKFLOW_SHA: current,
+			CANDIDATE: current,
+		};
+		writeFileSync(
+			join(cwd, "review.json"),
+			JSON.stringify({ status: "pass", candidate: { sha: current }, prior: { sha: prior } }),
+		);
+		execFileSync("bash", ["-euo", "pipefail", "-c", script], { cwd, env });
+		const report = JSON.parse(readFileSync(join(cwd, "claude-directory.json"), "utf8"));
+		assert.equal(readFileSync(output, "utf8").trim(), `name=${report.artifact}`);
+		artifacts.set(report.artifact, report);
+	}
+	assert.match(workflow, /name: \$\{\{ steps\.evidence\.outputs\.name \}\}/);
+	assert.equal(artifacts.size, 2);
+	assert.deepEqual(
+		[...artifacts.values()].map((report) => report.prior.sha),
+		[previous, parent],
+	);
+});
