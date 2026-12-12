@@ -1,14 +1,21 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
-import { bundledHook, installMemoryBundle, packagedMemoryBundle } from "./bundle.mjs";
-import { syncChangeReviewPlugin } from "./change-review-plugin.mjs";
 import {
+	bundledHook,
+	installMemoryBundle,
+	packagedMemoryBundle,
+	privateMemoryPath,
+} from "./bundle.mjs";
+import { changeReviewPluginNeedsRepair, syncChangeReviewPlugin } from "./change-review-plugin.mjs";
+import {
+	assertMemoryActivationCompatible,
 	hasOtherActiveMemoryClient,
 	memoryClientRoot,
 	readActiveMemoryClients,
 	readHookSettings,
+	readMemoryActivations,
 } from "./client-settings.mjs";
 import {
 	clearDiagnosticQueue,
@@ -24,9 +31,11 @@ import {
 	hasUserHookMode,
 	hasUserHooks,
 	portableHookReady,
+	repairUserHooks,
 	stableNode,
 	updateHooks,
 	updateUserHooks,
+	validHookTransition,
 } from "./hook-config.mjs";
 import {
 	ensureLocalPrivatePaths,
@@ -35,17 +44,27 @@ import {
 	memorySettingsPath,
 } from "./install-scope.mjs";
 import { atomicWrite, checkout, git, hasMemoryGit } from "./local.mjs";
-import { requestMemory, requestMemoryPolicy } from "./memory-api.mjs";
+import {
+	requestHandoffAuthority,
+	requestMemory,
+	requestMemoryPolicy,
+	requestMemoryReadiness,
+} from "./memory-api.mjs";
 import {
 	changeReviewEnabled,
 	MEMORY_HOOK_CLIENTS,
 	memoryHookStateForClient,
 	nativeMemoryClient,
 	readHookPreferences,
-	setChangeReview,
+	withMemoryInstallLock,
 	writeHookPreferences,
 } from "./preferences.mjs";
-import { legacySettingsPath, matchingMemoryHint, projectMemoryHint } from "./user-target.mjs";
+import {
+	hasMappedCommit,
+	legacySettingsPath,
+	matchingMemoryHint,
+	projectMemoryHint,
+} from "./user-target.mjs";
 
 function userSettings(client, home, env, scope) {
 	return memorySettingsPath(client, home, env, scope);
@@ -67,7 +86,14 @@ function inspectSettings(path) {
 	return { path, resolved, config: readHookSettings(resolved) };
 }
 
-function writeSettings({ path, resolved, config }, next, target, requireIgnored = false, scope) {
+function writeSettings(
+	{ path, resolved, config },
+	next,
+	target,
+	requireIgnored = false,
+	scope,
+	verify,
+) {
 	if (JSON.stringify(config) === JSON.stringify(next)) return;
 	if (requireIgnored && path !== resolved)
 		throw new Error("The checkout hook settings are linked.");
@@ -91,9 +117,10 @@ function writeSettings({ path, resolved, config }, next, target, requireIgnored 
 	const info = lstatSync(directory);
 	if (!info.isDirectory() || info.uid !== process.getuid?.())
 		throw new Error("Client settings directory is not owner-controlled.");
-	atomicWrite(resolved, `${JSON.stringify(next, null, "\t")}\n`, (temporary) =>
-		ensureLocalPrivatePaths(scope, [temporary]),
-	);
+	atomicWrite(resolved, `${JSON.stringify(next, null, "\t")}\n`, (temporary) => {
+		ensureLocalPrivatePaths(scope, [temporary]);
+		verify?.();
+	});
 }
 
 function migrateCheckout(client, target, notices) {
@@ -127,6 +154,7 @@ function syncUserHooks(
 	review,
 	preserveHandlers,
 	portable,
+	journal,
 ) {
 	let known = Boolean(alreadyActive);
 	try {
@@ -157,25 +185,52 @@ function syncUserHooks(
 						),
 					}
 				: undefined;
+			const next = updateUserHooks(
+				settings.config,
+				client,
+				hookPath,
+				node,
+				graphCues,
+				diagnostics,
+				capture,
+				scope,
+				review,
+				preserve,
+				{ portable, home },
+			);
+			let staged;
+			const stageEnrollment = () => {
+				const enrollment = enrollmentInput(client, settings);
+				const current = inspectSettings(settings.path);
+				if (
+					known ||
+					enrollmentInput(client, current) !== enrollment ||
+					!missingInstallation(client, home, env, scope)
+				)
+					throw new Error("Memory hooks changed during enrollment.");
+				const { definitions } = repairUserHooks(next, client, {
+					home,
+					scope,
+					node,
+					from: hookPath,
+					to: hookPath,
+					enrollmentPath: settings.resolved,
+				});
+				staged = writeJournal(journal, [{ to: hookPath, definitions, enrollment }]);
+			};
 			writeSettings(
 				settings,
-				updateUserHooks(
-					settings.config,
-					client,
-					hookPath,
-					node,
-					graphCues,
-					diagnostics,
-					capture,
-					scope,
-					review,
-					preserve,
-					{ portable, home },
-				),
+				next,
 				target ?? (scope?.kind === "local" ? { root: scope.root } : undefined),
 				checkoutHook,
 				scope,
+				journal ? stageEnrollment : undefined,
 			);
+			if (journal) {
+				if (!staged || JSON.stringify(readHookSettings(settings.resolved)) !== JSON.stringify(next))
+					throw new Error("Memory hooks changed before activation.");
+				unchangedFile(staged, true);
+			}
 		}
 	} catch (error) {
 		if (hookPath || known) throw error;
@@ -185,6 +240,286 @@ function syncUserHooks(
 function writeActivation(path, active) {
 	if (Object.keys(active).length) atomicWrite(path, `${JSON.stringify(active)}\n`);
 	else rmSync(path, { force: true });
+}
+
+// A settings editor need not take our lock. Refuse an in-place edit, replacement,
+// permission change or linked path even when the parsed hook commands look identical.
+function repairFile(path, receipt = false) {
+	const info = receipt ? privateMemoryPath(path, false) : lstatSync(path);
+	const directory = lstatSync(dirname(path));
+	if (
+		!info.isFile() ||
+		info.nlink !== 1 ||
+		info.uid !== process.getuid() ||
+		info.mode & 0o022 ||
+		info.size > (receipt ? 8192 : 512 * 1024) ||
+		!directory.isDirectory() ||
+		directory.uid !== process.getuid() ||
+		directory.mode & 0o022 ||
+		realpathSync(path) !== path
+	)
+		throw new Error("Unsafe project memory installation.");
+	const contents = readFileSync(path, "utf8");
+	return {
+		path,
+		resolved: path,
+		config: JSON.parse(contents),
+		contents,
+		identity: [info.dev, info.ino, info.ctimeMs, info.mode, directory.ino, directory.mode].join(
+			":",
+		),
+		writable: !!(info.mode & 0o200) && !!(directory.mode & 0o200),
+	};
+}
+
+function unchangedFile(before, receipt = false) {
+	const file = repairFile(before.path, receipt);
+	if (before.identity !== file.identity || before.contents !== file.contents)
+		throw new Error("Project memory installation changed.");
+}
+
+function writeJournal(path, transitions) {
+	const contents = JSON.stringify(transitions);
+	atomicWrite(path, contents);
+	const record = repairFile(path, true);
+	if (record.contents !== contents) throw new Error("Memory repair journal changed.");
+	return record;
+}
+
+// Bind a retry to the original profile without retaining any of its settings.
+function enrollmentInput(client, { resolved, config }) {
+	return createHash("sha256")
+		.update(JSON.stringify([client, resolved, config]))
+		.digest("hex");
+}
+
+function missingInstallation(client, home, env, scope) {
+	const settings = inspectSettings(userSettings(client, home, env, scope));
+	if (
+		hasUserHooks(settings.config, client, scope) ||
+		(client === "claude-code" && changeReviewEnabled(home, scope))
+	)
+		return false;
+	const root = memoryClientRoot(home);
+	const journal = `${memoryActivePath(root, scope)}.${client}.pending`;
+	if (!lstatSync(journal, { throwIfNoEntry: false })) return true;
+	// A stop before the settings rename can retry ordinary enrollment, but only
+	// from the same untouched input and only for the initiating client.
+	const { config: pending, writable } = repairFile(journal, true);
+	return (
+		writable &&
+		Array.isArray(pending) &&
+		pending.length === 1 &&
+		validHookTransition(pending[0], root, basename(bundledHook(root))) &&
+		pending[0].enrollment === enrollmentInput(client, settings)
+	);
+}
+
+function installedHooks(client, digest, options) {
+	const { home, env, scope, root, activePath, hook: to } = options;
+	const from = digest ? bundledHook(join(root, digest)) : undefined;
+	const journal = `${activePath}.${client}.pending`;
+	const record = lstatSync(journal, { throwIfNoEntry: false }) && repairFile(journal, true);
+	const pending = record?.config;
+	if (record && !record.writable) throw new Error("Invalid memory repair journal.");
+	const settings = repairFile(userSettings(client, home, env, scope));
+	const { config, definitions, previous } = repairUserHooks(settings.config, client, {
+		...options,
+		from,
+		to,
+		pending,
+		enrollmentPath: digest ? undefined : settings.resolved,
+	});
+	const installed = digest ? from : previous.to;
+	privateMemoryPath(dirname(installed), true);
+	privateMemoryPath(installed, false);
+	const changed = JSON.stringify(settings.config) !== JSON.stringify(config);
+	if (changed && !settings.writable) throw new Error("Read-only memory hooks.");
+	return {
+		settings,
+		config,
+		changed,
+		journal,
+		record,
+		transitions: [previous, { to, definitions, enrollment: previous?.enrollment }].filter(Boolean),
+	};
+}
+
+/** Inspect before any network or lock activity. Existing installs never fall through to enrollment. */
+export async function repairInstalledMemoryRuntimes(
+	credentials,
+	{
+		home = homedir(),
+		env = process.env,
+		cwd,
+		scope = memoryInstallScope(),
+		node = stableNode(process.execPath, env.PATH ?? ""),
+		packageRoot,
+		verifiedClients,
+		onlyClient,
+		current,
+		savedCredentials,
+		feedAccess,
+	},
+) {
+	try {
+		if (typeof process.getuid !== "function" || !hasMemoryGit || !current()) return [];
+		const local = scope?.kind === "local";
+		const deadline = performance.now() + 3000;
+		const resolveTarget = () => checkout(cwd ?? process.cwd(), deadline);
+		const target = resolveTarget();
+		if (!target || (local && target.root !== scope.root)) return [];
+		const clients = verifiedClients(target.root);
+		if (!clients.length) return [];
+		// Never disclose a checkout name solely because this client is registered.
+		// Re-read both sides immediately before each request and again at publication.
+		const authorized = () => {
+			const here = resolveTarget();
+			const saved = savedCredentials();
+			return (
+				here?.root === target.root &&
+				here.repo === target.repo &&
+				saved?.access_token &&
+				saved.access_token === credentials.access_token &&
+				saved.sse_url === credentials.sse_url &&
+				Date.parse(saved.expires_at) > Date.now() &&
+				current() &&
+				performance.now() < deadline &&
+				matchingMemoryHint(target, projectMemoryHint(saved))
+			);
+		};
+		if (!authorized()) return [];
+		const receipts = readMemoryActivations(home, scope);
+		const active = local ? receipts.local : receipts.global;
+		if (onlyClient && !active[onlyClient]) return [];
+		const enrolled = onlyClient ? [onlyClient] : Object.keys(active);
+		const preferences = readHookPreferences(home);
+		const absent = [];
+		for (const client of clients) {
+			if (onlyClient || receipts.global[client] || receipts.local[client]) continue;
+			// Only an exact interrupted enrollment may stand in for a receipt.
+			// installedHooks rejects unjournaled or edited definitions before access.
+			if (!missingInstallation(client, home, env, scope)) enrolled.push(client);
+			else if (preferences[client]?.memory !== false) absent.push(client);
+		}
+		if (!enrolled.length && !Object.keys(receipts.global).length) return absent;
+		const bundle = packagedMemoryBundle(packageRoot);
+		const next = { ...active };
+		for (const client of enrolled) {
+			if (!clients.includes(client) || preferences[client]?.memory === false) return [];
+			next[client] = bundle.sha256;
+		}
+		// A Local launch cannot update a client inherited solely from Global.
+		if (
+			local &&
+			Object.entries(receipts.global).some(
+				([client, digest]) => !active[client] && digest !== bundle.sha256,
+			)
+		)
+			return [];
+		const transition = { root: target.root, active };
+		assertMemoryActivationCompatible(home, scope, next, transition);
+		if (!enrolled.length) return absent;
+		const root = realpathSync(memoryClientRoot(home));
+		const activePath = memoryActivePath(root, scope);
+		const receipt = Object.keys(active).length ? repairFile(activePath, true) : undefined;
+		const hook = bundledHook(join(root, bundle.sha256));
+		const options = { home, env, scope, node, packageRoot, target, root, activePath, hook };
+		const hooks = enrolled.map((client) => installedHooks(client, active[client], options));
+		const review = () =>
+			enrolled.includes("claude-code") &&
+			reviewEligible("claude-code", preferences["claude-code"], home, scope);
+		const plugin = review();
+		const reconcile = plugin && changeReviewPluginNeedsRepair(options);
+		const activating = enrolled.some((client) => active[client] !== bundle.sha256);
+		// A rollback can select the active receipt while the hooks still point at
+		// the interrupted release. Validate and finish its journal under the lock.
+		const repairing = activating || hooks.some((item) => item.changed || item.record);
+		if (!repairing && !reconcile) return absent;
+		if (activating && receipt && !receipt.writable) return [];
+		const verify = () => {
+			if (receipt) unchangedFile(receipt, true);
+			for (const item of hooks) if (item.record) unchangedFile(item.record, true);
+			assertMemoryActivationCompatible(home, scope, next, transition);
+			const verified = verifiedClients(target.root);
+			if (
+				enrolled.some((client) => !verified.includes(client)) ||
+				plugin !== review() ||
+				JSON.stringify(preferences) !== JSON.stringify(readHookPreferences(home)) ||
+				JSON.stringify(receipts) !== JSON.stringify(readMemoryActivations(home, scope)) ||
+				!authorized()
+			)
+				throw new Error("Project memory repair superseded.");
+		};
+		verify();
+		const access = await feedAccess(target.repo, deadline);
+		const captureOnly = access === "map-only";
+		if (captureOnly) {
+			// A plan refusal grants nothing. An already enrolled recorder needs its
+			// own live Handoff scope even though it cannot open a checkpoint.
+			if (
+				!repairing ||
+				enrolled.some((client) => !active[client]) ||
+				!enrolled.some((client) => preferences[client]?.capture !== false)
+			)
+				return [];
+			verify();
+			const timeoutMs = Math.floor(deadline - performance.now());
+			if (timeoutMs < 1) return [];
+			const authority = await requestHandoffAuthority(target.repo, credentials, {
+				background: true,
+				timeoutMs,
+			});
+			if (authority.canOpen !== false) return [];
+		} else if (access !== true) return [];
+		verify();
+		const revision = await requestMemoryReadiness(target.repo, credentials, deadline);
+		if (!hasMappedCommit(target, revision, deadline)) return [];
+		verify();
+		for (const item of hooks) unchangedFile(item.settings);
+		if (plugin && changeReviewPluginNeedsRepair(options) !== reconcile) return [];
+		installMemoryBundle(root, target.root, bundle);
+		withMemoryInstallLock(home, () => {
+			verify();
+			for (const item of hooks) unchangedFile(item.settings);
+			if (plugin && !captureOnly) syncChangeReviewPlugin({ ...options, repair: true, verify });
+			for (const item of hooks) {
+				if (!item.changed) continue;
+				verify();
+				unchangedFile(item.settings);
+				if (!item.record && lstatSync(item.journal, { throwIfNoEntry: false }))
+					throw new Error("Repair pending.");
+				item.record = writeJournal(item.journal, item.transitions);
+				ensureLocalPrivatePaths(scope, [item.settings.path]);
+				writeSettings(item.settings, item.config, target, local, scope, () => {
+					verify();
+					unchangedFile(item.settings);
+				});
+				item.settings = repairFile(item.settings.path);
+				if (JSON.stringify(item.settings.config) !== JSON.stringify(item.config))
+					throw new Error("Memory hooks changed.");
+			}
+			// The release or a staged file could have changed during authorization.
+			privateMemoryPath(dirname(hook), true);
+			if (
+				packagedMemoryBundle(packageRoot).sha256 !== bundle.sha256 ||
+				!hasMappedCommit(target, revision, deadline)
+			)
+				throw new Error("Repair incomplete.");
+			installMemoryBundle(root, target.root, bundle);
+			verify();
+			for (const item of hooks) unchangedFile(item.settings);
+			if (plugin && !captureOnly && changeReviewPluginNeedsRepair(options))
+				throw new Error("Receipt plugin changed.");
+			if (activating) writeActivation(activePath, next);
+			for (const item of hooks)
+				if (item.changed || item.record) rmSync(item.journal, { force: true });
+		});
+		return captureOnly ? [] : absent;
+	} catch {
+		// An unavailable proof or interrupted replacement retries on the next verified start.
+		return [];
+	}
 }
 
 /**
@@ -400,6 +735,32 @@ export function ensureMemoryHooks(info, credentials, options = {}) {
 	const client = nativeMemoryClient(info);
 	if (!client || typeof process.getuid !== "function" || !hasMemoryGit) return [];
 	if (grantLost(credentials)) return [];
+	return withMemoryInstallLock(home, ({ writeHookPreferences }) => {
+		if (options.onlyIfAbsent) {
+			const { global, local } = readMemoryActivations(home, scope);
+			const target = checkout(options.cwd ?? process.cwd());
+			if (
+				!target ||
+				(scope?.kind === "local" && target.root !== scope.root) ||
+				!matchingMemoryHint(target, projectMemoryHint(credentials)) ||
+				global[client] ||
+				local[client] ||
+				!missingInstallation(client, home, env, scope) ||
+				memoryHookStateForClient(info, { home, env, scope }) !== "absent" ||
+				!options.onlyIfAbsent(target.root)
+			)
+				return [];
+			assertMemoryActivationCompatible(home, scope, {
+				...(scope?.kind === "local" ? local : global),
+				[client]: packagedMemoryBundle(options.packageRoot).sha256,
+			});
+		}
+		return ensureClientHooks(info, client, credentials, options, writeHookPreferences);
+	});
+}
+
+function ensureClientHooks(info, client, credentials, options, writeHookPreferences) {
+	const { home = homedir(), env = process.env, scope = memoryInstallScope() } = options;
 	const choice = readHookPreferences(home)[client] ?? {};
 	if (choice.memory === false) return [];
 	let config;
@@ -411,6 +772,7 @@ export function ensureMemoryHooks(info, credentials, options = {}) {
 	if (client === "claude-code" && config?.disableAllHooks === true) return [];
 	const state = memoryHookStateForClient(info, { home, env, scope });
 	const fresh = state === "absent";
+	if (options.onlyIfAbsent && !fresh) return [];
 	if (!fresh) {
 		// "installed" is Pharaoh's exact entry; anything else may be the user's edit.
 		if (state !== "installed") return [];
@@ -516,6 +878,12 @@ function syncReceiptDisplay({ digest, ...options }) {
 
 /** Run only during setup or explicit cleanup of the local memory hooks. */
 export function syncMemoryHooks(options = {}) {
+	if (typeof process.getuid !== "function")
+		return options.enable ? ["Pharaoh: project memory reminders need a POSIX client."] : [];
+	return withMemoryInstallLock(options.home, () => syncInstallation(options));
+}
+
+function syncInstallation(options) {
 	const receiptNotices = [];
 	return [...syncHookInstallation(options, receiptNotices), ...receiptNotices];
 }
@@ -535,13 +903,12 @@ function syncHookInstallation(
 		packageRoot,
 		scope = memoryInstallScope(),
 		preserveHandlers = false,
+		onlyIfAbsent,
 		// A caller that doesn't decide (change review, repair) keeps a ready entry's portable hooks.
 		portable = portableHookReady(home),
 	},
 	receiptNotices,
 ) {
-	if (typeof process.getuid !== "function")
-		return enable ? ["Pharaoh: project memory reminders need a POSIX client."] : [];
 	const root = memoryClientRoot(home);
 	const activePath = memoryActivePath(root, scope);
 	let active = readActiveMemoryClients(home, scope);
@@ -591,10 +958,11 @@ function syncHookInstallation(
 					}),
 				);
 			ensureLocalPrivatePaths(scope, [userSettings(client, home, env, scope)]);
-			// Enable the replacement before swapping any settings, so failed
-			// activation cannot strand an existing hook or remove a legacy one.
+			// Explicit setup protects its existing hooks if activation fails. A new
+			// managed enrollment has no predecessor and publishes its receipt last.
 			const replacing = enable && active[client] !== digest;
-			if (replacing) writeActivation(activePath, next);
+			const journal = replacing && onlyIfAbsent ? `${activePath}.${client}.pending` : undefined;
+			if (replacing && !onlyIfAbsent) writeActivation(activePath, next);
 			try {
 				syncUserHooks(
 					client,
@@ -613,12 +981,30 @@ function syncHookInstallation(
 					review,
 					preserveHandlers,
 					portable,
+					journal,
 				);
 			} catch (error) {
-				if (replacing) writeActivation(activePath, active);
+				if (replacing && !onlyIfAbsent) writeActivation(activePath, active);
 				throw error;
 			}
 			if (enable) {
+				if (journal) {
+					// A superseded start leaves the owned hooks pending for a later
+					// authorized repair. Never publish over a concurrent receipt.
+					const { global, local } = readMemoryActivations(home, scope);
+					const latest = scope?.kind === "local" ? local : global;
+					if (
+						!target ||
+						global[client] ||
+						local[client] ||
+						JSON.stringify(latest) !== JSON.stringify(active) ||
+						!onlyIfAbsent(target.root)
+					)
+						throw new Error("Memory enrollment superseded.");
+					assertMemoryActivationCompatible(home, scope, next);
+					writeActivation(activePath, next);
+					rmSync(journal, { force: true });
+				}
 				active = next;
 				configured.push(client);
 			}
@@ -648,8 +1034,15 @@ function syncHookInstallation(
  * Change review is an explicit local workflow, independent of capture and analytics.
  * It reuses an existing active Claude installation and never enables memory on its behalf.
  */
-export function configureChangeReview(
+export function configureChangeReview(enabled, options = {}) {
+	return withMemoryInstallLock(options.home, ({ setChangeReview }) =>
+		updateChangeReview(enabled, setChangeReview, options),
+	);
+}
+
+function updateChangeReview(
 	enabled,
+	setChangeReview,
 	{
 		credentials,
 		home = homedir(),
@@ -719,7 +1112,7 @@ export function configureChangeReview(
 	} catch (error) {
 		setChangeReview(previous, home, scope);
 		if (!previous)
-			syncMemoryHooks({ ...options, graphClients: choice?.graph === true ? ["claude-code"] : [] });
+			syncInstallation({ ...options, graphClients: choice?.graph === true ? ["claude-code"] : [] });
 		throw error;
 	}
 }

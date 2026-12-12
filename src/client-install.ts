@@ -1667,6 +1667,8 @@ export function codexHooksAllowed(path: string, userPath = path): boolean {
 export function verifiedCodingClients(
 	options: ClientInstallOptions & {
 		runningLaunch?: LaunchConfig;
+		/** A launch without feed flags cannot stand in for one registered with them. */
+		requireExactArgs?: boolean;
 		requiredProxy?: { minimumVersion: string; server: string };
 		/** Require the managed launch to carry this native feed registration. */
 		requiredFeedRegistration?: string;
@@ -1718,6 +1720,9 @@ export function verifiedCodingClients(
 				(options.requiredFeedRegistration &&
 					proxyLaunchOptions(value.args)?.registration !== options.requiredFeedRegistration) ||
 				(options.runningLaunch && !sameRunningRuntime(value, options.runningLaunch)) ||
+				(options.requireExactArgs &&
+					(!options.runningLaunch ||
+						canonical(value.args) !== canonical(options.runningLaunch.args))) ||
 				(target.scope?.kind === "local" &&
 					options.runningLaunch &&
 					!sameLocalLaunch(value, options.runningLaunch, client)) ||

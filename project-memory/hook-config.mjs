@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { memoryInstallScope, memoryScopeKey } from "./install-scope.mjs";
 import { shellWord } from "./local.mjs";
 
@@ -336,6 +336,107 @@ function hasHooks(config, events, matches) {
 			)
 		);
 	});
+}
+
+/** Check the private journal against the installation root before using either
+ * its original settings fingerprint or the commands it says were written. */
+export function validHookTransition(item, root, hookName) {
+	if (typeof item?.to !== "string" || typeof item.definitions !== "string") return false;
+	const digest = basename(dirname(item.to));
+	return (
+		/^[a-f0-9]{64}$/.test(digest) &&
+		/^[a-f0-9]{64}$/.test(item.definitions) &&
+		(item.enrollment === undefined ||
+			(typeof item.enrollment === "string" && /^[a-f0-9]{64}$/.test(item.enrollment))) &&
+		item.to === join(root, digest, hookName)
+	);
+}
+
+/** Upgrade only the script word in commands emitted by setup. The journal binds the
+ * owned definitions to their events, without claiming other handlers in those groups. */
+export function repairUserHooks(
+	config,
+	client,
+	{ home, scope, node = stableNode(), from, to, pending = [], enrollmentPath },
+) {
+	const validTransition = (item) => validHookTransition(item, dirname(dirname(to)), basename(to));
+	if (!Array.isArray(pending) || pending.length > 2 || !pending.every(validTransition))
+		throw new Error("The project memory update journal is invalid.");
+	const owns = activeUserHook(scope);
+	const next = structuredClone(config);
+	const reminders = next.hooks?.UserPromptSubmit?.flatMap(({ hooks, enabled }) =>
+		hooks.filter(
+			(entry) => enabled !== false && entry.enabled !== false && owns(hookCommand(entry)),
+		),
+	);
+	if (next.disableAllHooks === true || reminders?.length !== 1)
+		throw new Error("No unique enabled project memory reminder.");
+	const reminder = reminders[0].command;
+	const portable = portableHook(reminder);
+	let script = from ?? to;
+	let executable = node;
+	if (portable) {
+		if (!portableHookHome(client, scope, { portable, home }) || !portableHookReady(home))
+			throw new Error("The portable project memory hook is unavailable.");
+	} else {
+		const argv = NODE_AND_SCRIPT.exec(reminder);
+		executable = argv?.[1].replaceAll("'\\''", "'");
+		script = argv?.[2].replaceAll("'\\''", "'");
+		if (
+			!executable ||
+			!isAbsolute(executable) ||
+			realpathSync(executable) !== realpathSync(node) ||
+			!script
+		)
+			throw new Error("The project memory reminder is not pinned to this installation.");
+	}
+	const expected = updateUserHooks(
+		{},
+		client,
+		script,
+		executable,
+		true,
+		true,
+		true,
+		scope,
+		true,
+		undefined,
+		{ portable, home },
+	);
+	const owned = [];
+	for (const [event, groups] of Object.entries(expected.hooks)) {
+		const commands = new Set(groups.map((group) => group.hooks[0].command));
+		for (const { hooks, ...options } of next.hooks[event] ?? []) {
+			for (const entry of hooks) {
+				if (!owns(hookCommand(entry))) continue;
+				if ("args" in entry || !commands.has(entry.command))
+					throw new Error("The project memory hook command was customized.");
+				owned.push([event, options, entry]);
+			}
+		}
+	}
+	const definitions = () =>
+		createHash("sha256")
+			.update(JSON.stringify([client, memoryScopeKey(scope), owned]))
+			.update(enrollmentPath ?? "")
+			.digest("hex");
+	let previous;
+	// A first enrollment has no active pin proving ownership, even for the
+	// current release or a portable command. Require the exact saved definitions.
+	if (script !== from) {
+		const current = definitions();
+		previous = pending.find(
+			(item) =>
+				(portable || item.to === script) &&
+				item.definitions === current &&
+				(!enrollmentPath || item.enrollment),
+		);
+		if (!previous) throw new Error("The interrupted project memory update was edited.");
+	}
+	if (!portable)
+		for (const [, , entry] of owned)
+			entry.command = entry.command.replace(shellWord(script), () => shellWord(to));
+	return { config: next, definitions: definitions(), previous };
 }
 
 export function hasLegacyHooks(config, client, root) {
