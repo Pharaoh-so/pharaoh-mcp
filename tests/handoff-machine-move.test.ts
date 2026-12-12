@@ -13,11 +13,10 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { devNull, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
-import { configureClients } from "../src/client-install.js";
+import { installHandoffFixture } from "./fixtures/handoff-install.js";
 import { handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
 
 const runners = fileURLToPath(new URL("./fixtures/", import.meta.url));
@@ -29,7 +28,6 @@ const repo = "example/handoff-fixture";
 const a = {
 	task: "Fix the made-up parcel counter.",
 	nextAction: "Check the empty parcel bin.",
-	selector: "target.ts:target",
 };
 const b = {
 	task: "Review the made-up postage table.",
@@ -44,35 +42,12 @@ const edits = {
 const cleanConfig = '{"name":"made-up-counter","private":true}\n';
 const dirtyConfig =
 	'{"name":"made-up-counter","private":true,"label":"source-only-config-marker"}\n';
-const sourceCode = "export function target() { return 17; }\n";
+const counter = (value: number) => `export function target() { return ${value}; }\n`;
+const sourceCode = counter(17);
 function install(root: string, machine: "source" | "destination", proxy: string) {
 	const home = join(root, machine);
 	const cwd = join(home, "checkout");
-	const launcher = join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
-	mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
-	writeFileSync(launcher, "// Made-up managed launcher identity.\n", { mode: 0o700 });
-	const options = { home, env: {} };
-	const configured = configureClients(
-		[
-			{ client: "codex", path: join(home, ".codex", "config.toml") },
-			{ client: "claude-code", path: join(home, ".claude.json") },
-		],
-		{ command: process.execPath, args: [launcher] },
-		options,
-	);
-	expect(configured.map(({ status }) => status)).toEqual(["configured", "configured"]);
-	for (const client of clients)
-		syncLocalWorktreeHooks(client, launcher, { ...options, viaLauncher: true });
-	writeFileSync(
-		join(home, ".pharaoh", "credentials.json"),
-		JSON.stringify({
-			access_token: machine === "source" ? "fixture-source-access" : "fixture-access",
-			refresh_token: `fixture-${machine}-refresh`,
-			expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-			sse_url: "https://mcp.pharaoh.so/sse",
-		}),
-		{ mode: 0o600 },
-	);
+	const launcher = installHandoffFixture(home, machine);
 	expect(statSync(home).mode & 0o777).toBe(0o700);
 	return { machine, home, launcher, cwd, proxy };
 }
@@ -148,15 +123,27 @@ function chat(machine: Machine, client: Client, session_id: string, authorityDel
 	return {
 		event,
 		prompt,
+		editCounter(from: number, to: number) {
+			const file = join(machine.cwd, "target.ts");
+			const command = `*** Begin Patch\n*** Update File: target.ts\n@@\n-${counter(from)}+${counter(to)}*** End Patch`;
+			const codex = client === "codex";
+			const edit = {
+				tool_name: codex ? "apply_patch" : "Edit",
+				tool_use_id: "made-up-parcel-edit",
+				tool_input: codex
+					? { command }
+					: { file_path: file, old_string: `return ${from}`, new_string: `return ${to}` },
+			};
+			event("PreToolUse", edit);
+			writeFileSync(file, counter(to));
+			const tool_response = codex
+				? "Success. Updated the following files:\nM target.ts"
+				: { filePath: file };
+			return JSON.parse(event("PostToolUse", { ...edit, tool_response }));
+		},
 		command: (command: string, plan?: string) =>
 			JSON.parse(prompt(`Pharaoh handoff ${command}`, plan)),
 	};
-}
-
-function consent(machine: Machine, client: Client) {
-	const session = chat(machine, client, "made-up-onboarding");
-	expect(session.prompt("Pharaoh handoff setup")).toContain("Pharaoh handoff consent");
-	expect(session.command("consent")).toEqual({ status: "enabled" });
 }
 
 function move(
@@ -191,7 +178,6 @@ if (process.platform === "win32") {
 		try {
 			const { proxyRoot: proxy } = handoffFixtureAnalyzer();
 			const source = install(root, "source", proxy);
-			const destination = install(root, "destination", proxy);
 			const bare = join(root, "made-up.git");
 			const branch = client === "codex" ? "release/v2@rc1" : "+topic";
 			git(root, "init", "--bare", "-b", branch, bare);
@@ -199,28 +185,34 @@ if (process.platform === "win32") {
 			git(source.cwd, "remote", "set-url", "origin", `https://github.com/${repo}.git`);
 			git(source.cwd, "config", "user.name", "Made-up Fixture");
 			git(source.cwd, "config", "user.email", "made-up@example.invalid");
-			writeFileSync(join(source.cwd, "target.ts"), "export function target() { return 1; }\n");
+			writeFileSync(join(source.cwd, "target.ts"), counter(1));
 			writeFileSync(join(source.cwd, "package.json"), cleanConfig);
 			git(source.cwd, "add", "target.ts", "package.json");
 			git(source.cwd, "commit", "-m", "Seed made-up counter");
 			git(source.cwd, "push", bare, `HEAD:refs/heads/${branch}`);
-			git(root, "clone", "--no-local", bare, destination.cwd);
-			git(destination.cwd, "remote", "set-url", "origin", `https://github.com/${repo}.git`);
+			const clone = (dir: string) => {
+				const machine = install(dir, "destination", proxy);
+				git(dir, "clone", "--no-local", bare, machine.cwd);
+				git(machine.cwd, "remote", "set-url", "origin", `https://github.com/${repo}.git`);
+				return machine;
+			};
+			const probe = clone(join(root, "probe"));
+			const destination = clone(root);
 			writeFileSync(join(source.cwd, "target.ts"), sourceCode);
 			git(source.cwd, "commit", "-am", "Adjust made-up counter on the source only");
 			const sourceHead = git(source.cwd, "rev-parse", "HEAD");
 			writeFileSync(join(source.cwd, "package.json"), dirtyConfig);
+			// Repair a local regression, leaving only the uninspected config edit dirty.
+			writeFileSync(join(source.cwd, "target.ts"), counter(16));
+			const author = chat(source, "codex", "made-up-author");
+			author.prompt(`${a.task}\nNext action: ${a.nextAction}`);
+			const saved = author.editCounter(16, 17);
+			expect(saved).toMatchObject({ status: "saved", pin: expect.stringMatching(/^[\w-]{32}$/) });
 			const original = checkoutState(source.cwd);
 			expect(original.status).toBe(" M package.json");
-			const behind = checkoutState(destination.cwd);
+			const behind = checkoutState(probe.cwd);
 			expect(behind.head).not.toBe(sourceHead);
 
-			consent(source, "codex");
-			consent(destination, client);
-			const saved = chat(source, "codex", "made-up-author").command(
-				`checkpoint\n${JSON.stringify(a)}`,
-			);
-			expect(saved).toMatchObject({ status: "saved", pin: expect.any(String) });
 			const exportedFile = join(source.home, "parcel.handoff");
 			const invalid = move(source, "codex", "export", exportedFile, {
 				pin: saved.pin,
@@ -278,26 +270,25 @@ if (process.platform === "win32") {
 				sourceCode.trim(),
 				"source-only-config-marker",
 				saved.pin,
-				saved.taskId,
 				"fixture-source-access",
 			])
 				expect(bytes).not.toContain(marker);
 
-			const receivedFile = join(destination.home, "received.handoff");
+			const probeFile = join(probe.home, "received.handoff");
 			const tampered = bytes.replace(edits.blocker, "Read /private/made-up-note");
 			expect(tampered).not.toBe(bytes);
-			writeFileSync(receivedFile, tampered, { mode: 0o600 });
-			const rejected = move(destination, client, "import", receivedFile);
+			writeFileSync(probeFile, tampered, { mode: 0o600 });
+			const rejected = move(probe, client, "import", probeFile);
 			expect(rejected.result).toEqual({ status: "invalid-brief" });
 			expect(rejected.reviews).toEqual([]);
-			copyFileSync(exportedFile, receivedFile);
-			const refused = move(destination, client, "import", receivedFile);
+			copyFileSync(exportedFile, probeFile);
+			const refused = move(probe, client, "import", probeFile);
 			expect(refused.result).toEqual({ status: "source-unverifiable" });
 			expect(refused.reviews).toEqual([]);
 			expect(refused.notices.join(" ")).toMatch(/push status is unknown/i);
 			expect(proofs(refused.requests)).toEqual([{ ...issue, receipt }]);
-			expect(checkoutState(destination.cwd)).toEqual(behind);
-			expect(chat(destination, client, "made-up-empty").command("resume")).toMatchObject({
+			expect(checkoutState(probe.cwd)).toEqual(behind);
+			expect(chat(probe, client, "made-up-empty").command("resume")).toMatchObject({
 				status: "missing",
 				count: 0,
 			});
@@ -312,6 +303,9 @@ if (process.platform === "win32") {
 				status: "",
 				files: [sourceCode, cleanConfig],
 			});
+			// The real receiver has never run a hook or a Handoff command.
+			const receivedFile = join(destination.home, "received.handoff");
+			copyFileSync(exportedFile, receivedFile);
 			const imported = move(destination, client, "import", receivedFile);
 			expect(imported.result).toMatchObject({
 				status: "imported",
@@ -326,7 +320,7 @@ if (process.platform === "win32") {
 			const importedPin = imported.result.pin;
 			expect(importedPin).not.toBe(saved.pin);
 			expect(move(destination, client, "import", receivedFile).result).toEqual(imported.result);
-			const copy = move(destination, client, "export", receivedFile + ".copy", {
+			const copy = move(destination, client, "export", `${receivedFile}.copy`, {
 				pin: importedPin,
 			});
 			expect(copy.result).toEqual({ status: "original-required" });
@@ -370,33 +364,7 @@ if (process.platform === "win32") {
 			])
 				expect(JSON.stringify(opened)).not.toContain(marker);
 
-			const file = join(destination.cwd, "target.ts");
-			const edit =
-				client === "codex"
-					? {
-							tool_name: "apply_patch",
-							tool_input: {
-								command:
-									"*** Begin Patch\n*** Update File: target.ts\n@@\n-export function target() { return 17; }\n+export function target() { return 18; }\n*** End Patch",
-							},
-						}
-					: {
-							tool_name: "Edit",
-							tool_input: { file_path: file, old_string: "return 17", new_string: "return 18" },
-						};
-			const tool_use_id = "made-up-parcel-edit";
-			receiver.event("PreToolUse", { ...edit, tool_use_id });
-			writeFileSync(file, sourceCode.replace("17", "18"));
-			const refreshed = JSON.parse(
-				receiver.event("PostToolUse", {
-					...edit,
-					tool_use_id,
-					tool_response:
-						client === "codex"
-							? "Success. Updated the following files:\nM target.ts"
-							: { filePath: file },
-				}),
-			);
+			const refreshed = receiver.editCounter(17, 18);
 			expect(refreshed).toMatchObject({ status: "saved", pin: expect.any(String) });
 			expect(refreshed.pin).not.toBe(importedPin);
 			const inspect = chat(destination, client, "made-up-inspector");
@@ -414,12 +382,15 @@ if (process.platform === "win32") {
 				...b,
 			});
 			expect(checkoutState(source.cwd)).toEqual(original);
-			expect(chat(source, "codex", "made-up-original").command("resume")).toMatchObject({
+			const originalTask = chat(source, "codex", "made-up-original").command("resume");
+			expect(originalTask).toMatchObject({
 				status: "opened",
 				pin: saved.pin,
-				taskId: saved.taskId,
+				taskId: expect.any(String),
 				...a,
+				observedChanges: [{ path: "target.ts", change: "modified" }],
 			});
+			expect(bytes).not.toContain(originalTask.taskId);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

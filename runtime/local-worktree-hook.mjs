@@ -1990,15 +1990,15 @@ export async function runHook(
 			discardHandoffDraft(home, binding.sessionRef, invalidated.epoch);
 		}
 	}
-	if (
+	// Automatic prompts produce no command response. Start authorization after the
+	// turn reset so its longer budget cannot consume the first-prompt read window.
+	let automaticHandoff;
+	if (analysis.handoffAuthority && automaticPrompt) {
+		automaticHandoff = handoffTurn(input, handoffOptions);
+	} else if (
 		analysis.handoffAuthority &&
 		input.hook_event_name !== "Stop" &&
-		(handoffPrompt ||
-			handoffEdit ||
-			handoffBoundary ||
-			automaticPrompt ||
-			automaticEdit ||
-			eligibleTaskCard)
+		(handoffPrompt || handoffEdit || handoffBoundary || automaticEdit || eligibleTaskCard)
 	) {
 		if (registered && handoffPrompt && /^\s*pharaoh handoff checkpoint\b/i.test(input.prompt)) {
 			const nativeSession = nativeIdentifier(input.session_id);
@@ -2080,12 +2080,16 @@ export async function runHook(
 						signal: abort.signal,
 					}
 				: undefined;
-		const stillLive = () =>
-			performance.now() < designDeadline &&
-			!abort.signal.aborted &&
+		const enabled = () =>
 			nativeFeedEnabled(client, { home }) &&
 			runtimeScopeMatches(scope, { inputCwd: input.cwd }) &&
 			localWorktreeDiagnosticsReady(home, scope);
+		const stillLive = () =>
+			performance.now() < designDeadline && !abort.signal.aborted && enabled();
+		let visual;
+		let cue;
+		let recall;
+		let outcome = {};
 		try {
 			const timeout = new Promise((resolve) => {
 				timer = setTimeout(
@@ -2097,11 +2101,10 @@ export async function runHook(
 				);
 			});
 			const request = firstPromptRequest(input.prompt, memory);
-			let injectedHistory = false;
-			if (visualRequest(request.prompt)) {
-				let outcome = {};
+			visual = visualRequest(request.prompt);
+			if (visual) {
 				// The design read closes the hosted window itself, leaving time for its final local checks.
-				const cue = await Promise.race([
+				const design = await Promise.race([
 					readFirstPromptDesign(
 						input.cwd,
 						request.prompt,
@@ -2115,11 +2118,36 @@ export async function runHook(
 					),
 					timeout,
 				]);
+				if (stillLive()) cue = design;
+			}
+			// A prompt without a matching design decision can still use the repo's
+			// approved decisions. Finish both reads inside the original window.
+			if (request.prepare && stillLive() && managed() && !cue?.recall?.(cue)) {
+				const origin = resolveLocalCheckout(input.cwd, analyzer.reader, designDeadline);
+				if (origin.kind === "checkout") {
+					const prepared = await Promise.race([
+						request.prepare(origin.checkout, abort.signal),
+						timeout,
+					]);
+					if (stillLive()) recall = prepared;
+				}
+			}
+		} catch {
+			// ALLOWED-CATCH: a failed optional read leaves any completed local cue available.
+		} finally {
+			clearTimeout(timer);
+		}
+		// Only the reads have the shorter deadline. Check the turn and settings
+		// again before marking the session. Hosted renderers also recheck sign-in.
+		if (automaticHandoff) await automaticHandoff;
+		try {
+			if (!enabled() || (automaticHandoff && (!managed() || (currentTurn && !currentTurn()))))
+				return result;
+			if (visual) {
 				// Only a shown cue puts local checkout facts in the conversation, so only it marks it;
 				// a failed mark shows nothing (docs/VISION.md § local worktree analysis stays local).
 				const shown = Boolean(
 					cue &&
-						stillLive() &&
 						markSessionLocal(
 							conversationMemoryBinding(client, nativeIdentifier(input.session_id)),
 							{
@@ -2128,39 +2156,23 @@ export async function runHook(
 							},
 						),
 				);
-				if (shown) {
-					renderFirstPromptCue(result, cue, managed);
-					injectedHistory =
-						result.hookSpecificOutput.additionalContext.includes("<project_history>");
-				}
+				if (shown) renderFirstPromptCue(result, cue, managed);
 				recordFirstPromptOutcome(home, firstPromptRecord(client, Date.now(), cue, shown, outcome));
 			}
-			// No UI target, a non-visual prompt, or a design cue that carried no hosted block: still
-			// inject approved decisions (#2121). Skip when the design path already attached one.
-			if (!injectedHistory && request.prepare && stillLive() && managed()) {
-				const origin = resolveLocalCheckout(input.cwd, analyzer.reader, designDeadline);
-				if (origin.kind === "checkout") {
-					const recall = await Promise.race([
-						request.prepare(origin.checkout, abort.signal),
-						timeout,
-					]);
-					const history = recall?.({
-						target: "",
-						representative: true,
-						text: "",
-						references: [],
-					});
-					if (history && stillLive() && managed())
-						result.hookSpecificOutput.additionalContext += history;
-				}
+			if (
+				recall &&
+				managed() &&
+				!result.hookSpecificOutput.additionalContext.includes("<project_history>")
+			) {
+				const history = recall({ target: "", representative: true, text: "", references: [] });
+				if (history) result.hookSpecificOutput.additionalContext += history;
 			}
 		} catch {
 			// ALLOWED-CATCH: unsupported, slow, or changing checkouts retain the ordinary hook output.
 		} finally {
-			clearTimeout(timer);
 			abort.abort();
 		}
-	}
+	} else if (automaticHandoff) await automaticHandoff;
 	return result;
 }
 

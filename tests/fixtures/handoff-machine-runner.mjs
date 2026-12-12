@@ -29,9 +29,11 @@ async function fetcher(url, init) {
 		assert.equal(url, "https://mcp.pharaoh.so/api/project-memory/handoff/authority");
 		assert.equal(init.method, "POST");
 		assert.equal(init.redirect, "error");
+		const background = input && !/^\s*pharaoh handoff\b/i.test(input.prompt);
 		assert.deepEqual(init.headers, {
 			Authorization: `Bearer ${token}`,
 			"Content-Type": "application/json",
+			...(background && { "X-Pharaoh-Handoff-Priority": "background" }),
 		});
 		const body = JSON.parse(init.body);
 		requests.push(body);

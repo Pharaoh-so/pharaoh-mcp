@@ -203,7 +203,8 @@ export function handoffDraftCipher(scope, { home = homedir(), create = false } =
 					readKey(paths, !readCatalog(paths).sequence),
 				)
 			: readKey(paths);
-		if (!key) return;
+		// readKey returns a key or throws. Only the lock can decline the operation.
+		if (key === undefined) return null;
 		const context = ({ binding, group, ref, expiresAt }) =>
 			Buffer.from(
 				JSON.stringify([
@@ -223,7 +224,7 @@ export function handoffDraftCipher(scope, { home = homedir(), create = false } =
 			},
 		};
 	} catch {
-		// A busy catalog or unavailable installation key cannot release draft material.
+		// Invalid storage or key material cannot be retried as lock contention.
 	}
 }
 

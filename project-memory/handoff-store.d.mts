@@ -29,6 +29,7 @@ interface DraftHeader {
 	expiresAt: number;
 }
 
+/** Returns null for a busy store lock and undefined for an unavailable cipher. */
 export function handoffDraftCipher(
 	scope: HandoffScope,
 	options?: StoreOptions & { create?: boolean },
@@ -37,6 +38,7 @@ export function handoffDraftCipher(
 			seal(header: DraftHeader, draft: object): string;
 			open<T>(header: DraftHeader, sealed: string): T | undefined;
 	  }
+	| null
 	| undefined;
 
 type Absent = "missing" | "retired" | "invalidated";
