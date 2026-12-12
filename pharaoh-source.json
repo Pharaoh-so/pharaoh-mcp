@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "1f4617f127212292c3135bff8684ed5444594f6b",
-  "payloadSha256": "52502b4b29ba3b3068082453d95afe1f93de9195fe3190303eb018ca3a15b0e3",
+  "commit": "d13d3f244465b0e813e85928b3c444b8b13a0302",
+  "payloadSha256": "c2dedb88ad111dfddfb4071cef7998cc9b7ba4ee3ecdb56edbb4264a4666e7db",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -101,7 +101,7 @@
     },
     {
       "path": "plugins/pharaoh/README.md",
-      "sha256": "988b2691908bca0ab9ced2fc47b69a267733e6eaf091d63d6591d96900974578",
+      "sha256": "a2a1782e5f3b32ee6b2487ab0edca6fdccf7c3a312612fcf17c0d8ea5fb96a9c",
       "mode": "100644"
     },
     {
@@ -181,12 +181,12 @@
     },
     {
       "path": "project-memory/handoff-store.d.mts",
-      "sha256": "8c9335858c4ab48cd8cc85b9e58d0e16be26554ceffab04750915717973fbd72",
+      "sha256": "569825a5dd28cfa78ac246e77fb8e2a83ce0ca9401b0a9e29dde255bf25a40f2",
       "mode": "100644"
     },
     {
       "path": "project-memory/handoff-store.mjs",
-      "sha256": "a93a9d5266b00b2ba3fee3f89e060940c5a86edb9248725875cf0a3e5a15bec6",
+      "sha256": "31ef8616974276ad0a7ea66bab09e1561f1d2718ce527896cf342f24a285adee",
       "mode": "100644"
     },
     {
@@ -416,12 +416,12 @@
     },
     {
       "path": "runtime/handoff-pending.mjs",
-      "sha256": "2e415ca6d135448c49c4769255784337ed0e8a57ed8f297448bad4fb298a698b",
+      "sha256": "18eb47a71c96e8de4713d7bc8cf47b750673f55fb48e9d2ebecc86683a0dbf96",
       "mode": "100644"
     },
     {
       "path": "runtime/handoff-quota.mjs",
-      "sha256": "5c97d0dda13e94c8ed4b2ee573448ae6b48c780004c12020db15c39058f1cfe0",
+      "sha256": "e7230ffffd95c91556ad01c3347a36465b5dda897e1fb8b6f7694b05991b389f",
       "mode": "100644"
     },
     {
@@ -436,12 +436,12 @@
     },
     {
       "path": "runtime/handoff.d.mts",
-      "sha256": "8fccf329889625bf332fae70cec85eb32a8c59411d02e79a5edadbd4c8b1e9db",
+      "sha256": "31167e0e2e0fca27f0b7354bc35345477968091272cce29e2380ca20c3a0331b",
       "mode": "100644"
     },
     {
       "path": "runtime/handoff.mjs",
-      "sha256": "9966146bc6919e1aef77f35c6acc1f08c448849195f47ab67c3460a015bf6c63",
+      "sha256": "8dc23b57eb8c4dff4112b582e4bb73dd81420613aa7f430fd3ad783c03f03a13",
       "mode": "100644"
     },
     {
@@ -461,7 +461,7 @@
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "c1415b7828fb3d7540081561247cce65efc030decea2e8c8f53ac776af92bd4f",
+      "sha256": "1c6e1e4b0cc1b54c9b4fd7eca5bca292c8269842b4521e7c95287462f220c715",
       "mode": "100644"
     },
     {
@@ -551,7 +551,7 @@
     },
     {
       "path": "runtime/runtime-hooks.mjs",
-      "sha256": "6e340bc056e3dedcbc2fd6b1ddf6113d7db2ce2e65f5f356a91c357da62cc05f",
+      "sha256": "c120fc1ace2f2f8198cf218c318fc81618d835203d3dc0e03b0ad161364e4700",
       "mode": "100644"
     },
     {
@@ -1001,7 +1001,7 @@
     },
     {
       "path": "tests/handoff-automatic.test.ts",
-      "sha256": "8239f8db890fc9a7275358631f508144f7e3077e7f1a543b3eb0332ddaf23898",
+      "sha256": "3004345e2dc707f223b5d151b9e0fae16bdf00e49da565a86fab88ccc5e68cb4",
       "mode": "100644"
     },
     {
@@ -1031,17 +1031,17 @@
     },
     {
       "path": "tests/handoff-quota.test.ts",
-      "sha256": "0c8d3157edccaf0b453c7b4df601e527d951412c74e0c03326fff9e2752fdcaa",
+      "sha256": "ad0931d6c304dd4e0ed76ef2252fc2bf2c11ab10c6f50d4b99ff6d7fefd2548b",
       "mode": "100644"
     },
     {
       "path": "tests/handoff-runtime.test.ts",
-      "sha256": "1b81d971884004eb09a7d3506365b39bbb6cd2fc223a83096b0f333961e73d25",
+      "sha256": "a62368f4c156d0b7d5bf5660ebfc3a29a8821b72dc353499cfe2675bb4bf03f6",
       "mode": "100644"
     },
     {
       "path": "tests/handoff-store.test.ts",
-      "sha256": "3b5b3b8bb304554037e291d3c0fcef79084b0d01cdef50f015db43b5c7664ca9",
+      "sha256": "52c0cf34682170927f0104162b69656221e8e6a81ce3dcdbfb7a9c265bc7837a",
       "mode": "100644"
     },
     {
@@ -1141,7 +1141,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "c70b324728ed2d33b7a4c770b88ecb4e00d8af6b4b31d4af0c07a38cee07e5b7",
+      "sha256": "e301032450d61e63f61a44d93f0263dc69ce5d61dbe5cbb4080172c92e0a8da5",
       "mode": "100644"
     },
     {

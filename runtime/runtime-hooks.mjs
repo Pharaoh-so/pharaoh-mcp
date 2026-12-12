@@ -93,7 +93,7 @@ const RESUME_HOOK_SECONDS = 20;
 export function handoffDeadline(input) {
 	return input.hook_event_name === "UserPromptSubmit" &&
 		typeof input.prompt === "string" &&
-		/^pharaoh handoff resume(?: [\w-]{16,64})?$/i.test(input.prompt.trim())
+		/^pharaoh handoff resume(?: [\w-]{16,64}){0,2}$/i.test(input.prompt.trim())
 		? RESUME_HOOK_SECONDS * 1000 - 1000
 		: HANDOFF_HOOK_SECONDS * 1000 - 600;
 }
@@ -106,6 +106,11 @@ const LOCAL_MCP_TOOLS =
 const powerShellWord = (value) => `'${String(value).replaceAll("'", "''")}'`;
 const editMatcher = (client) =>
 	client === "claude-code" ? "^(?:Edit|Write|MultiEdit)$" : "^apply_patch$";
+
+const CLAUDE_HANDOFF_SLOTS = [
+	["cardTasks", "PostToolUse", CLAUDE_TASK_CARDS],
+	["editFailures", "PostToolUseFailure", editMatcher("claude-code")],
+];
 
 const quotaWrapper = (value) => typeof value === "string" && value.includes(QUOTA_MARKER);
 
@@ -130,7 +135,9 @@ function worktreeOwnership(path, options) {
 			if (
 				record?.version !== 1 ||
 				typeof record.compaction !== "boolean" ||
-				(record.cardTasks !== undefined && typeof record.cardTasks !== "boolean") ||
+				CLAUDE_HANDOFF_SLOTS.some(
+					([key]) => record[key] !== undefined && typeof record[key] !== "boolean",
+				) ||
 				(record.quota !== undefined && !validQuotaOwner(record.quota, home))
 			)
 				throw new Error("Invalid saved-worktree ownership receipt.");
@@ -451,17 +458,18 @@ function commitWorktreeSettings(client, path, old, hookPath, options, plan) {
 				},
 			);
 			if (client === "claude-code")
-				current.cardTasks = Boolean(
-					hookPath &&
-						(previous.cardTasks ||
-							planned.hooks.PostToolUse?.some(
-								(group) =>
-									group.matcher === CLAUDE_TASK_CARDS &&
-									group.hooks.some((handler) =>
-										ownsHandler(handler, LOCAL_MARKER, "local-worktree-hook.mjs"),
-									),
-							)),
-				);
+				for (const [key, event, matcher] of CLAUDE_HANDOFF_SLOTS)
+					current[key] = Boolean(
+						hookPath &&
+							(previous[key] ||
+								planned.hooks[event]?.some(
+									(group) =>
+										group.matcher === matcher &&
+										group.hooks.some((handler) =>
+											ownsHandler(handler, LOCAL_MARKER, "local-worktree-hook.mjs"),
+										),
+								)),
+					);
 			if (JSON.stringify(previous) !== JSON.stringify(current)) save(current);
 		});
 	} catch {
@@ -477,7 +485,9 @@ function handoffSlots(client) {
 		...HANDOFF_BOUNDARIES.map((event) => [event]),
 		["PreToolUse", editMatcher(client)],
 		["PostToolUse", editMatcher(client)],
-		...(client === "claude-code" ? [["PostToolUse", CLAUDE_TASK_CARDS]] : []),
+		...(client === "claude-code"
+			? CLAUDE_HANDOFF_SLOTS.map(([, event, matcher]) => [event, matcher])
+			: []),
 	];
 }
 
@@ -690,15 +700,12 @@ function upgradeWorktreeHooks(
 		const next = { ...hooks };
 		if (!receipt.compaction && !HANDOFF_BOUNDARIES.some((event) => Object.hasOwn(next, event)))
 			for (const event of HANDOFF_BOUNDARIES) next[event] = [handoffGroup(handler, event)];
-		if (
-			client === "claude-code" &&
-			!receipt.cardTasks &&
-			!next.PostToolUse.some((group) => group.matcher === CLAUDE_TASK_CARDS)
-		)
-			next.PostToolUse = [
-				...next.PostToolUse,
-				handoffGroup(handler, "PostToolUse", CLAUDE_TASK_CARDS),
-			];
+		if (client === "claude-code")
+			for (const [key, event, matcher] of CLAUDE_HANDOFF_SLOTS) {
+				const groups = next[event] ?? [];
+				if (receipt[key] || groups.some((group) => group.matcher === matcher)) continue;
+				next[event] = [...groups, handoffGroup(handler, event, matcher)];
+			}
 		return { ...config, hooks: next };
 	});
 }
@@ -764,6 +771,8 @@ function worktreeRegistered(config, expected, client, { event, taskCard }) {
 			...(HANDOFF_BOUNDARIES.includes(event) ? [event] : []),
 		].every((event) => has(event)) &&
 		(!taskCard || (client === "claude-code" && has("PostToolUse", CLAUDE_TASK_CARDS))) &&
+		(event !== "PostToolUseFailure" ||
+			(client === "claude-code" && has("PostToolUseFailure", editMatcher(client)))) &&
 		has("PostToolUse", editMatcher(client)) &&
 		has("PreToolUse", editMatcher(client))
 	);

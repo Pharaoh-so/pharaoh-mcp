@@ -3948,7 +3948,7 @@ it("converges synced settings to portable hooks whichever machine installs first
 	const { env, settings, commands } = synced();
 	const other = join(home, "machine-b");
 	mkdirSync(other, { mode: 0o700 });
-	const hookCount = 18;
+	const hookCount = 19;
 	const ends: string[] = [];
 	for (const first of [other, home]) {
 		const second = first === home ? other : home;
@@ -3966,6 +3966,12 @@ it("converges synced settings to portable hooks whichever machine installs first
 	);
 	expect(commands("PreCompact")).toEqual([WORKTREE]);
 	expect(commands("PostCompact")).toEqual([WORKTREE]);
+	expect(readJson(settings).hooks.PostToolUseFailure).toContainEqual(
+		expect.objectContaining({
+			matcher: "^(?:Edit|Write|MultiEdit)$",
+			hooks: [expect.objectContaining({ command: WORKTREE })],
+		}),
+	);
 	expect(readJson(settings).hooks.PostToolUse).toContainEqual(
 		expect.objectContaining({
 			matcher: "^(?:TaskCreate|TaskUpdate)$",
