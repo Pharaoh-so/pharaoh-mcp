@@ -16,6 +16,8 @@ jobs:
       candidate: ${{ github.event.pull_request.head.sha }}
       prior: ${{ github.event.pull_request.base.sha }}
 
+  # Only a ruleset that pins this workflow outside the PR (or an independent App)
+  # can enforce it. A check name alone does not identify the workflow.
   gate:
     name: Claude Directory release gate
     needs: review
@@ -46,6 +48,7 @@ jobs:
         env:
           CANDIDATE: ${{ github.event.pull_request.head.sha }}
           PRIOR: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PIN: e0657555844fac8ef3d01d7294715f79e982d089
         run: |
           node --input-type=module <<'NODE'
@@ -102,4 +105,17 @@ jobs:
               assert.deepEqual(report[key][field], expected[key][field], `${key}.${field}`);
             }
           }
+          // Update the caller through reviewed main before promoting it.
+          const caller = ".github/workflows/claude-directory-gate.yml";
+          const entry = ref => execFileSync("git", ["ls-tree", ref, "--", caller], { encoding: "utf8" });
+          const trusted = entry("HEAD");
+          assert.match(trusted, /^100644 blob /);
+          assert.equal(entry(CANDIDATE), trusted, "Promotion caller differs from public main");
+          // A rerun reuses the original event. Reject it if either public ref moved.
+          const head = `refs/pull/${process.env.PR_NUMBER}/head`;
+          const base = "refs/heads/claude-directory";
+          const current = execFileSync("git", ["ls-remote", "--refs", "--exit-code", "origin", head, base],
+            { encoding: "utf8" }).trim().split("\n");
+          assert.deepEqual(current.sort(), [`${CANDIDATE}\t${head}`, `${PRIOR}\t${base}`].sort(),
+            "PR head or release branch moved. Request a new pull request event.");
           NODE

@@ -6,10 +6,11 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { review } from "../scripts/review-claude-directory.mjs";
 
-const gate = readFileSync(".github/workflows/claude-directory-gate.yml", "utf8");
+const caller = ".github/workflows/claude-directory-gate.yml";
+const gate = readFileSync(caller, "utf8");
 const reviewer = readFileSync(".github/workflows/claude-directory-review.yml", "utf8");
 const pin = "e0657555844fac8ef3d01d7294715f79e982d089";
-const candidate = "6f3b1d390cab0dc639b6c4cc04770f9e35d9bff2";
+const release = "6f3b1d390cab0dc639b6c4cc04770f9e35d9bff2";
 const prior = "eba58b6acb8e87037d507c76b3c76007a9a1ccc1";
 
 test("only PRs targeting claude-directory call the pinned reviewer, including retargets", () => {
@@ -28,6 +29,7 @@ test("only PRs targeting claude-directory call the pinned reviewer, including re
 		),
 	);
 	assert.ok(gate.includes(`PIN: ${pin}\n`));
+	assert.ok(gate.includes(`PR_NUMBER: \${{ github.event.pull_request.number }}`));
 	for (const [name, ref] of [
 		["candidate", "head"],
 		["prior", "base"],
@@ -72,14 +74,46 @@ const root = mkdtempSync(join(tmpdir(), "directory-gate-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 git("clone", "-qn", "--shared", process.cwd(), ".");
+// Add the current gate to the historical .115 bundle. Keep the verifier separate
+// from the candidate, like a ruleset pinned to a reviewed commit on main.
+function withCaller(parent, contents) {
+	git("read-tree", parent);
+	writeFileSync(join(root, "fixture.yml"), contents);
+	git(
+		"update-index",
+		"--add",
+		"--cacheinfo",
+		"100644",
+		git("hash-object", "-w", "fixture.yml"),
+		caller,
+	);
+	return git(
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"commit-tree",
+		git("write-tree"),
+		"-p",
+		parent,
+		"-m",
+		"Made-up caller fixture",
+	);
+}
+git("update-ref", "HEAD", withCaller("HEAD", gate));
+const candidate = withCaller(release, gate);
+// Only this clone sees the made-up PR and branch tips.
+git("remote", "set-url", "origin", root);
+git("update-ref", "refs/pull/7/head", candidate);
+git("update-ref", "refs/heads/claude-directory", prior);
 const restore = gate.match(/^ {10}(git restore .+)$/m)[1];
 execFileSync("bash", ["-e", "-c", restore], { cwd: root });
-const command = gate
+const command = git("show", `HEAD:${caller}`)
 	.split("        run: |\n")
 	.at(-1)
 	.replace(/^ {10}/gm, "");
 const artifact = "claude-directory-123-2-12345678-abcd-4000-8000-0123456789ab";
-const receipt = {
+const makeReceipt = (candidate) => ({
 	...review({
 		repo: root,
 		candidate,
@@ -103,9 +137,10 @@ const receipt = {
 	}),
 	workflow: pin,
 	artifact,
-};
+});
+const receipt = makeReceipt(candidate);
 
-function verify(report, names = [artifact]) {
+function verify(report, names = [artifact], head = candidate) {
 	const temp = mkdtempSync(join(root, "attempt-"));
 	mkdirSync(join(temp, "receipts"));
 	for (const name of names) {
@@ -121,7 +156,8 @@ function verify(report, names = [artifact]) {
 			RUNNER_TEMP: temp,
 			GITHUB_RUN_ID: "123",
 			GITHUB_RUN_ATTEMPT: "2",
-			CANDIDATE: candidate,
+			PR_NUMBER: "7",
+			CANDIDATE: head,
 			PRIOR: prior,
 			PIN: pin,
 		},
@@ -135,6 +171,37 @@ test("a complete receipt for this exact release comparison passes", () => {
 	assert.equal(receipt.impact.kind, "version-only");
 	const result = verify(receipt);
 	assert.equal(result.status, 0, result.stderr);
+});
+
+test("a trusted workflow rejects a replacement caller even with a passing plugin report", () => {
+	const changed = withCaller(release, gate.replace('test "$RESULT" = success', "echo replaced"));
+	const report = makeReceipt(changed);
+	assert.equal(report.status, "pass");
+	git("update-ref", "refs/pull/7/head", changed);
+	try {
+		assert.equal(verify(report, [], changed).status, 1);
+		const result = verify(report, [artifact], changed);
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /Promotion caller differs from public main/);
+	} finally {
+		git("update-ref", "refs/pull/7/head", candidate);
+	}
+});
+
+test("a rerun cannot approve a stale event after either ref moves", () => {
+	for (const [ref, original] of [
+		["refs/pull/7/head", candidate],
+		["refs/heads/claude-directory", prior],
+	]) {
+		git("update-ref", ref, pin);
+		try {
+			const result = verify(receipt);
+			assert.equal(result.status, 1);
+			assert.match(result.stderr, /PR head or release branch moved/);
+		} finally {
+			git("update-ref", ref, original);
+		}
+	}
 });
 
 test("require a single artifact from this run and attempt, with matching identity", () => {

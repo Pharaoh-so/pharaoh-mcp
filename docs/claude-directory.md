@@ -88,28 +88,65 @@ Confirm `claude-directory` doesn't exist. Apply an active ruleset only to
 `refs/heads/claude-directory`.
 
 Require a pull request, one approving review, dismissal of stale approvals,
-and an up-to-date branch. Require `quality` and `Claude Directory release gate`
-from GitHub Actions. Block force pushes and deletions. Allow no bypasses.
+and an up-to-date branch. Enable [Require approval of the most recent reviewable push](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-a-pull-request-before-merging)
+so someone other than the last pusher must approve.
 
-Check the effective rules before creating the branch at the approved SHA.
-Use the status check exception for branch creation only.
+Require `quality` and `Claude Directory release gate` from GitHub Actions.
+Block force pushes and deletions. Allow no bypasses.
 
-Remove it immediately. Verify the rules, branch SHA and root tree.
-Confirm `main` protection stayed intact.
+**Lock updates before creating the branch.** Add an active **Restrict updates**
+rule for the same ref with no bypasses. Verify the effective rules, then create
+the branch at the approved SHA.
+
+Use the status check creation exception only for that commit. Remove it
+immediately. Verify the lock, branch SHA and root tree. Confirm `main`
+protection stayed intact.
+
+## Require an independent check before promotion
+
+A PR can change the workflow that reports a named GitHub Actions check.
+
+**Keep updates locked and the portal on its existing ref** until one of these
+controls applies to this repository and `refs/heads/claude-directory`.
+
+- Pin `.github/workflows/claude-directory-gate.yml` at an approved full SHA
+  from protected `main` in an active [required workflow rule][workflow-rule].
+
+- Or require a check from a separately controlled GitHub App. Bind the rule
+  to its App ID. The App must run the same trusted review and verify the
+  report against the current PR head and base.
+
+Verify the effective rules and the exact workflow or App identity before
+removing only the update lock. Recheck all remaining protections. Stop if
+GitHub can't enforce the independent check.
+
+Keep the caller pin separate from the reusable reviewer pin. Update the
+caller through reviewed `main` and renew its pin before promoting a change to it.
+
+[workflow-rule]: https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
 
 ## Promote an update by pull request
 
-1. Open a PR from this repository with base `claude-directory`. The gate compares
-   the head with the base. If you changed the base and `quality` is missing,
-   close and reopen the PR.
+1. Open a PR from this repository with base `claude-directory`. After
+   retargeting, close and reopen the PR to trigger the required workflow
+   and `quality`.
 
-2. A PR can change its own caller. Have the specialist inspect the actual
-   workflow, pin, logs, and single JSON report for the current run and attempt.
-   Match both full SHAs and root trees to Git. Keep both passing checks and
-   the approving review's commit ID. Verify the rules on the first promotion.
+2. Have the specialist verify the required workflow or App, the reviewer pin,
+   the logs, and the single JSON report for the current run and attempt.
+   Match both full SHAs and root trees to Git. Keep every required result and
+   the approving review's commit ID. Confirm GitHub enforced the independent
+   check on the first promotion.
 
 3. Immediately before merge, recheck both commits and the review inputs.
-   If anything changed or the report is stale, rerun all jobs and renew approval.
+   If either SHA moved, push the updated branch or close and reopen the PR
+   to trigger a fresh event.
+
+   A [rerun](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+   reuses the old event.
+
+   Rerun all jobs for stale reports or changed review inputs only if both
+   commits still match. Verify the new report against the current head and
+   base, then renew approval.
 
 4. Compare the merged root tree with the approved head. Stop on a mismatch.
    Run the manual review on the merged SHA and get independent approval.
@@ -126,6 +163,7 @@ Verify the repository is `Pharaoh-so/pharaoh-mcp` and the folder is
 Run these checks immediately before **Save** and again before **Publish**
 or **Publish update**.
 
+- Confirm GitHub still requires the independent workflow or App.
 - Match the protected tip to the approved `candidate.sha` and the portal's
   current published SHA to `prior.sha`. A missing prior still requires proof
   of no previous publication.
