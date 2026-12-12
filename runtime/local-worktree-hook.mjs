@@ -386,9 +386,68 @@ export function recordDeliveredLocalWorktreeAnswer(
 	}
 }
 
+// A patch result may be plain text or a list of text blocks, including a
+// JSON-encoded list. Only the file rows under one success heading are evidence.
+function patchReceipt(response) {
+	if (typeof response === "string" && /^\s*[[{]/.test(response)) {
+		try {
+			response = JSON.parse(response);
+		} catch {
+			return;
+		}
+	}
+	if (response?.success === false || response?.isError || response?.is_error) return;
+	const blocks = Array.isArray(response) ? response : response?.content;
+	const texts = typeof response === "string" ? [response] : [];
+	if (Array.isArray(blocks)) {
+		for (const block of blocks) {
+			if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+		}
+	}
+	let files;
+	for (const text of texts) {
+		let reading = false;
+		for (const line of text.split(/\r?\n/)) {
+			if (line === "Success. Updated the following files:") {
+				if (files) return;
+				files = [];
+				reading = true;
+				continue;
+			}
+			if (!reading) continue;
+			const row = /^[AMD] (.+)$/.exec(line);
+			if (!row) {
+				reading = false;
+				continue;
+			}
+			files.push(row[1]);
+		}
+	}
+	return files;
+}
+
+// Compare all submitted paths before filtering down to local source files.
+// A matching heading alone cannot tie a successful patch to this edit.
+function confirmedEdit(input, client, edits) {
+	if (!edits.length) return false;
+	const completed =
+		client === "codex" ? patchReceipt(input.tool_response) : [input.tool_response?.filePath];
+	if (completed?.length !== edits.length) return false;
+	const reported = new Set();
+	for (const path of completed) {
+		if (typeof path !== "string" || !path || /[\0\r\n]/.test(path)) return false;
+		reported.add(resolve(input.cwd, path));
+	}
+	return edits.every(
+		({ path }) => typeof path === "string" && reported.delete(resolve(input.cwd, path)),
+	);
+}
+
 function savePaths(input, options, checkout, grant, known, post) {
 	const paths = new Map();
-	for (const { path, mayAdd } of nativeEditPaths(input, options.client, post)) {
+	const edits = nativeEditPaths(input, options.client, post);
+	if (post && options.requireReceipt && !confirmedEdit(input, options.client, edits)) return paths;
+	for (const { path, mayAdd } of edits) {
 		if (typeof path !== "string" || Buffer.byteLength(path) > 4096 || /[\0\r\n]/.test(path))
 			continue;
 		const source = relative(checkout.root, resolve(input.cwd, path)).split(sep).join("/");
@@ -1819,6 +1878,7 @@ async function handoffTurn(input, options) {
 					input,
 					{
 						client,
+						requireReceipt: true,
 						isSourcePath: analysis.isLocalSourcePath,
 					},
 					checkout,
@@ -1851,6 +1911,7 @@ async function handoffTurn(input, options) {
 			deadline,
 			eligibleCheckpoint,
 			automaticPrompt,
+			promptReady: options.promptReady,
 			automaticEdit,
 			eligibleTaskCard,
 			editFingerprints,
@@ -2033,11 +2094,23 @@ export async function runHook(
 			discardHandoffDraft(home, binding.sessionRef, invalidated.epoch);
 		}
 	}
-	// Automatic prompts produce no command response. Start authorization after the
-	// turn reset so its longer budget cannot consume the first-prompt read window.
+	// Start authorization after the reset without consuming the first-prompt read window.
+	// A blocked edit may have a fixed notice to append after the independent reads.
 	let automaticHandoff;
 	if (analysis.handoffAuthority && automaticPrompt) {
-		automaticHandoff = handoffTurn(input, handoffOptions);
+		const ready = Promise.withResolvers();
+		const pending = handoffTurn(input, { ...handoffOptions, promptReady: ready.promise });
+		automaticHandoff = async () => {
+			ready.resolve();
+			const message = await pending;
+			if (message && result?.hookSpecificOutput && currentTurn?.() && managed())
+				result.hookSpecificOutput.additionalContext = [
+					result.hookSpecificOutput.additionalContext,
+					message,
+				]
+					.filter(Boolean)
+					.join("\n");
+		};
 	} else if (
 		analysis.handoffAuthority &&
 		input.hook_event_name !== "Stop" &&
@@ -2191,7 +2264,7 @@ export async function runHook(
 		}
 		// Only the reads have the shorter deadline. Check the turn and settings
 		// again before marking the session. Hosted renderers also recheck sign-in.
-		if (automaticHandoff) await automaticHandoff;
+		if (automaticHandoff) await automaticHandoff();
 		try {
 			if (!enabled() || (automaticHandoff && (!managed() || (currentTurn && !currentTurn()))))
 				return result;
@@ -2224,7 +2297,7 @@ export async function runHook(
 		} finally {
 			abort.abort();
 		}
-	} else if (automaticHandoff) await automaticHandoff;
+	} else if (automaticHandoff) await automaticHandoff();
 	return result;
 }
 

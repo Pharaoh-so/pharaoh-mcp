@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -13,7 +14,7 @@ import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import {
 	isHandoffContinuation,
 	pendingHandoffTurn,
-	screenHandoffPrompt,
+	screenHandoffPrompt as screen,
 } from "../runtime/handoff-pending.mjs";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
@@ -41,6 +42,10 @@ function startDraft(home: string, sessionRef: string, expiresAt: number) {
 	});
 }
 
+const before = [["target.ts", "a".repeat(64)]];
+const after = [["target.ts", "b".repeat(64)]];
+const changedAgain = [["target.ts", "c".repeat(64)]];
+
 it("seals independent session drafts and refuses expired receipts", () => {
 	const home = temporaryHome();
 	const clock = vi.spyOn(Date, "now");
@@ -53,19 +58,13 @@ it("seals independent session drafts and refuses expired receipts", () => {
 	const two = { task: "Add the made-up second session task." };
 	first.start(one, undefined);
 	second.start(two, undefined);
-	const drafts = readdirSync(memoryClientRoot(home)).filter((name) =>
-		name.startsWith("handoff-turn-"),
-	);
-	const retained = drafts
-		.map((name) => readFileSync(join(memoryClientRoot(home), name), "utf8"))
-		.join("\n");
+	const root = memoryClientRoot(home);
+	const drafts = readdirSync(root).filter((name) => name.startsWith("handoff-turn-"));
+	const retained = drafts.map((name) => readFileSync(join(root, name), "utf8")).join("\n");
 	expect(retained).not.toContain(one.task);
 	expect(retained).not.toContain(two.task);
 	expect(first.read()?.authored).toEqual(one);
 	expect(second.read()?.authored).toEqual(two);
-	const before = [["target.ts", "a".repeat(64)]];
-	const after = [["target.ts", "b".repeat(64)]];
-	const changedAgain = [["target.ts", "c".repeat(64)]];
 	first.observe("call", before);
 	const transcript = { gaps: ["card-evidence-unavailable"] };
 	expect(first.verify("call", undefined, after, transcript)).toMatchObject({ after, transcript });
@@ -101,8 +100,6 @@ it("advances a boundary while another session writes and fences all prior receip
 	const turn = startDraft(home, "b".repeat(64), expires);
 	const prior = { taskId: "fixture", pin: "before" };
 	const next = { ...prior, pin: "after" };
-	const before = [["target.ts", "a".repeat(64)]];
-	const after = [["target.ts", "b".repeat(64)]];
 	other.start({ task: "Fix another fixture." });
 	other.observe("other", before);
 	expect(other.verify("other", undefined, after)).toBeTruthy();
@@ -167,6 +164,101 @@ it.each([
 	expect(draft.verify(id(51), saved, files(27))).toBeTruthy();
 });
 
+// Pre-inline formats must still match the writer's 0.3.114 task.
+function screenHandoffPrompt(prompt: string) {
+	const result = screen(prompt);
+	if (!result || !("task" in result)) return result;
+	const { goalRef, ...authored } = result;
+	const lines = prompt
+		.split(/\r?\n/)
+		.filter((line) => !/^\s*next action:/i.test(line))
+		.map((line) => line.trim().replace(/\s+/g, " "))
+		.filter(Boolean);
+	expect(goalRef).toBe(createHash("sha256").update(JSON.stringify(lines)).digest("hex"));
+	return authored;
+}
+
+const requests = [
+	"Create a new endpoint for task archiving in the tasks router.",
+	"Write a migration that adds a due_date column to tasks.",
+	"Build a dashboard page that lists overdue tasks.",
+	"Debug why the webhook dispatcher retries forever.",
+	"Migrate the logger to pino.",
+	"Delete the unused validators in shared/validators.ts.",
+	"Improve error messages when the JWT is expired.",
+	"Optimize the notification query, it is slow.",
+	"Upgrade express to v5.",
+	"Convert the auth middleware to async/await.",
+	"Extend the user model with a timezone field.",
+	"Rewrite the email sender to use SES.",
+	"Investigate the 500 on POST /tasks and fix it.",
+];
+
+it.each([
+	...requests,
+	"Fix the status message when no changes are detected.",
+	"Fix the login bug in src/auth/routes.ts, then run the auth tests.",
+	"Add a test.",
+	"Please refactor the parser.",
+	"Can you add coverage?",
+	"Can you fix the stale return value?",
+	"We need to add coverage for the save path.",
+])("keeps the authored objective and legacy identity (case %$)", (task) => {
+	expect(screenHandoffPrompt(task)).toEqual({ task });
+});
+
+it("removes only one inline next step from task identity and keeps Git limits", () => {
+	const task = "Fix the parser.";
+	const nextAction = "Run the focused test.";
+	const inline = `${task} Next action: ${nextAction}`;
+	const limit = "Do not push.";
+	const legacy = screen(`${task} ${limit}\nNext action: Check empty input.`);
+	const saved = screen(`${inline} ${limit}`);
+	const unpunctuated = "Fix the parser Next action: Test the fix.";
+	expect(screen(`${unpunctuated} ${limit}`)?.task).toBe(`Fix the parser ${limit}`);
+	expect(screen(`${task}\n- Next action: ${nextAction}`)).toEqual(screen(inline));
+	for (const extra of [
+		"If tests fail, next action: Run the fallback.",
+		"Do not store empty records.",
+		"Do not store this field in the database.",
+		"Do not save the contents of this field.",
+		"Do not store the session ID in a cookie.",
+		"Do not save any of these records.",
+	])
+		expect(screenHandoffPrompt(`${task} ${extra}`)).toEqual({ task });
+	expect(saved).toEqual({ ...legacy, task: `${task} ${limit}`, nextAction });
+	expect(screen(`${task} ${limit} next action: ${nextAction}`)).toEqual(saved);
+	expect(screen(`${inline} Also handle blanks.`)?.goalRef).not.toBe(screen(inline)?.goalRef);
+	expect(screen(`${inline} If it fails, do not push.`)?.task).toBe(task);
+	const prefix = `${task} Do not push`;
+	expect(screen(`${prefix} Next action: ${nextAction}`)?.task).toBe(prefix);
+	for (const prompt of [
+		`${inline} Next action: Do something else.`,
+		`${inline}\nNext action: Do something else.`,
+		"Fix the parser Next action: Run git push. Do not push.",
+		`${task} Next action: Run git push. ${limit}`,
+		`${task} Do not commit. Next action: Create a commit.`,
+	])
+		expect(screen(prompt)).toBeUndefined();
+});
+
+it("keeps only a reason for blocked edit requests, even outside the extracted task", () => {
+	for (const prompt of [
+		"Implement password reset by email.",
+		"Add a password_reset field.",
+		"Fix the login bug; run tests.",
+		"Fix the bug where `tasks` don't show up",
+		"Fix the password check using made-up values.",
+		"Change it to `return 2`.",
+		"Fix the parser. Next action: Check the credential.",
+		"Fix the parser. Next action: Test it.\n> Private password field",
+		"Fix the parser.\nDo not commit.\nPassword: example",
+		"Fix the parser.\n```\nDo not push.\n```",
+		"Fix the parser.\n~~~\nDo not commit.\n~~~",
+	])
+		expect(screen(prompt)).toEqual({ reason: "unsafe_prompt" });
+});
+
 it("keeps the requested check and explicit Git limits without copying background text", () => {
 	const task = "Fix parseCount in parcel.js so blank input returns zero.";
 	const nextAction = "Then run node --test parcel-empty.test.js.";
@@ -224,9 +316,6 @@ it("keeps the requested check and explicit Git limits without copying background
 		"Do not push.\nNext action: Remember to push the branch.",
 		"Do not commit.\nNext action: Be sure to commit.",
 		"Do not push.\nNext action: Run tests. Force-push the branch.",
-		"Do not commit.\nPassword: example",
-		"```\nDo not push.\n```",
-		"~~~\nDo not commit.\n~~~",
 	])
 		expect(screenHandoffPrompt(`${task}\n${note}`)).toBeUndefined();
 	expect(screenHandoffPrompt(`${task.padEnd(360, "x")}\n${limit}`)).toBeUndefined();
@@ -243,25 +332,32 @@ it("keeps a short authored objective and an explicitly labeled next action", () 
 	expect(
 		screenHandoffPrompt("Fix the target.\n\nSome background.\nNext action: Run the focused test."),
 	).toEqual({ task: "Fix the target.", nextAction: "Run the focused test." });
-	for (const [prompt, task] of [
-		["Can you fix the stale return value?", "Can you fix the stale return value?"],
-		["We need to add coverage for the save path.", "We need to add coverage for the save path."],
-		[
-			"# Save flow\nThe checkout fixture is ready.\nCould you add a focused regression?",
-			"Could you add a focused regression?",
-		],
-		[
-			"The checkout fixture is ready. Can you fix the stale return value?",
-			"Can you fix the stale return value?",
-		],
-	])
-		expect(screenHandoffPrompt(prompt), prompt).toEqual({ task });
+	const background = "The checkout fixture is ready.";
+	const add = "Could you add a focused regression?";
+	const fix = "Can you fix the stale return value?";
+	expect(screenHandoffPrompt(`# Save flow\n${background}\n${add}`)).toEqual({ task: add });
+	expect(screenHandoffPrompt(`${background} ${fix}`)).toEqual({ task: fix });
 	for (const prompt of [
 		"/compact",
 		"Do not use project memory.",
 		"Fix this in a read-only pass.",
-		"Fix the password check using made-up values.",
-		"Change it to `return 2`.",
+		"Investigate the login issue.",
+		"Write a summary of this issue.",
+		"Create a plan for the migration.",
+		"Debug the parser, but don't make edits.",
+		"Investigate why the password check failed.",
+		"Debug this in a read-only pass.",
+		"Build a parser. Do not save this task.",
+		"Fix the parser. Do not save any of this conversation.",
+		"Fix the parser. Do not save the contents of this conversation.",
+		"Do not save this\nFix the parser.",
+		"Fix the parser. Do not save the contents of\nthis conversation.",
+		"Fix the parser. Do not retain a summary of the last part of our chat.",
+		"Fix the parser. Never record a copy of the contents of this.",
+		"Fix the parser. Don't remember this.",
+		"Fix the parser. Never store any part of our chat.",
+		"Build the parser. No handoff.",
+		"Build the parser. No edits.",
 		"Can you fix this later? For now, do not edit any files.",
 		"Can you fix the return value without editing?",
 		"Read-only: Can you fix the stale return value?",
@@ -296,7 +392,20 @@ native(
 	15_000,
 );
 
+const roundTrips = (example: string, revise = false) =>
+	["codex", "claude-code"].map((client) => ({
+		client,
+		reader: client,
+		tier: "premium",
+		delay: 0,
+		example,
+		revise,
+	}));
 native.each([
+	...requests.flatMap((task) => roundTrips(task)),
+	...roundTrips("Fix the parser.", true),
+	{ client: "codex", reader: "claude-code", tier: "expired-trial", delay: 0, fresh: true },
+	{ client: "claude-code", reader: "codex", tier: "premium", delay: 0, fresh: true },
 	{ client: "codex", reader: "claude-code", tier: "free", delay: 0 },
 	{ client: "claude-code", reader: "codex", tier: "trial", delay: 0 },
 	{ client: "codex", reader: "claude-code", tier: "free", delay: 1350 },
@@ -306,7 +415,7 @@ native.each([
 	{ client: "codex", reader: "codex", tier: "free", delay: 2_300 },
 ])(
 	"recovers the first interrupted $tier edit from $client in $reader with $delay ms per check (case %$)",
-	({ client, reader, tier, delay, access }) => {
+	({ client, reader, tier, delay, access, fresh, example, revise }) => {
 		const home = temporaryHome();
 		const checkout = checkoutFixture(home, "linked");
 		const { send, cwd, sibling, headA: captureHead } = checkout;
@@ -314,11 +423,13 @@ native.each([
 			checkout.write("target.ts", `export function target() { return ${value}; }\n`);
 		const crossClient = client !== reader;
 		// The existing trusted registrations can save before an upgrade adds compaction hooks.
-		const hookSettings = join(home, ".codex", "hooks.json");
-		const settings = JSON.parse(readFileSync(hookSettings, "utf8"));
-		delete settings.hooks.PreCompact;
-		delete settings.hooks.PostCompact;
-		writeFileSync(hookSettings, JSON.stringify(settings));
+		if (!fresh && !example) {
+			const hookSettings = join(home, ".codex", "hooks.json");
+			const settings = JSON.parse(readFileSync(hookSettings, "utf8"));
+			delete settings.hooks.PreCompact;
+			delete settings.hooks.PostCompact;
+			writeFileSync(hookSettings, JSON.stringify(settings));
+		}
 		const event = (input: object, plan = tier, actor = 42, hostedMode?: string, host = client) => {
 			// Delay the denied and accepted saves and recovery. Keep the local probes fast.
 			const authorityDelay = hostedMode || crossClient ? delay : 0;
@@ -329,15 +440,17 @@ native.each([
 			host === "codex" ? { turn_id: `turn-${n}` } : { prompt_id: `turn-${n}` };
 		const sender = "sender-ordinary";
 		const receiver = "receiver-fresh";
-		function prompt(session: string, text: string, plan?: string, mode?: string, path = cwd) {
-			const host = session === sender ? client : reader;
-			const input = {
-				session_id: session,
-				prompt: text,
-				cwd: path,
-				hook_event_name: "UserPromptSubmit",
-			};
-			return event({ ...input, ...turnId(host, ++turn) }, plan, 42, mode, host);
+		function prompt(
+			session_id: string,
+			prompt: string,
+			plan?: string,
+			mode?: string,
+			cwd = checkout.cwd,
+		) {
+			const host = session_id === sender ? client : reader;
+			const hook_event_name = "UserPromptSubmit";
+			const input = { session_id, prompt, cwd, hook_event_name, ...turnId(host, ++turn) };
+			return event(input, plan, 42, mode, host);
 		}
 
 		const atSibling = (text: string, mode = "ready", plan = "free") =>
@@ -370,26 +483,40 @@ native.each([
 		expect(notice.authorityRequests).toBe(0);
 		expect(notice.systemMessage).toContain(resume);
 		expect(notice.systemMessage).not.toContain("Pharaoh handoff setup");
-		const objective = "Can you fix the target function's return value?";
+		const objective =
+			fresh || (crossClient && delay)
+				? "Implement sign-in recovery by email."
+				: "Can you fix the target function's return value?";
 		const excludedDetail = "Fixture background that must stay out of the checkpoint.";
 		const root = memoryClientRoot(home);
 		const files = (prefix: string) =>
 			existsSync(root) ? readdirSync(root).filter((n) => n.startsWith(prefix)) : [];
 		expect(files("handoff-choice-")).toEqual([]);
+		if (fresh) {
+			const installed = files("handoff-");
+			const rejected = prompt(sender, "Implement password reset by email.");
+			expect(rejected.context).toMatch(/Handoff.*didn.t save.*restate.*verified edit/i);
+			expect(rejected.context).not.toMatch(/password|email|status.*saved/i);
+			expect(rejected.authorityRequests).toBeGreaterThan(0);
+			expect(files("handoff-")).toEqual(installed);
+		}
 		const nextAction = "Run the focused test.";
+		const separator = fresh || delay ? " " : "\n";
 		const goal = crossClient
-			? `${objective}\nNext action: ${nextAction}\n${excludedDetail} Leave the change uncommitted.`
+			? `${objective}${separator}Next action: ${nextAction}\n${excludedDetail} Leave the change uncommitted.`
 			: `## Task\n\n${excludedDetail}\n${objective}`;
-		const start = prompt(sender, goal);
+		const bulleted = (step: string) => `${example}\n- Next action: ${step}`;
+		const start = prompt(sender, revise ? bulleted(nextAction) : (example ?? goal));
 		expect(start.authorityRequests).toBe(1);
-		expect(start.context).not.toContain(objective);
+		expect(start.context).not.toContain(example ?? objective);
 		const file = join(cwd, "target.ts");
 		const claude = client === "claude-code";
 		const command =
 			"*** Begin Patch\n*** Update File: target.ts\n@@\n+fixture patch text\n*** End Patch";
+		const senderTurn = turn;
 		const edit = {
 			session_id: sender,
-			...turnId(client, turn),
+			...turnId(client, senderTurn),
 			tool_name: claude ? "Edit" : "apply_patch",
 			tool_input: claude
 				? { file_path: file, old_string: "return 1", new_string: "return 2" }
@@ -409,7 +536,24 @@ native.each([
 			const response = hook_event_name === "PostToolUse" ? { tool_response } : {};
 			return event({ ...input, ...response, ...overrides }, plan, actor, hostedMode);
 		}
-		if (!crossClient) {
+		if (fresh) {
+			const failed = claude ? { is_error: true } : "Patch failed";
+			const negative = { success: false, content: [{ type: "text", text: success }] };
+			const wrong = "other.ts";
+			const mismatch = claude
+				? { filePath: join(cwd, wrong) }
+				: success.replace("target.ts", wrong);
+			const invalid = { failed, negative, missing: undefined, mismatch };
+			for (const [call, tool_response] of Object.entries(invalid)) {
+				runEdit("PreToolUse", call);
+				write(3);
+				expect(runEdit("PostToolUse", call, { tool_response }).context).toBe("");
+				expect(runEdit("PostToolUse", call).context).toBe("");
+				write(1);
+			}
+			expect(summary()).toEqual(empty);
+		}
+		if (!crossClient && !example) {
 			expect(summary()).toEqual(empty);
 			expect(runEdit("PostToolUse", "unmatched").context).toBe("");
 			runEdit("PreToolUse", "noop");
@@ -420,12 +564,38 @@ native.each([
 		write(2);
 		const changes = [{ path: "target.ts", change: "modified" }];
 		const baseline = { head: captureHead, branch: "main" };
-		const task = crossClient ? `${objective} Leave the change uncommitted.` : objective;
+		const task =
+			example ?? (crossClient ? `${objective} Leave the change uncommitted.` : objective);
 		const recoveredTask = { task, observedChanges: changes, baseline, status: "opened" };
-		if (crossClient) {
+		if (crossClient || example) {
 			const saved = JSON.parse(runEdit("PostToolUse", "changed").context);
 			expect(saved).toMatchObject({ status: "saved", pin: expect.stringMatching(/^[\w-]{32}$/) });
 			const { pin } = saved;
+			if (example) {
+				const open = (pin: string) => JSON.parse(prompt(receiver, `${resume} ${pin}`).context);
+				const first = open(pin);
+				expect(first).toMatchObject({ ...recoveredTask, pin });
+				if (revise) {
+					expect(first).toMatchObject({ taskId: expect.any(String), nextAction });
+					const step = "Check the empty input.";
+					prompt(sender, bulleted(step));
+					const input = claude
+						? { file_path: file, old_string: "return 2", new_string: "return 3" }
+						: { command };
+					const change = { ...turnId(client, turn), tool_input: input };
+					runEdit("PreToolUse", "revised", change);
+					write(3);
+					const second = JSON.parse(runEdit("PostToolUse", "revised", change).context);
+					expect(second.status).toBe("saved");
+					expect(second.pin).not.toBe(pin);
+					expect(open(second.pin)).toMatchObject({
+						...recoveredTask,
+						taskId: first.taskId,
+						nextAction: step,
+					});
+				}
+				return;
+			}
 			const memory = {
 				hook_event_name: "PreToolUse",
 				tool_name: "mcp__pharaoh__pharaoh_memory_recall",
@@ -434,22 +604,18 @@ native.each([
 				tool_input: { repo: "example/handoff-fixture", terms: ["target"] },
 			};
 			const readerPlan = tier === "trial" ? "trial" : "premium";
-			const recall = (session_id: string, client: string) =>
-				send({ ...memory, session_id, ...turnId(client, turn) }, { client, plan: readerPlan })
-					.denied;
-			expect(recall(sender, client)).toBeUndefined();
+			const recall = (session_id: string, client: string, id = turn) =>
+				send({ ...memory, session_id, ...turnId(client, id) }, { client, plan: readerPlan }).denied;
+			expect(recall(sender, client, senderTurn)).toBeUndefined();
 			event({ ...edit, hook_event_name: claude ? "StopFailure" : "Interrupt" });
-			const fresh = prompt("fresh-reader", delay ? `${resume} ${pin}` : resume, readerPlan);
-			expect(JSON.parse(fresh.context)).toMatchObject({
-				...recoveredTask,
-				pin,
-				nextAction,
-				nextActionSource: "authored",
-			});
+			const request = delay || fresh ? `${resume} ${pin}` : resume;
+			const reopened = JSON.parse(prompt("fresh-reader", request, readerPlan).context);
+			const exact = { ...recoveredTask, pin, nextAction };
+			expect(reopened).toMatchObject({ ...exact, nextActionSource: "authored" });
 			expect(recall("fresh-reader", reader)).toContain("used local checkout analysis");
 			if (readerPlan === "trial" && delay) {
 				const pro = prompt("fresh-pro", `${resume} ${pin}`, "premium");
-				expect(JSON.parse(pro.context)).toMatchObject({ ...recoveredTask, pin, nextAction });
+				expect(JSON.parse(pro.context)).toMatchObject(exact);
 			}
 			const session_id = "account-switch";
 			const switched = (hook_event_name: string, prompt?: string) => {
@@ -461,7 +627,8 @@ native.each([
 			expect(startup.systemMessage).toContain("If this account has access");
 			expect(startup.systemMessage).toContain(resume);
 			expect(JSON.parse(switched("UserPromptSubmit", resume).context)).toEqual(unavailable);
-			expect(summary()).toEqual(localLock(1, pin));
+			for (const tier of fresh ? ["free", "expired-trial"] : ["free"])
+				expect(JSON.parse(prompt(receiver, resume, tier).context)).toEqual(localLock(1, pin));
 			const other = prompt("sibling-reader", `${resume} ${pin}`, "premium", undefined, sibling);
 			expect(JSON.parse(other.context)).toEqual({
 				...empty,
