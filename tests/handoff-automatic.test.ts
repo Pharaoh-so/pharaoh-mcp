@@ -292,8 +292,8 @@ native.each([
 			});
 		};
 		const resume = "Pharaoh handoff resume";
-		const summary = () => JSON.parse(prompt(receiver, resume).context);
-		const hosted = (mode = "ready") => prompt(receiver, resume, "trial", mode);
+		const summary = () => JSON.parse(prompt(receiver, resume, "free").context);
+		const hosted = (mode = "ready") => prompt(receiver, resume, "free", mode);
 		const notice = event({ hook_event_name: "SessionStart", session_id: sender });
 		expect(notice.authorityRequests).toBe(0);
 		expect(notice.systemMessage).toContain(resume);
@@ -360,19 +360,20 @@ native.each([
 				mcp_server: { name: "pharaoh", source: "user" },
 				tool_input: { repo: "example/handoff-fixture", terms: ["target"] },
 			};
+			const readerPlan = tier === "trial" ? "trial" : "premium";
 			const recall = (session_id: string, client: string) =>
-				send({ ...memory, session_id, ...turnId(client, turn) }, { client, plan: "premium" })
+				send({ ...memory, session_id, ...turnId(client, turn) }, { client, plan: readerPlan })
 					.denied;
 			expect(recall(sender, client)).toBeUndefined();
 			event({ ...edit, hook_event_name: claude ? "StopFailure" : "Interrupt" });
-			const fresh = prompt("fresh-premium", resume, "premium");
+			const fresh = prompt("fresh-reader", resume, readerPlan);
 			expect(JSON.parse(fresh.context)).toMatchObject({
 				...recoveredTask,
 				pin,
 				nextAction,
 				nextActionSource: "authored",
 			});
-			expect(recall("fresh-premium", reader)).toContain("used local checkout analysis");
+			expect(recall("fresh-reader", reader)).toContain("used local checkout analysis");
 			const session_id = "account-switch";
 			const switched = (hook_event_name: string, prompt?: string) => {
 				const input = { session_id, hook_event_name, prompt, ...turnId(client, ++turn) };
