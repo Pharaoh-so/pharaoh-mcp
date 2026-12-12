@@ -1,7 +1,7 @@
 {
 	"name": "pharaoh",
 	"displayName": "Pharaoh",
-	"version": "0.3.114",
+	"version": "0.3.115",
 	"description": "Agents ship invisible bugs. Pharaoh maps your GitHub repos, so Claude sees what a change could break before it ships.",
 	"author": {
 		"name": "Pharaoh",
