@@ -180,7 +180,10 @@ const loadAnalysis = async () => ({
 				return Response.json({
 					...scope,
 					canOpen:
-						plan === "premium" || plan === "confirmation-revoked" || plan.includes("-analysis"),
+						plan === "premium" ||
+						plan === "trial" ||
+						plan === "confirmation-revoked" ||
+						plan.includes("-analysis"),
 				});
 			},
 		}),

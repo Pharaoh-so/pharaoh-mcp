@@ -678,12 +678,11 @@ nativeTest(
 		event({ hook_event_name: "Stop", session_id: "sender", turn_id: lastTurn() });
 		write("target.ts", "export function target() { return 4; }\n");
 		expect(event({ ...edit, tool_use_id: "late" }).context).toBe("");
-		for (const plan of ["free", "trial"])
-			expect(command("locked", "resume", plan)).toEqual({
-				status: "locked",
-				count: 1,
-				pin: refreshed.pin,
-			});
+		expect(command("locked", "resume", "free")).toEqual({
+			status: "locked",
+			count: 1,
+			pin: refreshed.pin,
+		});
 		for (const [plan, actor] of [
 			["revoked", 42],
 			["premium", 43],
@@ -965,20 +964,22 @@ nativeTest(
 			"premium",
 		);
 		expect(cardB).toMatchObject({ status: "saved", taskId: cardA.taskId, cardId: cardA.cardId });
-		for (const [pin, state] of [
-			[cardA.pin, "suggested"],
-			[cardB.pin, "withdrawn"],
-		]) {
-			const revision = command("card-reader", `resume ${pin}`, "premium");
-			expect(revision).toMatchObject({
-				status: "opened",
-				taskId: cardA.taskId,
-				cards: [{ id: cardA.cardId, state, label }],
-			});
-			expect(revision.cards).toHaveLength(1);
-			expect(revision.transcript.gaps).not.toContain("card-evidence-unavailable");
+		for (const plan of ["premium", "trial"]) {
+			for (const [pin, state] of [
+				[cardA.pin, "suggested"],
+				[cardB.pin, "withdrawn"],
+			]) {
+				const revision = command("card-reader", `resume ${pin}`, plan);
+				expect(revision).toMatchObject({
+					status: "opened",
+					taskId: cardA.taskId,
+					cards: [{ id: cardA.cardId, state, label }],
+				});
+				expect(revision.cards).toHaveLength(1);
+				expect(revision.transcript.gaps).not.toContain("card-evidence-unavailable");
+			}
 		}
-		const cardLock = prompt("card-lock", `Pharaoh handoff resume ${cardB.pin}`, "trial").context;
+		const cardLock = prompt("card-lock", `Pharaoh handoff resume ${cardB.pin}`, "free").context;
 		expect(JSON.parse(cardLock)).toMatchObject({ status: "locked", pin: cardB.pin });
 		expect(cardLock).not.toContain(label);
 		expect(cardLock).not.toContain(cardA.cardId);
