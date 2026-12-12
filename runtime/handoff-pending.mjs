@@ -19,15 +19,72 @@ const MAX_IN_FLIGHT = 24;
 const RECENT_CALLS = 24;
 const MAX_TASK_LINES = 12;
 const SECRET =
-	/(?:\b[a-f\d]{32,}\b|:\/\/|\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b(?:secret|password|credential|api.?key|access.?token)\b)/i;
+	/(?:\b[a-f\d]{32,}\b|:\/\/|\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|password|\b(?:secret|credential|api.?key|access.?token)\b)/i;
+const REQUEST_PREFIX =
+	/^(?:(?:(?:can|could|would|will) you|(?:we|i) (?:need|want) to|we should|let['’]s)\s+)?(?:please\s+)?/i;
 const ACTION =
-	/^(?:(?:(?:can|could|would|will) you|(?:we|i) (?:need|want) to|we should|let['’]s)\s+)?(?:please\s+)?(?:fix|add|update|change|implement|remove|replace|repair|make|refactor|wire|support|enable|prevent|restore|handle|rename|move|finish|resolve)\b/i;
+	/^(?:fix|add|update|change|implement|remove|replace|repair|make|refactor|wire|support|enable|prevent|restore|handle|rename|move|finish|resolve|create|write|build|debug|migrate|delete|improve|optimize|upgrade|convert|extend|rewrite)\s+\S/i;
+const INVESTIGATE_FIX = /^investigate\s+.+\b(?:and|then)\s+fix\s+\S/i;
+const DISCUSSION =
+	/^(?:write|create|build|make)\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:plan|summary|review|explanation|proposal|poem|story)\b/i;
+
+function requestsEdit(sentence) {
+	const request = sentence.replace(REQUEST_PREFIX, "");
+	if (DISCUSSION.test(request)) return false;
+	return ACTION.test(request) || INVESTIGATE_FIX.test(request);
+}
+
 const READ_ONLY = [
 	/^\s*read[- ]only(?:\s|[:.]|$)|\b(?:read[- ]only (?:\w+ )?(?:check|plan|pass|exercise|investigation)|keep (?:this|it) read[- ]only)\b/im,
 	/\b(?:do not|don['’]t)\s+(?:(?:make|apply)\s+(?:any\s+)?(?:changes|edits)|(?:edit|modify|change|touch)\s+(?:any\s+)?(?:files|code|(?:the\s+)?(?:repo(?:sitory)?|source|worktree)))\b/i,
-	/\b(?:without making (?:any )?(?:changes|edits)|(?:review|inspect|investigate|explain|plan) only|only (?:review|inspect|investigate|explain|plan)|no (?:file|code) (?:changes|edits))\b/i,
+	/\b(?:without making (?:any )?(?:changes|edits)|(?:review|inspect|investigate|explain|plan) only|only (?:review|inspect|investigate|explain|plan)|no (?:file|code) (?:changes|edits)|no (?:changes|edits)(?=[\s,.!?]*$|[.!?]|\s+please\b))\b/i,
 	/\bwithout\s+(?:editing|modifying|touching)(?=[\s,.!?]*$|\s+(?:any\s+)?(?:files|code|the (?:repo(?:sitory)?|worktree))\b)/im,
+	/\b(?:keep (?:this|it) private|(?:no|skip|disable|without|do not use|don['’]t use) (?:pharaoh )?(?:handoff|(?:project )?memory))\b/i,
 ];
+const RETENTION_DIRECTIVE =
+	/\b(?:do\s+not|don['’]t|never)\s+(?:ever\s+)?(?:save|record|remember|capture|store|persist|retain|log)\b([^.!?;]*)/gi;
+const PRIVATE_OBJECT =
+	/\b(?:tasks?|prompts?|requests?|chats?|sessions?|conversations?|discussions?|exchanges?|transcripts?|work|details?|messages?|history|context|handoff|memory)\b/g;
+
+// A retention request can name the conversation deep inside the object,
+// e.g. "a copy of the contents of this conversation". Check the whole
+// directive, regardless of how many qualifiers come before the noun.
+function namesPrivateObject(phrase) {
+	for (const noun of phrase.matchAll(PRIVATE_OBJECT)) {
+		const suffix = phrase.slice(noun.index + noun[0].length);
+		// In "session ID" and "message field" the noun describes an application
+		// attribute. Keep looking for a separate instruction about the chat.
+		if (/^[ -](?:ids?|keys?|fields?|columns?|attributes?)\b/.test(suffix)) continue;
+		return true;
+	}
+	return false;
+}
+
+// "This" can stand for the conversation itself or introduce application
+// data ("this field"). Only treat it as a reference when it stands alone.
+function refersToTurn(phrase) {
+	return (
+		/^(?:it|anything|everything)\b/.test(phrase) ||
+		/\b(?:the above|what (?:i|we) (?:said|wrote|sent))\b/.test(phrase) ||
+		/\b(?:this|that|these|those|it)(?:$|,| (?:please|anywhere|ever|again|in|to|for|as|on|from|after|when|at|beyond)\b)/.test(
+			phrase,
+		)
+	);
+}
+
+function declinesCapture(prompt) {
+	for (const [, rest] of prompt.matchAll(RETENTION_DIRECTIVE)) {
+		// A bare opt-out can precede the task on its own line. Also check the
+		// full sentence for a reference that wraps onto the following line.
+		const text = rest.toLowerCase();
+		const line = text.split(/[\r\n]/, 1)[0].trim();
+		if (!line || /^[,:]/.test(line) || refersToTurn(line)) return true;
+		const phrase = text.trim().replace(/\s+/g, " ");
+		if (namesPrivateObject(phrase) || refersToTurn(phrase)) return true;
+	}
+	return false;
+}
+
 const NEXT_ACTION = /^next action:\s+\S/i;
 const GIT_LIMIT =
 	/^(?:please )?(?:(?:do not|don['’]t) (?:commit(?: or push)?|push)|leave (?:it|(?:the|these|my|your) changes?) uncommitted|no (?:commits?(?: or pushes)?|push(?:es)?))[.!]?$/i;
@@ -59,19 +116,28 @@ function taskLine(line) {
 		return text;
 }
 
-function eligiblePrompt(prompt) {
+function candidatePrompt(prompt) {
 	return (
 		typeof prompt === "string" &&
 		prompt.length <= 4_096 &&
 		!skipMemoryPrompt(prompt) &&
 		!READ_ONLY.some((pattern) => pattern.test(prompt)) &&
-		safeRecap(prompt) &&
-		!SECRET.test(prompt)
+		!declinesCapture(prompt)
 	);
 }
 
-export function isHandoffContinuation(prompt) {
-	return eligiblePrompt(prompt) && /^\s*(?:please\s+)?(?:continue|resume)\b/i.test(prompt);
+function safePrompt(prompt) {
+	return safeRecap(prompt) && !SECRET.test(prompt);
+}
+
+export function isHandoffContinuation(prompt, original = prompt) {
+	return (
+		candidatePrompt(prompt) &&
+		/^\s*(?:please\s+)?(?:continue|resume)\b/i.test(prompt) &&
+		safePrompt(prompt) &&
+		candidatePrompt(original) &&
+		safePrompt(original)
+	);
 }
 
 // Keep the existing capital-letter boundary for prose. A lowercase limit
@@ -86,11 +152,11 @@ function taskSentences(line) {
 	return parts;
 }
 
-function* gitStatements(prompt) {
+function* instructions(lines) {
 	let exampleDepth = 0;
 	let exampleParagraph = false;
 	let condition = false;
-	for (const raw of prompt.split(/\r?\n/)) {
+	for (const [index, raw] of lines.entries()) {
 		if (/^(?:\s*>| {4}|\t)/.test(raw)) continue;
 		const line = raw.trim().replace(/^[-*]\s+/, "");
 		const depth = /^#+/.exec(line)?.[0].length;
@@ -104,21 +170,30 @@ function* gitStatements(prompt) {
 		}
 		if (/^(?:for example|examples?|sample|quoted text)(?:[.:,]|$)/i.test(line))
 			exampleParagraph = true;
-		if (exampleDepth || exampleParagraph || NEXT_ACTION.test(line)) continue;
+		if (exampleDepth || exampleParagraph) continue;
+		if (!condition && NEXT_ACTION.test(line)) {
+			yield { index, line, clauses: [{ text: line, start: 0 }] };
+			continue;
+		}
+		const clauses = [];
+		let offset = 0;
 		for (const sentence of line.split(/(?<=[.!?])\s+/)) {
+			const start = line.indexOf(sentence, offset);
+			offset = start + sentence.length;
 			// A soft line break after "If the tests fail," doesn't end the condition.
 			if (condition || /^(?:if|when|unless)\b/i.test(sentence)) {
 				condition = !/[.!?]$/.test(sentence);
 				continue;
 			}
-			yield sentence;
+			clauses.push({ text: sentence, start });
 		}
+		if (clauses.length) yield { index, line, clauses };
 	}
 }
 
 // A later paragraph can restrict the task, but only a complete, standalone
 // prohibition may travel with it. Decline conflicting requests and overflow.
-function withGitLimits(objective, prompt, nextAction) {
+function withGitLimits(objective, statements, nextAction) {
 	const task = taskLine(objective);
 	if (!task) return;
 	const limits = new Set();
@@ -126,7 +201,7 @@ function withGitLimits(objective, prompt, nextAction) {
 	function collectRequests(text) {
 		for (const action of text.matchAll(GIT_REQUEST)) requested.add(action[1].toLowerCase());
 	}
-	for (const sentence of gitStatements(prompt)) {
+	for (const sentence of statements) {
 		if (GIT_LIMIT.test(sentence)) limits.add(sentence);
 		else collectRequests(sentence);
 	}
@@ -139,37 +214,95 @@ function withGitLimits(objective, prompt, nextAction) {
 	return taskLine(`${task} ${suffix}`);
 }
 
-/** Keep one objective and one authored next step. An explicit label takes precedence. */
-export function screenHandoffPrompt(prompt) {
-	if (!eligiblePrompt(prompt)) return;
-	const lines = prompt
-		.split(/\r?\n/)
-		.filter((line) => !/^(?:\s*[#>]| {4}|\t)/.test(line))
-		.map((line) => line.trim())
+// Match the 0.3.114 digest, including background that distinguishes two requests.
+// Remove the parsed span, including a bullet on a standalone next action.
+// The raw objective (including its own list marker) stays in the digest.
+function goalReference(lines, label) {
+	const goal = lines
+		.map((raw, index) => {
+			if (label?.index !== index) return raw;
+			if (!label.before) return "";
+			const end = raw.indexOf(label.before) + label.before.length;
+			return [raw.slice(0, end), label.rest].join(" ");
+		})
+		.filter((line) => !/^\s*next action:/i.test(line))
+		.map((line) => line.trim().replace(/\s+/g, " "))
 		.filter(Boolean);
-	const sentences = lines
-		.slice(0, MAX_TASK_LINES)
-		.filter((line) => !NEXT_ACTION.test(line))
-		.map((line) =>
-			taskSentences(line.replace(/^(?:[-*]\s+)?(?:(?:task|goal|objective|request):\s+)?/i, "")),
-		)
-		.find((parts) => parts.some((sentence) => ACTION.test(sentence)));
-	if (!sentences) return;
-	const objective = sentences.findIndex((sentence) => ACTION.test(sentence));
-	const next = lines.filter((line) => NEXT_ACTION.test(line));
+	return createHash("sha256").update(JSON.stringify(goal)).digest("hex");
+}
+
+// Only inspect unconditional instructions. A standalone label can include
+// several sentences. An inline one ends at the next sentence boundary.
+function nextStep(lines) {
+	let label;
+	for (const { index, line, clauses } of lines) {
+		for (const clause of clauses) {
+			const { text, start } = clause;
+			for (const match of text.matchAll(/(?:^|\s+)next action:/gi)) {
+				if (label) return null;
+				const value = text.slice(match.index + match[0].length);
+				if (!/^\s+\S/.test(value)) return null;
+				label = {
+					index,
+					clause,
+					value,
+					prefix: text.slice(0, match.index),
+					before: line.slice(0, start + match.index).trimEnd(),
+					rest: line.slice(start + text.length),
+				};
+			}
+		}
+	}
+	return label;
+}
+
+function findObjective(lines, label) {
+	for (const { index, line } of lines.slice(0, MAX_TASK_LINES)) {
+		if (NEXT_ACTION.test(line)) continue;
+		const inline = label?.index === index;
+		const text = inline ? label.before : line;
+		const sentences = taskSentences(text.replace(/^(?:task|goal|objective|request):\s+/i, ""));
+		const start = sentences.findIndex(requestsEdit);
+		if (start < 0) continue;
+		// Don't take the next step from an unrelated paragraph.
+		if (label?.before && !inline) return;
+		return sentences.slice(start);
+	}
+}
+
+// Strip only the step from its own sentence. Joining the surrounding text
+// can hide a standalone prohibition when the task has no closing period.
+function requirements(lines, label) {
+	return lines.flatMap(({ clauses }) =>
+		clauses.map((clause) => (clause === label?.clause ? label.prefix : clause.text)),
+	);
+}
+
+/** An objective, a reason alone for blocked edits, or silence for unrelated turns. */
+export function screenHandoffPrompt(prompt, original = prompt) {
+	if (!candidatePrompt(prompt) || !candidatePrompt(original)) return;
+	const safe = safePrompt(original) && safePrompt(prompt);
+	const raw = prompt.split(/\r?\n/);
+	const lines = [...instructions(raw)];
+	const label = nextStep(lines);
+	if (label === null) return;
+	const objective = findObjective(lines, label);
+	if (!objective) return;
+	const [task, check, ...remaining] = objective;
+	let nextAction = taskLine(label?.value);
+	if (!safe || (label && !nextAction) || !taskLine(task)) return { reason: "unsafe_prompt" };
+
 	// Only a direct follow-up check on the same line belongs to this objective.
-	// Never search later background paragraphs or fill in conflicting labels.
-	const check = sentences[objective + 1];
-	let nextAction;
-	if (next.length === 1) nextAction = taskLine(next[0].replace(/^next action:\s+/i, ""));
-	else if (
-		!next.length &&
-		sentences.slice(objective + 2).every((sentence) => GIT_LIMIT.test(sentence)) &&
+	if (
+		!label &&
+		remaining.every((sentence) => GIT_LIMIT.test(sentence)) &&
 		/^then (?:run|verify|check|test|validate)\s/i.test(check)
 	)
 		nextAction = taskLine(check);
-	const task = withGitLimits(sentences[objective], prompt, nextAction);
-	if (task) return { task, ...(nextAction && { nextAction }) };
+
+	const limited = withGitLimits(task, requirements(lines, label), nextAction);
+	if (!limited) return;
+	return { task: limited, ...(nextAction && { nextAction }), goalRef: goalReference(raw, label) };
 }
 
 // Only creation and bulk pruning need the home-wide cap lock. A different
@@ -317,7 +450,7 @@ export function pendingHandoffTurn({
 			}, true);
 		},
 		read,
-		observe(call, before) {
+		observe(call, before, tool) {
 			update((previous, write) => {
 				if (
 					!previous ||
@@ -329,7 +462,7 @@ export function pendingHandoffTurn({
 					return;
 				write({
 					...previous,
-					edits: [...previous.edits, { call, before, expected: previous.expected }],
+					edits: [...previous.edits, { call, before, tool, expected: previous.expected }],
 				});
 			});
 		},

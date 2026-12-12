@@ -55,6 +55,8 @@ const NOTICE = [
 	"Send Pharaoh handoff consent to enable it, then Pharaoh handoff resume to reopen a saved task.",
 ].join("\n\n");
 const RETRY = "Send the Handoff command again in a new turn.";
+const RESTATE =
+	"Handoff didn't save this request. Restate the task in plain language without private details, then make a verified edit.";
 const SETUP =
 	"Send Pharaoh handoff setup in this session and read the notice before sending Pharaoh handoff consent.";
 const SYNTAX =
@@ -419,12 +421,12 @@ export async function runHandoff(input, options) {
 			message: checkout && binding && current() ? request.syntax : RETRY,
 		});
 	}
-	const objective = screenHandoffPrompt(automaticPrompt);
-	const continuation = isHandoffContinuation(automaticPrompt);
+	const screened = screenHandoffPrompt(automaticPrompt, input.prompt);
+	const continuation = isHandoffContinuation(automaticPrompt, input.prompt);
 	if (
 		!request &&
 		!eligibleCheckpoint &&
-		!objective &&
+		!screened &&
 		!continuation &&
 		!automaticEdit &&
 		!eligibleTaskCard &&
@@ -489,7 +491,7 @@ export async function runHandoff(input, options) {
 		const firstUse =
 			saved === undefined &&
 			mayEdit &&
-			((!request && objective) ||
+			((!request && screened) ||
 				operation === "resume" ||
 				(operation === "checkpoint" && !request.pin && authoredTask(request.body)));
 		if (!firstUse && !activeChoice(saved) && operation !== "setup" && operation !== "consent")
@@ -565,20 +567,25 @@ export async function runHandoff(input, options) {
 				}) ?? unavailable()
 			);
 		}
-		const record = await resolveChoice(
-			choice,
-			saved,
-			owner,
-			() => !signal.aborted && current() && allowed() && sameCheckout(live.head),
-			deadline,
-		);
-		if (!record) return unavailable();
+		// A rejected first request may receive advice, but cannot activate capture.
+		const adviceOnly = screened?.reason === "unsafe_prompt";
+		const record =
+			adviceOnly && firstUse
+				? undefined
+				: await resolveChoice(
+						choice,
+						saved,
+						owner,
+						() => !signal.aborted && current() && allowed() && sameCheckout(live.head),
+						deadline,
+					);
+		if (!record && !(adviceOnly && firstUse)) return unavailable();
 		const stillEnabled = () =>
 			!authorityRevoked &&
 			!signal.aborted &&
 			allowed() &&
 			current() &&
-			enabled(choice, owner, record.generation);
+			(record ? enabled(choice, owner, record.generation) : choice.read() === undefined);
 		const confirm = async (premium = false, expectedHead) => {
 			if (!stillEnabled()) return false;
 			const latest = await authorize();
@@ -593,6 +600,15 @@ export async function runHandoff(input, options) {
 				stillEnabled()
 			);
 		};
+		if (adviceOnly) {
+			// The hook can be reading its first-prompt cue in parallel. Confirm at delivery.
+			await options.promptReady;
+			if (!(await confirm(false, live.head))) return;
+			return (
+				choice.update(() => (stillEnabled() && sameCheckout(live.head) ? RESTATE : undefined)) ??
+				undefined
+			);
+		}
 		const canSend = () =>
 			stillEnabled() && sameCheckout() && sessionLocalSensitivity(binding, { home }) !== "unknown";
 		const metadataOptions = () => ({
@@ -990,18 +1006,13 @@ export async function runHandoff(input, options) {
 			if (savedCard?.status === "saved") await mirror({ afterConfirmedWrite: true });
 			return;
 		}
-		if (objective) {
-			const goalRef = digest(
-				automaticPrompt
-					.split(/\r?\n/)
-					.filter((line) => !/^\s*next action:/i.test(line))
-					.map((line) => line.trim().replace(/\s+/g, " "))
-					.filter(Boolean),
-			);
-			const matching = activeHandoffTask(taskScope, binding.sessionRef, { home, goalRef });
+		if (screened) {
+			const matching = activeHandoffTask(taskScope, binding.sessionRef, {
+				home,
+				goalRef: screened.goalRef,
+			});
 			const expected = matching && { taskId: matching.taskId, pin: matching.pin };
-			const authored = { ...objective, goalRef };
-			await retryBusyLock(deadline, () => startDraft(authored, expected));
+			await retryBusyLock(deadline, () => startDraft(screened, expected));
 			return;
 		}
 		if (!request && automaticPrompt) {
@@ -1027,7 +1038,7 @@ export async function runHandoff(input, options) {
 		if (input.hook_event_name === "PreToolUse") {
 			if (pendingEdit && !pendingEdit.completed.includes(call)) {
 				const before = editFingerprints(false);
-				if (before?.length) pending.observe(call, before);
+				if (before?.length) pending.observe(call, before, input.tool_name);
 			}
 			return;
 		}
@@ -1038,14 +1049,28 @@ export async function runHandoff(input, options) {
 		let matchedTranscript;
 		if (pendingEdit) {
 			const receipt = pendingEdit.edits.find((edit) => edit.call === call);
-			if (!receipt || (!eligibleCheckpoint && !quota)) return;
+			if (!receipt) return;
+			// A failed callback consumes its receipt. A later replay must not be
+			// able to claim an unrelated change to the same file.
+			if (
+				!quota &&
+				(!eligibleCheckpoint ||
+					// Older pre-edit receipts only bound the call and paths. Still require
+					// a successful result and a changed fingerprint for those exact paths.
+					(receipt.tool !== undefined && receipt.tool !== input.tool_name) ||
+					!input.tool_response ||
+					input.tool_response.success === false)
+			) {
+				pending.stale(call);
+				return;
+			}
 			const { before, expected } = receipt;
 			if (expected)
 				active = activeHandoffTask(taskScope, binding.sessionRef, {
 					home,
 					taskId: expected.taskId,
 				});
-			if (expected && expected.taskId !== active?.taskId) {
+			if (expected && (expected.taskId !== active?.taskId || expected.pin !== active.pin)) {
 				pending.stale(call);
 				return;
 			}
@@ -1057,8 +1082,10 @@ export async function runHandoff(input, options) {
 				!after ||
 				before.length !== after.length ||
 				before.some(([path], index) => path !== after[index][0])
-			)
+			) {
+				pending.stale(call);
 				return;
+			}
 			changes = observedChanges(before, after);
 			if (!changes.length) {
 				pending.stale(call);

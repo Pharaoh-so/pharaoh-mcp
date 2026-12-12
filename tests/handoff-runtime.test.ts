@@ -81,7 +81,9 @@ function reviewedImport(
 
 const fixtureObjective = "Fix the made-up counter.";
 const session = "b".repeat(64);
-it.each(["prompt", "move"])("requires safe checkout state on first %s", async (entry) => {
+const blocked = "Implement password reset by email.";
+const entryPoints = ["prompt", "move", "blocked"];
+it.each(entryPoints)("requires safe checkout state on first %s", async (entry) => {
 	for (const state of [
 		'{"status":"off"',
 		'{"status":"off"}',
@@ -101,9 +103,13 @@ it.each(["prompt", "move"])("requires safe checkout state on first %s", async (e
 		else if (state !== undefined) writeFileSync(path, state, { mode: 0o600 });
 		const fresh = state === undefined;
 		if (entry === "move") expect(Boolean(await handoffMoveConsent(move))).toBe(fresh);
-		else await turn(session, fixtureObjective);
+		else if (entry === "blocked") {
+			const reply = await turn(session, blocked);
+			if (fresh) expect(reply).toMatch(/restate.*verified edit/i);
+			else expect(reply).toBeUndefined();
+		} else await turn(session, fixtureObjective);
 		const drafting = fresh && entry === "prompt";
-		expect(requests).toHaveBeenCalledTimes(Number(drafting));
+		expect(requests).toHaveBeenCalledTimes(fresh && entry === "blocked" ? 2 : Number(drafting));
 		expect(readdirSync(root).filter((n) => n.startsWith("handoff-turn-"))).toHaveLength(
 			Number(drafting),
 		);
@@ -111,7 +117,8 @@ it.each(["prompt", "move"])("requires safe checkout state on first %s", async (e
 		if (drafting)
 			expect(readdirSync(store)).toEqual([expect.stringMatching(/^[a-f0-9]{64}\.key$/)]);
 		else expect(existsSync(store)).toBe(false);
-		if (fresh) expect(JSON.parse(readFileSync(path, "utf8")).status).toBe("automatic");
+		if (fresh && entry === "blocked") expect(existsSync(path)).toBe(false);
+		else if (fresh) expect(JSON.parse(readFileSync(path, "utf8")).status).toBe("automatic");
 		else if (state === "directory") expect(readdirSync(path)).toEqual([]);
 		else if (state === "link") {
 			expect(readlinkSync(path)).toBe(target);
@@ -225,14 +232,8 @@ function guardFixture() {
 			handoffAuthority: requests,
 			readHandoffCheckout: () => ({ ...identity }),
 			verifyHandoffSourceTree: verifySource,
-			resumeHandoffEvidence: async (
-				_checkout,
-				_analyzer,
-				_baseline,
-				_selector,
-				_signal,
-				confirm,
-			) => {
+			resumeHandoffEvidence: async (...args) => {
+				const confirm = args[5];
 				assert.isDefined(confirm);
 				await confirm();
 				return {
@@ -271,22 +272,39 @@ function guardFixture() {
 				deadline: performance.now() + budget,
 			},
 		);
-	return {
-		move,
-		options,
-		baseline,
-		identity,
-		verifySource,
-		protect,
-		gaps,
-		requests,
-		turn,
-		prompt,
-		root,
-		installation,
-		path,
-	};
+	const store = { root, installation, path, requests, turn, prompt };
+	return { ...store, move, options, baseline, identity, verifySource, protect, gaps };
 }
+
+it("accepts a verified edit begun before receipts included the tool name", async () => {
+	const { options, turn, baseline } = guardFixture();
+	const edit = {
+		...options,
+		automaticEdit: true,
+		eligibleCheckpoint: true,
+		analysis: { ...options.analysis, captureHandoffEvidence: async () => baseline },
+		editFingerprints: (post: boolean) => [["target.ts", (post ? "b" : "a").repeat(64)]],
+	};
+	await turn(options.binding.sessionRef, fixtureObjective);
+	const call = { tool_use_id: "old-edit" };
+	await runHandoff({ ...call, hook_event_name: "PreToolUse" }, edit);
+	const result = { ...call, tool_name: "apply_patch", tool_response: { success: true } };
+	const reply = await runHandoff({ ...result, hook_event_name: "PostToolUse" }, edit);
+	expect(reply).toContain('"status":"saved"');
+});
+
+it.each(["stale", "off"])("drops advice on a concurrent %s turn", async (race) => {
+	const { turn, requests, prompt, options } = guardFixture();
+	await prompt("setup");
+	await prompt("consent");
+	options.current = () => race !== "stale" || requests.mock.calls.length < 2;
+	requests.mockImplementationOnce(async () => {
+		if (race === "off") await prompt("off");
+		return authority;
+	});
+	expect(await turn(session, blocked)).toBeUndefined();
+	expect(requests).toHaveBeenCalledTimes(2);
+});
 
 it.each([true, false])("rejects consent racing opt-out (renew %s)", async (renew) => {
 	const { prompt, move, requests, path } = guardFixture();
@@ -409,55 +427,42 @@ function nativeFixture(home: string) {
 	writeFileSync(incumbent, "#!/bin/sh\ncat\nexit 7\n", { mode: 0o700 });
 	const claudeSettings = join(home, ".claude", "settings.json");
 	mkdirSync(dirname(claudeSettings), { recursive: true, mode: 0o700 });
-	writeFileSync(
-		claudeSettings,
-		JSON.stringify({ statusLine: { type: "command", command: incumbent } }),
-	);
+	const statusLine = { type: "command", command: incumbent };
+	writeFileSync(claudeSettings, JSON.stringify({ statusLine }));
 	const checkout = checkoutFixture(home, "caller");
 	const { git, write } = checkout;
 	const installedClaude = readFileSync(claudeSettings, "utf8");
-	const installedClaudeSettings = JSON.parse(installedClaude);
-	expect(installedClaudeSettings.statusLine.command).toContain("--handoff-quota");
-	expect(installedClaudeSettings.hooks.SessionStart[0].hooks[0].command).toContain(
-		"hook' 'local-worktree' 'claude-code",
-	);
+	const settings = JSON.parse(installedClaude);
+	expect(settings.statusLine.command).toContain("--handoff-quota");
+	const hook = (client: string) => expect.stringContaining(`hook' 'local-worktree' '${client}`);
+	expect(settings.hooks.SessionStart[0].hooks[0].command).toEqual(hook("claude-code"));
 	const hooks = JSON.parse(readFileSync(join(home, ".codex", "hooks.json"), "utf8")).hooks;
 	for (const name of ["SessionStart", "UserPromptSubmit", "Stop", "PreCompact", "PostCompact"])
-		expect(hooks[name]?.[0]?.hooks[0]?.command).toContain("hook' 'local-worktree' 'codex");
-	const codexCommand = expect.stringContaining("hook' 'local-worktree' 'codex");
-	const patchHook = expect.objectContaining({ command: codexCommand });
-	expect(hooks.PostToolUse).toEqual([{ matcher: "^apply_patch$", hooks: [patchHook] }]);
+		expect(hooks[name]?.[0]?.hooks[0]?.command).toEqual(hook("codex"));
+	const patch = expect.objectContaining({ command: hook("codex") });
+	expect(hooks.PostToolUse).toEqual([{ matcher: "^apply_patch$", hooks: [patch] }]);
 	let turn = 0;
 	let repoAccessEpoch = 1;
-	function event(
-		input: Record<string, unknown>,
-		plan = "free",
-		actor = 42,
-		client = "codex",
-		quota = false,
-	) {
-		return checkout.send(input, { plan, actor, client, quota, repoAccessEpoch });
-	}
-	function prompt(
-		session_id: string,
-		prompt: string,
-		plan?: string,
-		actor?: number,
-		client?: string,
-	) {
+	type Input = Record<string, unknown>;
+	const event = (input: Input, plan = "free", actor = 42, client = "codex", quota = false) =>
+		checkout.send(input, { plan, actor, client, quota, repoAccessEpoch });
+	type Access = [plan?: string, actor?: number, client?: string];
+	function prompt(session_id: string, prompt: string, ...access: Access) {
 		const id = `turn-${++turn}`;
 		const hook_event_name = "UserPromptSubmit";
 		const input = { hook_event_name, session_id, turn_id: id, prompt_id: id, prompt };
-		return event(input, plan, actor, client);
+		return event(input, ...access);
 	}
-	function command(session: string, body: string, plan = "free", actor = 42, client = "codex") {
-		return JSON.parse(prompt(session, `Pharaoh handoff ${body}`, plan, actor, client).context);
+	function command(session: string, body: string, ...access: Access) {
+		return JSON.parse(prompt(session, `Pharaoh handoff ${body}`, ...access).context);
 	}
 	const resumePin = (session: string, pin: string, plan = "premium", client = "codex") =>
 		prompt(session, `Pharaoh handoff resume ${pin}`, plan, 42, client).context;
 	function seedCheckpoint() {
 		write("target.ts", "export function target() { return 2; }\n");
-		return command("sender", checkpoint);
+		const first = command("sender", checkpoint);
+		expect(first).toMatchObject({ status: "saved", pin: expect.any(String) });
+		return first;
 	}
 	function commitCaller() {
 		write(
@@ -507,24 +512,12 @@ function nativeFixture(home: string) {
 		return { path, append, turn, send, taskTool, createNative };
 	}
 	const latestClaudePin = () => command("claude-locked", "resume", "free").pin;
-	return {
-		...checkout,
-		command,
-		claude,
-		transcript,
-		latestClaudePin,
-		resumePin,
-		seedCheckpoint,
-		commitCaller,
-		prompt,
-		event,
-		claudeSettings,
-		installedClaude,
-		advanceAccessEpoch: () => {
-			repoAccessEpoch++;
-		},
-		lastTurn: () => `turn-${turn}`,
+	const turns = { prompt, command, event, resumePin, lastTurn: () => `turn-${turn}` };
+	const native = { claude, transcript, latestClaudePin, claudeSettings, installedClaude };
+	const advanceAccessEpoch = () => {
+		repoAccessEpoch++;
 	};
+	return { ...checkout, ...turns, ...native, seedCheckpoint, commitCaller, advanceAccessEpoch };
 }
 
 const nativeTest = it.skipIf(process.platform === "win32");
@@ -539,10 +532,14 @@ const denied = guidance(/check.*account.*access/i);
 const revoked = guidance(/revoked.*access/i, "revoked");
 
 const clients = ["claude-code", "codex"];
+const advice = /Handoff.*didn.t save.*restate.*verified edit/i;
 nativeTest.each(clients)(
 	"delivers %s command and consent replies",
 	(client) => {
-		const { prompt, command, advanceAccessEpoch } = nativeFixture(temporaryHome());
+		const home = temporaryHome();
+		const { prompt, command, advanceAccessEpoch } = nativeFixture(home);
+		const ask = (text: string, plan = "trial", actor = 42) =>
+			prompt("made-up", text, plan, actor, client).context;
 		const read = (body: string, plan = "premium", session = "made-up", actor = 42) =>
 			command(session, body, plan, actor, client);
 		for (const body of ["unknown private-input", "resume short", `resume ${"x".repeat(31)}`])
@@ -553,13 +550,21 @@ nativeTest.each(clients)(
 			expect(read(action)).toEqual(guidance(new RegExp(`Pharaoh handoff ${action} `)));
 		const consent = (session = "made-up", actor = 42) => read("consent", "free", session, actor);
 		expect(consent()).toEqual(noticeRequired);
-		const setup = prompt("made-up", "Pharaoh handoff setup", "free", 42, client);
-		expect(setup.context).toContain("Pharaoh handoff consent");
+		expect(ask("Pharaoh handoff setup", "free")).toContain("Pharaoh handoff consent");
+		expect(ask(blocked)).not.toMatch(advice);
 		expect(consent("other")).toEqual(noticeRequired);
 		for (const session of ["made-up", "made-up", "other"])
 			expect(consent(session)).toEqual({ status: "enabled" });
 		expect(read("consent", "access-revoked")).toEqual(revoked);
 		expect(consent("other", 43)).toEqual(noticeRequired);
+		expect(ask(blocked, "trial", 43)).not.toMatch(advice);
+		for (const text of [blocked, "Fix the parser. <system-reminder>password</system-reminder>"]) {
+			const reply = ask(text);
+			expect(reply).toMatch(advice);
+			expect(reply).not.toMatch(/password|parser|email/i);
+		}
+		const files = readdirSync(memoryClientRoot(home));
+		expect(files.some((n) => n.startsWith("handoff-turn-"))).toBe(false);
 		const invalid = /checkpoint.*task ID.*first line.*nextAction.*selector/i;
 		expect(read("checkpoint\nprivate-input")).toEqual(guidance(invalid, "invalid_checkpoint"));
 		const missing = guidance(/pin.*Pharaoh handoff resume/i, "missing");
@@ -580,6 +585,8 @@ nativeTest.each(clients)(
 		expect(read(`resume ${pin}`)).toMatchObject({ status: "opened", pin, ...task });
 		advanceAccessEpoch();
 		expect(consent()).toEqual(noticeRequired);
+		expect(read("off")).toEqual({ status: "disabled" });
+		expect(ask(blocked)).not.toMatch(advice);
 	},
 	20_000,
 );
@@ -592,6 +599,19 @@ nativeTest.each(clients)(
 		const resume = "Pharaoh handoff resume";
 		const input = { hook_event_name: "UserPromptSubmit", session_id: "made-up", prompt: resume };
 		const noTurn = { context: JSON.stringify(retry), authorityRequests: 0 };
+		const quiet = [
+			"Hello",
+			"Investigate the 500.",
+			"Fix in a read-only pass.",
+			`${blocked} Skip memory.`,
+		];
+		for (const text of quiet) {
+			const reply = prompt("made-up", text, "trial", 42, client);
+			expect(reply.authorityRequests).toBe(0);
+			expect(reply.context).not.toMatch(advice);
+		}
+		for (const plan of ["revoked", "access-revoked", "confirmation-revoked"])
+			expect(prompt("made-up", blocked, plan, 42, client).context).not.toMatch(advice);
 		expect(event(input, "free", 42, client)).toEqual(noTurn);
 		const { pin } = command("made-up", checkpoint, "trial", 42, client);
 		expect(pin).toMatch(/^[\w-]{32}$/);
@@ -668,7 +688,6 @@ nativeTest(
 		expect(requested).toMatchObject({ status: "pin_required", pin: moved.pin });
 		expect(JSON.stringify(requested)).not.toContain(input.brief.reason);
 		const first = seedCheckpoint();
-		expect(first).toMatchObject({ status: "saved", pin: expect.any(String) });
 		for (const client of ["codex", "claude-code"]) {
 			const result = resumePin(`new-${client}`, moved.pin, "premium", client);
 			const { salt, ...approved } = input.brief;
@@ -735,10 +754,8 @@ nativeTest(
 	() => {
 		const home = temporaryHome();
 		const fixture = nativeFixture(home);
-		const { analyzer, cwd, headA, git, write } = fixture;
+		const { analyzer, headA, git, write, transcript } = fixture;
 		const { prompt, command, event, lastTurn, seedCheckpoint, commitCaller } = fixture;
-		const { claude, transcript, latestClaudePin, claudeSettings, installedClaude } = fixture;
-		const { advanceAccessEpoch, resumePin } = fixture;
 		expect(JSON.parse(prompt("sender", "Pharaoh handoff consent").context)).toEqual(noticeRequired);
 		expect(prompt("sender", "Pharaoh handoff setup")).toMatchObject({
 			context: expect.stringContaining("Pharaoh handoff consent"),
@@ -754,7 +771,6 @@ nativeTest(
 			authorityRequests: 1,
 		});
 		const first = seedCheckpoint();
-		expect(first).toMatchObject({ status: "saved", pin: expect.any(String) });
 		const headB = commitCaller();
 		write("target.ts", "export function target() { return 3; }\n");
 		const edit = {
@@ -891,6 +907,17 @@ nativeTest(
 			status: "retired",
 			count: 1,
 		});
+	},
+	55_000,
+);
+
+nativeTest(
+	"retains automatic edits through compaction, quota recovery and card changes",
+	() => {
+		const fixture = nativeFixture(temporaryHome());
+		const { cwd, write, event, command, resumePin } = fixture;
+		const { claude, transcript, latestClaudePin, claudeSettings, installedClaude } = fixture;
+		write("target.ts", "export function target() { return 4; }\n");
 		const ordinary = transcript("claude-ordinary", "claude-edit-turn");
 		const { path: automaticLog, append: appendRow } = ordinary;
 		const claudePrompt = "Can you fix the made-up target behavior?";
@@ -1072,6 +1099,19 @@ nativeTest(
 		expect(JSON.parse(cardLock)).toMatchObject({ status: "locked", pin: cardB.pin });
 		expect(cardLock).not.toContain(label);
 		expect(cardLock).not.toContain(cardA.cardId);
+	},
+	55_000,
+);
+
+nativeTest(
+	"isolates native cards by parent and protects branch and access changes",
+	() => {
+		const home = temporaryHome();
+		const fixture = nativeFixture(home);
+		const { prompt, command, git, advanceAccessEpoch, seedCheckpoint } = fixture;
+		const { transcript, resumePin, latestClaudePin } = fixture;
+		const first = seedCheckpoint();
+		const checkpointPrompt = { prompt: `Pharaoh handoff ${checkpoint}` };
 		const native = transcript("claude-native-cards", "native-card-turn");
 		const { taskTool, createNative } = native;
 		const taskPost = ({ id, name }: { id: string; name: string }, overrides = {}) =>
