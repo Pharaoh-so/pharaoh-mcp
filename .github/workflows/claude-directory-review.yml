@@ -1,0 +1,101 @@
+name: Claude directory review
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/claude-directory-review.yml
+      - .github/claude-directory/**
+      - scripts/review-claude-directory.mjs
+      - test/claude-directory.test.mjs
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full public candidate commit ID
+        required: true
+        type: string
+      prior:
+        description: Previous public commit ID, branch or refs/tags/name
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
+      prior:
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  directory-tests:
+    if: github.event_name == 'pull_request' && !inputs.candidate && startsWith(github.workflow_ref, 'Pharaoh-so/pharaoh-mcp/.github/workflows/claude-directory-review.yml@')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: node --test test/claude-directory.test.mjs
+
+  directory:
+    if: github.event_name != 'pull_request' || inputs.candidate != '' || !startsWith(github.workflow_ref, 'Pharaoh-so/pharaoh-mcp/.github/workflows/claude-directory-review.yml@')
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Resolve the reviewer once from public main
+        working-directory: ${{ runner.temp }}
+        env:
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          path=Pharaoh-so/pharaoh-mcp/.github/workflows/claude-directory-review.yml
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_WORKFLOW_REF" == "$WORKFLOW_REF" ]]; then
+            [[ "$WORKFLOW_REF" == "$path@refs/heads/main" ]]
+          else
+            [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ && "$WORKFLOW_REF" == "$path@$WORKFLOW_SHA" ]]
+          fi
+          git clone --no-checkout --branch main https://github.com/Pharaoh-so/pharaoh-mcp.git reviewer
+          cd reviewer
+          reviewer=$(git rev-parse --verify refs/remotes/origin/main)
+          [[ "$(git rev-parse --verify HEAD)" == "$reviewer" ]]
+          mkdir -p scripts .github/claude-directory
+          for file in scripts/review-claude-directory.mjs .github/claude-directory/{policy.json,review.md}; do
+            git cat-file blob "$reviewer:$file" > "$file"
+          done
+      - name: Review candidate Git objects without checking them out
+        working-directory: ${{ runner.temp }}/reviewer
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          PRIOR: ${{ inputs.prior }}
+        run: |
+          node scripts/review-claude-directory.mjs "$CANDIDATE" "$PRIOR" > "$RUNNER_TEMP/review.json"
+      - name: Preserve failure evidence
+        if: always()
+        working-directory: ${{ runner.temp }}
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if ! jq -e '.status' review.json >/dev/null 2>&1; then
+            jq -n '{status:"incomplete", failure:"Reviewer setup or execution failed. Check the run log.", candidate:{sha:env.CANDIDATE}}' > review.json
+          fi
+          jq '.workflow = env.WORKFLOW_SHA' review.json > claude-directory.json
+          jq -r '"**Local review** " + .status + ". Open the JSON artifact for evidence. Specialist and portal checks remain open."' claude-directory.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Save the report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: claude-directory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/claude-directory.json
+          if-no-files-found: error
