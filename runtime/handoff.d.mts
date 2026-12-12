@@ -18,8 +18,13 @@ export function handoffSessionNotice(
 ): string | undefined;
 
 export function handoffMoveConsent(
-	options: NativeCheckout & { origin: string; authority: HandoffAuthority; branch: string },
-):
+	options: NativeCheckout & {
+		origin: string;
+		authority: HandoffAuthority;
+		branch: string;
+		current(): boolean;
+	},
+): Promise<
 	| {
 			taskScope: HandoffScope;
 			generation: string;
@@ -27,7 +32,8 @@ export function handoffMoveConsent(
 			/** Run a synchronous action while the consent generation is locked. */
 			withConsent<T>(action: () => T): T | undefined;
 	  }
-	| undefined;
+	| undefined
+>;
 
 type HandoffAnalysisPort = Pick<
 	LocalWorktreeAnalysis,

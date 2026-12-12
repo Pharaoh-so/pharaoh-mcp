@@ -1,6 +1,7 @@
 /** Installed, on-device checkpoint commands. Only the verified repo slug goes to authority. */
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
 import { comparePortableCheckout } from "../project-memory/handoff-portable.mjs";
@@ -34,7 +35,7 @@ import {
 	mergeHandoffTranscript,
 	projectHandoffCards,
 } from "./handoff-transcript.mjs";
-import { nativeIdentifier } from "./runtime-native.mjs";
+import { nativeIdentifier, runtimeUuid } from "./runtime-native.mjs";
 import {
 	ensurePrivateDirectory,
 	privatePath,
@@ -126,14 +127,48 @@ function consentOwner(authority) {
 	]);
 }
 
+function activeChoice(record) {
+	return record?.status === "enabled" || record?.status === "automatic";
+}
+
+function validChoice(record) {
+	if (record?.status === "off") return true;
+	const digestField = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+	if (record?.status === "noticed")
+		return (
+			digestField(record.sessionRef) && (record.owner === undefined || digestField(record.owner))
+		);
+	return activeChoice(record) && digestField(record.owner) && runtimeUuid(record.generation);
+}
+
 function enabled(choice, owner, generation) {
 	const latest = choice.read();
-	return (
-		typeof generation === "string" &&
-		generation.length > 0 &&
-		latest?.status === "enabled" &&
-		latest.owner === owner &&
-		latest.generation === generation
+	return activeChoice(latest) && latest.owner === owner && latest.generation === generation;
+}
+
+// Only null means lock contention. Refusals, invalidation and storage errors are final.
+async function retryBusyLock(deadline, attempt) {
+	const until = Math.min(deadline, performance.now() + 500);
+	while (performance.now() < until) {
+		const result = attempt();
+		if (result !== null) return result;
+		await delay(15);
+	}
+}
+
+async function resolveChoice(choice, saved, owner, current, deadline) {
+	if (saved !== undefined) return activeChoice(saved) && saved.owner === owner ? saved : undefined;
+	return retryBusyLock(deadline, () =>
+		choice.update((write) => {
+			const latest = choice.read();
+			if (!current() || performance.now() >= deadline) return;
+			if (latest !== undefined)
+				return activeChoice(latest) && latest.owner === owner ? latest : undefined;
+			// Automatic capture and affirmative legacy consent have distinct provenance.
+			const record = { status: "automatic", owner, generation: randomUUID() };
+			write(record);
+			return record;
+		}),
 	);
 }
 
@@ -145,10 +180,14 @@ function choiceAt(home, localInstallation, checkout) {
 			try {
 				privatePath(join(home, ".pharaoh"), true);
 				privatePath(directory, true);
-				return readRuntimeJSON(join(directory, file), 512);
-			} catch {
-				return null;
+				privatePath(join(directory, file));
+			} catch (error) {
+				// Only absence is eligible for automatic activation. An observed file
+				// must survive the bounded private read, including concurrent replacement.
+				return error.code === "ENOENT" ? undefined : null;
 			}
+			const record = readRuntimeJSON(join(directory, file), 512);
+			return validChoice(record) ? record : null;
 		},
 		update(operation) {
 			ensurePrivateDirectory(join(home, ".pharaoh"));
@@ -168,9 +207,9 @@ function choiceAt(home, localInstallation, checkout) {
 export function handoffSessionNotice({ client, home, scope, entry, origin, checkout }) {
 	if (!memoryAllowed(home, client)) return;
 	const localInstallation = installationFor(entry, origin, scope);
-	const status = choiceAt(home, localInstallation, checkout.worktreeId).read()?.status;
-	if (status === "off") return;
-	return "To set up local task recovery, send Pharaoh handoff setup. To reopen a saved task, send Pharaoh handoff resume.";
+	const saved = choiceAt(home, localInstallation, checkout.worktreeId).read();
+	if (saved !== undefined && !activeChoice(saved)) return;
+	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Premium, send Pharaoh handoff resume.";
 }
 
 function scopeFor(authority, localInstallation, checkout, branch) {
@@ -188,8 +227,8 @@ function scopeFor(authority, localInstallation, checkout, branch) {
 	};
 }
 
-/** Reuse the checkout's native consent for a move by this managed client and authorized owner. */
-export function handoffMoveConsent({
+/** Bind a reviewed move to this managed checkout and its live Premium owner. */
+export async function handoffMoveConsent({
 	home,
 	client,
 	entry,
@@ -198,12 +237,23 @@ export function handoffMoveConsent({
 	checkout,
 	authority,
 	branch,
+	current: verified,
 }) {
-	if (!authority || !checkout?.worktreeId || !branch) return;
+	if (authority?.canOpen !== true || !checkout?.worktreeId || !branch) return;
 	const localInstallation = installationFor(entry, origin, scope);
 	const choice = choiceAt(home, localInstallation, checkout.worktreeId);
 	const owner = consentOwner(authority);
-	const generation = choice.read()?.generation;
+	const eligible = () => memoryAllowed(home, client) && verified();
+	if (!eligible()) return;
+	const record = await resolveChoice(
+		choice,
+		choice.read(),
+		owner,
+		eligible,
+		performance.now() + 4000,
+	);
+	if (!record) return;
+	const { generation } = record;
 	const current = () => memoryAllowed(home, client) && enabled(choice, owner, generation);
 	if (!current()) return;
 	return {
@@ -243,7 +293,7 @@ function captureTime(milliseconds) {
 	return Number.isSafeInteger(milliseconds) ? new Date(milliseconds).toJSON() : null;
 }
 
-/** For ordinary prompts and nonconsented edit events, leave existing hooks in control. */
+/** Keep unrelated prompts and edit events in the normal hook flow. */
 export async function runHandoff(input, options) {
 	const request = command(input);
 	const {
@@ -298,33 +348,42 @@ export async function runHandoff(input, options) {
 		const mayEdit =
 			input.agent_id == null && !["plan", "read-only"].includes(input.permission_mode);
 		const allowed = () => memoryAllowed(home, client);
-		if (!request && (saved?.status !== "enabled" || !mayEdit || !allowed())) return;
+		if (!request && !mayEdit) return;
 		if (operation === "off") {
 			return (
-				choice.update((write) => {
-					write({ status: "off" });
-					discardHandoffCheckoutDrafts(home, localInstallation, checkout.worktreeId);
-					return respond({ status: "disabled" });
-				}) ?? unavailable()
+				(await retryBusyLock(deadline, () =>
+					choice.update((write) => {
+						if (!current() || performance.now() >= deadline) return;
+						write({ status: "off" });
+						discardHandoffCheckoutDrafts(home, localInstallation, checkout.worktreeId);
+						return respond({ status: "disabled" });
+					}),
+				)) ?? unavailable()
 			);
 		}
-		if (!allowed()) return unavailable();
+		if (!allowed() || saved === null) return unavailable();
 		const setup = (owner) =>
 			choice.update((write) => {
 				if (quoted(choice.read()) !== quoted(saved) || !current() || !allowed())
 					return unavailable();
-				if (saved?.status === "enabled" && saved.owner === owner)
-					return respond({ status: "enabled" });
+				if (activeChoice(saved) && saved.owner === owner) return respond({ status: "enabled" });
 				write({ status: "noticed", sessionRef: binding.sessionRef, owner });
 				return respond(NOTICE);
 			}) ?? unavailable();
-		if (operation === "setup" && saved?.status !== "enabled" && !saved?.owner) return setup();
+		if (operation === "setup" && !saved?.owner) return setup();
 		if (
 			operation === "consent" &&
 			(saved?.status !== "noticed" || saved.sessionRef !== binding.sessionRef)
 		)
 			return respond({ status: "notice_required" });
-		if (operation !== "setup" && operation !== "consent" && saved?.status !== "enabled")
+		// Boundaries, unmatched edits and quota callbacks cannot start a task.
+		const firstUse =
+			saved === undefined &&
+			mayEdit &&
+			((!request && objective) ||
+				operation === "resume" ||
+				(operation === "checkpoint" && !request.pin && authoredTask(request.body)));
+		if (!firstUse && !activeChoice(saved) && operation !== "setup" && operation !== "consent")
 			return respond({ status: "consent_required" });
 		const signal = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
 		const background = request === undefined;
@@ -371,13 +430,20 @@ export async function runHandoff(input, options) {
 				}) ?? unavailable()
 			);
 		}
-		if (saved.owner !== owner) return unavailable();
+		const record = await resolveChoice(
+			choice,
+			saved,
+			owner,
+			() => !signal.aborted && current() && allowed() && sameCheckout(live.head),
+			deadline,
+		);
+		if (!record) return unavailable();
 		const stillEnabled = () =>
 			!authorityRevoked &&
 			!signal.aborted &&
 			allowed() &&
 			current() &&
-			enabled(choice, owner, saved.generation);
+			enabled(choice, owner, record.generation);
 		const confirm = async (premium = false, expectedHead) => {
 			if (!stillEnabled()) return false;
 			const latest = await authorize();
@@ -486,7 +552,7 @@ export async function runHandoff(input, options) {
 				epoch,
 				nativeTurn: options.turnRef,
 				expiresAt,
-				consentGeneration: saved.generation,
+				consentGeneration: record.generation,
 				current: stillEnabled,
 			});
 		const startDraft = (authored, expected) =>
@@ -768,7 +834,8 @@ export async function runHandoff(input, options) {
 					: captured.gaps.includes("transcript-unavailable")
 						? "card-evidence-transcript-unavailable"
 						: "card-evidence-pair-unavailable";
-			if ((!changes && gap === nativeCardGap) || !(await confirm()) || !protect()) return;
+			// This native update writes only to the private store. It shows no card to the chat.
+			if ((!changes && gap === nativeCardGap) || !(await confirm())) return;
 			const transcript = changes
 				? mergeHandoffTranscript(prior, cursor, "PostToolUse").evidence
 				: prior;
@@ -808,7 +875,8 @@ export async function runHandoff(input, options) {
 			);
 			const matching = activeHandoffTask(taskScope, binding.sessionRef, { home, goalRef });
 			const expected = matching && { taskId: matching.taskId, pin: matching.pin };
-			startDraft({ ...objective, goalRef }, expected);
+			const authored = { ...objective, goalRef };
+			await retryBusyLock(deadline, () => startDraft(authored, expected));
 			return;
 		}
 		if (!request && automaticPrompt) {
@@ -925,7 +993,9 @@ export async function runHandoff(input, options) {
 			if (
 				!(await confirm(false, imported ? live.head : undefined)) ||
 				Date.now() >= quotaExpiresAt ||
-				!protect()
+				// A background save returns at most an opaque pin. Only conversations
+				// receiving private evidence must stay local for subsequent memory calls.
+				(!background && !protect())
 			)
 				return;
 			if (draft && JSON.stringify(after) !== JSON.stringify(readAfter())) return;

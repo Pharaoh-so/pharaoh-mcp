@@ -10,6 +10,22 @@ import {
 } from "../runtime/handoff-move-command.mjs";
 import { worktreeHookAnalysis } from "../src/local-host.js";
 
+it("describes reviewed transfers without a separate enrollment step", async () => {
+	const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+	try {
+		expect(
+			await runHandoffMoveCommand(["--help"], {
+				analysis: worktreeHookAnalysis,
+				entry: "/made-up/pharaoh",
+			}),
+		).toBe(0);
+		expect(output.mock.calls[0]?.[0]).toContain("private folder");
+		expect(output.mock.calls[0]?.[0]).not.toContain("enabled Handoff");
+	} finally {
+		output.mockRestore();
+	}
+});
+
 it.each([
 	`-${"A".repeat(31)}`,
 	`--${"A".repeat(30)}`,
@@ -40,7 +56,7 @@ it("requires a verified checkout before requesting Handoff authority", async () 
 		entry: "/made-up/pharaoh",
 		fetcher,
 	});
-	await expect(access()).rejects.toThrow();
+	await expect(access()).rejects.toThrow(/Premium.*checkout/);
 	expect(fetcher).not.toHaveBeenCalled();
 });
 

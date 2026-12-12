@@ -25,6 +25,7 @@ const {
 	actor,
 	hostedMode,
 	authorityDelay,
+	designCue,
 	quota,
 	proxyRoot,
 	repoAccessEpoch = 1,
@@ -93,6 +94,7 @@ function hostedFetch(operation) {
 }
 const loadAnalysis = async () => ({
 	...worktreeHookAnalysis,
+	...(designCue && { readFirstPromptDesign: async () => ({ text: designCue }) }),
 	installedLocalAnalyzer: () => analyzer,
 	resolveLocalCheckout: (cwd, reader, deadline) =>
 		worktreeHookAnalysis.resolveLocalCheckout(cwd, reader ?? analyzer.reader, deadline),
@@ -213,6 +215,7 @@ if (quota) {
 
 process.stdout.write(
 	JSON.stringify({
+		denied: result?.hookSpecificOutput?.permissionDecisionReason,
 		context: result?.hookSpecificOutput?.additionalContext ?? "",
 		...(result?.systemMessage && { systemMessage: result.systemMessage }),
 		authorityRequests,

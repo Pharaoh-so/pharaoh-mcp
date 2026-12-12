@@ -223,6 +223,7 @@ export function pendingHandoffTurn({
 			const previous = read();
 			const write = (record) => {
 				const cipher = handoffDraftCipher(scope, { home, create });
+				if (cipher === null) return null;
 				if (!cipher) return false;
 				const { expiresAt, ...draft } = record;
 				const header = { ...identity, expiresAt };

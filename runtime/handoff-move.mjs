@@ -44,7 +44,7 @@ const messages = {
 	busy: "The local Handoff store is busy. Try again.",
 	missing: "The selected checkpoint is unavailable.",
 	cancelled: "Move cancelled.",
-	unavailable: "Handoff could not verify current access, consent, or checkout.",
+	unavailable: "Handoff could not verify current access or the checkout.",
 	exported: "Handoff exported. Transfer the readable file privately.",
 };
 class MoveFailure extends Error {}

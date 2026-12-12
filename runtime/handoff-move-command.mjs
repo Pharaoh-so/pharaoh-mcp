@@ -16,13 +16,13 @@ import { ensurePrivateDirectory, privatePath, readRuntimeJSON } from "./runtime-
 const usage = [
 	"pharaoh-mcp handoff export <checkpoint-pin> <file> [--client codex|claude-code]",
 	"pharaoh-mcp handoff import <file> [--client codex|claude-code]",
-	"Run in the checkout where you enabled Handoff. Choose a private folder for the file.",
+	"Run in the source checkout for export or the destination checkout for import. Choose a private folder for the file.",
 ].join("\n");
 const checkpointPin = /^[\w-]{32}$/;
 
 class MoveError extends Error {}
 function unavailable() {
-	throw new MoveError("Handoff needs a current Premium sign-in and consent in this checkout.");
+	throw new MoveError("Handoff needs a current Premium sign-in and access to this checkout.");
 }
 
 function registration({ analysis, client, checkout, home, env, entry, viaLauncher, server }) {
@@ -126,13 +126,22 @@ export function createHandoffMoveAccess({
 		const live = () => analysis.readHandoffCheckout(checkout, analyzer, AbortSignal.timeout(4000));
 		const first = live();
 		if (!authority?.canOpen || !first?.branch || !first.head || !localCurrent()) unavailable();
-		const consent = handoff.handoffMoveConsent({
+		const consent = await handoff.handoffMoveConsent({
 			...selected,
 			home,
 			origin,
 			checkout,
 			authority,
 			branch: first.branch,
+			current: () => {
+				if (!localCurrent()) return false;
+				const identity = live();
+				return (
+					identity?.worktreeId === checkout.worktreeId &&
+					identity.branch === first.branch &&
+					identity.head === first.head
+				);
+			},
 		});
 		if (!consent) unavailable();
 		const current = () => localCurrent() && consent.current();
