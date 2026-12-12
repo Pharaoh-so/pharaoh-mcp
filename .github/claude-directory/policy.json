@@ -1,0 +1,63 @@
+{
+	"version": "2026-12-12.1",
+	"sources": {
+		"terms": {
+			"url": "https://support.claude.com/en/articles/13145338-anthropic-software-directory-terms",
+			"version": "2026-03-16",
+			"checked": "2026-12-12"
+		},
+		"policy": {
+			"url": "https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy",
+			"version": "2026-10-27",
+			"checked": "2026-12-12"
+		},
+		"checklist": {
+			"url": "https://claude.com/docs/plugins/pre-submission-checklist",
+			"version": "snapshot-2026-12-12",
+			"checked": "2026-12-12"
+		}
+	},
+	"limitsExclusive": {
+		"entries": 10000,
+		"archiveBytes": 52428800,
+		"unpackedBytes": 268435456,
+		"pluginFileBytes": 5242880,
+		"textBytes": 262144
+	},
+	"pharaoh": {
+		"mode": "100644",
+		"files": [
+			".claude-plugin/icon.png",
+			".claude-plugin/plugin.json",
+			".mcp.json",
+			"LICENSE",
+			"README.md"
+		],
+		"manifestFields": [
+			"name",
+			"displayName",
+			"version",
+			"description",
+			"author",
+			"homepage",
+			"repository",
+			"license",
+			"icon",
+			"documentationUrl",
+			"privacyPolicyUrl",
+			"termsOfServiceUrl",
+			"supportUrl",
+			"keywords"
+		],
+		"mcp": {
+			"mcpServers": { "pharaoh": { "type": "http", "url": "https://mcp.pharaoh.so/mcp" } }
+		}
+	},
+	"validator": {
+		"version": "2.1.339",
+		"integrity": {
+			"linux-x64": "sha512-V+/kQ/O2EDKDbrEJVRHUyHnKUyLAwlFxWWC4ROH8a8B/vnXaZGp37/+QBB35Kijg/Jg+8J+2K/Rqur+xxFv3Qw==",
+			"darwin-arm64": "sha512-9FGHkrc/caG+lwe4XgIvDA/qQC3SNoWsmMHl4+II5OXFsPSrsUFCNDvD1fnM9H5KRhGY9X6rvksQAFCQ5G1wqg=="
+		}
+	}
+}
