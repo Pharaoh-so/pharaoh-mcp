@@ -497,6 +497,11 @@ export async function runHandoff(input, options) {
 				expected,
 				digest([client, binding.sessionRef, options.nativeTurn, "automatic-checkpoint"]),
 			);
+		const saveBoundary = (parent, save) =>
+			parent?.checkpoint.automatic &&
+			(eligibleTaskCard || ["PreCompact", "PostCompact"].includes(input.hook_event_name))
+				? pendingTurn().advance(parent, save)
+				: save();
 		if (operation === "suggest-card" || operation === "withdraw-card") {
 			// Only a verified, root native user prompt can author a card transition.
 			if (
@@ -767,29 +772,28 @@ export async function runHandoff(input, options) {
 			const transcript = changes
 				? mergeHandoffTranscript(prior, cursor, "PostToolUse").evidence
 				: prior;
-			const savedCard = choice.update(
-				() =>
-					stillEnabled() &&
-					sameCheckout() &&
-					saveHandoff(
-						taskScope,
-						{
-							taskId: active.taskId,
-							expectedPin: active.pin,
-							writerRef: active.writerRef,
-							sessionRef: binding.sessionRef,
-							turnRef,
-							cursor: active.cursor + 1,
-							eventId: digest([client, binding.sessionRef, eligibleTaskCard, "native-task-card"]),
-							checkpoint: {
-								...active.checkpoint,
-								transcript,
-								nativeCards: changes ?? nativeCards,
-								nativeCardGap: gap,
-							},
+			const saveCard = () =>
+				saveHandoff(
+					taskScope,
+					{
+						taskId: active.taskId,
+						expectedPin: active.pin,
+						writerRef: active.writerRef,
+						sessionRef: binding.sessionRef,
+						turnRef,
+						cursor: active.cursor + 1,
+						eventId: digest([client, binding.sessionRef, eligibleTaskCard, "native-task-card"]),
+						checkpoint: {
+							...active.checkpoint,
+							transcript,
+							nativeCards: changes ?? nativeCards,
+							nativeCardGap: gap,
 						},
-						{ home },
-					),
+					},
+					{ home },
+				);
+			const savedCard = choice.update(
+				() => stillEnabled() && sameCheckout() && saveBoundary(active, saveCard),
 			);
 			if (savedCard?.status === "saved") await mirror({ afterConfirmedWrite: true });
 			return;
@@ -949,7 +953,7 @@ export async function runHandoff(input, options) {
 								observedChanges: changes ?? prior?.checkpoint.observedChanges,
 							}),
 						};
-			const save = () =>
+			const storeCheckpoint = () =>
 				saveHandoff(
 					taskScope,
 					{
@@ -985,6 +989,7 @@ export async function runHandoff(input, options) {
 					},
 					{ home },
 				);
+			const save = draft ? storeCheckpoint : () => saveBoundary(prior, storeCheckpoint);
 			const savedRevision = choice.update(
 				() =>
 					Date.now() < quotaExpiresAt &&

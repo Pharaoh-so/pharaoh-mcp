@@ -230,6 +230,13 @@ it("checks consent generation, preferences and the live checkout through native 
 	}
 });
 
+const task = {
+	task: "Made-up task about a handler",
+	nextAction: "Inspect the saved caller before editing",
+	selector: "target.ts:target",
+};
+const checkpoint = `checkpoint\n${JSON.stringify(task)}`;
+
 function nativeFixture(home: string) {
 	const { analyzer, run } = handoffHookFixture(home);
 	const cwd = join(home, "checkout");
@@ -333,8 +340,81 @@ function nativeFixture(home: string) {
 			client,
 		);
 	}
+	function command(session: string, body: string, plan = "free", actor = 42, client = "codex") {
+		return JSON.parse(prompt(session, `Pharaoh handoff ${body}`, plan, actor, client).context);
+	}
+	function seedCheckpoint() {
+		write("target.ts", "export function target() { return 2; }\n");
+		return command("sender", checkpoint);
+	}
+	function commitCaller() {
+		write(
+			"caller.ts",
+			'import { target } from "./target";\nexport function seededCaller() { return target(); }\n',
+		);
+		git("add", "caller.ts");
+		git("commit", "--only", "caller.ts", "-m", "Add the saved caller");
+		return git("rev-parse", "HEAD");
+	}
+	const claude = (input: Record<string, unknown>, plan = "free") =>
+		event(input, plan, 42, "claude-code");
+	function transcript(session_id: string, prompt_id: string) {
+		const path = join(home, ".claude", "projects", "fixture", `${session_id}.jsonl`);
+		mkdirSync(dirname(path), { recursive: true });
+		const row = (data: object) => `${JSON.stringify({ sessionId: session_id, cwd, ...data })}\n`;
+		const append = (data: object) => appendFileSync(path, row(data));
+		const turn = { session_id, prompt_id, transcript_path: path };
+		const send = (hook_event_name: string, fields: object, plan = "free") =>
+			claude({ ...turn, hook_event_name, ...fields }, plan);
+		writeFileSync(path, row({ type: "user" }));
+		const taskTool = (
+			id: string,
+			name: "TaskCreate" | "TaskUpdate",
+			input: object,
+			output: object,
+			isError = false,
+		) => {
+			const use = row({
+				type: "assistant",
+				message: { content: [{ type: "tool_use", id, name, input }] },
+			});
+			const result = row({
+				type: "user",
+				toolUseResult: output,
+				message: {
+					content: [
+						{
+							type: "tool_result",
+							tool_use_id: id,
+							is_error: isError,
+							content: "Private native task result",
+						},
+					],
+				},
+			});
+			const toolPosition = readFileSync(path).length + Buffer.byteLength(use);
+			appendFileSync(path, use + result);
+			return { id, name, toolPosition, resultPosition: toolPosition + Buffer.byteLength(result) };
+		};
+		const createNative = (toolId: string, id: string, subject: string) =>
+			taskTool(
+				toolId,
+				"TaskCreate",
+				{ subject, description: "Private native task description" },
+				{ task: { id, subject } },
+			);
+
+		return { path, append, turn, send, taskTool, createNative };
+	}
+	const latestClaudePin = () => command("claude-locked", "resume", "free").pin;
 	return {
 		analyzer,
+		command,
+		claude,
+		transcript,
+		latestClaudePin,
+		seedCheckpoint,
+		commitCaller,
 		cwd,
 		launcher,
 		headA,
@@ -358,8 +438,20 @@ nativeTest(
 	async () => {
 		const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-handoff-runtime-")));
 		try {
-			const { analyzer, cwd, launcher, headA, git, write, prompt, event, lastTurn } =
-				nativeFixture(home);
+			const {
+				analyzer,
+				cwd,
+				launcher,
+				headA,
+				git,
+				write,
+				prompt,
+				command,
+				event,
+				lastTurn,
+				seedCheckpoint,
+				commitCaller,
+			} = nativeFixture(home);
 			prompt("sender", "Pharaoh handoff setup");
 			prompt("sender", "Pharaoh handoff consent");
 			const local = resolveLocalCheckout(cwd, analyzer.reader);
@@ -395,18 +487,10 @@ nativeTest(
 			const input = reviewedImport(local.checkout.repoSlug, baseline, state);
 			const moved = grant.withConsent(() => importHandoff(grant.taskScope, input, { home }));
 			assert(moved?.status === "saved", "Expected a saved import under the active consent");
-			const requested = JSON.parse(prompt("new-chat", "Pharaoh handoff resume", "premium").context);
+			const requested = command("new-chat", "resume", "premium");
 			expect(requested).toMatchObject({ status: "pin_required", pin: moved.pin });
 			expect(JSON.stringify(requested)).not.toContain(input.brief.reason);
-			const task = {
-				task: "Made-up task about a handler",
-				nextAction: "Inspect the saved caller before editing",
-				selector: "target.ts:target",
-			};
-			write("target.ts", "export function target() { return 2; }\n");
-			const first = JSON.parse(
-				prompt("sender", `Pharaoh handoff checkpoint\n${JSON.stringify(task)}`).context,
-			);
+			const first = seedCheckpoint();
 			expect(first).toMatchObject({ status: "saved", pin: expect.any(String) });
 			for (const client of ["codex", "claude-code"]) {
 				const result = prompt(
@@ -429,21 +513,13 @@ nativeTest(
 				expect(result.context).not.toContain(salt);
 				expect(result.context).not.toContain(task.task);
 			}
-			write(
-				"caller.ts",
-				'import { target } from "./target";\nexport function seededCaller() { return target(); }\n',
-			);
-			git("add", "caller.ts");
-			git("commit", "--only", "caller.ts", "-m", "Add the saved caller");
-			const headB = git("rev-parse", "HEAD");
-			const resumed = JSON.parse(
-				prompt(
-					"new-claude-code",
-					`Pharaoh handoff resume ${moved.pin}`,
-					"premium",
-					42,
-					"claude-code",
-				).context,
+			const headB = commitCaller();
+			const resumed = command(
+				"new-claude-code",
+				`resume ${moved.pin}`,
+				"premium",
+				42,
+				"claude-code",
 			);
 			expect(resumed).toMatchObject({
 				status: "opened",
@@ -481,12 +557,10 @@ nativeTest(
 				taskId: first.taskId,
 				checkpoint: { baseline: { head: headA } },
 			});
-			expect(
-				JSON.parse(prompt("old-pin", `Pharaoh handoff resume ${moved.pin}`, "premium").context),
-			).toEqual({ status: "unavailable" });
-			expect(
-				JSON.parse(prompt("retire-import", `Pharaoh handoff done ${advanced.pin}`).context),
-			).toEqual({ status: "retired" });
+			expect(command("old-pin", `resume ${moved.pin}`, "premium")).toEqual({
+				status: "unavailable",
+			});
+			expect(command("retire-import", `done ${advanced.pin}`)).toEqual({ status: "retired" });
 			expect(describeHandoff(grant.taskScope, { home })).toMatchObject({
 				count: 1,
 				pin: first.pin,
@@ -506,6 +580,12 @@ nativeTest(
 			const {
 				analyzer,
 				advanceAccessEpoch,
+				command,
+				claude,
+				transcript,
+				latestClaudePin,
+				seedCheckpoint,
+				commitCaller,
 				cwd,
 				headA,
 				git,
@@ -532,23 +612,9 @@ nativeTest(
 				context: '{"status":"enabled"}',
 				authorityRequests: 1,
 			});
-			const task = {
-				task: "Made-up task about a handler",
-				nextAction: "Inspect the saved caller before editing",
-				selector: "target.ts:target",
-			};
-			write("target.ts", "export function target() { return 2; }\n");
-			const first = JSON.parse(
-				prompt("sender", `Pharaoh handoff checkpoint\n${JSON.stringify(task)}`).context,
-			);
+			const first = seedCheckpoint();
 			expect(first).toMatchObject({ status: "saved", pin: expect.any(String) });
-			write(
-				"caller.ts",
-				'import { target } from "./target";\nexport function seededCaller() { return target(); }\n',
-			);
-			git("add", "caller.ts");
-			git("commit", "--only", "caller.ts", "-m", "Add the saved caller");
-			const headB = git("rev-parse", "HEAD");
+			const headB = commitCaller();
 			write("target.ts", "export function target() { return 3; }\n");
 			const edit = {
 				hook_event_name: "PostToolUse",
@@ -570,7 +636,7 @@ nativeTest(
 			write("target.ts", "export function target() { return 4; }\n");
 			expect(event({ ...edit, tool_use_id: "late" }).context).toBe("");
 			for (const plan of ["free", "trial"])
-				expect(JSON.parse(prompt("locked", "Pharaoh handoff resume", plan).context)).toEqual({
+				expect(command("locked", "resume", plan)).toEqual({
 					status: "locked",
 					count: 1,
 					pin: refreshed.pin,
@@ -579,9 +645,7 @@ nativeTest(
 				["revoked", 42],
 				["premium", 43],
 			] as const)
-				expect(
-					JSON.parse(prompt("refused", "Pharaoh handoff resume", plan, actor).context),
-				).toEqual({ status: "unavailable" });
+				expect(command("refused", "resume", plan, actor)).toEqual({ status: "unavailable" });
 
 			for (const mode of [
 				"changed-during-analysis",
@@ -591,11 +655,9 @@ nativeTest(
 				const refusal = prompt("racing-receiver", "Pharaoh handoff resume", mode);
 				if (mode === "changed-after-analysis") git("switch", "-q", "main");
 				if (mode === "new-head-after-analysis") {
-					const rival = JSON.parse(prompt("locked", "Pharaoh handoff resume").context);
+					const rival = command("locked", "resume");
 					expect(rival.pin).not.toBe(refreshed.pin);
-					expect(JSON.parse(prompt("locked", `Pharaoh handoff done ${rival.pin}`).context)).toEqual(
-						{ status: "retired" },
-					);
+					expect(command("locked", `done ${rival.pin}`)).toEqual({ status: "retired" });
 				}
 				expect(JSON.parse(refusal.context), mode).toEqual({ status: "unavailable" });
 			}
@@ -640,14 +702,12 @@ nativeTest(
 			}
 			if (!analyzer.oneHopCallersV1)
 				expect(opened.evidence.callers[0]).not.toHaveProperty("callLines");
-			const pinned = JSON.parse(
-				prompt(
-					"claude-receiver",
-					`Pharaoh handoff resume ${first.pin}`,
-					"fixture-timestamp-analysis",
-					42,
-					"claude-code",
-				).context,
+			const pinned = command(
+				"claude-receiver",
+				`resume ${first.pin}`,
+				"fixture-timestamp-analysis",
+				42,
+				"claude-code",
 			);
 			expect(pinned).toMatchObject({
 				status: "opened",
@@ -660,54 +720,19 @@ nativeTest(
 			const compact = { session_id: "receiver", turn_id: lastTurn(), trigger: "auto" };
 			event({ ...compact, hook_event_name: "PreCompact" });
 			event({ ...compact, hook_event_name: "PostCompact" });
-			const afterCompact = JSON.parse(prompt("locked", "Pharaoh handoff resume").context);
+			const afterCompact = command("locked", "resume");
 			expect(afterCompact).toMatchObject({ status: "locked", count: 1 });
 			expect(afterCompact.pin).not.toBe(refreshed.pin);
 			expect(
 				event({ ...compact, hook_event_name: "StopFailure" }, "revoked").authorityRequests,
 			).toBe(0);
-			expect(JSON.parse(prompt("locked", "Pharaoh handoff resume").context).pin).toBe(
-				afterCompact.pin,
-			);
-			const transcriptPath = join(home, ".claude", "projects", "fixture", "claude-sender.jsonl");
-			mkdirSync(dirname(transcriptPath), { recursive: true });
-			writeFileSync(
-				transcriptPath,
-				`${JSON.stringify({ type: "user", sessionId: "claude-sender", cwd })}\n`,
-			);
-			const claudeTurn = {
-				session_id: "claude-sender",
-				prompt_id: "compact-turn",
-				transcript_path: transcriptPath,
-			};
-			const other = JSON.parse(
-				event(
-					{
-						...claudeTurn,
-						hook_event_name: "UserPromptSubmit",
-						prompt: `Pharaoh handoff checkpoint\n${JSON.stringify(task)}`,
-					},
-					"free",
-					42,
-					"claude-code",
-				).context,
-			);
+			expect(command("locked", "resume").pin).toBe(afterCompact.pin);
+			const sender = transcript("claude-sender", "compact-turn");
+			const checkpointPrompt = { prompt: `Pharaoh handoff ${checkpoint}` };
+			const other = JSON.parse(sender.send("UserPromptSubmit", checkpointPrompt).context);
 			const summary = "Made-up compaction text stays in the local revision.";
-			appendFileSync(
-				transcriptPath,
-				`${JSON.stringify({ type: "summary", sessionId: "claude-sender", cwd })}\n`,
-			);
-			event(
-				{
-					...claudeTurn,
-					hook_event_name: "PostCompact",
-					trigger: "auto",
-					compact_summary: summary,
-				},
-				"free",
-				42,
-				"claude-code",
-			);
+			sender.append({ type: "summary" });
+			sender.send("PostCompact", { trigger: "auto", compact_summary: summary });
 			const compacted = prompt("compacted", "Pharaoh handoff resume", "premium").context;
 			expect(JSON.parse(compacted)).toMatchObject({
 				status: "opened",
@@ -715,38 +740,19 @@ nativeTest(
 				transcript: { captured: true, compacted: true, gaps: ["card-evidence-unavailable"] },
 			});
 			expect(compacted).not.toContain(summary);
-			expect(
-				event({ ...claudeTurn, hook_event_name: "StopFailure" }, "revoked", 42, "claude-code")
-					.authorityRequests,
-			).toBe(0);
-			const retired = JSON.parse(
-				prompt("compacted", `Pharaoh handoff done ${other.taskId}`).context,
-			);
+			expect(sender.send("StopFailure", {}, "revoked").authorityRequests).toBe(0);
+			const retired = command("compacted", `done ${other.taskId}`);
 			expect(retired.status).toBe("retired");
-			expect(
-				JSON.parse(prompt("locked", `Pharaoh handoff resume ${JSON.parse(compacted).pin}`).context),
-			).toEqual({ status: "retired", count: 1 });
-			const automaticLog = join(dirname(transcriptPath), "claude-ordinary.jsonl");
-			const appendRow = (row: object) =>
-				appendFileSync(
-					automaticLog,
-					`${JSON.stringify({ sessionId: "claude-ordinary", cwd, ...row })}\n`,
-				);
-			appendRow({ type: "user" });
-			const automaticClaude = {
-				session_id: "claude-ordinary",
-				prompt_id: "claude-edit-turn",
-				transcript_path: automaticLog,
-			};
+			expect(command("locked", `resume ${JSON.parse(compacted).pin}`)).toEqual({
+				status: "retired",
+				count: 1,
+			});
+			const ordinary = transcript("claude-ordinary", "claude-edit-turn");
+			const { path: automaticLog, append: appendRow } = ordinary;
 			const claudePrompt = "Can you fix the made-up target behavior?";
-			event(
-				{ ...automaticClaude, hook_event_name: "UserPromptSubmit", prompt: claudePrompt },
-				"free",
-				42,
-				"claude-code",
-			);
+			ordinary.send("UserPromptSubmit", { prompt: claudePrompt });
 			const editByClaude = {
-				...automaticClaude,
+				...ordinary.turn,
 				tool_name: "Edit",
 				tool_use_id: "claude-edit",
 				tool_input: {
@@ -755,7 +761,7 @@ nativeTest(
 					new_string: "return 5",
 				},
 			};
-			event({ ...editByClaude, hook_event_name: "PreToolUse" }, "free", 42, "claude-code");
+			claude({ ...editByClaude, hook_event_name: "PreToolUse" });
 			write("target.ts", "export function target() { return 5; }\n");
 			const claudePost = {
 				...editByClaude,
@@ -779,18 +785,11 @@ nativeTest(
 				{ permission_mode: "plan" },
 				{ prompt_id: "another-prompt" },
 			])
-				expect(event({ ...claudePost, ...ignored }, "free", 42, "claude-code").context).toBe("");
-			const automatic = event(claudePost, "free", 42, "claude-code").context;
+				expect(claude({ ...claudePost, ...ignored }).context).toBe("");
+			const automatic = claude(claudePost).context;
 			expect(automatic).toMatch(/"status":"saved","pin":"[\w-]+"/);
 			const compactAutomatically = (trigger: string, compact_summary?: string) =>
-				event(
-					{ ...automaticClaude, hook_event_name: "PostCompact", trigger, compact_summary },
-					"free",
-					42,
-					"claude-code",
-				);
-			const latestClaudePin = () =>
-				JSON.parse(prompt("claude-locked", "Pharaoh handoff resume", "free").context).pin;
+				ordinary.send("PostCompact", { trigger, compact_summary });
 			appendRow({ type: "summary", summary: "Synthetic A transcript row." });
 			compactAutomatically("auto", "Synthetic summary A stays local.");
 			const revisionA = latestClaudePin();
@@ -809,15 +808,8 @@ nativeTest(
 			compactAutomatically("auto");
 			const missingSummary = latestClaudePin();
 			expect(missingSummary).not.toBe(revisionB);
-			event(
-				{ ...automaticClaude, hook_event_name: "StopFailure", error: "rate_limit" },
-				"free",
-				42,
-				"claude-code",
-			);
-			const fromClaude = JSON.parse(
-				prompt("fresh-codex-after-claude", "Pharaoh handoff resume", "premium").context,
-			);
+			ordinary.send("StopFailure", { error: "rate_limit" });
+			const fromClaude = command("fresh-codex-after-claude", "resume", "premium");
 			expect(fromClaude).toMatchObject({
 				status: "opened",
 				pin: missingSummary,
@@ -854,13 +846,8 @@ nativeTest(
 			const quotaPrompt = "We need to update the made-up fallback.";
 			const quotaTurn = { session_id: "claude-quota", prompt_id: "quota-turn" };
 			const quotaEdit = { ...editByClaude, ...quotaTurn, tool_use_id: "quota-edit" };
-			event(
-				{ ...quotaTurn, hook_event_name: "UserPromptSubmit", prompt: quotaPrompt },
-				"free",
-				42,
-				"claude-code",
-			);
-			event({ ...quotaEdit, hook_event_name: "PreToolUse" }, "free", 42, "claude-code");
+			claude({ ...quotaTurn, hook_event_name: "UserPromptSubmit", prompt: quotaPrompt });
+			claude({ ...quotaEdit, hook_event_name: "PreToolUse" });
 			write("target.ts", "export function target() { return 6; }\n");
 			const now = Math.floor(Date.now() / 1000);
 			const usage = {
@@ -871,7 +858,7 @@ nativeTest(
 			statusLine(usage);
 			expect(latestClaudePin()).toBe(missingSummary);
 			const quotaPost = { ...claudePost, ...quotaTurn, tool_use_id: "quota-edit" };
-			expect(event(quotaPost, "confirmation-unavailable", 42, "claude-code")).toMatchObject({
+			expect(claude(quotaPost, "confirmation-unavailable")).toMatchObject({
 				context: "",
 				authorityRequests: 2,
 			});
@@ -894,11 +881,9 @@ nativeTest(
 			const quotaPin = latestClaudePin();
 			expect(quotaPin).not.toBe(missingSummary);
 			statusLine(usage);
-			expect(event(quotaPost, "free", 42, "claude-code").context).toBe("");
+			expect(claude(quotaPost).context).toBe("");
 			expect(latestClaudePin()).toBe(quotaPin);
-			expect(
-				JSON.parse(prompt("fresh-quota-codex", "Pharaoh handoff resume", "premium").context),
-			).toMatchObject({
+			expect(command("fresh-quota-codex", "resume", "premium")).toMatchObject({
 				status: "opened",
 				pin: quotaPin,
 				task: quotaPrompt,
@@ -918,42 +903,30 @@ nativeTest(
 				expect(startup.systemMessage).toContain("Pharaoh handoff setup");
 			}
 			const label = "Made-up card for the target function";
-			const cardA = JSON.parse(
-				prompt("fresh-quota-codex", `Pharaoh handoff suggest-card ${quotaPin}\n${label}`, "premium")
-					.context,
-			);
+			const cardA = command("fresh-quota-codex", `suggest-card ${quotaPin}\n${label}`, "premium");
 			expect(cardA).toMatchObject({
 				status: "saved",
 				cardId: expect.any(String),
 				pin: expect.any(String),
 			});
-			const unrelated = JSON.parse(
-				prompt("unrelated-author", `Pharaoh handoff checkpoint\n${JSON.stringify(task)}`, "premium")
-					.context,
-			);
-			const outside = JSON.parse(
-				prompt(
-					"unrelated-author",
-					`Pharaoh handoff suggest-card ${unrelated.pin}\nUnrelated fixture card`,
-					"premium",
-				).context,
+			const unrelated = command("unrelated-author", checkpoint, "premium");
+			const outside = command(
+				"unrelated-author",
+				`suggest-card ${unrelated.pin}\nUnrelated fixture card`,
+				"premium",
 			);
 			expect(outside.status).toBe("saved");
-			const cardB = JSON.parse(
-				prompt(
-					"fresh-quota-codex",
-					`Pharaoh handoff withdraw-card ${cardA.pin}\n${cardA.cardId}`,
-					"premium",
-				).context,
+			const cardB = command(
+				"fresh-quota-codex",
+				`withdraw-card ${cardA.pin}\n${cardA.cardId}`,
+				"premium",
 			);
 			expect(cardB).toMatchObject({ status: "saved", taskId: cardA.taskId, cardId: cardA.cardId });
 			for (const [pin, state] of [
 				[cardA.pin, "suggested"],
 				[cardB.pin, "withdrawn"],
 			]) {
-				const revision = JSON.parse(
-					prompt("card-reader", `Pharaoh handoff resume ${pin}`, "premium").context,
-				);
+				const revision = command("card-reader", `resume ${pin}`, "premium");
 				expect(revision).toMatchObject({
 					status: "opened",
 					taskId: cardA.taskId,
@@ -966,76 +939,13 @@ nativeTest(
 			expect(JSON.parse(cardLock)).toMatchObject({ status: "locked", pin: cardB.pin });
 			expect(cardLock).not.toContain(label);
 			expect(cardLock).not.toContain(cardA.cardId);
-			const nativeTaskLog = join(dirname(transcriptPath), "claude-native-cards.jsonl");
-			const nativeTaskTurn = {
-				session_id: "claude-native-cards",
-				prompt_id: "native-card-turn",
-				transcript_path: nativeTaskLog,
-			};
-			const taskRow = (row: object) =>
-				`${JSON.stringify({ sessionId: nativeTaskTurn.session_id, cwd, ...row })}\n`;
-			writeFileSync(nativeTaskLog, taskRow({ type: "user" }));
-			const taskTool = (
-				id: string,
-				name: "TaskCreate" | "TaskUpdate",
-				input: object,
-				output: object,
-				isError = false,
-			) => {
-				const use = taskRow({
-					type: "assistant",
-					message: { content: [{ type: "tool_use", id, name, input }] },
-				});
-				const result = taskRow({
-					type: "user",
-					toolUseResult: output,
-					message: {
-						content: [
-							{
-								type: "tool_result",
-								tool_use_id: id,
-								is_error: isError,
-								content: "Private native task result",
-							},
-						],
-					},
-				});
-				const toolPosition = readFileSync(nativeTaskLog).length + Buffer.byteLength(use);
-				appendFileSync(nativeTaskLog, use + result);
-				return { id, name, toolPosition, resultPosition: toolPosition + Buffer.byteLength(result) };
-			};
-			const createNative = (toolId: string, id: string, subject: string) =>
-				taskTool(
-					toolId,
-					"TaskCreate",
-					{ subject, description: "Private native task description" },
-					{ task: { id, subject } },
-				);
+			const native = transcript("claude-native-cards", "native-card-turn");
+			const { taskTool, createNative } = native;
 			const taskPost = ({ id, name }: { id: string; name: string }, overrides = {}) =>
-				event(
-					{
-						...nativeTaskTurn,
-						hook_event_name: "PostToolUse",
-						tool_name: name,
-						tool_use_id: id,
-						...overrides,
-					},
-					"premium",
-					42,
-					"claude-code",
-				);
+				native.send("PostToolUse", { tool_name: name, tool_use_id: id, ...overrides }, "premium");
 			const preAdmission = createNative("task-outside", "77", "Outside the admitted parent");
 			const nativeParent = JSON.parse(
-				event(
-					{
-						...nativeTaskTurn,
-						hook_event_name: "UserPromptSubmit",
-						prompt: `Pharaoh handoff checkpoint\n${JSON.stringify(task)}`,
-					},
-					"premium",
-					42,
-					"claude-code",
-				).context,
+				native.send("UserPromptSubmit", checkpointPrompt, "premium").context,
 			);
 			expect(nativeParent.status).toBe("saved");
 			taskPost(preAdmission);
@@ -1048,38 +958,21 @@ nativeTest(
 			expect(latestClaudePin()).toBe(nativeParent.pin);
 			taskPost(created);
 			taskPost(createNative("task-blocking-child", "2", blocker));
-			const denied = taskTool(
-				"task-failed",
-				"TaskUpdate",
-				{ taskId: "1", status: "in_progress" },
-				{
-					taskId: "1",
-					success: true,
-					updatedFields: ["status"],
-					statusChange: { from: "pending", to: "in_progress" },
-				},
-				true,
-			);
-			taskPost(denied);
-			const beforeStart = JSON.parse(
-				prompt("native-card-reader", `Pharaoh handoff resume ${latestClaudePin()}`, "premium")
-					.context,
-			);
+			const changeStatus = (id: string, from: string, to: string, isError = false) =>
+				taskTool(
+					id,
+					"TaskUpdate",
+					{ taskId: "1", status: to },
+					{ taskId: "1", success: true, updatedFields: ["status"], statusChange: { from, to } },
+					isError,
+				);
+			taskPost(changeStatus("task-failed", "pending", "in_progress", true));
+			const beforeStart = command("native-card-reader", `resume ${latestClaudePin()}`, "premium");
 			expect(beforeStart.cards).toEqual(
 				expect.arrayContaining([expect.objectContaining({ label: subject, state: "suggested" })]),
 			);
 			expect(beforeStart.transcript.gaps).toContain("card-evidence-pair-unavailable");
-			const started = taskTool(
-				"task-start",
-				"TaskUpdate",
-				{ taskId: "1", status: "in_progress" },
-				{
-					taskId: "1",
-					success: true,
-					updatedFields: ["status"],
-					statusChange: { from: "pending", to: "in_progress" },
-				},
-			);
+			const started = changeStatus("task-start", "pending", "in_progress");
 			taskPost(started);
 			const nativeA = latestClaudePin();
 			const blocked = taskTool(
@@ -1132,41 +1025,23 @@ nativeTest(
 			).context;
 			expect(JSON.parse(nativeLock)).toMatchObject({ status: "locked", pin: nativeB });
 			expect(nativeLock).not.toMatch(/cards|resultPosition|native check/);
-			taskPost(
-				taskTool(
-					"task-withdraw",
-					"TaskUpdate",
-					{ taskId: "1", status: "deleted" },
-					{
-						taskId: "1",
-						success: true,
-						updatedFields: ["status"],
-						statusChange: { from: "in_progress", to: "deleted" },
-					},
-				),
+			taskPost(changeStatus("task-withdraw", "in_progress", "deleted"));
+			expect(command("native-card-reader", `resume ${latestClaudePin()}`, "premium")).toMatchObject(
+				{
+					status: "opened",
+					taskId: nativeParent.taskId,
+					cards: [
+						{ label: subject, state: "withdrawn" },
+						{ label: blocker, state: "suggested" },
+					],
+				},
 			);
-			expect(
-				JSON.parse(
-					prompt("native-card-reader", `Pharaoh handoff resume ${latestClaudePin()}`, "premium")
-						.context,
-				),
-			).toMatchObject({
-				status: "opened",
-				taskId: nativeParent.taskId,
-				cards: [
-					{ label: subject, state: "withdrawn" },
-					{ label: blocker, state: "suggested" },
-				],
-			});
+
 			for (const name of ["feature/fix+docs", "bugfix/user@host"]) {
 				git("switch", "-qc", name);
-				const branchCheckpoint = JSON.parse(
-					prompt("branch-author", `Pharaoh handoff checkpoint\n${JSON.stringify(task)}`).context,
-				);
+				const branchCheckpoint = command("branch-author", checkpoint);
 				expect(branchCheckpoint.status).toBe("saved");
-				expect(
-					JSON.parse(prompt("branch-reader", "Pharaoh handoff resume", "premium").context),
-				).toMatchObject({
+				expect(command("branch-reader", "resume", "premium")).toMatchObject({
 					status: "opened",
 					pin: branchCheckpoint.pin,
 					baseline: { branch: name },
@@ -1213,6 +1088,75 @@ nativeTest(
 					nextAction: opened.nextAction,
 				}),
 			);
+		} finally {
+			rmSync(home, { force: true, recursive: true });
+		}
+	},
+	55_000,
+);
+
+nativeTest(
+	"keeps automatic edits current across card updates and compaction without accepting late receipts",
+	() => {
+		const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-handoff-continuity-")));
+		try {
+			const { cwd, write, prompt, command, transcript, latestClaudePin } = nativeFixture(home);
+			prompt("sender", "Pharaoh handoff setup");
+			expect(command("sender", "consent")).toEqual({ status: "enabled" });
+			const native = transcript("claude-native-cards", "native-card-turn");
+			const subject = "Run the made-up native check";
+			for (const boundary of ["TaskCreate", "PostCompact"]) {
+				const send = (name: string, fields: object) =>
+					native.send(name, { prompt_id: `automatic-${boundary}`, ...fields }).context;
+				const beginEdit = (id: string, name: string) => {
+					const file_path = join(cwd, name);
+					const new_string = `export function fixture() { return "${id}"; }\n`;
+					const edit = {
+						tool_name: "Edit",
+						tool_use_id: id,
+						tool_input: { file_path, old_string: readFileSync(file_path, "utf8"), new_string },
+					};
+					send("PreToolUse", edit);
+					return () => {
+						write(name, new_string);
+						native.append({
+							type: "user",
+							message: { content: [{ type: "tool_result", tool_use_id: id }] },
+						});
+						return send("PostToolUse", { ...edit, tool_response: { filePath: file_path } });
+					};
+				};
+				const objective = `Fix the made-up update after ${boundary}.`;
+				send("UserPromptSubmit", { prompt: objective });
+				const firstSave = JSON.parse(beginEdit(`${boundary}-first`, "target.ts")());
+				expect(firstSave.status).toBe("saved");
+				const late = beginEdit(`${boundary}-late`, "target.ts");
+				if (boundary === "TaskCreate") {
+					const card = native.createNative("automatic-card", "8", subject);
+					send("PostToolUse", { tool_name: card.name, tool_use_id: card.id });
+				} else {
+					native.append({ type: "summary" });
+					send("PostCompact", { trigger: "auto", compact_summary: "Made-up compact summary." });
+				}
+				const afterBoundary = latestClaudePin();
+				expect(afterBoundary).not.toBe(firstSave.pin);
+				expect(late()).toBe("");
+				expect(latestClaudePin()).toBe(afterBoundary);
+				const next = beginEdit(`${boundary}-next`, "caller.ts")();
+				const saved = JSON.parse(next);
+				expect(saved.status).toBe("saved");
+				expect(saved.pin).not.toBe(afterBoundary);
+				const resume = command(`fresh-${boundary}`, "resume", "premium");
+				expect(resume, boundary).toMatchObject({
+					status: "opened",
+					task: objective,
+					pin: saved.pin,
+					observedChanges: [{ path: "caller.ts", change: "modified" }],
+					...(boundary === "TaskCreate"
+						? { cards: [{ label: subject, state: "suggested" }] }
+						: { transcript: { compacted: true } }),
+				});
+			}
 		} finally {
 			rmSync(home, { force: true, recursive: true });
 		}
