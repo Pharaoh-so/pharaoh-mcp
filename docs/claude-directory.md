@@ -1,24 +1,24 @@
 # Claude Directory runbook
 
 **Review the exact plugin commit before submitting it to the Claude Directory.**
-The manual reviewer is read-only. The plugin portal on claude.ai decides
-whether to accept a submission.
+The manual reviewer is read-only.
 
 mcp.pharaoh.so needs a separate [hosted connector review](https://claude.com/docs/connectors/building/after-publishing)
 with a signed-in test account.
 
 ## Run a manual review
 
-1. Copy the candidate's full commit SHA. For an update, also copy the SHA of
-   the last release the portal published.
+1. In GitHub Actions, open [Claude directory review](../.github/workflows/claude-directory-review.yml).
+   Choose **Run workflow** on `main`.
 
-2. In Actions, open the [review workflow](../.github/workflows/claude-directory-review.yml)
-   on `main`. Choose **Run workflow** and enter the SHAs from step 1.
+2. Enter the full commit SHA in `candidate` (required). To compare releases,
+   enter the last published SHA in `prior` (optional). Start the run.
 
-3. Match the reported commits to your inputs. Save the report even on failure,
-   including the reviewer commit, plugin tree ID, validator version,
+3. Download the JSON artifact and open `claude-directory.json`. Match the
+   commits to your inputs. Save the report even on failure. Check the reviewer
+   commit, plugin tree ID, validator version, and versions of the
    [policy](../.github/claude-directory/policy.json) and
-   [rubric](../.github/claude-directory/review.md) versions from trusted `main`.
+   [rubric](../.github/claude-directory/review.md) from trusted `main`.
 
 ## Read the report
 
@@ -40,13 +40,14 @@ For the human review, check intent, consent, privacy, rights, disclosures and
 external instructions. Verify that reviewers can access sample data and run
 three working examples.
 
-Check whether a material change requires notice under the
-[Directory Terms](https://support.claude.com/en/articles/13145338-anthropic-software-directory-terms).
+After listing, [Policy §3.H](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy)
+requires you to notify Anthropic of material changes to functionality, tool or
+capability descriptions, data practices, or connected endpoints.
 
 ## When the rules change
 
-Check the Terms, [Policy](https://support.claude.com/en/articles/13145358-anthropic-software-directory-policy)
-and [checklist](https://claude.com/docs/plugins/pre-submission-checklist).
+Check the [Terms](https://support.claude.com/en/articles/13145338-anthropic-software-directory-terms),
+Policy and [checklist](https://claude.com/docs/plugins/pre-submission-checklist).
 
 policy.json distinguishes Anthropic's requirements from stricter project rules.
 review.md covers human judgment. Review and version changes to either file
@@ -55,22 +56,29 @@ independently on `main`.
 Recheck the published commit and pending candidates even if the files match.
 Save a clean report without publishing. Hold any candidate with new findings.
 
-## Refusals and appeals
+## Portal publication and appeals
+
+Anthropic controls the [Auto-publish setting](https://claude.com/docs/plugins/submit#publish-a-passing-version)
+on **Overview**.
+
+By default, select **Publish** to ask an Anthropic reviewer to publish each
+passing version. Verify the live version and commit in the portal.
+
+While approval or an appeal is pending, hold publication and keep the tracked
+branch or tag fixed. Record the decision before resuming.
 
 Keep the portal's wording with the refused SHA. If the cause is unclear,
 record it as unknown. Compare the refused commit and proposed fix under
 the same current rules.
 
-While an appeal is open, hold publication and keep the tracked branch or tag
-fixed. Record the decision before resuming.
+## Proposed weekly check (inactive)
 
-## Proposed weekly releases (inactive)
+Weekly checks and early manual runs could only advance a reviewed candidate.
+Activation requires separate approval.
 
-Under this proposal, an early manual run would follow the same steps as the
-weekly check. Activation requires separate approval.
-
-1. Compare the candidate with the last publication. Keep intentional differences
-   in explicitly curated Claude files.
+1. Compare against the last published version. Keep intentional differences
+   in explicitly curated Claude files. Local installer hooks stay out of the
+   Claude bundle.
 
 2. Prepare the final artifact with its own version for the protected
    `claude-directory` branch. npm releases and merges to `main` must keep
@@ -81,9 +89,17 @@ weekly check. Activation requires separate approval.
    parent, rules and approval still match. Rerun checks and review on any
    mismatch. Never bypass either check.
 
-4. Keep one report per blocked candidate with the file, evidence, rule, owner
-   and next action. Update it on repeat failures without another alert or
-   release. Retry only transient errors, up to a preset limit.
+### Blocked candidates
+
+Keep one report per blocked candidate with the file, evidence, rule, owner
+and next action. Retry only transient errors, up to a preset limit.
+
+Match blocks by effective bundle content, reviewer, rules and relevant inputs
+such as archive attributes. For the same block, skip retries, alerts and releases
+even if the npm SHA or version changes.
+
+Run a fresh review when any of those inputs change or an operator requests
+a recheck with new evidence.
 
 ### Rollback under the proposal
 
