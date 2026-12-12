@@ -96,7 +96,7 @@ const draftRef = (sessionRef, epoch) =>
 		.update(JSON.stringify([sessionRef, epoch]))
 		.digest("hex");
 const draftFile = (sessionRef) => `handoff-turn-${sessionRef}.json`;
-const DRAFT_FILE = /^handoff-turn-(?:[a-f0-9]{2}|[a-f0-9]{64})\.json$/;
+const DRAFT_FILE = /^handoff-turn-(?:[a-f0-9]{2}|[a-f0-9]{64}|v2-[a-f0-9]{64})\.json$/;
 const SESSION = /^[a-f0-9]{64}$/;
 const MAX_DRAFTS = 256;
 const draftGroup = (installation, checkout) =>
@@ -338,7 +338,11 @@ function pruneDrafts(directory, group, replacing) {
 }
 
 function sameExpected(left, right) {
-	return left?.taskId === right?.taskId && left?.pin === right?.pin;
+	return (
+		left?.taskId === right?.taskId &&
+		left?.pin === right?.pin &&
+		left?.writerRef === right?.writerRef
+	);
 }
 
 // Keep recent IDs for the hook's fast replay check. Older calls stay fenced for the
@@ -360,13 +364,17 @@ function finish(state, call) {
 	};
 }
 
-// A post callback may never arrive after compaction. Close every receipt
-// from the old revision, including verified quota candidates, in the pin write.
+// A checkpoint can advance while another admitted edit is still waiting for its post.
+function conflict(state, call) {
+	return {
+		...state,
+		edits: state.edits.map((edit) => (edit.call === call ? { ...edit, conflicted: true } : edit)),
+	};
+}
+
 function atRevision(state, { taskId, pin }) {
-	const expected = { taskId, pin };
-	if (sameExpected(state.expected, expected)) return state;
-	const retired = state.edits.reduce((draft, edit) => finish(draft, edit.call), state);
-	return { ...retired, expected };
+	const expected = { taskId, pin, writerRef: state.expected?.writerRef };
+	return { ...state, expected, edits: state.edits.map((edit) => ({ ...edit, expected })) };
 }
 
 /** Store a sealed draft and exact edit receipts for one live, consented native turn. */
@@ -382,7 +390,7 @@ export function pendingHandoffTurn({
 }) {
 	if (!SESSION.test(sessionRef)) throw new Error("Invalid Handoff draft session.");
 	const directory = memoryClientRoot(home);
-	const file = draftFile(sessionRef);
+	const file = draftFile(`v2-${draftRef(sessionRef, epoch)}`);
 	const path = join(directory, file);
 	const identity = {
 		binding: createHash("sha256")
@@ -427,43 +435,73 @@ export function pendingHandoffTurn({
 				if (!cipher) return false;
 				const { expiresAt, ...draft } = record;
 				const header = { ...identity, expiresAt };
-				writeRuntimeJSON(
-					directory,
-					file,
-					{ ...header, sealed: cipher.seal(header, draft) },
-					MAX_BYTES,
-				);
+				const envelope = { ...header, sealed: cipher.seal(header, draft) };
+				if (Buffer.byteLength(JSON.stringify(envelope)) > MAX_BYTES) return false;
+				writeRuntimeJSON(directory, file, envelope, MAX_BYTES);
 				return true;
 			};
 			return apply(previous, write);
 		});
 	};
 	return {
-		start(authored, expected, origin) {
+		start(authored, expected, origin, authorize) {
 			return update((previous, write) => {
 				if (previous)
 					return previous.origin === origin && sameExpected(previous.expected, expected);
 				return catalogLock(directory, () => {
 					if (pruneDrafts(directory, undefined, file) >= MAX_DRAFTS) return false;
-					return write({ expiresAt, authored, expected, origin, edits: [], completed: [] });
+					const install = () =>
+						write({ expiresAt, authored, expected, origin, edits: [], completed: [] });
+					return authorize ? authorize(install) : install();
 				});
-			}, true);
+			}, !authorize);
+		},
+		claim(origin, operation) {
+			return update((previous, write) =>
+				catalogLock(directory, () => {
+					let installed = false;
+					const result = operation((expected) => {
+						if (!current() || expiresAt <= Date.now()) return false;
+						if (previous)
+							return previous.origin === origin && sameExpected(previous.expected, expected);
+						if (pruneDrafts(directory, undefined, file) >= MAX_DRAFTS) return false;
+						installed = write({ expiresAt, expected, origin, edits: [], completed: [] }) === true;
+						return installed;
+					});
+					if (installed && result?.status !== "continued") unlinkSync(path);
+					return result;
+				}),
+			);
 		},
 		read,
-		observe(call, before, tool) {
-			update((previous, write) => {
+		observe(call, before, tool, reserve) {
+			return update((previous, write) => {
+				const existing = previous?.edits.find((item) => item.call === call);
+				if (existing) {
+					if (
+						existing.conflicted ||
+						existing.tool !== tool ||
+						JSON.stringify(existing.before) !== JSON.stringify(before)
+					)
+						return false;
+					return !reserve || reserve(previous)?.status === "admitted";
+				}
 				if (
 					!previous ||
 					previous.edits.length >= MAX_IN_FLIGHT ||
 					previous.completed.includes(call) ||
-					previous.archived?.includes(callFingerprint(call)) ||
-					previous.edits.some((item) => item.call === call)
+					previous.archived?.includes(callFingerprint(call))
 				)
 					return;
-				write({
+				const stored = write({
 					...previous,
 					edits: [...previous.edits, { call, before, tool, expected: previous.expected }],
 				});
+				if (!stored || !reserve) return stored;
+				const admission = reserve(previous);
+				if (admission?.status === "admitted") return true;
+				write(previous);
+				return admission?.status === "completed" || admission;
 			});
 		},
 		stale(call) {
@@ -471,15 +509,33 @@ export function pendingHandoffTurn({
 				if (previous?.edits.some((edit) => edit.call === call)) write(finish(previous, call));
 			});
 		},
+		conflict(call) {
+			return update((previous, write) => {
+				if (previous?.edits.some((edit) => edit.call === call))
+					return write(conflict(previous, call));
+			});
+		},
+		currentReceipt(call, lookup) {
+			return update((previous, write) => {
+				const receipt = previous?.edits.find((edit) => edit.call === call);
+				if (!receipt || receipt.conflicted) return;
+				const active = receipt.expected && lookup(receipt.expected.taskId);
+				if (receipt.expected && !sameExpected(receipt.expected, active)) {
+					write(conflict(previous, call));
+					return;
+				}
+				return { receipt, active };
+			});
+		},
 		verify(call, expected, after, transcript) {
 			return update((previous, write) => {
 				const edit = previous?.edits.find((item) => item.call === call);
-				if (!edit || !sameExpected(edit.expected, expected)) return false;
+				if (!edit || edit.conflicted || !sameExpected(edit.expected, expected)) return false;
 				if (
 					!sameExpected(previous.expected, expected) ||
 					(edit.after && JSON.stringify(edit.after) !== JSON.stringify(after))
 				) {
-					write(finish(previous, call));
+					write(conflict(previous, call));
 					return false;
 				}
 				if (edit.after) return edit;
@@ -491,8 +547,7 @@ export function pendingHandoffTurn({
 				return stored ? verified : false;
 			});
 		},
-		// Hold the draft lock across a card or compaction save. Only future edits
-		// can use the new pin. Late callbacks must not claim the new revision.
+		// Carry each still-admitted call to the successor under the draft lock.
 		advance(expected, save) {
 			return update((previous, write) => {
 				const result = save();
@@ -506,43 +561,38 @@ export function pendingHandoffTurn({
 				const edit = previous?.edits.find((item) => item.call === call);
 				if (
 					!edit ||
+					edit.conflicted ||
 					!sameExpected(edit.expected, expected) ||
 					JSON.stringify(edit.after) !== JSON.stringify(after)
 				)
 					return;
-				if (!sameExpected(previous.expected, expected)) {
-					write(finish(previous, call));
-					return;
-				}
+				if (!sameExpected(previous.expected, expected)) return;
 				const result = save();
 				if (result?.status === "saved" || result?.status === "unchanged")
 					write({ ...atRevision(finish(previous, call), result), authored: undefined });
-				else if (["stale", "retired", "missing"].includes(result?.status))
-					write(finish(previous, call));
 				return result;
 			});
 		},
 	};
 }
 
-/** Drop exactly the draft invalidated by the native boundary. */
-export function discardHandoffDraft(home, sessionRef, epoch) {
+/** Lock the old session envelope before inspecting the catalog. A sibling's draft is never detached. */
+export function withLegacyHandoffDraft(scope, home, sessionRef, operation) {
 	if (!SESSION.test(sessionRef)) return;
 	const directory = memoryClientRoot(home);
-	try {
-		privatePath(dirname(directory), true);
-		privatePath(directory, true);
-		const ref = draftRef(sessionRef, epoch);
-		for (const file of [draftFile(sessionRef), draftFile(sessionRef.slice(0, 2))]) {
-			const path = join(directory, file);
-			if (readRuntimeJSON(path, MAX_BYTES)?.ref === ref)
-				draftLock(directory, file, () => {
-					if (readRuntimeJSON(path, MAX_BYTES)?.ref === ref) unlinkSync(path);
-				});
-		}
-	} catch {
-		// An invalidated epoch cannot release even a draft that could not be removed.
-	}
+	const file = draftFile(sessionRef);
+	if (!readRuntimeJSON(join(directory, file), MAX_BYTES)) return operation(undefined);
+	return draftLock(directory, file, () => {
+		const path = join(directory, file);
+		const envelope = readRuntimeJSON(path, MAX_BYTES);
+		const result = operation(
+			envelope?.group === draftGroup(scope.localInstallation, scope.checkout)
+				? envelope
+				: undefined,
+		);
+		if (result?.legacySettled) unlinkSync(path);
+		return result;
+	});
 }
 
 export function discardHandoffCheckoutDrafts(home, installation, checkout) {

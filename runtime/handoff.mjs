@@ -10,15 +10,22 @@ import {
 	acknowledgeLegacyHandoffManifest,
 	activeHandoffTask,
 	admitHandoff,
+	committedHandoffEdit,
 	continueHandoff,
 	describeHandoff,
+	discardHandoffReservations,
 	handoffManifest,
 	handoffRetirementPending,
+	handoffRetirementTarget,
+	initializeHandoffDraft,
 	legacyHandoffManifest,
 	localHandoffTaskIds,
 	openHandoff,
+	reconcileLegacyHandoff,
+	reserveHandoffEdit,
 	retireHandoff,
 	saveHandoff,
+	settleHandoffEdit,
 } from "../project-memory/handoff-store.mjs";
 import { sessionLocalSensitivity } from "../project-memory/local.mjs";
 import {
@@ -32,6 +39,7 @@ import {
 	isHandoffContinuation,
 	pendingHandoffTurn,
 	screenHandoffPrompt,
+	withLegacyHandoffDraft,
 } from "./handoff-pending.mjs";
 import {
 	captureHandoffTranscript,
@@ -129,6 +137,8 @@ function command(input) {
 	if (input.hook_event_name !== "UserPromptSubmit" || typeof input.prompt !== "string") return;
 	const prompt = input.prompt.trim();
 	if (!/^pharaoh handoff\b/i.test(prompt)) return;
+	const handback = /^pharaoh handoff resume ([\w-]{32}) ([\w-]{32})$/i.exec(prompt);
+	if (handback) return { operation: "resume", pin: handback[1], handbackRef: handback[2] };
 	const match = /^pharaoh handoff ([\w-]+)(?: ([\w-]{32}))?(?:\r?\n([\s\S]+))?$/i.exec(prompt);
 	// Keep syntax and recovery together. Only known actions can appear in a reply.
 	const operation = /^pharaoh handoff ([\w-]+)(?=\s|$)/i.exec(prompt)?.[1].toLowerCase();
@@ -466,6 +476,8 @@ export async function runHandoff(input, options) {
 						if (!current() || performance.now() >= deadline) return;
 						write({ status: "off" });
 						discardHandoffCheckoutDrafts(home, localInstallation, checkout.worktreeId);
+						if (!discardHandoffReservations(localInstallation, checkout.worktreeId, home))
+							return null;
 						return respond({ status: "disabled" });
 					}),
 				)) ?? unavailable()
@@ -706,17 +718,37 @@ export async function runHandoff(input, options) {
 				consentGeneration: record.generation,
 				current: stillEnabled,
 			});
-		const startDraft = (authored, expected) =>
-			stillEnabled() &&
-			sameCheckout() &&
-			pendingTurn().start(
-				authored,
+		const grantRef = digest([epoch, turnRef]);
+		let assignedObjective = false;
+		const draftOrigin = digest([
+			client,
+			binding.sessionRef,
+			options.nativeTurn,
+			"automatic-checkpoint",
+		]);
+		const startDraft = (authored, expected) => {
+			const origin = draftOrigin;
+			const authority = {
+				origin,
 				expected,
-				digest([client, binding.sessionRef, options.nativeTurn, "automatic-checkpoint"]),
+				turnRef,
+				sessionRef: binding.sessionRef,
+				grantRef,
+				goalRef: authored?.goalRef,
+			};
+			return (
+				stillEnabled() &&
+				sameCheckout() &&
+				pendingTurn().start(authored, expected, origin, (install) => {
+					const result = initializeHandoffDraft(taskScope, authority, install, { home });
+					assignedObjective = result?.status === "assigned";
+					return result?.status === "busy" ? null : result === true;
+				})
 			);
+		};
 		const saveBoundary = (parent, save) =>
-			parent?.checkpoint.automatic &&
-			(eligibleTaskCard || ["PreCompact", "PostCompact"].includes(input.hook_event_name))
+			parent &&
+			(eligibleTaskCard || ["PreCompact", "PostCompact", "Stop"].includes(input.hook_event_name))
 				? pendingTurn().advance(parent, save)
 				: save();
 		if (operation === "suggest-card" || operation === "withdraw-card") {
@@ -735,7 +767,8 @@ export async function runHandoff(input, options) {
 				home,
 				taskId: parent.taskId,
 			});
-			if (!writer || writer.pin !== parent.pin) return respond({ status: "stale" });
+			if (!writer || writer.pin !== parent.pin || parent.writerRef !== writer.writerRef)
+				return respond({ status: "stale" });
 			const existing = parent.checkpoint.cards ?? [];
 			const value = request.body.trim();
 			const eventId = digest([
@@ -833,120 +866,190 @@ export async function runHandoff(input, options) {
 				!sameCheckout(imported ? live.head : undefined)
 			)
 				return unavailable();
-			// Retirement or invalidation can race the analyzer. Recheck the exact revision before delivery.
-			const selection = () => ({
-				pin: opened.pin,
-				sessionRef: binding.sessionRef,
-				turnRef,
-				cardCursor: admissionCursor(),
-			});
-			const auto = opened.checkpoint.automatic;
-			let commitComparison;
-			let status;
-			if (imported) {
-				if (
-					!mayEdit ||
-					baseline.worktreeId !== checkout.worktreeId ||
-					baseline.branch !== live.branch ||
-					evidence?.head !== live.head ||
-					evidence.baselineHead !== baseline.head ||
-					!FULL_HEAD.test(live.head)
-				)
+			// The native hook invokes this after its final grant check, in the same
+			// synchronous delivery as the confirmed response.
+			const deliver = () => {
+				if (!stillEnabled() || !sameCheckout(imported ? live.head : undefined))
 					return unavailable();
-				// The comparison covers commits. The evidence describes this destination worktree only.
-				const identity = { ...live, repo: taskScope.repo, githubRepoId: taskScope.githubRepoId };
-				const treeRead = analysis.verifyHandoffSourceTree(
-					checkout,
-					analyzer,
-					imported.head,
-					signal,
-				);
-				commitComparison = comparePortableCheckout(imported, identity, treeRead);
-				if (["repo-mismatch", "branch-mismatch"].includes(commitComparison)) return unavailable();
-				const claimImport = (claimed) =>
-					(claimed || (commitComparison === "match" && baseline.head === imported.head)) &&
-					stillEnabled() &&
-					sameCheckout(live.head) &&
-					protect() &&
-					sameCheckout(live.head) &&
-					stillEnabled();
-				const claim = choice.update(() =>
-					continueHandoff(taskScope, { ...selection(), claimImport }, { home }),
-				)?.status;
-				status = claim === "continued" ? "available" : claim;
-			} else {
-				if (!protect()) return unavailable();
-				const claim = request.pin
-					? "continued"
-					: continueHandoff(taskScope, selection(), { home }).status;
-				if (
-					claim === "continued" &&
-					auto &&
-					!request.pin &&
-					mayEdit &&
-					!startDraft(undefined, { taskId: opened.taskId, pin: opened.pin })
-				)
-					return unavailable();
-				if (!sameCheckout() || !stillEnabled()) return unavailable();
-				status =
-					claim === "continued"
-						? describeHandoff(taskScope, { home, pin: opened.pin }).status
-						: claim;
-			}
-			if (status !== "available")
-				return ["retired", "invalidated"].includes(status) ? respond({ status }) : unavailable();
-			const capturedAt = captureTime(evidence.capturedAt);
-			const gaps = capturedAt
-				? evidence.gaps
-				: [...evidence.gaps, "caller-snapshot-time-unavailable"];
-			return respond({
-				status: "opened",
-				pin: opened.pin,
-				taskId: opened.taskId,
-				...authored,
-				...(imported && {
-					imported,
-					commitComparison,
-					destinationHead: live.head,
-					sourceWorkWarning: sourceWorkWarning(imported.localEdits),
-				}),
-				...(auto && {
-					observedChanges: opened.checkpoint.observedChanges,
-					nextActionSource: authored.nextAction ? "authored" : "inferred",
-					nextAction:
-						authored.nextAction ??
-						"Review the saved changes and affected callers before making another edit.",
-				}),
-				baseline: {
-					head: baseline.head,
-					branch: baseline.branch,
-					capturedAt: captureTime(baseline.capturedAt),
-					gaps: baseline.gaps,
-				},
-				...(cards?.length && { cards }),
-				transcript: {
-					captured: Boolean(transcript?.cursor),
-					compacted: Boolean(transcript?.compaction),
-					...(transcript?.compaction && { compactionTrigger: transcript.compaction.trigger }),
-					gaps: [
-						...(transcript?.gaps ?? ["transcript-unavailable", CARD_GAP]).filter(
-							(gap) => gap !== CARD_GAP || (!cards.length && !nativeCardGap),
+				// Retirement or invalidation can race the analyzer. Recheck the exact revision before delivery.
+				const selection = () => ({
+					pin: opened.pin,
+					observed: { taskId: opened.taskId, writerRef: opened.writerRef },
+					explicit: Boolean(request.pin),
+					handbackRef: request.handbackRef,
+					sessionRef: binding.sessionRef,
+					turnRef,
+					cardCursor: admissionCursor(),
+				});
+				const claimWithDraft = (claimOptions) =>
+					pendingTurn().claim(draftOrigin, (install) =>
+						continueHandoff(
+							taskScope,
+							{
+								...selection(),
+								...claimOptions,
+								installDraft: (expected) =>
+									stillEnabled() &&
+									sameCheckout(imported ? live.head : undefined) &&
+									install(expected) &&
+									stillEnabled() &&
+									sameCheckout(imported ? live.head : undefined),
+							},
+							{ home },
 						),
-						...(nativeCardGap ? [nativeCardGap] : []),
-					],
-				},
-				evidence: {
-					...evidence,
-					scope: "local",
-					capturedAt,
-					coverage: gaps.length || evidence.coverage === "incomplete" ? "incomplete" : "complete",
-					gaps,
-				},
-			});
+					);
+				const auto = opened.checkpoint.automatic;
+				let commitComparison;
+				let status;
+				let disposition;
+				if (imported) {
+					if (
+						!mayEdit ||
+						baseline.worktreeId !== checkout.worktreeId ||
+						baseline.branch !== live.branch ||
+						evidence?.head !== live.head ||
+						evidence.baselineHead !== baseline.head ||
+						!FULL_HEAD.test(live.head)
+					)
+						return unavailable();
+					// The comparison covers commits. The evidence describes this destination worktree only.
+					const identity = { ...live, repo: taskScope.repo, githubRepoId: taskScope.githubRepoId };
+					const treeRead = analysis.verifyHandoffSourceTree(
+						checkout,
+						analyzer,
+						imported.head,
+						signal,
+					);
+					commitComparison = comparePortableCheckout(imported, identity, treeRead);
+					if (["repo-mismatch", "branch-mismatch"].includes(commitComparison)) return unavailable();
+					const claimImport = (claimed) =>
+						(claimed || (commitComparison === "match" && baseline.head === imported.head)) &&
+						stillEnabled() &&
+						sameCheckout(live.head) &&
+						protect() &&
+						sameCheckout(live.head) &&
+						stillEnabled();
+					const result = choice.update(() => claimWithDraft({ claimImport }));
+					if (result?.status !== "continued") return unavailable();
+					status = "available";
+					if (result.handbackRef)
+						disposition = {
+							handbackCommand: `Pharaoh handoff resume ${opened.pin} ${result.handbackRef}`,
+						};
+				} else {
+					if (!protect()) return unavailable();
+					// Manually authored pins also serve as card and transcript inspection commands.
+					const writable =
+						mayEdit &&
+						opened.pin === opened.currentPin &&
+						(auto || !request.pin || request.handbackRef);
+					const claimWriter = (legacyEnvelope) => claimWithDraft({ legacyEnvelope });
+					const result =
+						writable &&
+						choice.update(
+							() =>
+								stillEnabled() &&
+								sameCheckout() &&
+								(opened.legacyWriter
+									? withLegacyHandoffDraft(taskScope, home, opened.writerSession, claimWriter)
+									: claimWriter()),
+						);
+					if (writable && !result) return unavailable();
+					const claim = result?.status ?? "continued";
+					if (["unresolved", "assigned"].includes(claim))
+						disposition = {
+							readOnly: true,
+							...(result.receipt && { receipt: result.receipt, boundClient: result.client }),
+							message:
+								claim === "assigned"
+									? "Another session holds this checkpoint."
+									: result.receipt
+										? "Check the session that started this edit. Its completion receipt is still unresolved."
+										: "Review this checkpoint in the original client session. The legacy draft has no verifiable completion receipt for this head.",
+						};
+					if (request.handbackRef && !writable) return unavailable();
+					if (!writable) disposition = { readOnly: true };
+					if (result?.status === "continued" && result.handbackRef)
+						disposition = {
+							handbackCommand: `Pharaoh handoff resume ${opened.pin} ${result.handbackRef}`,
+						};
+					if ((!writable || claim !== "continued") && (!sameCheckout() || !stillEnabled()))
+						return unavailable();
+					status =
+						writable && claim === "continued"
+							? "available"
+							: claim === "continued" || disposition?.readOnly
+								? describeHandoff(taskScope, { home, pin: opened.pin }).status
+								: claim;
+				}
+				if (status !== "available")
+					return ["retired", "invalidated"].includes(status) ? respond({ status }) : unavailable();
+				const capturedAt = captureTime(evidence.capturedAt);
+				const gaps = capturedAt
+					? evidence.gaps
+					: [...evidence.gaps, "caller-snapshot-time-unavailable"];
+				return respond({
+					status: "opened",
+					...disposition,
+					pin: opened.pin,
+					taskId: opened.taskId,
+					...authored,
+					...(imported && {
+						imported,
+						commitComparison,
+						destinationHead: live.head,
+						sourceWorkWarning: sourceWorkWarning(imported.localEdits),
+					}),
+					...(auto && {
+						observedChanges: opened.checkpoint.observedChanges,
+						nextActionSource: authored.nextAction ? "authored" : "inferred",
+						nextAction:
+							authored.nextAction ??
+							"Review the saved changes and affected callers before making another edit.",
+					}),
+					baseline: {
+						head: baseline.head,
+						branch: baseline.branch,
+						capturedAt: captureTime(baseline.capturedAt),
+						gaps: baseline.gaps,
+					},
+					...(cards?.length && { cards }),
+					transcript: {
+						captured: Boolean(transcript?.cursor),
+						compacted: Boolean(transcript?.compaction),
+						...(transcript?.compaction && { compactionTrigger: transcript.compaction.trigger }),
+						gaps: [
+							...(transcript?.gaps ?? ["transcript-unavailable", CARD_GAP]).filter(
+								(gap) => gap !== CARD_GAP || (!cards.length && !nativeCardGap),
+							),
+							...(nativeCardGap ? [nativeCardGap] : []),
+						],
+					},
+					evidence: {
+						...evidence,
+						scope: "local",
+						capturedAt,
+						coverage: gaps.length || evidence.coverage === "incomplete" ? "incomplete" : "complete",
+						gaps,
+					},
+				});
+			};
+			return options.deferResume ? deliver : Promise.resolve().then(deliver);
 		}
 		if (operation === "done" || operation === "withdraw") {
+			const observed = handoffRetirementTarget(taskScope, request.pin, { home });
 			if (!(await confirm())) return unavailable();
-			const retired = retireHandoff(taskScope, request.pin, { home });
+			const retired = choice.update(
+				() =>
+					stillEnabled() &&
+					sameCheckout() &&
+					retireHandoff(taskScope, request.pin, {
+						home,
+						observed: observed ?? {},
+						sessionRef: binding.sessionRef,
+					}),
+			);
+			if (!retired) return unavailable();
 			if (retired.status === "retired") await mirror({ afterConfirmedWrite: true });
 			if (authorityRevoked) return unavailable();
 			return respond(retired);
@@ -1007,12 +1110,27 @@ export async function runHandoff(input, options) {
 			return;
 		}
 		if (screened) {
+			withLegacyHandoffDraft(
+				taskScope,
+				home,
+				binding.sessionRef,
+				(draft) => draft && reconcileLegacyHandoff(taskScope, binding.sessionRef, draft, { home }),
+			);
 			const matching = activeHandoffTask(taskScope, binding.sessionRef, {
 				home,
 				goalRef: screened.goalRef,
 			});
-			const expected = matching && { taskId: matching.taskId, pin: matching.pin };
+			const expected = matching && {
+				taskId: matching.taskId,
+				pin: matching.pin,
+				writerRef: matching.writerRef,
+			};
 			await retryBusyLock(deadline, () => startDraft(screened, expected));
+			if (assignedObjective) {
+				await options.promptReady;
+				if (await confirm(false, live.head))
+					return "Another session holds the saved checkpoint for this task. Review its current pin before continuing.";
+			}
 			return;
 		}
 		if (!request && automaticPrompt) {
@@ -1022,58 +1140,211 @@ export async function runHandoff(input, options) {
 					{ ...active, turnRef, cardCursor: admissionCursor() },
 					{ home },
 				);
-				if (admission.status === "admitted" && active.checkpoint.automatic)
-					startDraft(undefined, { taskId: active.taskId, pin: active.pin });
+				if (admission.status === "admitted")
+					startDraft(undefined, {
+						taskId: active.taskId,
+						pin: active.pin,
+						writerRef: active.writerRef,
+					});
 			}
 			return;
 		}
 		const nativeCall = automaticEdit && nativeIdentifier(input.tool_use_id);
 		const pending = nativeCall || quota ? pendingTurn() : undefined;
-		const pendingEdit = pending?.read();
-		const verified = quota ? (pendingEdit?.edits.filter((entry) => entry.after) ?? []) : [];
-		if (quota && verified.length !== 1) return;
+		let pendingEdit = pending?.read();
+		const editFailure = input.hook_event_name === "PostToolUseFailure";
+		if (
+			editFailure &&
+			(client !== "claude-code" ||
+				!pendingEdit ||
+				typeof input.error !== "string" ||
+				!input.error.trim() ||
+				input.tool_response != null)
+		)
+			return;
+		if (
+			nativeCall &&
+			input.hook_event_name === "PreToolUse" &&
+			!pendingEdit &&
+			active &&
+			!active.checkpoint.automatic
+		) {
+			if (
+				startDraft(undefined, {
+					taskId: active.taskId,
+					pin: active.pin,
+					writerRef: active.writerRef,
+				})
+			)
+				pendingEdit = pending.read();
+		}
+		const verified = quota
+			? (pendingEdit?.edits.filter((entry) => entry.after && !entry.conflicted) ?? [])
+			: [];
+		const runQuota = async (receiptId, checkpoint) => {
+			const { advanceClaudeQuota } = await import("./handoff-quota.mjs");
+			return advanceClaudeQuota(input, {
+				home,
+				sessionRef: binding.sessionRef,
+				scopeRef: digest(["claude-quota", taskScope]),
+				receiptId,
+				checkpoint,
+				committed: (id) =>
+					stillEnabled() &&
+					sameCheckout() &&
+					committedHandoffEdit(taskScope, id, binding.sessionRef, turnRef, { home, grantRef }),
+			});
+		};
+		if (quota && verified.length !== 1) {
+			await runQuota(undefined, () => false);
+			return;
+		}
 		const call = quota ? verified[0].call : nativeCall;
 		const checkpointEvent = quota ? "PostToolUse" : input.hook_event_name;
 
+		const receiptId = call && digest([binding.sessionRef, turnRef, pendingEdit?.origin, call]);
 		if (input.hook_event_name === "PreToolUse") {
 			if (pendingEdit && !pendingEdit.completed.includes(call)) {
 				const before = editFingerprints(false);
-				if (before?.length) pending.observe(call, before, input.tool_name);
+				if (before?.length) {
+					const admission = choice.update(
+						() =>
+							stillEnabled() &&
+							sameCheckout() &&
+							pending.observe(call, before, input.tool_name, ({ origin, expected }) =>
+								reserveHandoffEdit(
+									taskScope,
+									{
+										id: receiptId,
+										expiresAt: pendingEdit.expiresAt,
+										origin,
+										expected,
+										turnRef,
+										sessionRef: binding.sessionRef,
+										client,
+										grantRef,
+									},
+									{ home },
+								),
+							),
+					);
+					if (admission !== true)
+						return quoted({
+							status: "unsaved",
+							message:
+								"This edit has no checkpoint reservation. Check the active session and saved pin.",
+						});
+				}
 			}
 			return;
 		}
+		// Rebuild evidence on the successor only if this sealed admission was carried
+		// there by its writer. A different grant, task or generation cannot authorize a retry.
+		const advancedReceipt = (expected) => {
+			if (quota || !stillEnabled() || performance.now() >= deadline) return false;
+			const latest = pending.read();
+			const edit = latest?.edits.find((item) => item.call === call);
+			const next = edit?.expected;
+			return (
+				latest?.origin === pendingEdit?.origin &&
+				!edit?.conflicted &&
+				next &&
+				next.pin !== expected?.pin &&
+				(!expected || (next.writerRef === expected.writerRef && next.taskId === expected.taskId))
+			);
+		};
 		let draft;
 		let after;
 		let changes;
 		let readAfter;
 		let matchedTranscript;
 		if (pendingEdit) {
-			const receipt = pendingEdit.edits.find((edit) => edit.call === call);
-			if (!receipt) return;
-			// A failed callback consumes its receipt. A later replay must not be
-			// able to claim an unrelated change to the same file.
+			let receipt = pendingEdit.edits.find((edit) => edit.call === call);
+			if (!receipt || receipt.conflicted || (editFailure && receipt.after)) return;
+			// The catalog write may have committed just before the draft acknowledgment was lost.
+			if (receipt.after) {
+				const committed = committedHandoffEdit(taskScope, receiptId, binding.sessionRef, turnRef, {
+					home,
+					grantRef,
+				});
+				if (committed) {
+					const repaired = pending.promote(call, receipt.expected, receipt.after, () => committed);
+					if (!repaired || !stillEnabled()) return;
+					if (quota) {
+						await runQuota(receiptId, () => true);
+						return;
+					}
+					return quoted({ status: "saved", pin: committed.committedPin });
+				}
+			}
+			const consumeReceipt = () => {
+				// Settle the exact admission before removing the draft's evidence. A late
+				// successful callback cannot save against a consumed reservation.
+				if (
+					settleHandoffEdit(
+						taskScope,
+						{
+							id: receiptId,
+							grantRef,
+							sessionRef: binding.sessionRef,
+							turnRef,
+							writerRef: receipt.expected?.writerRef,
+						},
+						{ home },
+					).status === "settled"
+				)
+					pending.stale(call);
+			};
+			if (editFailure) {
+				if (receipt.tool !== input.tool_name) return;
+				// Claude reports failures without a response. Verify the actual callback
+				// paths as well as the bytes, so a different target cannot release this edit.
+				const current = editFingerprints(false);
+				if (
+					current &&
+					JSON.stringify(current) === JSON.stringify(receipt.before) &&
+					stillEnabled() &&
+					sameCheckout()
+				)
+					consumeReceipt();
+				return;
+			}
+			// An ambiguous callback fences replay but cannot certify settlement.
 			if (
 				!quota &&
 				(!eligibleCheckpoint ||
-					// Older pre-edit receipts only bound the call and paths. Still require
-					// a successful result and a changed fingerprint for those exact paths.
 					(receipt.tool !== undefined && receipt.tool !== input.tool_name) ||
 					!input.tool_response ||
 					input.tool_response.success === false)
 			) {
-				pending.stale(call);
+				const nativeFailure =
+					receipt.tool === input.tool_name &&
+					(input.tool_response?.success === false ||
+						input.tool_response?.is_error === true ||
+						input.tool_response?.isError === true);
+				const current = nativeFailure && pendingFingerprints(receipt.before.map(([path]) => path));
+				if (current && JSON.stringify(current) === JSON.stringify(receipt.before)) consumeReceipt();
+				else pending.conflict(call);
 				return;
 			}
+			// A sibling callback can promote every receipt while this callback is reading evidence.
+			const readCurrent = () =>
+				pending.currentReceipt(call, (taskId) =>
+					activeHandoffTask(taskScope, binding.sessionRef, { home, taskId }),
+				);
+			let current = readCurrent();
+			if (current === null) {
+				current = await retryBusyLock(deadline, readCurrent);
+				if (!current && stillEnabled() && !quota)
+					return quoted({
+						status: "unsaved",
+						message: "The edit receipt is busy. Check the saved pin before retrying.",
+					});
+			}
+			if (!current) return;
+			receipt = current.receipt;
+			active = current.active;
 			const { before, expected } = receipt;
-			if (expected)
-				active = activeHandoffTask(taskScope, binding.sessionRef, {
-					home,
-					taskId: expected.taskId,
-				});
-			if (expected && (expected.taskId !== active?.taskId || expected.pin !== active.pin)) {
-				pending.stale(call);
-				return;
-			}
 			readAfter = quota
 				? () => pendingFingerprints(receipt.after.map(([path]) => path))
 				: () => editFingerprints(true);
@@ -1083,24 +1354,46 @@ export async function runHandoff(input, options) {
 				before.length !== after.length ||
 				before.some(([path], index) => path !== after[index][0])
 			) {
-				pending.stale(call);
+				pending.conflict(call);
 				return;
 			}
 			changes = observedChanges(before, after);
 			if (!changes.length) {
-				pending.stale(call);
+				consumeReceipt();
 				return;
 			}
 			const observedTranscript = receipt.after
 				? receipt.transcript
 				: readTranscript(expected ? active?.checkpoint.transcript : undefined);
-			const latched = pending.verify(call, expected, after, observedTranscript);
-			if (!latched) return;
+			const verify = () => pending.verify(call, expected, after, observedTranscript);
+			let latched = verify();
+			if (latched === null) latched = await retryBusyLock(deadline, verify);
+			if (!latched && advancedReceipt(expected)) return runHandoff(input, options);
+			if (!latched)
+				return stillEnabled() && !quota
+					? quoted({
+							status: "unsaved",
+							message:
+								"The verified edit has no save receipt. Check the current pin in the active session.",
+						})
+					: undefined;
 			matchedTranscript = latched.transcript;
 			draft = { authored: pendingEdit.authored, expected, origin: pendingEdit.origin };
 		}
+		// A native post must never fall through to the authored checkpoint path.
+		// Losing the draft does not cancel the admission or authorize an unbound write.
+		if (!request && !draft && checkpointEvent === "PostToolUse") {
+			if (!active || !eligibleCheckpoint || !(await confirm(false, live.head))) return;
+			return stillEnabled() && sameCheckout(live.head)
+				? quoted({
+						status: "unsaved",
+						message:
+							"Handoff couldn't verify the edit receipt. The previous checkpoint is still available.",
+					})
+				: undefined;
+		}
 		const prior = draft && !draft.expected ? undefined : active;
-		if (!request && !draft && (!prior || (automaticEdit && prior.checkpoint.automatic))) return;
+		if (!request && !draft && !prior) return;
 		if (request?.pin && active?.taskId !== request.pin) return respond({ status: "missing" });
 		const { goalRef, ...fields } =
 			(request
@@ -1116,7 +1409,7 @@ export async function runHandoff(input, options) {
 				? call || nativeIdentifier(input.tool_use_id)
 				: options.nativeTurn;
 		if (!event || !stillEnabled()) return unavailable();
-		const automatic = Boolean(draft || prior?.checkpoint.automatic);
+		const automatic = Boolean((draft && !prior) || prior?.checkpoint.automatic);
 		const previousTranscript = prior?.checkpoint.transcript;
 		const capturedTranscript = draft
 			? (matchedTranscript ?? { gaps: ["transcript-unavailable", "card-evidence-unavailable"] })
@@ -1126,6 +1419,8 @@ export async function runHandoff(input, options) {
 			capturedTranscript,
 			checkpointEvent,
 		);
+		let confirmedSave = false;
+		let changedDuringCapture = false;
 		const persist = async (quotaExpiresAt = Infinity) => {
 			const baseline = await analysis.captureHandoffEvidence(
 				checkout,
@@ -1151,7 +1446,11 @@ export async function runHandoff(input, options) {
 				(!background && !protect())
 			)
 				return;
-			if (draft && JSON.stringify(after) !== JSON.stringify(readAfter())) return;
+			confirmedSave = true;
+			if (draft && JSON.stringify(after) !== JSON.stringify(readAfter())) {
+				changedDuringCapture = true;
+				return;
+			}
 			const previous = prior?.checkpoint.baseline;
 			const progress = ({ capturedAt: _time, ...facts }) => quoted(facts);
 			const stableBaseline =
@@ -1180,10 +1479,11 @@ export async function runHandoff(input, options) {
 				saveHandoff(
 					taskScope,
 					{
+						...(draft && { receiptId, grantRef }),
 						...(prior && {
 							taskId: prior.taskId,
 							expectedPin: draft?.expected?.pin ?? prior.pin,
-							writerRef: prior.writerRef,
+							writerRef: draft?.expected ? draft.expected.writerRef : prior.writerRef,
 						}),
 						sessionRef: binding.sessionRef,
 						turnRef,
@@ -1192,22 +1492,23 @@ export async function runHandoff(input, options) {
 								? capturedTranscript.cursor
 								: undefined,
 						cursor: prior ? prior.cursor + 1 : 0,
-						eventId:
-							draft && !prior
-								? draft.origin
-								: digest([
-										client,
-										binding.sessionRef,
-										event,
-										checkpointEvent,
-										...(checkpointEvent === "PostCompact" && transcriptChanged
-											? [
-													transcript?.cursor?.digest,
-													transcript?.compaction?.trigger,
-													transcript?.gaps,
-												]
-											: []),
-									]),
+						eventId: draft
+							? prior
+								? receiptId
+								: draft.origin
+							: digest([
+									client,
+									binding.sessionRef,
+									event,
+									checkpointEvent,
+									...(checkpointEvent === "PostCompact" && transcriptChanged
+										? [
+												transcript?.cursor?.digest,
+												transcript?.compaction?.trigger,
+												transcript?.gaps,
+											]
+										: []),
+								]),
 						checkpoint,
 					},
 					{ home },
@@ -1224,20 +1525,38 @@ export async function runHandoff(input, options) {
 			return savedRevision;
 		};
 		if (quota) {
-			const { advanceClaudeQuota } = await import("./handoff-quota.mjs");
-			await advanceClaudeQuota(input, {
-				home,
-				sessionRef: binding.sessionRef,
-				scopeRef: digest(["claude-quota", taskScope]),
-				checkpoint: async ({ expiresAt: quotaExpiresAt }) => {
-					const result = await persist(quotaExpiresAt);
-					return result?.status === "saved" || result?.status === "unchanged";
-				},
+			await runQuota(receiptId, async ({ expiresAt }) => {
+				const result = await persist(expiresAt);
+				return result?.status === "saved" || result?.status === "unchanged";
 			});
 			return;
 		}
 		const savedRevision = await persist();
+		if (
+			!savedRevision &&
+			draft &&
+			confirmedSave &&
+			!changedDuringCapture &&
+			advancedReceipt(draft.expected)
+		)
+			return runHandoff(input, options);
 		if (authorityRevoked) return unavailable();
+		if (
+			!request &&
+			draft &&
+			confirmedSave &&
+			stillEnabled() &&
+			sameCheckout() &&
+			!["saved", "unchanged"].includes(savedRevision?.status)
+		)
+			return quoted({
+				status: "unsaved",
+				message: changedDuringCapture
+					? "The file changed while Handoff was saving. Check the current edit before continuing."
+					: savedRevision?.status === "limit"
+						? "Checkpoint storage is full. Review and retire a saved task, then retry the edit."
+						: "Check the active session and saved pin before retrying this edit.",
+			});
 		if (!request)
 			return savedRevision?.status === "saved" && input.hook_event_name === "PostToolUse"
 				? quoted({ status: "saved", pin: savedRevision.pin })

@@ -49,6 +49,10 @@ type OpenedHandoff<Checkpoint> = {
 	taskId: string;
 	pin: string;
 	cursor: number;
+	currentPin: string;
+	writerRef?: string;
+	writerSession: string;
+	legacyWriter?: boolean;
 	sessionRef: string;
 	checkpoint: Checkpoint & { imported?: Omit<PortableBrief, "salt"> };
 };
@@ -78,6 +82,9 @@ export function saveHandoff<Checkpoint extends object>(
 		sessionRef: string;
 		cursor: number;
 		eventId?: string;
+		turnRef?: string;
+		receiptId?: string;
+		grantRef?: string;
 		checkpoint: Checkpoint;
 	} & (
 		| { taskId: string; expectedPin: string; writerRef?: string }
@@ -106,12 +113,30 @@ export function openHandoff<Checkpoint = Record<string, unknown>>(
 export function activeHandoffTask<Checkpoint = Record<string, unknown>>(
 	scope: HandoffScope,
 	sessionRef: string,
-	options?: StoreOptions,
+	options?: StoreOptions & { taskId?: string; turnRef?: string; goalRef?: string },
 ): (OpenedHandoff<Checkpoint> & { writerRef?: string }) | undefined;
+
+export function admitHandoff(
+	scope: HandoffScope,
+	selection: {
+		taskId: string;
+		pin: string;
+		sessionRef: string;
+		turnRef: string;
+		writerRef?: string;
+		cardCursor?: { fileRef: string; digest: string; end: number };
+	},
+	options?: StoreOptions,
+): { status: "admitted" | Absent | WriteFailure | "stale" };
 
 export function continueHandoff(
 	scope: HandoffScope,
 	selection: {
+		explicit?: boolean;
+		legacyEnvelope?: LegacyEnvelope;
+		installDraft?: (expected: { taskId: string; pin: string; writerRef: string }) => boolean;
+		observed?: { taskId: string; writerRef?: string };
+		handbackRef?: string;
 		pin: string;
 		sessionRef: string;
 		cardCursor?: { fileRef: string; digest: string; end: number };
@@ -125,11 +150,84 @@ export function continueHandoff(
 	),
 	options?: StoreOptions,
 ):
-	| { status: "continued"; taskId: string; pin: string; writerRef: string }
-	| { status: Absent | WriteFailure | "stale" };
+	| {
+			status: "continued";
+			taskId: string;
+			pin: string;
+			writerRef: string;
+			handbackRef?: string;
+			legacySettled?: boolean;
+	  }
+	| { status: Absent | WriteFailure | "stale" | "assigned" }
+	| { status: "unresolved"; receipt?: string; client?: "codex" | "claude-code" };
 
 export function retireHandoff(
 	scope: HandoffScope,
 	taskId: string,
+	options?: StoreOptions & { sessionRef?: string; observed?: { pin: string; writerRef?: string } },
+): { status: Absent | WriteFailure | "stale" };
+
+interface DraftAuthority {
+	goalRef?: string;
+	origin: string;
+	sessionRef: string;
+	turnRef: string;
+	grantRef?: string;
+	expected?: { taskId: string; pin: string; writerRef?: string };
+}
+
+type LegacyEnvelope = DraftHeader & { sealed: string };
+
+export function initializeHandoffDraft(
+	scope: HandoffScope,
+	authority: DraftAuthority,
+	install: () => boolean,
 	options?: StoreOptions,
-): { status: Absent | WriteFailure };
+): boolean | { status: "invalidated" | "busy" | "assigned" };
+
+export function reconcileLegacyHandoff(
+	scope: HandoffScope,
+	sessionRef: string,
+	envelope: LegacyEnvelope,
+	options?: StoreOptions,
+):
+	| { status: "unresolved" | "settled" | "invalidated" | WriteFailure; legacySettled?: boolean }
+	| undefined;
+
+export function handoffRetirementTarget(
+	scope: HandoffScope,
+	reference: string,
+	options?: StoreOptions,
+): { pin: string; writerRef?: string } | undefined;
+
+export function reserveHandoffEdit(
+	scope: HandoffScope,
+	admission: DraftAuthority & { id: string; client?: "codex" | "claude-code"; expiresAt?: number },
+	options?: StoreOptions,
+): { status: "admitted" | "completed" | "invalidated" | "stale" | WriteFailure };
+
+export function settleHandoffEdit(
+	scope: HandoffScope,
+	receipt: {
+		id: string;
+		sessionRef: string;
+		turnRef: string;
+		grantRef?: string;
+		writerRef?: string;
+	},
+	options?: StoreOptions,
+): { status: "settled" | "stale" | "invalidated" | WriteFailure };
+
+export function committedHandoffEdit(
+	scope: HandoffScope,
+	id: string,
+	sessionRef: string,
+	turnRef: string,
+	options?: StoreOptions & { grantRef?: string },
+): { status: "unchanged"; pin: string; taskId: string; committedPin: string } | undefined;
+
+export function discardHandoffReservations(
+	installation: string,
+	checkout: string,
+	home: string,
+): boolean | undefined;

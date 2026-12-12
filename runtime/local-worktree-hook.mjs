@@ -1890,6 +1890,7 @@ async function handoffTurn(input, options) {
 			return pendingFingerprints(paths);
 		};
 		const message = await runHandoff(input, {
+			deferResume: true,
 			client,
 			home,
 			scope,
@@ -1919,7 +1920,8 @@ async function handoffTurn(input, options) {
 			quota: Boolean(quotaCurrent),
 			env,
 		});
-		if (message && current()) return message;
+		// Bind the writer only after the final native grant check, in the same synchronous turn.
+		if (message && current()) return typeof message === "function" ? message() : message;
 	} catch {
 		// An unavailable Handoff command leaves the rest of the native hook usable.
 	}
@@ -1965,7 +1967,9 @@ export async function runHook(
 		!eligibleTaskCard &&
 		(input.hook_event_name === "PreToolUse" || input.hook_event_name === "PostToolUse") &&
 		!claimedTool(input);
-	if (save && !nativeEditPaths(input, client, false).length) return;
+	const editFailure = input.hook_event_name === "PostToolUseFailure";
+	if (editFailure && (client !== "claude-code" || !nativeIdentifier(input.tool_use_id))) return;
+	if ((save || editFailure) && !nativeEditPaths(input, client, false).length) return;
 	const analysis = await loadAnalysis();
 	const {
 		visualRequest,
@@ -2039,7 +2043,7 @@ export async function runHook(
 		input.prompt.replace(MEMORY_OPT_OUT, " ") === input.prompt
 			? firstPromptRequest(input.prompt).prompt
 			: undefined;
-	const automaticEdit = save;
+	const automaticEdit = save || editFailure;
 	const handoffBoundary = ["Stop", "PreCompact", "PostCompact"].includes(input.hook_event_name);
 	const handoffOptions = {
 		client,
@@ -2063,7 +2067,8 @@ export async function runHook(
 		automaticEdit,
 		quotaCurrent,
 	};
-	if (quotaCurrent) {
+	// A failed native edit may settle a reservation, never publish a save or a graph cue.
+	if (quotaCurrent || editFailure) {
 		if (analysis.handoffAuthority) await handoffTurn(input, handoffOptions);
 		return;
 	}
@@ -2071,13 +2076,9 @@ export async function runHook(
 	if (analysis.handoffAuthority && input.hook_event_name === "Stop")
 		await handoffTurn(input, handoffOptions);
 	let currentTurn;
-	let invalidated;
 	const result = handleLocalWorktreeHook(input, {
 		onPrompt: (check) => {
 			currentTurn = check;
-		},
-		onReset: (nativeSession, epoch) => {
-			if (analysis.handoffAuthority && registered) invalidated = { nativeSession, epoch };
 		},
 		client,
 		scope,
@@ -2087,13 +2088,7 @@ export async function runHook(
 		home,
 		...saveOptions,
 	});
-	if (invalidated) {
-		const binding = conversationMemoryBinding(client, invalidated.nativeSession);
-		if (binding) {
-			const { discardHandoffDraft } = await import("./handoff-pending.mjs");
-			discardHandoffDraft(home, binding.sessionRef, invalidated.epoch);
-		}
-	}
+	// The grant reset fences late callbacks. Sealed receipts survive until settlement or expiry.
 	// Start authorization after the reset without consuming the first-prompt read window.
 	// A blocked edit may have a fixed notice to append after the independent reads.
 	let automaticHandoff;

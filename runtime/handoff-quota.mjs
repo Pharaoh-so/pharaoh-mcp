@@ -221,7 +221,7 @@ function retainedQuotaRows(value, now) {
 /** Advance a matching active session only once per window. Checkpoint acknowledges its protected writer. */
 export async function advanceClaudeQuota(
 	input,
-	{ home = homedir(), sessionRef, scopeRef, now = Date.now, checkpoint },
+	{ home = homedir(), sessionRef, scopeRef, receiptId, committed, now = Date.now, checkpoint },
 ) {
 	const value = quotaFields(input);
 	if (
@@ -258,11 +258,18 @@ export async function advanceClaudeQuota(
 						)
 							continue;
 						if (!entry || candidate.resetAt > entry.resetAt) {
+							if (committed && !receiptId) continue;
 							if (entry) rows.splice(rows.indexOf(entry), 1);
 							if (rows.length >= MAX_LEDGER_ROWS) return;
-							entry = { ...candidate, sessionRef, observedAt, completed: false };
+							entry = { ...candidate, sessionRef, receiptId, observedAt, completed: false };
 							rows.push(entry);
 						}
+						if (entry.receiptId && committed?.(entry.receiptId)) {
+							entry.completed = true;
+							writeRuntimeJSON(directory, name, rows, QUOTA_LEDGER_BYTES);
+							return;
+						}
+						if (entry.receiptId !== receiptId || (committed && !receiptId)) continue;
 						const expiresAt = Math.min(entry.resetAt, entry.observedAt + QUOTA_AGE_MS);
 						if (now() >= expiresAt) continue;
 						writeRuntimeJSON(directory, name, rows, QUOTA_LEDGER_BYTES);

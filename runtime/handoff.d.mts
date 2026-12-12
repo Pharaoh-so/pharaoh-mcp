@@ -71,6 +71,11 @@ interface NativeTurn extends NativeCheckout {
 	env?: NodeJS.ProcessEnv;
 }
 
+/** The managed hook invokes a deferred resume only after its last synchronous grant check. */
+export function runHandoff(
+	input: Record<string, unknown> & { hook_event_name: string },
+	options: NativeTurn & { deferResume: true },
+): Promise<string | undefined | (() => string | undefined)>;
 export function runHandoff(
 	input: Record<string, unknown> & { hook_event_name: string },
 	options: NativeTurn,
