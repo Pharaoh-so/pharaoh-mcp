@@ -61,8 +61,21 @@ export function syncMemoryHooks(
 export function ensureMemoryHooks(
 	info: { name?: string; version?: string } | undefined,
 	credentials: MemoryCredentials | null | undefined,
-	options?: MemoryHookSetup,
+	options?: MemoryHookSetup & { onlyIfAbsent?: (projectRoot: string) => boolean },
 ): string[];
+
+/** Returns only verified clients with no existing installation. */
+export function repairInstalledMemoryRuntimes(
+	credentials: MemoryCredentials,
+	options: MemoryHookSetup & {
+		savedCredentials: () => MemoryCredentials | null;
+		current: () => boolean;
+		verifiedClients: (projectRoot: string) => string[];
+		/** Without a feed registration only the identified caller may be maintained. */
+		onlyClient?: "codex" | "claude-code";
+		feedAccess: (repo: string, deadline: number) => Promise<boolean | "map-only">;
+	},
+): Promise<string[]>;
 
 /** Enable or disable the selected existing Claude installation's automatic change review. */
 export function configureChangeReview(enabled: boolean, options?: MemoryHookSetup): string[];

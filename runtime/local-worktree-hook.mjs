@@ -4,10 +4,15 @@ import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { memoryClientRoot, readActiveMemoryClients } from "../project-memory/client-settings.mjs";
+import {
+	memoryClientRoot,
+	readActiveMemoryClients,
+	readMemoryActivations,
+} from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
 import { nativeEditPaths } from "../project-memory/graph-cues.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
+import { memoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
 	markSessionLocal,
@@ -23,6 +28,7 @@ import {
 	projectMemorySession,
 } from "../project-memory/user-target.mjs";
 import { nativeFeedEnabled } from "./feed-hooks.mjs";
+import { resolveFeedCheckout } from "./feed-identity.mjs";
 import { pharaohFetch } from "./pharaoh-tls.mjs";
 import { nativeIdentifier } from "./runtime-native.mjs";
 import {
@@ -889,16 +895,19 @@ export function handleLocalWorktreeHook(input, options) {
 /** Observe an initialized local stdio connection before it has a native turn binding. */
 export function observeRuntimeGeneration(client, binding, checkout, options) {
 	const { home = homedir(), resolveCheckout, memoryRuntime } = options ?? {};
+	const scope = memoryInstallScope();
 	if (
 		!CLIENTS.includes(client) ||
 		(binding !== undefined && !SHA.test(binding)) ||
 		!validCheckout(checkout) ||
+		(scope?.kind === "local" && scope.root !== checkout.root) ||
 		typeof resolveCheckout !== "function"
 	)
 		return;
 	const generation = Object.freeze({ client });
 	observedRuntimes.set(generation, {
 		id: randomToken(),
+		scope,
 		client,
 		binding,
 		memoryRuntime: SHA.test(memoryRuntime ?? "") ? memoryRuntime : undefined,
@@ -1124,6 +1133,7 @@ export function consumeLocalWorktreeContext(token, args, options) {
 		) {
 			consumedClaims.set(evidence.checkout, {
 				home,
+				scope: runtime.scope,
 				session: grant.session,
 				epoch: grant.epoch,
 				expiresAt,
@@ -1148,7 +1158,8 @@ export function localWorktreeClaimCurrent(checkout, now = Date.now()) {
 		return false;
 	try {
 		return (
-			localWorktreeDiagnosticsReady(claim.home) &&
+			(claim.scope?.kind !== "local" || claim.scope.root === checkout.root) &&
+			checkoutMemoryReady(claim.home, claim.scope, checkout.root) &&
 			!legacyMemoryHooksMayRun(claim.generation.client, checkout.root, conversationStorage) &&
 			currentEpoch(privateDirectory(claim.home, false), claim.session)?.epoch === claim.epoch
 		);
@@ -1192,13 +1203,14 @@ export function memoryRuntimeStates(
 	source = new URL("../project-memory/", import.meta.url),
 ) {
 	let prefs;
+	let activations;
 	try {
+		activations = readMemoryActivations(home, scope);
 		prefs = readHookPreferences(home);
 	} catch {
 		return CLIENTS.map((client) => ({ client, state: "unreadable" }));
 	}
-	const active = readActiveMemoryClients(home);
-	const local = scope?.kind === "local" ? readActiveMemoryClients(home, scope) : {};
+	const { global: active, local } = activations;
 	const memory = memoryClientRoot(home);
 	return CLIENTS.map((client) => {
 		const runtime = local[client] ?? active[client];
@@ -1228,6 +1240,13 @@ export function memoryRuntimeStates(
 			return { client, state: "unreadable" };
 		}
 	});
+}
+
+/** A Global hook shares state with Local hooks. An unresolved root cannot
+ * prove that this checkout's two installations agree during an upgrade. */
+function checkoutMemoryReady(home, scope, root) {
+	if (!root || (scope?.kind === "local" && scope.root !== root)) return false;
+	return localWorktreeDiagnosticsReady(home, { kind: "local", root });
 }
 
 /** Check the diagnostic privacy prerequisites without changing user state. */
@@ -1751,7 +1770,7 @@ async function handoffTurn(input, options) {
 				(quotaCurrent && !quotaCurrent(checkout.root)) ||
 				!managed() ||
 				!registered() ||
-				!localWorktreeDiagnosticsReady(home, scope) ||
+				!checkoutMemoryReady(home, scope, checkout.root) ||
 				legacyMemoryHooksMayRun(client, checkout.root, conversationStorage) ||
 				currentEpoch(directory, session)?.epoch !== grant.epoch
 			)
@@ -1914,12 +1933,24 @@ export async function runHook(
 		}).includes(client);
 	const registered = managed();
 	const analyzer = registered ? installedLocalAnalyzer() : undefined;
-	const verified = analyzer && localWorktreeDiagnosticsReady(home, scope);
+	const deadline = performance.now() + 1_500;
+	const ready = () => {
+		let root = resolveFeedCheckout(input.cwd);
+		if (!root && analyzer && typeof input.cwd === "string" && isAbsolute(input.cwd)) {
+			// The feed's short directory walk can stop below a deep checkout.
+			// Use the local analyzer's own evidence, then verify its root directly.
+			const evidence = resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+			if (evidence.kind !== "checkout") return false;
+			root = evidence.checkout.root;
+			if (resolveFeedCheckout(root) !== root) return false;
+		}
+		return checkoutMemoryReady(home, scope, root);
+	};
+	const verified = analyzer && ready();
 	const credentials = verified
 		? readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536)
 		: undefined;
 	const binding = localWorktreeBinding(client, entry, credentials, scope);
-	const deadline = performance.now() + 1_500;
 	const saveOptions =
 		save && analyzer && binding
 			? {
@@ -2099,7 +2130,7 @@ export async function runHook(
 		const enabled = () =>
 			nativeFeedEnabled(client, { home }) &&
 			runtimeScopeMatches(scope, { inputCwd: input.cwd }) &&
-			localWorktreeDiagnosticsReady(home, scope);
+			ready();
 		const stillLive = () =>
 			performance.now() < designDeadline && !abort.signal.aborted && enabled();
 		let visual;

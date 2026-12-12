@@ -1,10 +1,23 @@
 /** Native scope needs a harmless attachment proof and an exact, later local call. */
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { memoryClientRoot } from "../project-memory/client-settings.mjs";
+import {
+	assertMemoryActivationCompatible,
+	memoryActivePath,
+	memoryClientRoot,
+} from "../project-memory/client-settings.mjs";
+import { setMemoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
 	markSessionLocal,
@@ -212,6 +225,7 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		generation = observeRuntimeGeneration(current.client, current.binding, checkout, current);
 	});
 	afterEach(() => {
+		setMemoryInstallScope();
 		releaseRuntimeGeneration(generation);
 		rmSync(home, { recursive: true, force: true });
 	});
@@ -377,6 +391,60 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(localWorktreeShellReady(root, home)).toBe(false);
 	});
 
+	it("allows resolving a split only when every unopened checkout stays compatible", () => {
+		const local = { kind: "local", root: join(home, "unopened") } as const;
+		const old = { codex: "a".repeat(64) };
+		const next = { codex: "b".repeat(64) };
+		const project = () => assertMemoryActivationCompatible(home, undefined, next);
+		mkdirSync(memoryClientRoot(home), { recursive: true, mode: 0o700 });
+		activate(home, old);
+		activate(home, next, local);
+		expect(project).not.toThrow();
+		expect(() => assertMemoryActivationCompatible(home, local, next)).toThrow();
+		const other = { ...local, root: join(home, "other") };
+		activate(home, old, other);
+		expect(project).toThrow();
+		activate(home, { ...next, "claude-code": "partial" }, other);
+		expect(project).toThrow();
+	});
+
+	it("stops Global delivery while this checkout still has a previous Local receipt", () => {
+		const local = { kind: "local", root: checkout.root } as const;
+		const current = "a".repeat(64);
+		memoryRuntime(home, current);
+		activate(home, { codex: current });
+		const { deliver } = recheckFixture("codex");
+		expect(deliver()).toBe("recorded");
+		const other = "b".repeat(64);
+		activate(home, { codex: other }, { ...local, root: join(home, "elsewhere") });
+		expect(deliver()).toBe("recorded");
+		activate(home, { codex: other }, local);
+		expect(deliver()).toBe("skipped");
+		activate(home, { codex: current }, local);
+		expect(deliver()).toBe("recorded");
+	});
+
+	it("rechecks both Local runtimes after consumption with diagnostics off", () => {
+		const local = { kind: "local", root: checkout.root } as const;
+		const current = "a".repeat(64);
+		memoryRuntime(home, current);
+		activate(home, { codex: current, "claude-code": current }, local);
+		setMemoryInstallScope(local);
+		const { deliver } = recheckFixture("codex");
+		setMemoryInstallScope();
+		expect(deliver()).toBe("recorded");
+		activate(home, { codex: current, "claude-code": "b".repeat(64) }, local);
+		expect(deliver()).toBe("skipped");
+		activate(home, { codex: current, "claude-code": "partial" }, local);
+		expect(localWorktreeDiagnosticsReady(home, local)).toBe(false);
+		expect(deliver()).toBe("skipped");
+		activate(home, { codex: current }, local);
+		chmodSync(memoryActivePath(memoryClientRoot(home), local), 0o644);
+		expect(deliver()).toBe("skipped");
+		setMemoryInstallScope({ ...local, root: "/private/another" });
+		expect(observeRuntimeGeneration("codex", undefined, checkout, options())).toBeUndefined();
+	});
+
 	/** Breaks when: a memory runtime whose files differ from this package's, or that can't be
 	 * read, lets local context through for any client, or a matching one withholds it. */
 	it("withholds local context from every client while one memory runtime is stale", () => {
@@ -392,6 +460,9 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(localWorktreeDiagnosticsReady(home)).toBe(false);
 		activate(home, { "claude-code": current, codex: current });
 		expect(localWorktreeDiagnosticsReady(home)).toBe(true);
+		activate(home, { "claude-code": current, codex: "partial" });
+		expect(states()).toEqual(["unreadable", "unreadable"]);
+		activate(home, { "claude-code": current, codex: current });
 		const local = { kind: "local", root: join(home, "repo") } as const;
 		activate(home, { codex: older }, local);
 		expect(states(local)).toEqual(["current", "split"]);
@@ -400,6 +471,8 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(states()).toEqual(["unreadable", "unreadable"]);
 		expect(localWorktreeDiagnosticsReady(home)).toBe(false);
 		activate(home, {});
+		expect(states()).toEqual(["unreadable", "unreadable"]);
+		rmSync(memoryActivePath(memoryClientRoot(home)));
 		writeFileSync(
 			join(memoryClientRoot(home), "hook-preferences-v1.json"),
 			JSON.stringify({ version: 1, clients: { codex: { diagnostics: true } } }),
@@ -731,7 +804,8 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 	let home: string;
 	let designReads: string[];
 	beforeEach(() => {
-		home = mkdtempSync(join(tmpdir(), "pharaoh-first-prompt-mark-"));
+		home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-first-prompt-mark-")));
+		mkdirSync(join(home, ".git"));
 		mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
 		writeFileSync(join(home, ".pharaoh", "credentials.json"), JSON.stringify(credentials), {
 			mode: 0o600,
@@ -739,7 +813,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		designReads = [];
 	});
 	afterEach(() => rmSync(home, { recursive: true, force: true }));
-	const run = (prompt: string, session: string) =>
+	const run = (prompt: string, session: string, cwd = home) =>
 		runHook(
 			"claude-code",
 			async () => ({
@@ -748,7 +822,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 					designReads.push(designPrompt);
 					return { text: "Pharaoh observed these local design references near ui/Pricing.tsx." };
 				},
-				resolveLocalCheckout: () => ({ kind: "checkout", checkout }),
+				resolveLocalCheckout: () => ({ kind: "checkout", checkout: { ...checkout, root: home } }),
 				verifiedCodingClients: () => ["claude-code"],
 				installedLocalAnalyzer: () => ({ reader: {} }),
 			}),
@@ -757,7 +831,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 					hook_event_name: "UserPromptSubmit",
 					session_id: session,
 					prompt_id: `${session}-prompt`,
-					cwd: home,
+					cwd,
 					prompt,
 				}),
 				argv: [],
@@ -790,6 +864,26 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		expect(designReads).toEqual(["Make the pricing cards' padding roomier"]);
 		expect(result?.hookSpecificOutput?.additionalContext).toContain("near ui/Pricing.tsx");
 		expect(marked("visual")).toBe("local");
+	});
+
+	it("withholds a Global prompt 32 directories below an upgrading Local checkout", async () => {
+		const deep = join(home, "sub/".repeat(32));
+		mkdirSync(deep, { recursive: true });
+		const current = "a".repeat(64);
+		const local = { kind: "local", root: home } as const;
+		memoryRuntime(home, current);
+		activate(home, { codex: current });
+		activate(home, { codex: "b".repeat(64) }, local);
+		const ask = async (session: string, cwd: string) =>
+			(await run("Restyle the pricing cards", session, cwd))?.hookSpecificOutput?.additionalContext;
+		expect(await ask("deep", deep)).toBe("");
+		expect(marked("deep")).toBe("clear");
+		expect(designReads).toEqual([]);
+		activate(home, { codex: current }, local);
+		expect(await ask("ready", home)).toContain("near ui/Pricing.tsx");
+		expect(await ask("deep-ready", deep)).toContain("near ui/Pricing.tsx");
+		rmSync(join(home, ".git"), { recursive: true });
+		expect(await ask("unverified", deep)).toBe("");
 	});
 
 	it("names why memory is off: local analysis, or a marker it can't read", () => {

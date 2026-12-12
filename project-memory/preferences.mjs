@@ -26,12 +26,25 @@ import {
 	portableUserHook,
 } from "./hook-config.mjs";
 import { memoryInstallScope, memoryScopeKey, memorySettingsPath } from "./install-scope.mjs";
-import { ANCHORED_MEMORY_FILE, atomicWrite, shellWord } from "./local.mjs";
+import { ANCHORED_MEMORY_FILE, atomicWrite, shellWord, withLocalStateLock } from "./local.mjs";
 
 export { MEMORY_HOOK_CLIENTS, readHookPreferences };
 const FILE = "hook-preferences-v1.json";
 
+/** All scopes share preferences and bundles. Hold this lock only for synchronous work. */
+export function withMemoryInstallLock(home, update) {
+	const result = withLocalStateLock(memoryClientRoot(home), "installation", () => ({
+		value: update({ writeHookPreferences: savePreferences, setChangeReview: saveReview }),
+	}));
+	if (!result) throw new Error("Project memory setup is busy. Retry the command.");
+	return result.value;
+}
+
 export function writeHookPreferences(clients, home = homedir(), expected) {
+	return withMemoryInstallLock(home, () => savePreferences(clients, home, expected));
+}
+
+function savePreferences(clients, home, expected) {
 	const previous = readHookPreferences(home);
 	if (expected && JSON.stringify(expected) !== JSON.stringify(previous))
 		throw new Error("Project memory preferences changed while setup was asking.");
@@ -67,6 +80,10 @@ export function changeReviewEnabled(home = homedir(), scope = memoryInstallScope
 
 /** Enable or disable review only for the chosen installation, without changing memory or diagnostics. */
 export function setChangeReview(enabled, home = homedir(), scope = memoryInstallScope()) {
+	return withMemoryInstallLock(home, () => saveReview(enabled, home, scope));
+}
+
+function saveReview(enabled, home, scope) {
 	const root = memoryClientRoot(home);
 	const path = join(root, `change-review-${memoryScopeKey(scope) ?? "global"}.json`);
 	mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -78,6 +95,10 @@ export function setChangeReview(enabled, home = homedir(), scope = memoryInstall
 
 /** Turn automatic capture on or off for every client; the hooks read it at each event. */
 export function setMemoryCapture(enabled, home = homedir()) {
+	return withMemoryInstallLock(home, () => updateCapture(enabled, home));
+}
+
+function updateCapture(enabled, home) {
 	// Off drops turn logs and saves not sent yet; the receipt stays for --undo-memory.
 	if (!enabled) clearCaptureState(home, false);
 	const choices = readHookPreferences(home);
@@ -87,7 +108,7 @@ export function setMemoryCapture(enabled, home = homedir()) {
 		else if (Object.keys(choice).length) choices[client] = choice;
 		else delete choices[client];
 	}
-	writeHookPreferences(choices, home);
+	savePreferences(choices, home);
 }
 
 /** Remove automatic capture's local state: turn logs, unsent saves and, with `receipt`, the undo receipt. */
@@ -100,6 +121,10 @@ function clearCaptureState(home, receipt) {
 
 export function resetHookPreferences(disable, home = homedir()) {
 	if (typeof process.getuid !== "function") return;
+	return withMemoryInstallLock(home, () => resetPreferences(disable, home));
+}
+
+function resetPreferences(disable, home) {
 	// Sign-out, clean and disable all drop the locally kept memory records.
 	clearCaptureState(home, true);
 	const root = memoryClientRoot(home);
@@ -131,7 +156,7 @@ export function resetHookPreferences(disable, home = homedir()) {
 			if (Object.keys(choice).length === 0) delete choices[client];
 		}
 	}
-	writeHookPreferences(choices, home);
+	savePreferences(choices, home);
 	if (disable) {
 		// Disable clears bounded content immediately, including loaded hook queues.
 		for (const client of MEMORY_HOOK_CLIENTS) {

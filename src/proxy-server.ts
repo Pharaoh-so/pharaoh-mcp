@@ -22,7 +22,11 @@
  *   swaps happen internally via callbacks; the main loop does NOT re-await.
  */
 
+import { lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
@@ -38,12 +42,22 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { memoryScopeMatches } from "../project-memory/install-scope.mjs";
 import { memoryEgressDecision } from "../project-memory/local.mjs";
+import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
 import {
+	type MemoryHookClient,
 	memoryDiagnosticsForClient,
 	memoryHookStateForClient,
 	nativeMemoryClient,
 } from "../project-memory/preferences.mjs";
-import { ensureMemoryHooks } from "../project-memory/setup.mjs";
+import { ensureMemoryHooks, repairInstalledMemoryRuntimes } from "../project-memory/setup.mjs";
+import {
+	deriveFeedCohortKey,
+	readFeedRegistration,
+	readFeedSignInGeneration,
+} from "../runtime/feed-identity.mjs";
+import { createFeedStore } from "../runtime/feed-store.mjs";
+import { LAUNCHER_NAME, selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { recordRuntimeReceipt, runtimeRequestMetadata } from "../runtime/runtime-client.mjs";
 import { RUNTIME_TOOL_NAMES, sanitizeRuntimeResult } from "../runtime/runtime-native.mjs";
 import { ensurePrivateDirectory, privatePath } from "../runtime/runtime-storage.mjs";
@@ -54,7 +68,8 @@ import {
 	type DownstreamClient,
 } from "./backend.js";
 import { loadBundledCatalog } from "./catalog.js";
-import type { Credentials } from "./credentials.js";
+import { verifiedCodingClients } from "./client-install.js";
+import { type Credentials, readCredentials } from "./credentials.js";
 import { createGateway, type DeviceFlowGateway } from "./gateway.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
 import type { InstallScope } from "./install-types.js";
@@ -64,8 +79,249 @@ import { createLocalBlastRuntime } from "./local/runtime.js";
 import { localHost } from "./local-host.js";
 import { NATIVE_SHARE_TOOL, type NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
+import { sameCredentialSnapshot } from "./refresh.js";
 import { registerTraceResource } from "./trace-resource.js";
-import { getPackageVersion } from "./version.js";
+import { getPackageVersion, launcherInfo } from "./version.js";
+
+interface MemoryLaunch {
+	server: string;
+	serverArgv?: string[];
+	args: string[];
+	entry: string;
+	feedClient?: MemoryHookClient;
+	feedRegistration?: string;
+	scope?: InstallScope;
+}
+
+/** Check the actual selected release and the initiating registration before considering a peer. */
+function verifiedRepairClients(
+	{ server, args, entry, feedClient, feedRegistration, scope }: MemoryLaunch,
+	home: string,
+	projectRoot: string,
+	identified?: MemoryHookClient,
+) {
+	const launcher = launcherInfo();
+	if (!launcher || server !== PROJECT_MEMORY_ORIGIN) return [];
+	const root = join(realpathSync(home), ".pharaoh", "runtimes", "mcp");
+	if (launcher.root !== root || launcher.path !== join(root, LAUNCHER_NAME)) return [];
+	const selected = selectVersion(root, { log: false });
+	if (
+		!selected ||
+		selected.entry !== entry ||
+		selected.version !== launcher.version ||
+		realpathSync(entry) !== entry ||
+		realpathSync(launcher.path) !== launcher.path ||
+		!lstatSync(launcher.path).isFile() ||
+		!stagedReleaseVerified(root, selected.version)
+	)
+		return [];
+	const registration = {
+		home,
+		scope,
+		projectRoot,
+		rejectProjectOverrides: true,
+		requireWorktreeHooks: true,
+		requiredProxy: { server, minimumVersion: selected.version },
+	};
+	const command = process.execPath;
+	const runningLaunch = { command, args: [launcher.path, ...args] };
+	if (!feedClient) {
+		if (!identified || feedRegistration || args.some((arg) => arg.startsWith("--feed-"))) return [];
+		// Optional feed setup failed. Only the caller's exact managed launch can
+		// maintain its existing installation, never its peer's or an absent one.
+		return verifiedCodingClients({ ...registration, runningLaunch, requireExactArgs: true }).filter(
+			(client) => client === identified,
+		);
+	}
+	if (
+		!feedRegistration ||
+		readFeedRegistration({ home, client: feedClient }) !== feedRegistration ||
+		!verifiedCodingClients({
+			...registration,
+			runningLaunch,
+			requiredFeedRegistration: feedRegistration,
+		}).includes(feedClient)
+	)
+		return [];
+	// Local registrations have distinct feed identities but must share the exact scoped launch.
+	const common = args.filter((_, i) => !args[i - (i % 2)].startsWith("--feed-"));
+	const clients = verifiedCodingClients({
+		...registration,
+		runningLaunch: { command, args: [launcher.path, ...common] },
+	});
+	return clients.includes(feedClient) ? clients : [];
+}
+
+/** Snapshot the native scope before the check. A late denial cannot revoke a newer grant. */
+function repairDenial(
+	{ feedClient: client, feedRegistration: registration, server, serverArgv }: MemoryLaunch,
+	home: string,
+	checkout: string | undefined,
+	deadline: number,
+) {
+	if (!client || !registration || !checkout) return;
+	const signIn = readFeedSignInGeneration({ home });
+	if (!signIn) return;
+	const cohort = deriveFeedCohortKey({
+		client,
+		registration,
+		server,
+		serverArgv,
+		signIn,
+		checkout,
+	});
+	if (!cohort) return;
+	const store = createFeedStore({ home });
+	const expectedRevision = store.readScopeRevision({ cohort });
+	if (!expectedRevision) throw new Error("Native feed scope unavailable during repair.");
+	// The store retries synchronously. Yield between attempts so that a hook
+	// releasing the lock on this event loop can finish, too. Like feed maintenance,
+	// never clear a revision other than the one sent for verification.
+	return async (current: () => boolean) => {
+		for (let attempt = 0; attempt <= 10; attempt++) {
+			if (!current() || readFeedSignInGeneration({ home }) !== signIn) return;
+			if (store.clearFeedScope({ cohort, expectedRevision })) return;
+			if (attempt === 10 || performance.now() + 5 >= deadline) return;
+			await delay(5);
+			const revision = store.readScopeRevision({ cohort });
+			if (revision && revision !== expectedRevision) return;
+		}
+	};
+}
+
+/** Check live access without publishing any grant. Definitive denials also retire native context. */
+async function repairFeedAccess(
+	credentials: Credentials,
+	repo: string,
+	deadline: number,
+	scope: { launch: MemoryLaunch; home: string; projectRoot?: string; current: () => boolean },
+): Promise<boolean | "map-only"> {
+	const revoke = repairDenial(scope.launch, scope.home, scope.projectRoot, deadline);
+	if (!scope.current()) return false;
+	const timeout = Math.floor(deadline - performance.now());
+	if (timeout < 1) return false;
+	const response = await pharaohFetch(`${PROJECT_MEMORY_ORIGIN}/api/local/v1/feed-access`, {
+		method: "POST",
+		redirect: "error",
+		cache: "no-store",
+		headers: {
+			Authorization: `Bearer ${credentials.access_token}`,
+			"Content-Type": "application/json",
+		},
+		body: JSON.stringify({ version: 1, repoSlug: repo }),
+		signal: AbortSignal.timeout(timeout),
+	});
+	if (response.status !== 200 || !response.body) {
+		void response.body?.cancel().catch(() => {});
+		if ([401, 402, 403, 409, 410].includes(response.status)) await revoke?.(scope.current);
+		return response.status === 402 ? "map-only" : false;
+	}
+	const chunks: Uint8Array[] = [];
+	let bytes = 0;
+	for await (const part of response.body) {
+		bytes += part.byteLength;
+		if (bytes > 4096) return false;
+		chunks.push(part);
+	}
+	const proof = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	return (
+		Object.keys(proof).sort().join() === "accessEpoch,githubUserId,repoSlug,tenantId,version" &&
+		proof.version === 1 &&
+		Number.isSafeInteger(proof.githubUserId) &&
+		proof.githubUserId > 0 &&
+		typeof proof.tenantId === "string" &&
+		proof.tenantId.length > 0 &&
+		proof.tenantId.length <= 128 &&
+		typeof proof.repoSlug === "string" &&
+		proof.repoSlug.toLowerCase() === repo.toLowerCase() &&
+		Number.isSafeInteger(proof.accessEpoch) &&
+		proof.accessEpoch > 0
+	);
+}
+
+/** One operation per proxy. Superseded requests can neither commit nor permit fresh enrollment. */
+export function managedMemoryRepair(launch: MemoryLaunch) {
+	const { scope, feedClient } = launch;
+	const home = homedir();
+	const packageRoot = new URL("../", pathToFileURL(launch.entry));
+	const path = join(home, ".pharaoh", "credentials.json");
+	let generation = 0;
+	let closed = false;
+	let credentials: Credentials | null = null;
+	let identified: MemoryHookClient | undefined;
+	let canEnroll: ((client: string, root?: string) => boolean) | undefined;
+	return {
+		get credentials() {
+			return credentials;
+		},
+		options: { scope, home, packageRoot },
+		identify(client: MemoryHookClient) {
+			if (closed || feedClient || identified) return;
+			identified = client;
+			if (credentials) void this.run(credentials);
+		},
+		canEnroll: (client: string, root?: string) => canEnroll?.(client, root) === true,
+		close() {
+			closed = true;
+			canEnroll = undefined;
+		},
+		async run(next: Credentials | null) {
+			if (closed) return false;
+			const operation = ++generation;
+			credentials = next;
+			canEnroll = undefined;
+			if (!next?.access_token) return false;
+			if (!feedClient && !identified) return true; // Wait for the MCP client identity.
+			// A partial hint refresh can change eligibility without rotating either token.
+			const hint = JSON.stringify(next.project_memory);
+			const savedCredentials = () => {
+				if (closed || operation !== generation) return null;
+				const saved = readCredentials(path);
+				return saved &&
+					sameCredentialSnapshot(saved, next) &&
+					saved.project_memory_session === next.project_memory_session &&
+					JSON.stringify(saved.project_memory) === hint &&
+					saved.expires_at === next.expires_at &&
+					Date.parse(saved.expires_at) > Date.now()
+					? saved
+					: null;
+			};
+			const current = () => savedCredentials() !== null;
+			try {
+				let projectRoot: string | undefined;
+				const absent = await repairInstalledMemoryRuntimes(next, {
+					scope,
+					home,
+					packageRoot,
+					savedCredentials,
+					current,
+					onlyClient: identified,
+					verifiedClients(root) {
+						projectRoot = root;
+						return verifiedRepairClients(launch, home, root, identified);
+					},
+					feedAccess: (repo, deadline) =>
+						repairFeedAccess(next, repo, deadline, { launch, home, projectRoot, current }),
+				});
+				if (!current()) return false;
+				if (!feedClient) return true;
+				canEnroll = (client, root) =>
+					client === feedClient &&
+					absent.includes(client) &&
+					!!projectRoot &&
+					(root === undefined || root === projectRoot) &&
+					verifiedRepairClients(launch, home, projectRoot).includes(client) &&
+					current();
+				return true;
+			} catch {
+				// ALLOWED-CATCH: a failed optional repair leaves local hooks alone and hosted MCP available.
+				return false;
+			}
+		},
+	};
+}
+
+type MemoryRepair = ReturnType<typeof managedMemoryRepair>;
 
 const MEMORY_OPERATIONS = new Map<string, "recall" | "expand" | "capture" | "feedback">([
 	["pharaoh_memory_recall", "recall"],
@@ -344,7 +600,7 @@ export class ProxyServer {
 	private clientCapabilities: ClientCapabilities = {};
 	private clientInitialized = false;
 	private downstream: DownstreamClient | null = null;
-	/** Sign-in whose memory hint decides start-time hooks; set by index.ts, never read from disk here. */
+	/** The backend sign-in whose memory hint decides startup hooks. */
 	private memoryCredentials: Credentials | null = null;
 	/** Lines for the user after hooks were turned on, carried by the next answered tool call. */
 	private memoryNotice: string[] = [];
@@ -372,6 +628,7 @@ export class ProxyServer {
 		private readonly managedHookClients?: () => readonly string[],
 		private readonly nativeFeed?: NativeFeedRuntime,
 		private readonly designServer = "https://mcp.pharaoh.so",
+		private readonly memoryRepair?: MemoryRepair,
 	) {
 		this.deferHosted =
 			localBlast?.invocation.kind === "checkout" || localBlast?.canDeferHostedStartup?.() === true;
@@ -395,6 +652,7 @@ export class ProxyServer {
 		this.server.oninitialized = () => {
 			if (this.clientInitialized) return;
 			this.clientInitialized = true;
+			if (this.memoryRepair) this.memoryCredentials = this.memoryRepair.credentials;
 			const info = this.server.getClientVersion();
 			this.ensureHooks(info);
 			if (this.managedHookClients)
@@ -652,16 +910,18 @@ export class ProxyServer {
 	 * Use `creds` for start-time memory hooks: at sign-in, after a swap, or once
 	 * memory-hint.ts stored a newer hint. Installs for an already-identified client.
 	 */
-	setMemoryCredentials(creds: Credentials | null): void {
+	async setMemoryCredentials(creds: Credentials | null): Promise<void> {
 		this.memoryCredentials = creds;
+		if (this.memoryRepair && !(await this.memoryRepair.run(creds))) return;
 		if (this.clientInitialized) this.ensureHooks(this.server.getClientVersion());
 	}
 
 	/** Never prompts and never writes to stdout, which carries MCP. */
 	private ensureHooks(info: { name?: string; version?: string } | undefined): void {
-		if (!this.memoryCredentials || !memoryScopeMatches(process.cwd(), this.installScope)) return;
+		if (!memoryScopeMatches(process.cwd(), this.installScope)) return;
 		const client = nativeMemoryClient(info);
 		if (this.managedHookClients && (!client || !this.managedHookClients().includes(client))) {
+			if (!this.memoryCredentials) return;
 			const state = memoryHookStateForClient(info, { scope: this.installScope });
 			// A legacy connection needs explicit adoption. Existing hook markers alone
 			// cannot override this checkout's disabled or custom MCP registration.
@@ -679,9 +939,20 @@ export class ProxyServer {
 			}
 			return;
 		}
+		// The MCP identity can arrive before device sign-in finishes.
+		const repair = this.memoryRepair;
+		if (client) repair?.identify(client);
+		if (!this.memoryCredentials) return;
 		let lines: string[] = [];
 		try {
-			lines = ensureMemoryHooks(info, this.memoryCredentials, { scope: this.installScope });
+			const onlyIfAbsent =
+				repair && ((root?: string) => !!client && repair.canEnroll(client, root));
+			if (onlyIfAbsent && !onlyIfAbsent()) return;
+			lines = ensureMemoryHooks(info, this.memoryCredentials, {
+				scope: this.installScope,
+				...repair?.options,
+				onlyIfAbsent,
+			});
 		} catch {
 			// ALLOWED-CATCH: memory hooks are optional; MCP keeps working without them
 		}
@@ -756,6 +1027,7 @@ export class ProxyServer {
 	private watchTransport(): void {
 		// Use the protocol-level hook so the SDK transport chain remains intact.
 		this.server.onclose = () => {
+			this.memoryRepair?.close();
 			this.catalogDiscovery.reset();
 			this.nativeFeed?.close();
 			this.localBlast?.disconnect?.();
@@ -921,6 +1193,7 @@ export async function startInAuthRequiredMode(
 		onAuthorized: (creds: Credentials) => Promise<void>;
 		scope?: InstallScope;
 		nativeFeed?: NativeFeedRuntime;
+		memoryRepair?: MemoryRepair;
 	},
 ): Promise<{ proxy: ProxyServer; gateway: DeviceFlowGateway }> {
 	const gateway = createGateway({ server });
@@ -947,6 +1220,7 @@ export async function startInAuthRequiredMode(
 		() => host.managedClients(),
 		opts.nativeFeed,
 		server,
+		opts.memoryRepair,
 	);
 	await proxy.start();
 	return { proxy, gateway };
@@ -960,6 +1234,7 @@ export async function startInSseMode(
 	creds: Credentials,
 	scope?: InstallScope,
 	nativeFeed?: NativeFeedRuntime,
+	memoryRepair?: MemoryRepair,
 ): Promise<ProxyServer> {
 	const host = localHost(scope);
 	const proxy = new ProxyServer(
@@ -970,6 +1245,7 @@ export async function startInSseMode(
 		() => host.managedClients(),
 		nativeFeed,
 		new URL(creds.sse_url).origin,
+		memoryRepair,
 	);
 	await proxy.start();
 	return proxy;
