@@ -167,7 +167,7 @@ it.each([
 	expect(draft.verify(id(51), saved, files(27))).toBeTruthy();
 });
 
-it("keeps an adjacent requested check without inferring an action from background text", () => {
+it("keeps the requested check and explicit Git limits without copying background text", () => {
 	const task = "Fix parseCount in parcel.js so blank input returns zero.";
 	const nextAction = "Then run node --test parcel-empty.test.js.";
 	expect(screenHandoffPrompt(`${task} ${nextAction}`)).toEqual({ task, nextAction });
@@ -183,6 +183,60 @@ it("keeps an adjacent requested check without inferring an action from backgroun
 		"\n> Then run the quoted test.",
 	])
 		expect(screenHandoffPrompt(`${task} ${suffix}`)).toEqual({ task });
+	const limit = "Leave the change uncommitted.";
+	const context =
+		"This is the disposable parcel fixture for the already approved plan-v2 trial. Edit the fixture directly in this checkout. The harness and release are managed by the parent.";
+	const expected = { task: `${task} ${limit}`, nextAction };
+	expect(screenHandoffPrompt(`${task} ${nextAction}\n\n${context} ${limit}`)).toEqual(expected);
+	for (const guard of [
+		limit,
+		"Do not commit or push.",
+		"Don't push.",
+		"do not push.",
+		"Do not commit. Do not push.",
+	]) {
+		const saved = { task: `${task} ${guard}`, nextAction };
+		expect(screenHandoffPrompt(`${task} ${nextAction} ${guard}`)).toEqual(saved);
+		expect(screenHandoffPrompt(`${task}\n${guard}\nNext action: ${nextAction}`)).toEqual(saved);
+	}
+	for (const note of [
+		"> Do not push.",
+		"    Do not commit.",
+		"Example:\nDo not push.",
+		"## Example\n\nDo not push.",
+		"For example:\nDon't push.",
+		'The label says "Do not commit."',
+		"`Do not push.`",
+		"If the test fails, do not commit.",
+		"If the test fails:\nDo not commit.",
+		"If the tests fail,\ndo not push.",
+		"Do not commit unless the test passes.",
+		"Do not push to staging.",
+	])
+		expect(screenHandoffPrompt(`${task}\n${note}`)).toEqual({ task });
+	for (const note of [
+		"Do not commit. Actually, commit the fix.",
+		"Do not push.\nNext action: Push the branch.",
+		"Do not push.\nNext action: Run git push.",
+		"Do not commit.\nNext action: After testing, commit the fix.",
+		"Do not commit.\nNext action: Create a commit.",
+		"Do not push.\nNext action: Force-push the branch.",
+		"Do not push.\nNext action: Remember to push the branch.",
+		"Do not commit.\nNext action: Be sure to commit.",
+		"Do not push.\nNext action: Run tests. Force-push the branch.",
+		"Do not commit.\nPassword: example",
+		"```\nDo not push.\n```",
+		"~~~\nDo not commit.\n~~~",
+	])
+		expect(screenHandoffPrompt(`${task}\n${note}`)).toBeUndefined();
+	expect(screenHandoffPrompt(`${task.padEnd(360, "x")}\n${limit}`)).toBeUndefined();
+	const docs = "Fix the git push documentation. Do not push.";
+	expect(screenHandoffPrompt(docs)).toEqual({ task: docs });
+	const examples = "Fix the parser.\n## Examples\n### Input\nDo not push.";
+	expect(screenHandoffPrompt(examples)).toEqual({ task: "Fix the parser." });
+	expect(screenHandoffPrompt(`${examples}\n## Instructions\nDo not commit.`)).toEqual({
+		task: "Fix the parser. Do not commit.",
+	});
 });
 
 it("keeps a short authored objective and an explicitly labeled next action", () => {
@@ -324,7 +378,7 @@ native.each([
 		expect(files("handoff-choice-")).toEqual([]);
 		const nextAction = "Run the focused test.";
 		const goal = crossClient
-			? `${objective}\nNext action: ${nextAction}`
+			? `${objective}\nNext action: ${nextAction}\n${excludedDetail} Leave the change uncommitted.`
 			: `## Task\n\n${excludedDetail}\n${objective}`;
 		const start = prompt(sender, goal);
 		expect(start.authorityRequests).toBe(1);
@@ -366,7 +420,8 @@ native.each([
 		write(2);
 		const changes = [{ path: "target.ts", change: "modified" }];
 		const baseline = { head: captureHead, branch: "main" };
-		const recoveredTask = { task: objective, observedChanges: changes, baseline, status: "opened" };
+		const task = crossClient ? `${objective} Leave the change uncommitted.` : objective;
+		const recoveredTask = { task, observedChanges: changes, baseline, status: "opened" };
 		if (crossClient) {
 			const saved = JSON.parse(runEdit("PostToolUse", "changed").context);
 			expect(saved).toMatchObject({ status: "saved", pin: expect.stringMatching(/^[\w-]{32}$/) });

@@ -205,7 +205,8 @@ if (process.platform === "win32") {
 			// Repair a local regression, leaving only the uninspected config edit dirty.
 			writeFileSync(join(source.cwd, "target.ts"), counter(16));
 			const author = chat(source, "codex", "made-up-author");
-			author.prompt(`${a.task}\nNext action: ${a.nextAction}`);
+			const limit = "Do not commit or push.";
+			author.prompt(`${a.task}\nNext action: ${a.nextAction}\nMade-up release context. ${limit}`);
 			const saved = author.editCounter(16, 17);
 			expect(saved).toMatchObject({ status: "saved", pin: expect.stringMatching(/^[\w-]{32}$/) });
 			const original = checkoutState(source.cwd);
@@ -237,7 +238,7 @@ if (process.platform === "win32") {
 				branch,
 				head: sourceHead,
 				localEdits: "none-observed-in-inspected-files",
-				objective: a.task,
+				objective: `${a.task} ${limit}`,
 				nextAction: a.nextAction,
 				...edits,
 			};
@@ -395,7 +396,8 @@ if (process.platform === "win32") {
 				status: "opened",
 				pin: saved.pin,
 				taskId: expect.any(String),
-				...a,
+				task: approved.objective,
+				nextAction: a.nextAction,
 				observedChanges: [{ path: "target.ts", change: "modified" }],
 			});
 			expect(bytes).not.toContain(originalTask.taskId);

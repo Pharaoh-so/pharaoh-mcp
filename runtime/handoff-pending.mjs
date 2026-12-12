@@ -29,6 +29,11 @@ const READ_ONLY = [
 	/\bwithout\s+(?:editing|modifying|touching)(?=[\s,.!?]*$|\s+(?:any\s+)?(?:files|code|the (?:repo(?:sitory)?|worktree))\b)/im,
 ];
 const NEXT_ACTION = /^next action:\s+\S/i;
+const GIT_LIMIT =
+	/^(?:please )?(?:(?:do not|don['’]t) (?:commit(?: or push)?|push)|leave (?:it|(?:the|these|my|your) changes?) uncommitted|no (?:commits?(?: or pushes)?|push(?:es)?))[.!]?$/i;
+// "Fix the git push documentation" names a topic. "Run git push" gives an order.
+const GIT_REQUEST =
+	/(?:^|[:,]\s*|\b(?:then|now|actually|and|please|may|can|must|should|run|execute|to)\s+)(?:git\s+|force[- ]|(?:create|make) (?:a )?)?(commit|push)\b/gi;
 const draftRef = (sessionRef, epoch) =>
 	createHash("sha256")
 		.update(JSON.stringify([sessionRef, epoch]))
@@ -69,6 +74,71 @@ export function isHandoffContinuation(prompt) {
 	return eligiblePrompt(prompt) && /^\s*(?:please\s+)?(?:continue|resume)\b/i.test(prompt);
 }
 
+// Keep the existing capital-letter boundary for prose. A lowercase limit
+// also starts a sentence so it doesn't become part of a command to run.
+function taskSentences(line) {
+	const parts = [];
+	for (const sentence of line.split(/(?<=[.!?])\s+/)) {
+		if (!parts.length || /^\p{Lu}/u.test(sentence) || GIT_LIMIT.test(sentence))
+			parts.push(sentence);
+		else parts[parts.length - 1] += ` ${sentence}`;
+	}
+	return parts;
+}
+
+function* gitStatements(prompt) {
+	let exampleDepth = 0;
+	let exampleParagraph = false;
+	let condition = false;
+	for (const raw of prompt.split(/\r?\n/)) {
+		if (/^(?:\s*>| {4}|\t)/.test(raw)) continue;
+		const line = raw.trim().replace(/^[-*]\s+/, "");
+		const depth = /^#+/.exec(line)?.[0].length;
+		if (depth || !line) {
+			// Subheadings and blank lines still belong to the example section.
+			if (depth && (!exampleDepth || depth <= exampleDepth))
+				exampleDepth = /^#+\s*(?:examples?|samples?|quoted text)\b/i.test(line) ? depth : 0;
+			exampleParagraph = false;
+			condition = false;
+			continue;
+		}
+		if (/^(?:for example|examples?|sample|quoted text)(?:[.:,]|$)/i.test(line))
+			exampleParagraph = true;
+		if (exampleDepth || exampleParagraph || NEXT_ACTION.test(line)) continue;
+		for (const sentence of line.split(/(?<=[.!?])\s+/)) {
+			// A soft line break after "If the tests fail," doesn't end the condition.
+			if (condition || /^(?:if|when|unless)\b/i.test(sentence)) {
+				condition = !/[.!?]$/.test(sentence);
+				continue;
+			}
+			yield sentence;
+		}
+	}
+}
+
+// A later paragraph can restrict the task, but only a complete, standalone
+// prohibition may travel with it. Decline conflicting requests and overflow.
+function withGitLimits(objective, prompt, nextAction) {
+	const task = taskLine(objective);
+	if (!task) return;
+	const limits = new Set();
+	const requested = new Set();
+	function collectRequests(text) {
+		for (const action of text.matchAll(GIT_REQUEST)) requested.add(action[1].toLowerCase());
+	}
+	for (const sentence of gitStatements(prompt)) {
+		if (GIT_LIMIT.test(sentence)) limits.add(sentence);
+		else collectRequests(sentence);
+	}
+	if (!limits.size) return task;
+	if (nextAction) {
+		for (const step of nextAction.split(/(?<=[.!?])\s+/)) collectRequests(step);
+	}
+	const suffix = [...limits].join(" ");
+	for (const action of requested) if (suffix.toLowerCase().includes(action)) return;
+	return taskLine(`${task} ${suffix}`);
+}
+
 /** Keep one objective and one authored next step. An explicit label takes precedence. */
 export function screenHandoffPrompt(prompt) {
 	if (!eligiblePrompt(prompt)) return;
@@ -81,15 +151,11 @@ export function screenHandoffPrompt(prompt) {
 		.slice(0, MAX_TASK_LINES)
 		.filter((line) => !NEXT_ACTION.test(line))
 		.map((line) =>
-			line
-				.replace(/^(?:[-*]\s+)?(?:(?:task|goal|objective|request):\s+)?/i, "")
-				.split(/(?<=[.!?])\s+(?=\p{Lu})/u),
+			taskSentences(line.replace(/^(?:[-*]\s+)?(?:(?:task|goal|objective|request):\s+)?/i, "")),
 		)
 		.find((parts) => parts.some((sentence) => ACTION.test(sentence)));
 	if (!sentences) return;
 	const objective = sentences.findIndex((sentence) => ACTION.test(sentence));
-	const task = taskLine(sentences[objective]);
-	if (!task) return;
 	const next = lines.filter((line) => NEXT_ACTION.test(line));
 	// Only a direct follow-up check on the same line belongs to this objective.
 	// Never search later background paragraphs or fill in conflicting labels.
@@ -98,11 +164,12 @@ export function screenHandoffPrompt(prompt) {
 	if (next.length === 1) nextAction = taskLine(next[0].replace(/^next action:\s+/i, ""));
 	else if (
 		!next.length &&
-		sentences.length === objective + 2 &&
+		sentences.slice(objective + 2).every((sentence) => GIT_LIMIT.test(sentence)) &&
 		/^then (?:run|verify|check|test|validate)\s/i.test(check)
 	)
 		nextAction = taskLine(check);
-	return { task, ...(nextAction && { nextAction }) };
+	const task = withGitLimits(sentences[objective], prompt, nextAction);
+	if (task) return { task, ...(nextAction && { nextAction }) };
 }
 
 // Only creation and bulk pruning need the home-wide cap lock. A different
