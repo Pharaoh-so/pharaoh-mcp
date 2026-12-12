@@ -1638,6 +1638,28 @@ function supportsRegisteredProxy(
 }
 
 /**
+ * A checkout inherits the user's Codex hook choices. Do not treat the absence
+ * of either feature in the checkout as consent to override a disabled profile.
+ * Only the parent layer may be missing. Unreadable layers are never eligible.
+ */
+export function codexHooksAllowed(path: string, userPath = path): boolean {
+	try {
+		for (const layer of new Set([userPath, path])) {
+			const { text } = snapshot(layer);
+			if (text === null && layer !== path) continue;
+			if (text === null || Buffer.byteLength(text) > 262_144) return false;
+			const { features } = toml(text);
+			if (features === undefined) continue;
+			if (!object(features) || features.hooks === false || features.codex_hooks === false)
+				return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Read-only eligibility for automatic startup asset updates. Historical receipts,
  * mere client directories and another running package version do not authorize
  * changes. This deliberately avoids discoverClients and all executable probes.
@@ -1648,6 +1670,8 @@ export function verifiedCodingClients(
 		requiredProxy?: { minimumVersion: string; server: string };
 		/** Require the managed launch to carry this native feed registration. */
 		requiredFeedRegistration?: string;
+		/** Only worktree-hook writers need native hook consent. */
+		requireWorktreeHooks?: boolean;
 		rejectProjectOverrides?: boolean;
 		/** Checkout whose project override can suppress automatic repair. */
 		projectRoot?: string;
@@ -1669,12 +1693,9 @@ export function verifiedCodingClients(
 				: join(home, ".claude.json"),
 		});
 	}
-	if (!env.CODEX_HOME || isAbsolute(env.CODEX_HOME)) {
-		targets.push({
-			client: "codex",
-			path: join(resolve(env.CODEX_HOME || join(home, ".codex")), "config.toml"),
-		});
-	}
+	const codexProfile = join(resolve(env.CODEX_HOME || join(home, ".codex")), "config.toml");
+	if (!env.CODEX_HOME || isAbsolute(env.CODEX_HOME))
+		targets.push({ client: "codex", path: codexProfile });
 	return scopeInstallTargets(targets, options.scope ?? { kind: "global" }).flatMap((target) => {
 		if (target.client !== "claude-code" && target.client !== "codex") return [];
 		const client = target.client;
@@ -1685,6 +1706,9 @@ export function verifiedCodingClients(
 			const value = entry(document, client);
 			if (
 				disabled(document, value) ||
+				(client === "codex" &&
+					options.requireWorktreeHooks &&
+					!codexHooksAllowed(target.path, codexProfile)) ||
 				(target.scope?.kind !== "local" &&
 					options.rejectProjectOverrides &&
 					client === "claude-code" &&

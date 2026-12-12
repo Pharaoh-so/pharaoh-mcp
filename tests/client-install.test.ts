@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { repairLocalWorktreeHooks, syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
 import {
 	cleanupManagedClients,
 	configureClients,
@@ -1031,6 +1032,41 @@ describe("checkout-scoped installation", () => {
 			mcp_servers: { pharaoh: launch },
 		});
 		expect(verifiedCodingClients(scoped)).toEqual(["codex"]);
+	});
+
+	it("checks both Codex hook flags in the checkout and inherited profile, independently of MCP", () => {
+		const root = join(home, "project");
+		const env = { CODEX_HOME: join(home, "profile") };
+		const scoped = { ...local(root), env };
+		const user = join(env.CODEX_HOME, "config.toml");
+		const project = join(root, ".codex", "config.toml");
+		const path = join(root, ".codex", "hooks.json");
+		const hook = managed();
+		configure([{ ...codex(), cli: "codex", version: "0.166.0" }], scoped);
+		const original = readFileSync(project, "utf8");
+		const registration = { home, env, scope: scoped.scope, viaLauncher: true };
+		syncLocalWorktreeHooks("codex", hook, registration);
+		const installed = readJson(path);
+		syncLocalWorktreeHooks("codex", null, registration);
+		const legacy = JSON.parse(
+			JSON.stringify(installed, (key, value) => (key === "timeout" ? 3 : value)),
+		);
+		delete legacy.hooks.PreCompact;
+		delete legacy.hooks.PostCompact;
+		writeJson(path, legacy);
+		const before = readFileSync(path, "utf8");
+		const verify = () => verifiedCodingClients({ ...scoped, requireWorktreeHooks: true });
+		for (const config of [user, project]) {
+			for (const flag of ["hooks", "codex_hooks"]) {
+				write(config, `${config === user ? "" : original}\n[features]\n${flag} = false\n`);
+				expect(verifiedCodingClients(scoped)).toEqual(["codex"]);
+				for (const client of verify()) repairLocalWorktreeHooks(client, hook, registration);
+				expect(readFileSync(path, "utf8")).toBe(before);
+			}
+			write(config, config === user ? "" : original);
+		}
+		for (const client of verify()) repairLocalWorktreeHooks(client, hook, registration);
+		expect(readJson(path)).toEqual(installed);
 	});
 
 	it("reports an unverified Codex project-hook version without creating global fallback", () => {

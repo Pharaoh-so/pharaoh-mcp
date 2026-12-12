@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
 	requestHandoffAuthority,
@@ -23,6 +24,7 @@ const {
 	plan,
 	actor,
 	hostedMode,
+	authorityDelay,
 	quota,
 	proxyRoot,
 	repoAccessEpoch = 1,
@@ -158,6 +160,7 @@ const loadAnalysis = async () => ({
 			...options,
 			fetcher: async (url, request) => {
 				authorityRequests++;
+				if (authorityDelay) await delay(authorityDelay, undefined, { signal: request.signal });
 				assert.equal(String(url), "https://mcp.pharaoh.so/api/project-memory/handoff/authority");
 				assert.equal(request.redirect, "error");
 				assert.deepEqual(JSON.parse(request.body), { repo: "example/handoff-fixture" });

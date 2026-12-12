@@ -67,7 +67,7 @@ export function handoffHookFixture(home: string) {
 			execFileSync(process.execPath, [runner, join(dist, "local-host.js")], {
 				cwd: dirname(runner),
 				encoding: "utf8",
-				timeout: 5_000,
+				timeout: event.authorityDelay ? 12_000 : 5_000,
 				input: JSON.stringify({ ...event, home, proxyRoot }),
 			}),
 		);

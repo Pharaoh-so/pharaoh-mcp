@@ -1,7 +1,7 @@
 /** One-command developer setup. Registration is separate from an answered tool call. */
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -38,6 +38,7 @@ import {
 } from "./auth.js";
 import {
 	CLIENT_LABELS,
+	codexHooksAllowed,
 	desktopRestartable,
 	listClients,
 	restartDesktop,
@@ -99,25 +100,6 @@ const PROBLEMS: Partial<Record<ClientOutcome["status"], string>> = {
 	ambiguous: "needs attention",
 	failed: "setup failed",
 };
-
-function codexHooksAllowed(path: string): boolean {
-	try {
-		const file = lstatSync(path);
-		if (!file.isFile() || file.size > 262_144) return false;
-		const config = parseToml(readFileSync(path, "utf8"));
-		const features = config.features;
-		return (
-			features === undefined ||
-			(features !== null &&
-				typeof features === "object" &&
-				!Array.isArray(features) &&
-				(features as Record<string, unknown>).hooks !== false &&
-				(features as Record<string, unknown>).codex_hooks !== false)
-		);
-	} catch {
-		return false;
-	}
-}
 
 /** Statuses whose client has an enabled `pharaoh` entry the setup prompt can reach. */
 const CONNECTED: ReadonlySet<ClientOutcome["status"]> = new Set([
@@ -1175,6 +1157,7 @@ function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): voi
 		scope,
 		runningLaunch: configuredLaunch,
 		rejectProjectOverrides: true,
+		requireWorktreeHooks: true,
 		projectRoot,
 	});
 	for (const client of verified) {
