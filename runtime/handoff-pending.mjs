@@ -15,8 +15,8 @@ import {
 } from "./runtime-storage.mjs";
 
 const MAX_BYTES = 65_536;
-const MAX_CALLS = 24;
-const MAX_PENDING_MS = 3 * 60_000;
+const MAX_IN_FLIGHT = 24;
+const RECENT_CALLS = 24;
 const MAX_TASK_LINES = 12;
 const SECRET =
 	/(?:\b[a-f\d]{32,}\b|:\/\/|\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|\b(?:secret|password|credential|api.?key|access.?token)\b)/i;
@@ -69,7 +69,7 @@ export function isHandoffContinuation(prompt) {
 	return eligiblePrompt(prompt) && /^\s*(?:please\s+)?(?:continue|resume)\b/i.test(prompt);
 }
 
-/** Keep one authored objective and an explicitly labeled next action, without copying the prompt. */
+/** Keep one objective and one authored next step. An explicit label takes precedence. */
 export function screenHandoffPrompt(prompt) {
 	if (!eligiblePrompt(prompt)) return;
 	const lines = prompt
@@ -77,36 +77,62 @@ export function screenHandoffPrompt(prompt) {
 		.filter((line) => !/^(?:\s*[#>]| {4}|\t)/.test(line))
 		.map((line) => line.trim())
 		.filter(Boolean);
-	const objective = lines
+	const sentences = lines
 		.slice(0, MAX_TASK_LINES)
 		.filter((line) => !NEXT_ACTION.test(line))
-		.flatMap((line) =>
+		.map((line) =>
 			line
 				.replace(/^(?:[-*]\s+)?(?:(?:task|goal|objective|request):\s+)?/i, "")
 				.split(/(?<=[.!?])\s+(?=\p{Lu})/u),
 		)
-		.find((sentence) => ACTION.test(sentence));
-	const task = taskLine(objective);
+		.find((parts) => parts.some((sentence) => ACTION.test(sentence)));
+	if (!sentences) return;
+	const objective = sentences.findIndex((sentence) => ACTION.test(sentence));
+	const task = taskLine(sentences[objective]);
 	if (!task) return;
 	const next = lines.filter((line) => NEXT_ACTION.test(line));
-	const nextAction =
-		next.length === 1 ? taskLine(next[0].replace(/^next action:\s+/i, "")) : undefined;
+	// Only a direct follow-up check on the same line belongs to this objective.
+	// Never search later background paragraphs or fill in conflicting labels.
+	const check = sentences[objective + 1];
+	let nextAction;
+	if (next.length === 1) nextAction = taskLine(next[0].replace(/^next action:\s+/i, ""));
+	else if (
+		!next.length &&
+		sentences.length === objective + 2 &&
+		/^then (?:run|verify|check|test|validate)\s/i.test(check)
+	)
+		nextAction = taskLine(check);
 	return { task, ...(nextAction && { nextAction }) };
 }
 
-function draftLock(directory, operation) {
+// Only creation and bulk pruning need the home-wide cap lock. A different
+// session writing an edit must never block this session's checkpoint.
+function catalogLock(directory, operation) {
 	return runtimeLock(directory, operation, Date.now(), 10_000, "handoff-drafts.lock");
 }
 
-/** Remove expired drafts on the next write, and revoke all drafts for an opted-out checkout. */
-function pruneDrafts(directory, group) {
+function draftLock(directory, file, operation) {
+	return runtimeLock(directory, operation, Date.now(), 10_000, `${file}.lock`);
+}
+
+/** The caller holds the catalog lock and, on creation, the file it replaces. */
+function pruneDrafts(directory, group, replacing) {
 	let live = 0;
 	for (const name of readdirSync(directory).filter((name) => DRAFT_FILE.test(name))) {
+		if (name === replacing) continue;
 		const path = join(directory, name);
 		const draft = readRuntimeJSON(path, MAX_BYTES);
 		if (!draft) continue;
-		if (draft.expiresAt <= Date.now() || (group && draft.group === group)) unlinkSync(path);
-		else live++;
+		if (draft.expiresAt <= Date.now() || (group && draft.group === group)) {
+			// No other session can start a replacement under the catalog lock.
+			// Count a busy draft against the cap until a later prune.
+			const removed = draftLock(directory, name, () => {
+				if (readRuntimeJSON(path, MAX_BYTES)) unlinkSync(path);
+				return true;
+			});
+			if (removed) continue;
+		}
+		live++;
 	}
 	return live;
 }
@@ -115,12 +141,32 @@ function sameExpected(left, right) {
 	return left?.taskId === right?.taskId && left?.pin === right?.pin;
 }
 
+// Keep recent IDs for the hook's fast replay check. Older calls stay fenced for the
+// entire grant with a 128-bit fingerprint each, under the same sealed file limit.
+const callFingerprint = (call) =>
+	createHash("sha256").update(call).digest().subarray(0, 16).toString("base64url");
+
 function finish(state, call) {
+	const completed = [...state.completed, call];
+	const archived =
+		completed.length > RECENT_CALLS
+			? [...(state.archived ?? []), callFingerprint(completed.shift())]
+			: state.archived;
 	return {
 		...state,
 		edits: state.edits.filter((edit) => edit.call !== call),
-		completed: [...state.completed, call],
+		completed,
+		archived,
 	};
+}
+
+// A post callback may never arrive after compaction. Close every receipt
+// from the old revision, including verified quota candidates, in the pin write.
+function atRevision(state, { taskId, pin }) {
+	const expected = { taskId, pin };
+	if (sameExpected(state.expected, expected)) return state;
+	const retired = state.edits.reduce((draft, edit) => finish(draft, edit.call), state);
+	return { ...retired, expected };
 }
 
 /** Store a sealed draft and exact edit receipts for one live, consented native turn. */
@@ -172,7 +218,7 @@ export function pendingHandoffTurn({
 		if (!current() || expiresAt <= Date.now()) return;
 		ensurePrivateDirectory(dirname(directory));
 		ensurePrivateDirectory(directory);
-		return draftLock(directory, () => {
+		return draftLock(directory, file, () => {
 			if (!current() || expiresAt <= Date.now()) return;
 			const previous = read();
 			const write = (record) => {
@@ -196,14 +242,9 @@ export function pendingHandoffTurn({
 			return update((previous, write) => {
 				if (previous)
 					return previous.origin === origin && sameExpected(previous.expected, expected);
-				if (pruneDrafts(directory) >= MAX_DRAFTS) return false;
-				return write({
-					expiresAt: Math.min(Date.now() + MAX_PENDING_MS, expiresAt),
-					authored,
-					expected,
-					origin,
-					edits: [],
-					completed: [],
+				return catalogLock(directory, () => {
+					if (pruneDrafts(directory, undefined, file) >= MAX_DRAFTS) return false;
+					return write({ expiresAt, authored, expected, origin, edits: [], completed: [] });
 				});
 			}, true);
 		},
@@ -212,8 +253,9 @@ export function pendingHandoffTurn({
 			update((previous, write) => {
 				if (
 					!previous ||
-					previous.edits.length + previous.completed.length >= MAX_CALLS ||
+					previous.edits.length >= MAX_IN_FLIGHT ||
 					previous.completed.includes(call) ||
+					previous.archived?.includes(callFingerprint(call)) ||
 					previous.edits.some((item) => item.call === call)
 				)
 					return;
@@ -248,6 +290,16 @@ export function pendingHandoffTurn({
 				return stored ? verified : false;
 			});
 		},
+		// Hold the draft lock across a card or compaction save. Only future edits
+		// can use the new pin. Late callbacks must not claim the new revision.
+		advance(expected, save) {
+			return update((previous, write) => {
+				const result = save();
+				if (result?.status === "saved" && previous && sameExpected(previous.expected, expected))
+					write(atRevision(previous, result));
+				return result;
+			});
+		},
 		promote(call, expected, after, save) {
 			return update((previous, write) => {
 				const edit = previous?.edits.find((item) => item.call === call);
@@ -263,11 +315,7 @@ export function pendingHandoffTurn({
 				}
 				const result = save();
 				if (result?.status === "saved" || result?.status === "unchanged")
-					write({
-						...finish(previous, call),
-						authored: undefined,
-						expected: { taskId: result.taskId, pin: result.pin },
-					});
+					write({ ...atRevision(finish(previous, call), result), authored: undefined });
 				else if (["stale", "retired", "missing"].includes(result?.status))
 					write(finish(previous, call));
 				return result;
@@ -284,23 +332,13 @@ export function discardHandoffDraft(home, sessionRef, epoch) {
 		privatePath(dirname(directory), true);
 		privatePath(directory, true);
 		const ref = draftRef(sessionRef, epoch);
-		const path = join(directory, draftFile(sessionRef));
-		if (readRuntimeJSON(path, MAX_BYTES)?.ref === ref)
-			draftLock(directory, () => {
-				if (readRuntimeJSON(path, MAX_BYTES)?.ref === ref) unlinkSync(path);
-			});
-		const legacyFile = draftFile(sessionRef.slice(0, 2));
-		const legacyPath = join(directory, legacyFile);
-		if (readRuntimeJSON(legacyPath, MAX_BYTES)?.ref === ref)
-			runtimeLock(
-				directory,
-				() => {
-					if (readRuntimeJSON(legacyPath, MAX_BYTES)?.ref === ref) unlinkSync(legacyPath);
-				},
-				Date.now(),
-				10_000,
-				`${legacyFile}.lock`,
-			);
+		for (const file of [draftFile(sessionRef), draftFile(sessionRef.slice(0, 2))]) {
+			const path = join(directory, file);
+			if (readRuntimeJSON(path, MAX_BYTES)?.ref === ref)
+				draftLock(directory, file, () => {
+					if (readRuntimeJSON(path, MAX_BYTES)?.ref === ref) unlinkSync(path);
+				});
+		}
 	} catch {
 		// An invalidated epoch cannot release even a draft that could not be removed.
 	}
@@ -311,7 +349,7 @@ export function discardHandoffCheckoutDrafts(home, installation, checkout) {
 	try {
 		privatePath(dirname(directory), true);
 		privatePath(directory, true);
-		draftLock(directory, () => pruneDrafts(directory, draftGroup(installation, checkout)));
+		catalogLock(directory, () => pruneDrafts(directory, draftGroup(installation, checkout)));
 	} catch {
 		// The consent generation still fences state that could not be removed.
 	}
