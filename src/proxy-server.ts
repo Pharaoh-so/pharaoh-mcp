@@ -23,7 +23,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { lstatSync, realpathSync, type Stats } from "node:fs";
+import { lstatSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
@@ -67,7 +67,7 @@ import {
 	writeFeedJSON,
 } from "../runtime/feed-io.mjs";
 import { createFeedStore } from "../runtime/feed-store.mjs";
-import { LAUNCHER_NAME, selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
+import { selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { recordRuntimeReceipt, runtimeRequestMetadata } from "../runtime/runtime-client.mjs";
 import { RUNTIME_TOOL_NAMES, sanitizeRuntimeResult } from "../runtime/runtime-native.mjs";
@@ -79,7 +79,7 @@ import {
 	type DownstreamClient,
 } from "./backend.js";
 import { loadBundledCatalog } from "./catalog.js";
-import { verifiedCodingClients } from "./client-install.js";
+import { verifiedCodingClients, verifiedRepairLauncher } from "./client-install.js";
 import { type Credentials, readCredentials } from "./credentials.js";
 import { createGateway, type DeviceFlowGateway } from "./gateway.js";
 import { HandoffConnection, type HandoffHost, reservedHandoff } from "./handoff-tools.js";
@@ -113,28 +113,16 @@ function verifiedRepairClients(
 	projectRoot: string,
 	identified?: MemoryHookClient,
 ) {
-	const launcher = launcherInfo();
-	if (!launcher || server !== PROJECT_MEMORY_ORIGIN) return [];
-	const root = join(realpathSync(home), ".pharaoh", "runtimes", "mcp");
-	if (launcher.root !== root || launcher.path !== join(root, LAUNCHER_NAME)) return [];
-	const selected = selectVersion(root, { log: false });
-	if (
-		!selected ||
-		selected.entry !== entry ||
-		selected.version !== launcher.version ||
-		realpathSync(entry) !== entry ||
-		realpathSync(launcher.path) !== launcher.path ||
-		!lstatSync(launcher.path).isFile() ||
-		!stagedReleaseVerified(root, selected.version)
-	)
-		return [];
+	if (server !== PROJECT_MEMORY_ORIGIN) return [];
+	const launcher = verifiedRepairLauncher(home, entry);
+	if (!launcher) return [];
 	const registration = {
 		home,
 		scope,
 		projectRoot,
 		rejectProjectOverrides: true,
 		requireWorktreeHooks: true,
-		requiredProxy: { server, minimumVersion: selected.version },
+		requiredProxy: { server, minimumVersion: launcher.version },
 	};
 	const command = process.execPath;
 	const runningLaunch = { command, args: [launcher.path, ...args] };

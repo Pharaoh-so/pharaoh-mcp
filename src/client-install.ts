@@ -20,10 +20,27 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
+import {
+	ensureLocalPrivatePaths,
+	type InstallCheckout,
+	installCheckout,
+} from "../project-memory/install-scope.mjs";
 import { shellWord } from "../project-memory/local.mjs";
 import { nativeFeedRegistration, nativeFeedSettingsPath } from "../runtime/feed-hooks.mjs";
-import { LAUNCHER_NAME, readPointer, usableVersion } from "../runtime/launcher-v1.mjs";
+import {
+	deriveFeedCohortKey,
+	readFeedRegistration,
+	readFeedSignInGeneration,
+} from "../runtime/feed-identity.mjs";
+import { createFeedStore } from "../runtime/feed-store.mjs";
+import {
+	LAUNCHER_NAME,
+	readPointer,
+	selectVersion,
+	stagedReleaseVerified,
+	usableVersion,
+	withActivateLockSync,
+} from "../runtime/launcher-v1.mjs";
 import { DEFAULT_MCP_URL, DEFAULT_SERVER } from "./helpers.js";
 import { gitWorktreeRoot } from "./install-scope.js";
 import type {
@@ -35,7 +52,7 @@ import type {
 	LaunchConfig,
 	LegacyMigration,
 } from "./install-types.js";
-import { isNewerVersion, PACKAGE_NAME } from "./version.js";
+import { isNewerVersion, launcherInfo, PACKAGE_NAME } from "./version.js";
 
 type Document = Record<string, unknown>;
 interface Snapshot {
@@ -48,10 +65,42 @@ interface Receipt {
 	entry: string;
 	block?: string;
 	scope?: InstallScope;
+	checkoutId?: string;
 }
 interface Provenance {
 	version: 1;
 	registrations: Record<string, Receipt>;
+	claude?: Record<string, ClaudeGroup>;
+	pending?: Record<string, PendingClaude>;
+}
+
+// The shared command is never a receipt for main. A member points at its own
+// exact receipt, including a displaced main launch, in this generation only.
+interface ClaudeGroup {
+	path: string;
+	main: string;
+	mainId: string;
+	dispatch?: LaunchConfig;
+	members: Record<string, { id: string; key: string }>;
+	converted?: Record<string, true>;
+}
+
+interface PendingClaude {
+	root: string;
+	id: string;
+	revokedKey?: string;
+	before: string;
+	after: string;
+	group: ClaudeGroup;
+	receipts: Record<string, Receipt>;
+}
+
+export const CLAUDE_DISPATCH = "claude-worktree";
+export const CLAUDE_GENERATION = "--pharaoh-claude-generation";
+type LocalClaude = ClientTarget & { client: "claude-code"; scope: { kind: "local"; root: string } };
+
+function localClaude(target: ClientTarget): target is LocalClaude {
+	return target.client === "claude-code" && target.scope?.kind === "local";
 }
 
 const MAX_CONFIG_BYTES = 4 * 1024 * 1024;
@@ -785,16 +834,20 @@ export function freshRuntimeClients(
 ): Array<"claude-code" | "codex"> {
 	const { platform } = settings(options);
 	if (platform !== "darwin" && platform !== "linux") return [];
-	const records = Object.values(readProvenance(options).data.registrations);
+	const { data } = readProvenance(options);
+	const records = Object.values(data.registrations);
 	return (options.scope ? scopeInstallTargets(targets, options.scope) : targets).flatMap(
 		(target) => {
 			const { client } = target;
 			if (client !== "claude-code" && client !== "codex") return [];
 			if (target.unavailableReason || target.ambiguousReason) return [];
 			try {
-				const document = targetDocument(parse(target, snapshot(target.path).text), target);
+				const profile = parse(target, snapshot(target.path).text);
+				const document = targetDocument(profile, target);
+				const view = localClaude(target) ? claudeRegistration(target, profile, data) : undefined;
+				if (view && (view.pending || view.blocked || claudeConflict(view))) return [];
 				if (
-					entry(document, client) !== undefined ||
+					(view ? view.current : entry(document, client)) !== undefined ||
 					disabled(document, undefined) ||
 					records.some(
 						(record) =>
@@ -835,12 +888,14 @@ function readProvenance(options: ClientInstallOptions): { before: Snapshot; data
 
 /** Known checkout roots, retained so cleanup and overlap checks cover inactive registrations too. */
 export function recordedLocalRoots(options: ClientInstallOptions = {}): string[] {
+	const { data } = readProvenance(options);
 	return [
-		...new Set(
-			Object.values(readProvenance(options).data.registrations).flatMap((receipt) =>
+		...new Set([
+			...Object.values(data.pending ?? {}).map((pending) => pending.root),
+			...Object.values(data.registrations).flatMap((receipt) =>
 				receipt.scope?.kind === "local" ? [receipt.scope.root] : [],
 			),
-		),
+		]),
 	];
 }
 
@@ -885,9 +940,21 @@ export function preflightInstallScope(
 				];
 			const global = globalTarget(candidate, options);
 			if (scope.kind === "local") {
-				const globalDocument = parse(global, snapshot(global.path).text);
+				const before = snapshot(global.path);
+				const globalDocument = parse(global, before.text);
 				const value = entry(globalDocument, global.client);
-				if (value === undefined || disabled(globalDocument, value)) return [];
+				if (value === undefined || disabled(globalDocument, value)) {
+					if (candidate.client !== "claude-code") return [];
+					const view = claudeRegistration(
+						claudeTarget(candidate.path, scope.root),
+						globalDocument,
+						data,
+						undefined,
+						true,
+					);
+					const conflict = claudeConflict(view);
+					return conflict ? [conflict] : [];
+				}
 				const managed = owned(global, value, data) !== undefined;
 				return [
 					result(
@@ -929,6 +996,21 @@ export function preflightInstallScope(
 				const selected = targetDocument(document, local);
 				const value = entry(selected, local.client);
 				if (value === undefined || disabled(selected, value)) continue;
+				if (localClaude(local)) {
+					const group = data.claude?.[claudeKey(local.path, local.scope.root)];
+					if (group && discoveryMatches(group, value)) {
+						const root = Object.keys(group.members).find((root) => root !== group.main);
+						if (root)
+							return [
+								result(
+									candidate,
+									"ambiguous",
+									"A Local Claude installation uses shared discovery.",
+									localCleanupRecovery(claudeTarget(local.path, root)),
+								),
+							];
+					}
+				}
 				const managed = owned(local, value, data) !== undefined;
 				return [
 					result(
@@ -966,6 +1048,8 @@ function owned(target: ClientTarget, value: unknown, data: Provenance): Receipt 
 	const receipt = data.registrations[receiptKey(target, value)];
 	return receipt?.client === target.client &&
 		receipt.path === resolve(target.path) &&
+		(receipt.scope?.kind === "local" ? receipt.scope.root : undefined) ===
+			(target.scope?.kind === "local" ? target.scope.root : undefined) &&
 		receipt.entry === JSON.stringify(value)
 		? receipt
 		: undefined;
@@ -973,6 +1057,7 @@ function owned(target: ClientTarget, value: unknown, data: Provenance): Receipt 
 
 /** Replace a validated file only while its read version remains current. */
 function atomicReplace(path: string, before: Snapshot, next: string, scope?: InstallScope): void {
+	if (Buffer.byteLength(next) > MAX_CONFIG_BYTES) throw new Error("Configuration is too large.");
 	const parent = dirname(path);
 	mkdirSync(parent, { recursive: true, mode: 0o700 });
 	if (lstatSync(parent).isSymbolicLink() || !lstatSync(parent).isDirectory())
@@ -1016,6 +1101,719 @@ function remember(
 		...(target.scope?.kind === "local" ? { scope: target.scope } : {}),
 	};
 	atomicReplace(path, before, `${JSON.stringify(data, null, "\t")}\n`);
+}
+
+/** Serialize changes to the shared record and to a Claude profile shared by different homes. */
+function withClientLocks<T>(
+	target: ClientTarget,
+	options: ClientInstallOptions,
+	work: () => T,
+	wait = 2_000,
+): T {
+	const directories = [dirname(provenancePath(options))];
+	if (target.client === "claude-code") directories.push(join(dirname(target.path), ".pharaoh"));
+	const roots = [
+		...new Set(
+			directories.map((directory) => {
+				mkdirSync(directory, { recursive: true, mode: 0o700 });
+				if (!lstatSync(directory).isDirectory()) throw new Error("Invalid installation directory.");
+				return realpathSync(directory);
+			}),
+		),
+	].sort();
+	const until = performance.now() + wait;
+	function lock(index: number): T {
+		if (index === roots.length) return work();
+		for (;;) {
+			const result = withActivateLockSync(roots[index], () => lock(index + 1));
+			if (result.held) return result.value;
+			if (performance.now() >= until)
+				throw new Error("Another installation is in progress. Retry shortly.");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+		}
+	}
+	return lock(0);
+}
+
+function digest(value: unknown): string {
+	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function claudeKey(path: string, main: string) {
+	return digest([resolve(path), main]);
+}
+
+function claudeTarget(path: string, root: string): LocalClaude {
+	return { client: "claude-code", path, scope: { kind: "local", root } };
+}
+
+function claudeProfile(options: ClientInstallOptions) {
+	const { home, env } = settings(options);
+	return join(configuredRoot(env.CLAUDE_CONFIG_DIR, home), ".claude.json");
+}
+
+function scopedClaudeLaunch(value: unknown, root: string): value is LaunchConfig {
+	if (
+		!persistentLaunch(value) ||
+		Object.keys(value).some((key) => key !== "args" && key !== "command")
+	)
+		return false;
+	const parsed = proxyLaunchOptions(value.args);
+	return (
+		!!parsed &&
+		(!parsed.client || parsed.client === "claude-code") &&
+		canonical(parsed.baseArgs) ===
+			canonical([
+				value.args[0],
+				...parsed.serverArgv,
+				"--install-scope",
+				"local",
+				"--install-root",
+				root,
+			])
+	);
+}
+
+function memberLaunch(group: ClaudeGroup, root: string, id: string, data: Provenance) {
+	const member = group.members[root];
+	if (!member || member.id !== id) return;
+	const receipt = data.registrations[member.key];
+	if (receipt?.checkoutId !== id) return;
+	const value: unknown = JSON.parse(receipt.entry);
+	const target = claudeTarget(group.path, root);
+	if (scopedClaudeLaunch(value, root) && owned(target, value, data) === receipt) return value;
+}
+
+function discoveryMatches(group: ClaudeGroup | undefined, value: unknown): boolean {
+	return !!group?.dispatch && JSON.stringify(group.dispatch) === JSON.stringify(value);
+}
+
+/** Only the affected Pharaoh entries and their disable choices belong to the transaction. */
+function claudeEntries(
+	document: Document,
+	pending: Pick<PendingClaude, "root" | "group" | "receipts">,
+) {
+	const { group, root, receipts } = pending;
+	const roots = new Set([group.main, root, ...Object.keys(receipts)]);
+	const state = (project: Document) => {
+		const value = entry(project, "claude-code");
+		return [JSON.stringify(value), disabled(project, value)];
+	};
+	return digest([
+		state(document),
+		...Array.from(roots, (path) => [
+			path,
+			state(targetDocument(document, claudeTarget(group.path, path))),
+		]),
+	]);
+}
+
+function publishClaude(data: Provenance, key: string, pending: PendingClaude) {
+	data.claude ??= {};
+	data.claude[key] = pending.group;
+	for (const [root, receipt] of Object.entries(pending.receipts))
+		data.registrations[pending.group.members[root].key] = receipt;
+}
+
+function verifyMember(group: ClaudeGroup, root: string) {
+	const checkout = installCheckout(root);
+	if (
+		checkout.root !== root ||
+		checkout.id !== group.members[root]?.id ||
+		checkout.main !== group.main ||
+		checkout.mainId !== group.mainId
+	)
+		throw new Error("The original Claude checkout is unavailable.");
+}
+
+function retryClaude(
+	data: Provenance,
+	key: string,
+	pending: PendingClaude,
+	document: Document,
+	checkout: InstallCheckout,
+) {
+	const { group, root, id } = pending;
+	if (
+		group.mainId !== checkout.mainId ||
+		group.main !== checkout.main ||
+		claudeKey(group.path, group.main) !== key ||
+		(root === checkout.root && id !== checkout.id)
+	)
+		throw new Error("The interrupted Claude installation belongs to a different checkout.");
+	const current = claudeEntries(document, pending);
+	if (current === pending.after) {
+		for (const [path, receipt] of Object.entries(pending.receipts)) {
+			const member = group.members[path];
+			const target = claudeTarget(group.path, path);
+			if (
+				!member ||
+				member.id !== receipt.checkoutId ||
+				(path === checkout.root && member.id !== checkout.id) ||
+				member.key !== receiptKey(target, JSON.parse(receipt.entry)) ||
+				(path === group.main && group.dispatch
+					? !discoveryMatches(group, targetEntry(document, target))
+					: receipt.entry !== JSON.stringify(targetEntry(document, target)))
+			)
+				throw new Error("The staged Claude registration could not be verified.");
+			if (path !== checkout.root) verifyMember(group, path);
+		}
+		if (
+			!group.dispatch &&
+			group.members[group.main] &&
+			group.main !== checkout.root &&
+			targetEntry(document, claudeTarget(group.path, group.main)) !== undefined
+		)
+			verifyMember(group, group.main);
+		publishClaude(data, key, pending);
+		return true;
+	} else if (current !== pending.before) {
+		throw new Error("Claude settings changed during an interrupted installation.");
+	} else if (root !== checkout.root && !pending.receipts[root]) {
+		throw new Error("Retry the interrupted Claude setup or cleanup in its original checkout.");
+	}
+	return false;
+}
+
+/** Read the two project keys together. Only an explicit retry can see staged ownership. */
+function claudeRegistration(
+	target: LocalClaude,
+	document: Document,
+	data: Provenance,
+	checkout: InstallCheckout = installCheckout(target.scope.root),
+	retry = false,
+) {
+	const { root, main, id, mainId } = checkout;
+	if (root !== target.scope.root)
+		throw new Error("Local setup requires the canonical checkout root.");
+	const key = claudeKey(target.path, main);
+	const pending = data.pending?.[key];
+	const resumed = pending && retry && retryClaude(data, key, pending, document, checkout);
+	const group = data.claude?.[key];
+	if (
+		group &&
+		(group.path !== resolve(target.path) || group.main !== main || !object(group.members))
+	)
+		throw new Error("Invalid Claude installation record.");
+	const mainTarget = claudeTarget(target.path, main);
+	const project = targetDocument(document, target);
+	const primary = targetDocument(document, mainTarget);
+	const discovery = entry(primary, "claude-code");
+	const shared = discoveryMatches(group, discovery);
+	const linked = root !== main;
+	const mainLaunch = group?.mainId === mainId ? memberLaunch(group, main, mainId, data) : undefined;
+	const current = shared && !linked ? mainLaunch : entry(project, "claude-code");
+	const receipt = owned(target, current, data);
+	const mainDisabled = disabled(primary, discovery);
+	const blocked = mainDisabled || disabled(project, current);
+	const global = entry(document, "claude-code");
+	const overlap = (linked || shared) && global !== undefined && !disabled(document, global);
+	const member = group?.members[root];
+	const selected =
+		!!receipt &&
+		(!group
+			? receipt.checkoutId === undefined && !linked && scopedClaudeLaunch(current, root)
+			: group.mainId === mainId &&
+				receipt.checkoutId === id &&
+				member?.id === id &&
+				member.key === receiptKey(target, current) &&
+				(group.dispatch ? shared : !linked));
+	return {
+		target,
+		checkout,
+		key,
+		group,
+		mainTarget,
+		mainLaunch,
+		discovery,
+		shared,
+		linked,
+		current,
+		receipt,
+		mainDisabled,
+		blocked,
+		overlap,
+		pending,
+		resumed,
+		active: selected && !blocked && !overlap && pending?.root !== root && !pending?.receipts[root],
+	};
+}
+
+type ClaudeRegistration = ReturnType<typeof claudeRegistration>;
+
+function claudeConflict(view: ClaudeRegistration) {
+	const { target, linked, mainDisabled, discovery, group, shared, mainLaunch, checkout, overlap } =
+		view;
+	if (overlap) return result(target, "ambiguous", "Global Pharaoh activation is still enabled.");
+	if (linked && mainDisabled)
+		return result(
+			target,
+			"preserved-disabled",
+			"Pharaoh is disabled in the main Claude project. Linked checkouts inherit that choice.",
+		);
+	if (shared && group?.mainId !== checkout.mainId)
+		return result(
+			target,
+			"ambiguous",
+			"The main checkout has changed. Review its Claude registration before setup.",
+		);
+	if (!linked || shared || discovery === undefined) return;
+	if (mainLaunch && !group?.dispatch && JSON.stringify(discovery) === JSON.stringify(mainLaunch))
+		return;
+	return result(
+		target,
+		"ambiguous",
+		"The main Claude registration cannot be verified. No settings changed.",
+		`Review the main registration and run npx @pharaoh-so/mcp@latest install --scope local --path ${shellWord(checkout.main)} before retrying.`,
+	);
+}
+
+function putProject(document: Document, target: LocalClaude, value?: LaunchConfig) {
+	const project = targetDocument(document, target, !!value);
+	const servers = entries(project, "claude-code");
+	if (value) {
+		servers.pharaoh = value;
+		project.mcpServers = servers;
+	} else delete servers.pharaoh;
+}
+
+function settingsText(data: unknown) {
+	return `${JSON.stringify(data, null, "\t")}\n`;
+}
+
+function saveProvenance(options: ClientInstallOptions, before: Snapshot, data: Provenance) {
+	const path = provenancePath(options);
+	const text = settingsText(data);
+	atomicReplace(path, before, text);
+	const saved = snapshot(path);
+	if (saved.text !== text) throw new Error("The installation record changed during setup.");
+	return saved;
+}
+
+function finishClaude(
+	options: ClientInstallOptions,
+	before: Snapshot,
+	data: Provenance,
+	key: string,
+	pending: PendingClaude,
+) {
+	if (claudeEntries(json(snapshot(pending.group.path).text), pending) !== pending.after)
+		throw new Error("Claude settings changed during installation.");
+	delete data.pending?.[key];
+	publishClaude(data, key, pending);
+	return saveProvenance(options, before, data);
+}
+
+/** Publish only after read-back. Keep exact entry fingerprints for recovery across unrelated edits. */
+function commitClaude(
+	view: ClaudeRegistration,
+	options: ClientInstallOptions,
+	record: ReturnType<typeof readProvenance>,
+	before: Snapshot,
+	document: Document,
+	group: ClaudeGroup,
+	updates = new Map<string, LaunchConfig>(),
+) {
+	const {
+		key,
+		checkout: { root, id },
+		target,
+	} = view;
+	const { data } = record;
+	// Finish the entire interrupted write before staging any new changes, even
+	// when this retry concerns just one member of a migrated group.
+	if (view.resumed && view.pending) {
+		record.before = finishClaude(options, record.before, data, key, view.pending);
+		if (
+			view.pending.root === root &&
+			view.pending.receipts[root]?.entry === JSON.stringify(updates.get(root))
+		)
+			return;
+	}
+	const receipts: Record<string, Receipt> = {};
+	for (const [path, launch] of updates) {
+		const member = claudeTarget(group.path, path);
+		const checkoutId = path === root ? id : group.members[path].id;
+		group.members[path] = { id: checkoutId, key: receiptKey(member, launch) };
+		receipts[path] = {
+			client: member.client,
+			path: group.path,
+			scope: member.scope,
+			checkoutId,
+			entry: JSON.stringify(launch),
+		};
+	}
+	const revokedKey = updates.size
+		? undefined
+		: (view.group?.members[root]?.key ??
+			(view.pending?.root === root ? view.pending.revokedKey : undefined));
+	const change = { root, id, group, receipts, revokedKey };
+	const pending = {
+		...change,
+		before: claudeEntries(json(before.text), change),
+		after: claudeEntries(document, change),
+	};
+	data.pending ??= {};
+	data.pending[key] = pending;
+	// A pending record cannot authorize a launch. Revoke even if the config write fails.
+	if (!updates.size && data.claude?.[key]) delete data.claude[key].members[root];
+	const staged = saveProvenance(options, record.before, data);
+	if (pending.before !== pending.after) atomicReplace(target.path, before, settingsText(document));
+	finishClaude(options, staged, data, key, pending);
+}
+
+function newGroup(view: ClaudeRegistration): ClaudeGroup {
+	const {
+		target,
+		checkout: { main, mainId },
+	} = view;
+	if (view.group?.mainId === mainId && (!view.group.dispatch || view.shared))
+		return structuredClone(view.group);
+	return {
+		path: resolve(target.path),
+		main,
+		mainId,
+		members: {},
+		converted: view.group?.converted,
+	};
+}
+
+/** Only explicit setup can move a shared launch. Retain each member's own server,
+ * scope and feed arguments, including the displaced ordinary main command. */
+function migrateClaudeRuntime(
+	group: ClaudeGroup,
+	previous: LaunchConfig,
+	launch: LaunchConfig,
+	document: Document,
+	data: Provenance,
+	home: string,
+	updates: Map<string, LaunchConfig>,
+) {
+	const managed = join(realpathSync(home), ".pharaoh", "runtimes", "mcp");
+	for (const entry of [previous.args[0], launch.args[0]])
+		if (entry !== join(managed, LAUNCHER_NAME) && versionEntry(entry)?.root !== managed)
+			throw new Error("Cannot verify the shared Claude runtime.");
+	if (realpathSync(launch.command) !== realpathSync(process.execPath))
+		throw new Error("Cannot verify the installed Node executable.");
+	for (const [root, member] of Object.entries(group.members)) {
+		const current = memberLaunch(group, root, member.id, data);
+		const target = claudeTarget(group.path, root);
+		const project = targetDocument(document, target);
+		const value = entry(project, "claude-code");
+		if (
+			!current ||
+			current.command !== previous.command ||
+			current.args[0] !== previous.args[0] ||
+			disabled(project, value) ||
+			JSON.stringify(value) !==
+				JSON.stringify(root === group.main && group.dispatch ? group.dispatch : current)
+		)
+			throw new Error("Cannot verify every Claude registration for the runtime change.");
+		verifyMember(group, root);
+		if (updates.has(root)) continue;
+		const migrated = { command: launch.command, args: [launch.args[0], ...current.args.slice(1)] };
+		updates.set(root, migrated);
+		if (root !== group.main) putProject(document, target, migrated);
+	}
+	delete group.dispatch;
+}
+
+function configureClaude(
+	target: LocalClaude,
+	launch: LaunchConfig,
+	options: ClientInstallOptions & { migrateLegacy?: boolean },
+	repair?: LaunchConfig,
+) {
+	const before = snapshot(target.path);
+	const document = json(before.text);
+	const record = readProvenance(options);
+	const checkout = installCheckout(target.scope.root, repair ? performance.now() + 750 : undefined);
+	const view = claudeRegistration(target, document, record.data, checkout, !repair);
+	const {
+		current,
+		receipt,
+		checkout: { root, main },
+		linked,
+		mainTarget,
+	} = view;
+	const conflict = claudeConflict(view);
+	if (conflict) return conflict;
+	if (view.blocked)
+		return result(target, "preserved-disabled", "The disabled registration was kept.");
+	if (!replaceable(current, receipt, launch, options) && !adoptableLocal(target, current, launch))
+		return result(
+			target,
+			"preserved-custom",
+			"The existing registration was kept.",
+			legacy(current) ? RECOVERY : undefined,
+		);
+	const group = newGroup(view);
+	if (repair && !repairAllowed(view, launch, repair, options)) return result(target, "unavailable");
+	const updates = new Map([[root, launch]]);
+	if (linked || group.dispatch) {
+		if (!scopedClaudeLaunch(launch, root)) throw new Error("Invalid scoped Claude launch.");
+		if (!group.dispatch && view.discovery === undefined) delete group.members[main];
+		const previous = group.dispatch ?? (group.members[main] && view.mainLaunch);
+		if (previous && (previous.command !== launch.command || previous.args[0] !== launch.args[0])) {
+			if (repair) return result(target, "unavailable");
+			migrateClaudeRuntime(
+				group,
+				previous,
+				launch,
+				document,
+				record.data,
+				settings(options).home,
+				updates,
+			);
+		}
+		if (!group.dispatch) {
+			group.dispatch = {
+				command: launch.command,
+				args: [launch.args[0], CLAUDE_DISPATCH, CLAUDE_GENERATION, randomUUID()],
+			};
+		}
+		if (linked) {
+			group.converted ??= {};
+			group.converted[root] = true;
+		}
+		if (!sameRunningRuntime(group.dispatch, launch))
+			throw new Error("Claude worktrees need the same installed Node and launcher.");
+		putProject(document, mainTarget, group.dispatch);
+	}
+	if (linked || !group.dispatch) putProject(document, target, launch);
+	const same = JSON.stringify(current) === JSON.stringify(launch);
+	if (!same || !view.active || !view.group || view.pending)
+		commitClaude(view, options, record, before, document, group, updates);
+	return result(
+		target,
+		same && view.active ? "already-configured" : "configured",
+		undefined,
+		undefined,
+		current === undefined,
+	);
+}
+
+/** The launcher selects a release for both hooks and the proxy. Repair requires its signed evidence. */
+export function verifiedRepairLauncher(home: string, entry: string) {
+	const launcher = launcherInfo();
+	if (!launcher) return;
+	const root = join(realpathSync(home), ".pharaoh", "runtimes", "mcp");
+	if (launcher.root !== root || launcher.path !== join(root, LAUNCHER_NAME)) return;
+	const selected = selectVersion(root, { log: false });
+	if (
+		selected?.entry === entry &&
+		selected.version === launcher.version &&
+		realpathSync(entry) === entry &&
+		realpathSync(launcher.path) === launcher.path &&
+		lstatSync(launcher.path).isFile() &&
+		stagedReleaseVerified(root, selected.version)
+	)
+		return launcher;
+}
+
+function currentFeed(launch: LaunchConfig, home: string) {
+	const parsed = proxyLaunchOptions(launch.args);
+	return (
+		!!parsed &&
+		(!parsed.client ||
+			(parsed.client === "claude-code" &&
+				readFeedRegistration({ home, client: "claude-code" }) === parsed.registration))
+	);
+}
+
+/** A legacy path receipt alone survives replacement. A live, matching feed proof
+ * also checks the physical checkout and the current sign-in and registration. */
+function repairAllowed(
+	view: ClaudeRegistration,
+	launch: LaunchConfig,
+	running: LaunchConfig,
+	options: ClientInstallOptions,
+) {
+	const { home } = settings(options);
+	const { root } = view.checkout;
+	if (
+		!view.linked ||
+		view.pending ||
+		view.group?.converted?.[root] ||
+		(view.group?.converted && !view.shared) ||
+		!view.receipt ||
+		view.receipt.checkoutId !== undefined ||
+		JSON.stringify(launch) !== view.receipt.entry ||
+		!scopedClaudeLaunch(launch, root) ||
+		!sameRunningRuntime(launch, running) ||
+		!sameLocalLaunch(launch, running, "claude-code") ||
+		!currentFeed(launch, home)
+	)
+		return false;
+	const parsed = proxyLaunchOptions(launch.args);
+	if (!parsed?.registration) return false;
+	const signIn = readFeedSignInGeneration({ home });
+	if (!signIn) return false;
+	const server = parsed.serverArgv[1] ?? DEFAULT_SERVER;
+	const cohort = deriveFeedCohortKey({
+		client: "claude-code",
+		registration: parsed.registration,
+		server,
+		serverArgv: parsed.serverArgv,
+		signIn,
+		checkout: root,
+	});
+	if (!cohort) return false;
+	const proof = createFeedStore({ home }).readAccessProof({ cohort });
+	return proof?.checkout === root && proof.issuer === new URL(server).origin;
+}
+
+/** SessionStart only. Never bootstrap enrollment from a hook, or replace deleted discovery. */
+export function repairClaudeDiscovery(
+	entry: string,
+	scope: InstallScope | undefined,
+	running: LaunchConfig,
+) {
+	if (scope?.kind !== "local") return;
+	try {
+		const options = { scope };
+		const target = claudeTarget(claudeProfile(options), scope.root);
+		const value = targetEntry(json(snapshot(target.path).text), target);
+		if (!scopedClaudeLaunch(value, scope.root) || !sameLocalLaunch(value, running, "claude-code"))
+			return;
+		const data = readProvenance(options).data;
+		if (!owned(target, value, data)) return;
+		// Most sessions already have a membership. Avoid verifying a release or
+		// taking a lock for a previously converted checkout, even after removal.
+		if (
+			Object.values(data.claude ?? {}).some(
+				(group) =>
+					group.path === target.path &&
+					(group.main === scope.root || group.converted?.[scope.root]),
+			)
+		)
+			return;
+		if (verifiedRepairLauncher(homedir(), entry)?.path !== running.args[0]) return;
+		withClientLocks(target, options, () => configureClaude(target, value, options, running), 0);
+	} catch {
+		// Optional repair must leave the ordinary native hook usable.
+	}
+}
+
+/** Resolve only the invoking Claude checkout, before starting any proxy services. */
+export function resolveClaudeDispatch(
+	args: string[],
+	entry: string,
+	cwd = process.cwd(),
+	options: ClientInstallOptions = {},
+): string[] | undefined {
+	if (
+		args.length !== 3 ||
+		args[0] !== CLAUDE_DISPATCH ||
+		args[1] !== CLAUDE_GENERATION ||
+		!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(args[2])
+	)
+		return;
+	try {
+		const checkout = installCheckout(cwd);
+		const target = claudeTarget(claudeProfile(options), checkout.root);
+		const { data } = readProvenance(options);
+		const view = claudeRegistration(target, json(snapshot(target.path).text), data, checkout);
+		const { current, group } = view;
+		const running = { command: process.execPath, args: [entry, ...args] };
+		if (
+			!view.active ||
+			!view.shared ||
+			!group?.dispatch ||
+			!sameRunningRuntime(group.dispatch, running) ||
+			canonical(group.dispatch.args) !== canonical(running.args) ||
+			!scopedClaudeLaunch(current, checkout.root) ||
+			!sameRunningRuntime(current, running) ||
+			!currentFeed(current, settings(options).home)
+		)
+			return;
+		return current.args.slice(1);
+	} catch {
+		return;
+	}
+}
+
+function cleanupClaude(
+	target: LocalClaude,
+	options: ClientInstallOptions,
+	before: Snapshot,
+	document: Document,
+) {
+	const record = readProvenance(options);
+	// Logout can outlive the checkout. Its pending revocation can also outlive
+	// the published membership. Neither is authority to restore a main launch.
+	const { root: requested } = target.scope;
+	let checkout: InstallCheckout | undefined;
+	if (!lstatSync(requested, { throwIfNoEntry: false })) {
+		const path = resolve(target.path);
+		const matches = new Map<string, InstallCheckout>();
+		for (const [key, group] of Object.entries(record.data.claude ?? {})) {
+			const member = group.members[requested];
+			if (group.path === path && member)
+				matches.set(key, {
+					root: requested,
+					id: member.id,
+					main: group.main,
+					mainId: group.mainId,
+				});
+		}
+		for (const [key, { root, id, group }] of Object.entries(record.data.pending ?? {}))
+			if (group.path === path && root === requested)
+				matches.set(key, { root, id, main: group.main, mainId: group.mainId });
+		// A pre-upgrade installation has only an exact receipt. Use ordinary JSON removal.
+		if (!matches.size) return;
+		const [key, removed] = [...matches][0];
+		if (matches.size !== 1 || key !== claudeKey(path, removed.main))
+			return result(target, "ambiguous", "The original Claude checkout is unavailable.");
+		checkout = removed;
+	}
+	const view = claudeRegistration(target, document, record.data, checkout, true);
+	const {
+		current,
+		receipt,
+		checkout: { root, main },
+		mainTarget,
+		shared,
+		linked,
+		mainLaunch,
+	} = view;
+	if (view.group && view.group.mainId !== view.checkout.mainId)
+		return result(
+			target,
+			"ambiguous",
+			"The main checkout has changed. Review its Claude settings.",
+		);
+	const group = view.group ? structuredClone(view.group) : newGroup(view);
+	const member = group.members[root];
+	const expected =
+		member?.key ?? (view.pending?.root === root ? view.pending.revokedKey : undefined);
+	const edited =
+		current !== undefined && (!receipt || (expected && expected !== receiptKey(target, current)));
+	if (!member && !view.pending && current === undefined)
+		return result(target, "already-configured", "The selected registration is already absent.");
+	if (edited && !member && !view.pending)
+		return result(target, "preserved-custom", "The existing registration was kept.");
+	delete group.members[root];
+	if (!edited && receipt && (linked || !shared)) putProject(document, target);
+	if (group.dispatch && !Object.keys(group.members).some((path) => path !== main)) {
+		if (shared) {
+			const restore =
+				linked &&
+				!view.mainDisabled &&
+				!view.overlap &&
+				mainLaunch &&
+				currentFeed(mainLaunch, settings(options).home)
+					? mainLaunch
+					: undefined;
+			if (restore && checkout) verifyMember(group, main);
+			putProject(document, mainTarget, restore);
+		}
+		delete group.dispatch;
+	}
+	commitClaude(view, options, record, before, document, group);
+	return edited
+		? result(target, "preserved-custom", "The edited registration was kept.")
+		: result(target, "configured", "Removed the managed registration.");
 }
 
 function result(
@@ -1107,17 +1905,70 @@ function withinProject(root: string, cwd: string): boolean {
 	return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 
+/** Legacy callers registered a standalone launcher in an ordinary project directory.
+ * Prove that case before Git discovery. A failed checkout check never authorizes it. */
+function plainClaudeProject(target: LocalClaude, value: unknown, options: ClientInstallOptions) {
+	// Only cleanup can encounter an already absent entry.
+	if (
+		value !== undefined &&
+		(!persistentLaunch(value) ||
+			value.args.length !== 1 ||
+			basename(value.args[0]) !== LAUNCHER_NAME ||
+			Object.keys(value).length !== 2)
+	)
+		return false;
+	const { root } = target.scope;
+	if (
+		resolve(root) !== root ||
+		dirname(root) === root ||
+		/[\r\n\0]/.test(root) ||
+		!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()
+	)
+		return false;
+	const { home } = settings(options);
+	// The home itself may have a platform alias (for example /var on macOS).
+	const physical = realpathSync(root);
+	if (
+		physical !==
+		(root.startsWith(home + sep) ? join(realpathSync(home), relative(home, root)) : root)
+	)
+		return false;
+	for (let dir = physical; ; dir = dirname(dir)) {
+		// Include malformed markers, gitfiles, nested directories and bare repositories.
+		if (
+			[".git", "HEAD", "commondir", "objects", "refs"].some((name) =>
+				lstatSync(join(dir, name), { throwIfNoEntry: false }),
+			)
+		)
+			return false;
+		if (dirname(dir) === dir) break;
+	}
+	const { data } = readProvenance(options);
+	const known = (group: ClaudeGroup) =>
+		group.main === root || group.members[root] || group.converted?.[root];
+	return (
+		!Object.values(data.claude ?? {}).some(known) &&
+		!Object.values(data.pending ?? {}).some(
+			(pending) => pending.root === root || known(pending.group),
+		)
+	);
+}
+
 function configureJson(
 	target: ClientTarget,
 	launch: LaunchConfig,
 	options: ClientInstallOptions & { migrateLegacy?: boolean },
 ): ClientOutcome {
+	if (localClaude(target) && !plainClaudeProject(target, launch, options))
+		return configureClaude(target, launch, options);
 	const before = snapshot(target.path);
 	const document = json(before.text);
 	const selected = targetDocument(document, target);
 	const current = entry(selected, target.client);
 	if (disabled(selected, current))
 		return result(target, "preserved-disabled", "The disabled registration was kept.");
+	if (localClaude(target) && current !== undefined && canonical(current) !== canonical(launch))
+		return result(target, "preserved-custom", "The existing project registration was kept.");
 	const receipt = owned(target, current, readProvenance(options).data);
 	if (!replaceable(current, receipt, launch, options) && !adoptableLocal(target, current, launch))
 		return result(
@@ -1347,7 +2198,8 @@ export function configureClients(
 		if (target.unavailableReason) return result(target, "unavailable", target.unavailableReason);
 		if (target.ambiguousReason) return result(target, "ambiguous", target.ambiguousReason);
 		try {
-			if (target.client === "cursor") return configureCursor(target, options);
+			if (target.client === "cursor")
+				return withClientLocks(target, options, () => configureCursor(target, options));
 			let configured = launch;
 			let nativeFeed: ClientOutcome["nativeFeed"];
 			if (
@@ -1382,10 +2234,11 @@ export function configureClients(
 					// Optional feed state must not prevent a normal hosted tool registration.
 				}
 			}
-			const outcome =
+			const outcome = withClientLocks(target, options, () =>
 				target.client === "codex"
 					? configureCodex(target, configured, options)
-					: configureJson(target, configured, options);
+					: configureJson(target, configured, options),
+			);
 			return nativeFeed &&
 				(outcome.status === "configured" || outcome.status === "already-configured")
 				? { ...outcome, nativeFeed }
@@ -1690,9 +2543,7 @@ export function verifiedCodingClients(
 	if (!env.CLAUDE_CONFIG_DIR || isAbsolute(env.CLAUDE_CONFIG_DIR)) {
 		targets.push({
 			client: "claude-code",
-			path: env.CLAUDE_CONFIG_DIR
-				? join(resolve(env.CLAUDE_CONFIG_DIR), ".claude.json")
-				: join(home, ".claude.json"),
+			path: claudeProfile(options),
 		});
 	}
 	const codexProfile = join(resolve(env.CODEX_HOME || join(home, ".codex")), "config.toml");
@@ -1704,8 +2555,12 @@ export function verifiedCodingClients(
 		try {
 			const directory = lstatSync(dirname(target.path), { throwIfNoEntry: false });
 			if (!directory?.isDirectory() || directory.isSymbolicLink()) return [];
-			const document = targetDocument(parse(target, snapshot(target.path).text), target);
-			const value = entry(document, client);
+			const profile = parse(target, snapshot(target.path).text);
+			const document = targetDocument(profile, target);
+			if (entry(document, client) === undefined) return [];
+			const view = localClaude(target) ? claudeRegistration(target, profile, data) : undefined;
+			if (view && !view.active) return [];
+			const value = view ? view.current : entry(document, client);
 			if (
 				disabled(document, value) ||
 				(client === "codex" &&
@@ -1768,9 +2623,7 @@ export function cleanupManagedClients(options: ClientInstallOptions = {}): Clien
 	const known: ClientTarget[] = [
 		{
 			client: "claude-code",
-			path: env.CLAUDE_CONFIG_DIR
-				? join(configuredRoot(env.CLAUDE_CONFIG_DIR, ""), ".claude.json")
-				: join(home, ".claude.json"),
+			path: claudeProfile(options),
 			scope: requested,
 		},
 		{
@@ -1786,17 +2639,26 @@ export function cleanupManagedClients(options: ClientInstallOptions = {}): Clien
 	if (desktop) known.push({ client: "claude-desktop", path: desktop, scope: requested });
 	if (requested.kind === "global")
 		known.push({ client: "cursor", path: join(home, ".cursor", "mcp.json"), scope: requested });
+	for (const pending of Object.values(data.pending ?? {}))
+		if (requested.kind === "local" && pending.root === requested.root)
+			known.push(claudeTarget(pending.group.path, pending.root));
 	for (const target of known) {
 		if (options.client && target.client !== options.client) continue;
 		if (targets.has(key(target))) continue;
 		try {
-			if (targetEntry(parse(target, snapshot(target.path).text), target) !== undefined)
+			if (
+				targetEntry(parse(target, snapshot(target.path).text), target) !== undefined ||
+				(localClaude(target) &&
+					Object.values(data.pending ?? {}).some(
+						(pending) => pending.root === target.scope.root && pending.group.path === target.path,
+					))
+			)
 				targets.set(key(target), target);
 		} catch {
 			targets.set(key(target), target);
 		}
 	}
-	return [...targets.values()].map((target) => {
+	const remove = (target: ClientTarget) => {
 		try {
 			if (trackedProjectSettings(target))
 				return result(
@@ -1807,9 +2669,13 @@ export function cleanupManagedClients(options: ClientInstallOptions = {}): Clien
 			const before = snapshot(target.path);
 			const document = parse(target, before.text);
 			const current = targetEntry(document, target);
+			if (localClaude(target) && !plainClaudeProject(target, current, options)) {
+				const outcome = cleanupClaude(target, options, before, document);
+				if (outcome) return outcome;
+			}
 			if (current === undefined)
 				return result(target, "already-configured", "The selected registration is already absent.");
-			const receipt = owned(target, current, data);
+			const receipt = owned(target, current, readProvenance(options).data);
 			if (!receipt)
 				return result(
 					target,
@@ -1867,6 +2733,13 @@ export function cleanupManagedClients(options: ClientInstallOptions = {}): Clien
 				"failed",
 				error instanceof Error ? error.message : "Managed registration cleanup failed.",
 			);
+		}
+	};
+	return [...targets.values()].map((target) => {
+		try {
+			return withClientLocks(target, options, () => remove(target));
+		} catch {
+			return result(target, "failed", "Unable to lock the installation record. Retry cleanup.");
 		}
 	});
 }

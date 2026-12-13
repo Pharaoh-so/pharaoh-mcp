@@ -2134,8 +2134,9 @@ export async function runHook(
 	const serverIndex = argv.indexOf("--server");
 	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
 	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
-	const managed = (requireWorktreeHooks = false) =>
+	const managed = (requireWorktreeHooks = false, sessionStartEntry = undefined) =>
 		verifiedCodingClients({
+			...(sessionStartEntry && { sessionStartEntry }),
 			runningLaunch: {
 				command: process.execPath,
 				args: [entry, ...(server ? ["--server", server] : []), ...runtimeScopeArguments(scope)],
@@ -2145,7 +2146,15 @@ export async function runHook(
 			projectRoot: input.cwd,
 			scope,
 		}).includes(client);
-	const registered = managed();
+	const canRepair =
+		launcher &&
+		client === "claude-code" &&
+		!quotaCurrent &&
+		scope.kind === "local" &&
+		input.hook_event_name === "SessionStart" &&
+		typeof input.cwd === "string" &&
+		isAbsolute(input.cwd);
+	const registered = managed(false, canRepair ? fileURLToPath(localEntryUrl()) : undefined);
 	const analyzer = registered ? installedLocalAnalyzer() : undefined;
 	const deadline = performance.now() + 1_500;
 	const ready = () => {

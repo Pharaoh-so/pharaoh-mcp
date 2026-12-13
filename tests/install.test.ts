@@ -212,10 +212,94 @@ describe("NPX developer install", () => {
 		return runCliWith({}, ...args);
 	}
 
-	function runCliWith({ input, ...env }: Record<string, string>, ...args: string[]) {
+	function fixtureCheckout(name: string) {
+		const root = join(home, name);
+		expect(spawnSync("git", ["init", "--quiet", root]).status).toBe(0);
+		return realpathSync(root);
+	}
+
+	it("accepts claude-worktree as a question query, install path and scoped cleanup path", () => {
+		const question = runCli("search_functions", "--repo", "fixture", "--query", "claude-worktree");
+		expect(question.status, question.stderr).toBe(3);
+		expect(question.stderr).toContain("not signed in");
+		const install = runCli("install", "--scope", "local", "--path", "claude-worktree", "--help");
+		expect(install.status, install.stderr).toBe(0);
+		expect(install.stderr).toContain("pharaoh-mcp install");
+		const missing = runCliWith(
+			{ cwd: home },
+			"install",
+			"--scope",
+			"local",
+			"--path",
+			"claude-worktree",
+		);
+		expect(missing.status, missing.stderr).toBe(1);
+		expect(missing.stderr).toContain("installation could not finish");
+		const invalid = runCli("install", "--scope", "local", "--path", "--pharaoh-claude-generation");
+		expect(invalid.status, invalid.stderr).toBe(2);
+		expect(invalid.stderr).toContain("--path needs a repository directory");
+		fixtureCheckout("claude-worktree");
+		const cleanup = runCliWith(
+			{ cwd: home, PATH: process.env.PATH ?? "" },
+			"cleanup",
+			"--scope",
+			"local",
+			"--client",
+			"claude-code",
+			"--path",
+			"claude-worktree",
+		);
+		expect(cleanup.status, cleanup.stderr).toBe(0);
+		expect(cleanup.stderr).toContain("selected installation removed");
+	}, 20_000);
+
+	it("rejects piped Claude dispatch before credentials, network or MCP even on refused Node", () => {
+		const command = "claude-worktree";
+		const flag = "--pharaoh-claude-generation";
+		const id = "10000000-0000-4000-8000-000000000001";
+		const trace = `import fs from "node:fs";import net from "node:net";import {syncBuiltinESMExports} from "node:module";
+			for(const method of ["readFileSync","openSync","lstatSync"]) {
+				const read=fs[method];fs[method]=(path,...args)=>{
+					if(String(path).endsWith("/credentials.json"))process.stderr.write("READ_CREDENTIALS");
+					return read(path,...args)
+				}
+			}
+			const connect=net.Socket.prototype.connect;
+			net.Socket.prototype.connect=function(...args){
+				if(JSON.stringify(args[0]).includes('"port"')) {process.stderr.write("NETWORK");process.exit(9)}
+				return connect.apply(this,args)
+			};
+			syncBuiltinESMExports();`;
+		for (const args of [
+			[command],
+			[flag, id],
+			[command, flag, id],
+			[command, flag, id, flag, id],
+			[command, flag, "bad", "--logout"],
+		]) {
+			const old =
+				args.length === 5
+					? 'Object.defineProperty(process.versions,"openssl",{value:"3.0.15"});'
+					: "";
+			const run = runCliWith(
+				{
+					input: '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n',
+					NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(trace + old)}`,
+				},
+				...args,
+			);
+			expect(run.status, run.stderr).toBe(1);
+			expect(run.stderr).toContain("not active for this Claude checkout");
+			expect(run.stderr).not.toMatch(/READ_CREDENTIALS|NETWORK/);
+			expect(run.stdout).toBe("");
+		}
+	}, 30_000);
+
+	function runCliWith({ input, cwd, ...env }: Record<string, string>, ...args: string[]) {
 		const tsx = createRequire(import.meta.url).resolve("tsx/cli");
 		return spawnSync(process.execPath, [tsx, join(__dirname, "../src/index.ts"), ...args], {
 			encoding: "utf8",
+			cwd,
 			timeout: 20_000,
 			input,
 			env: {
@@ -368,8 +452,7 @@ describe("NPX developer install", () => {
 	});
 
 	it("passes the resolved Local scope into registration, extras and runtime enrollment", async () => {
-		const root = join(home, "Mixed Case Project");
-		mkdirSync(root);
+		const root = fixtureCheckout("Mixed Case Project");
 		let extraScope: unknown;
 		const intent = vi.fn(() => CLAUDE_INTENT);
 		const enabled = vi.fn(async () => true);
@@ -423,8 +506,7 @@ describe("NPX developer install", () => {
 	});
 
 	it("keeps unavailable clients out of both Local preflights without changing their settings", async () => {
-		const root = join(home, "local-repo");
-		mkdirSync(root);
+		const root = fixtureCheckout("local-repo");
 		const desktopPath = join(home, "claude_desktop_config.json");
 		const desktop = JSON.stringify({ mcpServers: { pharaoh: launch } });
 		const codexPath = join(home, ".codex", "config.toml");
@@ -768,7 +850,7 @@ describe("NPX developer install", () => {
 	/** Breaks when: `install --scope local` in a clone whose .claude/settings.local.json carries a
 	 * forged feed hook starts the binary it names (security review, 2026-12-09). */
 	it("never starts a feed hook Node named by a cloned repo's Local settings", async () => {
-		const root = join(home, "clone");
+		const root = fixtureCheckout("clone");
 		const forged = join(root, "node");
 		mkdirSync(join(root, ".claude"), { recursive: true });
 		// With every hook off, install can't replace this handler with its own.

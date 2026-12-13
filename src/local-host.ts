@@ -19,7 +19,7 @@ import {
 } from "../project-memory/memory-api.mjs";
 import { readFeedRegistration } from "../runtime/feed-identity.mjs";
 import type { LocalWorktreeAnalysis } from "../runtime/local-worktree-hook.mjs";
-import { verifiedCodingClients } from "./client-install.js";
+import { repairClaudeDiscovery, verifiedCodingClients } from "./client-install.js";
 import { readCredentials } from "./credentials.js";
 import { readFirstPromptDesign, visualRequest } from "./design-first-prompt.js";
 import type { HandoffHost } from "./handoff-tools.js";
@@ -166,7 +166,11 @@ export const worktreeHookAnalysis: LocalWorktreeAnalysis = {
 	listLocalCheckoutPaths,
 	isLocalSourcePath,
 	installedLocalAnalyzer,
-	verifiedCodingClients,
+	verifiedCodingClients(options) {
+		if (options.sessionStartEntry)
+			repairClaudeDiscovery(options.sessionStartEntry, options.scope, options.runningLaunch);
+		return verifiedCodingClients(options);
+	},
 	handoffAuthority: requestHandoffAuthority,
 	handoffCount: requestHandoffCount,
 	handoffMirror: requestHandoffMirror,
