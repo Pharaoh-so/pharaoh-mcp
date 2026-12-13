@@ -51,6 +51,46 @@ The analyzer runs on x64 and arm64 on macOS 15 or later, Linux with glibc 2.34 o
 
 When automatic Project Memory hooks may be active, use the connected Pharaoh tool for local worktree answers. The standalone shell command cannot verify the coding session's privacy state. Automatic first-prompt and shell-action diagnostics carry metadata. Opted-in hosted sessions can still collect supported edit observations and final-response excerpts.
 
+### Handoff
+
+**Pick up an unfinished task in a new chat.** After a verified edit, Handoff saves an encrypted copy of the task on your computer. Your edits stay in the working tree.
+
+On Free, you can save tasks and see a private count. During an active free trial or on paid Pro, you can also resume or move a task.
+
+macOS users need version 15 or later, and Linux users need glibc 2.34 or later. Sign in and work in a repo Pharaoh maps for you.
+
+Follow your client's hook review and trust steps. Handoff needs project memory hooks and automatic capture. From 0.3.115, it's on by default and keeps your earlier choices.
+
+When you ask for a change Handoff can save, your client sends Pharaoh the repo name to check access before the first edit.
+
+To resume, send this message on its own in a fresh Claude Code or Codex chat in the same checkout and branch.
+
+```text
+Pharaoh handoff resume
+```
+
+Send `Pharaoh handoff off` to turn it off for this checkout or `Pharaoh handoff setup` to turn it back on. If you see a notice and agree, send `Pharaoh handoff consent` separately in the same chat.
+
+**To move a task**, use an interactive terminal and the same GitHub account on both computers.
+
+In the original checkout, replace `YOUR_PIN` with the pin your agent gets when it opens the task. Choose a new file in an existing private folder outside the checkout.
+
+```bash
+npx @pharaoh-so/mcp@latest handoff export YOUR_PIN ~/private/handoff.json
+```
+
+Review the brief and type `EXPORT` to approve. Transfer the readable file privately and move your edits separately.
+
+On the second computer, check out the same repo, branch and saved commit, then run this within one hour of export.
+
+```bash
+npx @pharaoh-so/mcp@latest handoff import ~/private/handoff.json
+```
+
+Review the brief and type `IMPORT` to approve. In a fresh chat, send the exact `Pharaoh handoff resume <pin>` command the import prints.
+
+See the [Handoff guide](https://pharaoh.so/docs/use-pharaoh/handoff) for setup, chat commands and privacy details.
+
 ### Inspect a parallel agent session
 
 After working with parallel agents in a supported Codex or Claude Code CLI, you can inspect the session with this command.
