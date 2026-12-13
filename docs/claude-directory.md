@@ -136,8 +136,17 @@ Stop if any check, source or commit differs. Remove only the update lock
 after the [promotion checks](#promote-an-update-by-pull-request) pass.
 Recheck all remaining protections.
 
-Keep the caller pin separate from the reusable reviewer pin. Update the
-caller through reviewed `main` and renew its pin before promoting a change to it.
+### When the caller changes
+
+Merge the reviewed change to `claude-directory-gate.yml` into `main` first.
+The SHA in `jobs.review.uses` pins the reusable reviewer.
+
+Run `git rev-parse <reviewed-main-sha>:.github/workflows` to get the approved
+tree ID. Have the App maintainer update the trusted workflow tree for App
+`2881128` to that ID.
+
+Request a fresh App check. Keep updates locked until the report confirms
+that the current PR head and base both match the approved tree.
 
 ## Promote an update by pull request
 
