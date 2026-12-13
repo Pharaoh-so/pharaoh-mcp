@@ -1204,8 +1204,14 @@ describe("NPX developer install", () => {
 		const portable: boolean[] = [];
 		const install = (node = process.execPath) =>
 			runFixture({
-				afterConfigure: async (_credentials, _clients, _note, _scope, ready) => {
+				afterConfigure: async (_credentials, _clients, _note, _scope, ready, codexLaunch) => {
 					portable.push(ready);
+					if (ready)
+						expect(codexLaunch).toMatchObject({
+							launcher: join(root, "launcher-v1.mjs"),
+							node,
+							entry: join(pkg, "dist/index.js"),
+						});
 				},
 				dependencies: {
 					runtime: async () => ({ command: node, args: [join(pkg, "dist", "index.js")] }),

@@ -92,6 +92,7 @@ import { handoffHost, localHost } from "./local-host.js";
 import { NATIVE_SHARE_TOOL, type NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { sameCredentialSnapshot } from "./refresh.js";
+import { resolveLaunchNode } from "./runtime.js";
 import { registerTraceResource } from "./trace-resource.js";
 import { getPackageVersion, launcherInfo } from "./version.js";
 
@@ -355,7 +356,21 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 		get credentials() {
 			return credentials;
 		},
-		options: { scope, home, packageRoot },
+		get options() {
+			const launcher = launcherInfo();
+			const codexLaunch =
+				feedClient === "codex" && scope?.kind !== "local" && launcher
+					? {
+							node: resolveLaunchNode(),
+							launcher: launcher.path,
+							entry: launch.entry,
+							selectVersion,
+							stagedReleaseVerified,
+							registered: () => canEnroll?.("codex") === true,
+						}
+					: undefined;
+			return { scope, home, packageRoot, codexLaunch };
+		},
 		identify(client: MemoryHookClient, installing?: Promise<void>) {
 			if (closed || feedClient || identified) return;
 			identified = client;

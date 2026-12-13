@@ -4,6 +4,7 @@ import { lstatSync, readFileSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { guardedMemoryMatches } from "../project-memory/bundle.mjs";
 import {
 	memoryActivePath,
 	memoryClientRoot,
@@ -1251,16 +1252,6 @@ async function readHookInput() {
 	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-/** The memory runtime files that must match the hook's own version before local context is shared. */
-const GUARDED_MEMORY_FILES = [
-	"local.mjs",
-	"diagnostics-collector.mjs",
-	"memory-api.mjs",
-	"hook-events.mjs",
-	"execute-turn.mjs",
-	"pharaoh-memory-hook.mjs",
-];
-
 /**
  * Each client's active memory runtime, checked against `source`'s project-memory files.
  * Only "current" and "absent" allow local context: an older memory hook could read shared state.
@@ -1299,15 +1290,11 @@ export function memoryRuntimeStates(
 			const directory = join(memory, runtime);
 			privatePath(memory, true);
 			privatePath(directory, true);
-			for (const name of GUARDED_MEMORY_FILES) {
+			const current = guardedMemoryMatches(source, (name) => {
 				const path = join(directory, name);
-				if (
-					privatePath(path).size > 262_144 ||
-					!readFileSync(path).equals(readFileSync(new URL(name, source)))
-				)
-					return { client, state: "stale" };
-			}
-			return { client, state: "current" };
+				if (privatePath(path).size <= 262_144) return readFileSync(path);
+			});
+			return { client, state: current ? "current" : "stale" };
 		} catch {
 			return { client, state: "unreadable" };
 		}
