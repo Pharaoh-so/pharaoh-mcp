@@ -759,10 +759,21 @@ function registeredWorktreeHandler(config, expected, event, matcher) {
 		.find((entry) => matchesHandler(entry, expected));
 }
 
-function worktreeRegistered(config, expected, client, { event, taskCard }) {
+function worktreeRegistered(config, expected, client, { event, taskCard, managedDestination }) {
 	if (config.disableAllHooks === true) return false;
 	const has = (event, matcher) =>
 		Boolean(registeredWorktreeHandler(config, expected, event, matcher));
+	if (
+		managedDestination &&
+		![
+			["SessionStart"],
+			["SessionEnd"],
+			["PreToolUse", LOCAL_MCP_TOOLS],
+			...(client === "claude-code" ? [["CwdChanged"]] : []),
+			...handoffSlots(client),
+		].every(([event, matcher]) => has(event, matcher))
+	)
+		return false;
 	return (
 		[
 			"UserPromptSubmit",

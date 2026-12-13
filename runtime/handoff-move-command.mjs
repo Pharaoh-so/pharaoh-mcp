@@ -8,9 +8,9 @@ import { readHookPreferences } from "../project-memory/preferences.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
 import * as handoff from "./handoff.mjs";
 import { LAUNCHER_NAME, readPointer, usableVersion } from "./launcher-v1.mjs";
-import { localWorktreeDiagnosticsReady } from "./local-worktree-hook.mjs";
+import { localWorktreeBinding, localWorktreeDiagnosticsReady } from "./local-worktree-hook.mjs";
 import { handoffHooksRegistered } from "./runtime-hooks.mjs";
-import { runtimeScopeArguments } from "./runtime-scope.mjs";
+import { runtimeScopeArguments, runtimeSettingsPath } from "./runtime-scope.mjs";
 import { ensurePrivateDirectory, privatePath, readRuntimeJSON } from "./runtime-storage.mjs";
 
 const usage = [
@@ -25,13 +25,31 @@ function unavailable() {
 	throw new MoveError("Handoff needs a current Premium sign-in and access to this checkout.");
 }
 
-function registration({ analysis, client, checkout, home, env, entry, viaLauncher, server }) {
+function registration({
+	analysis,
+	client,
+	checkout,
+	home,
+	env,
+	entry,
+	viaLauncher,
+	server,
+	managedDestination,
+}) {
 	const hook = viaLauncher
 		? entry
 		: fileURLToPath(new URL("./local-worktree-hook.mjs", import.meta.url));
 	const preferences = readHookPreferences(home);
 	for (const scope of [{ kind: "local", root: checkout.root }, { kind: "global" }]) {
-		const options = { home, env, scope, server, viaLauncher, projectRoot: checkout.root };
+		const options = {
+			home,
+			env,
+			scope,
+			server,
+			viaLauncher,
+			projectRoot: checkout.root,
+			managedDestination,
+		};
 		const managed = analysis.verifiedCodingClients({
 			...options,
 			rejectProjectOverrides: true,
@@ -94,6 +112,7 @@ function verifiedAccess(
 		entry,
 		version,
 		viaLauncher = false,
+		managedDestination = false,
 		home = homedir(),
 		cwd = process.cwd(),
 		env = process.env,
@@ -111,7 +130,7 @@ function verifiedAccess(
 		if (!checkout) unavailable();
 		const setup = () =>
 			registeredSetup(
-				{ analysis, checkout, home, env, entry, viaLauncher, server, client },
+				{ analysis, checkout, home, env, entry, viaLauncher, server, client, managedDestination },
 				version,
 			);
 		const selected = setup();
@@ -139,7 +158,7 @@ function verifiedAccess(
 		if (
 			!authority ||
 			(!catalog && !authority.canOpen) ||
-			!first?.branch ||
+			(!first?.branch && !(managedDestination && first?.branch === null && first.head)) ||
 			!first.head ||
 			!localCurrent()
 		)
@@ -151,7 +170,7 @@ function verifiedAccess(
 			origin,
 			checkout,
 			authority,
-			branch: first.branch,
+			branch: first.branch ?? `detached@${first.head}`,
 			current: () => {
 				if (!localCurrent()) return false;
 				const identity = live();
@@ -182,12 +201,24 @@ function verifiedAccess(
 			};
 			return {
 				home,
+				root: checkout.root,
+				client: selected.client,
+				hookSettingsPath: runtimeSettingsPath(selected.client, {
+					home,
+					env,
+					scope: selected.scope,
+				}),
+				nativeReady: Boolean(
+					localWorktreeBinding(selected.client, selected.entry, credentials, selected.scope),
+				),
+				server,
 				taskScope,
 				generation,
 				head: first.head,
 				canOpen: authority.canOpen,
 				current: valid,
 				confirm,
+				tryWithConsent: (action) => consent.tryWithConsent(() => valid() && action()),
 				withConsent: (action) => consent.withConsent(() => valid() && action()),
 				reconcile: () =>
 					handoff.reconcileHandoff(taskScope, home, async (manifest, getManifest) => {
@@ -237,7 +268,7 @@ function verifiedAccess(
 	};
 }
 
-export async function runHandoffTaskCommand(args, deps) {
+function catalogCommandArgs(args) {
 	const params = {};
 	const command = [];
 	let pins = false;
@@ -252,11 +283,18 @@ export async function runHandoffTaskCommand(args, deps) {
 				Object.hasOwn(params, key) ||
 				(key === "client" && !["codex", "claude-code"].includes(value))
 			)
-				return 2;
-			if (key === "server" && !URL.canParse(value)) return 2;
+				return;
+			if (key === "server" && !URL.canParse(value)) return;
 			params[key] = value;
 		} else command.push(arg);
 	}
+	return { params, command };
+}
+
+export async function runHandoffTaskCommand(args, deps) {
+	const parsed = catalogCommandArgs(args);
+	if (!parsed) return 2;
+	const { params, command } = parsed;
 	const { runHandoffPicker } = await import("./handoff-picker.mjs");
 	const { runHandoffTasks } = await import("./handoff-tasks.mjs");
 	const access = createHandoffCatalogAccess({ ...deps, ...params });
@@ -315,4 +353,110 @@ export async function runHandoffMoveCommand(args, deps) {
 	} finally {
 		operator?.close?.();
 	}
+}
+
+async function chooseManagerTasks(access) {
+	const { pickHandoffTasks } = await import("./handoff-picker.mjs");
+	const { runHandoffTasks } = await import("./handoff-tasks.mjs");
+	const { createInterface } = await import("node:readline/promises");
+	const run = (request) => runHandoffTasks(request, { access });
+	const reject = (result) => {
+		const reason = result.status === "ok" ? "denied" : result.status;
+		const message = result.message ?? "Check your access and select the tasks again.";
+		process.stderr.write(`Handoff selection ${reason}. ${message}\n`);
+		return 1;
+	};
+	// All tabs filter the same version. Do not hide later states beyond page one.
+	const page = await run({ action: "list" });
+	if (page.status !== "ok" || !page.canOpen) return reject(page);
+	const tasks = [...(page.tasks ?? [])];
+	let cursor = page.nextCursor;
+	while (cursor) {
+		const next = await run({ action: "list", cursor, version: page.version });
+		if (next.status !== "ok" || !next.canOpen) return reject(next);
+		if (next.version !== page.version || next.nextCursor === cursor)
+			return reject({ status: "stale" });
+		tasks.push(...(next.tasks ?? []));
+		cursor = next.nextCursor;
+	}
+	const selection = await pickHandoffTasks({ ...page, tasks, nextCursor: undefined }, run);
+	if (!selection) return 0;
+	if (selection.status !== "ok" || selection.canOpen === false) return reject(selection);
+	if (!selection.tasks?.length && selection.message) {
+		process.stdout.write(selection.message + "\n");
+		return 0;
+	}
+	if (
+		!selection.canOpen ||
+		!selection.tasks?.length ||
+		!selection.tasks.every((task) => task.command)
+	)
+		return reject(selection);
+	const terminal = createInterface({ input: process.stdin, output: process.stdout });
+	try {
+		const provider = (
+			await terminal.question(
+				"Prepare isolated checkouts for which worker (codex or claude-code)? ",
+			)
+		).trim();
+		if (!["codex", "claude-code"].includes(provider)) return 2;
+		const request = {
+			action: "prepare",
+			provider,
+			pins: selection.tasks.map((task) => task.pin),
+			version: selection.version,
+		};
+		const plan = await handoff.runAuthorizedHandoffManager(request, {
+			access,
+			rootIntent: () => request,
+		});
+		process.stdout.write((plan.message ?? plan.status) + "\n");
+		if (plan.status !== "ok") return 1;
+		if ((await terminal.question("Type start to launch this selection: ")).trim() !== "start")
+			return 0;
+		const start = { action: "start", runId: plan.runId };
+		const result = await handoff.runAuthorizedHandoffManager(start, {
+			access,
+			rootIntent: () => start,
+		});
+		process.stdout.write((result.message ?? result.status) + "\n");
+		return result.status === "ok" ? 0 : 1;
+	} finally {
+		terminal.close();
+	}
+}
+
+export async function runHandoffManagerCommand(args, deps) {
+	const help = [
+		"pharaoh-mcp handoff manager  (choose tasks, review destinations, then start)",
+		"pharaoh-mcp handoff manager prepare codex|claude-code VERSION PIN... [--parent CHILD_NUMBER PARENT_NUMBER] | start RUN_ID",
+		"pharaoh-mcp handoff manager prepare codex VERSION FIRST_PIN SECOND_PIN --after-commit 2 1   (require a verified local commit from task 1 before starting task 2)",
+		"pharaoh-mcp handoff manager status [RUN_ID [all | selected PIN...]]",
+		"pharaoh-mcp handoff manager pause|recover|retry RUN_ID",
+		"pharaoh-mcp handoff manager review|handback|finish RUN_ID CURRENT_PIN  (after reviewing all uncovered commands and external effects)",
+		"pharaoh-mcp handoff manager dispatch RUN_ID codex|claude-code VERSION PIN DESTINATION [PIN DESTINATION ...]",
+		"Use an absolute path to each isolated worktree. Dispatch grants launch permission for those exact pins and that client.",
+	].join("\n");
+	if (args.length === 1 && args[0] === "--help") {
+		process.stdout.write(help + "\n");
+		return 0;
+	}
+	const { parseManagerArgs } = await import("./handoff-manager.mjs");
+	const parsed = catalogCommandArgs(args);
+	if (parsed && !parsed.command.length && process.stdin.isTTY && process.stdout.isTTY)
+		return chooseManagerTasks(createHandoffCatalogAccess({ ...deps, ...parsed.params }));
+	const request = parsed && parseManagerArgs(parsed.command);
+	if (!request) {
+		process.stderr.write(help + "\n");
+		return 2;
+	}
+	const access = createHandoffCatalogAccess({ ...deps, ...parsed.params });
+	const result = await handoff.runAuthorizedHandoffManager(request, {
+		access,
+		rootIntent: () => parseManagerArgs(parsed.command),
+	});
+	process.stdout.write(
+		(process.stdout.isTTY && result.message ? result.message : JSON.stringify(result)) + "\n",
+	);
+	return result.status === "ok" ? 0 : 1;
 }

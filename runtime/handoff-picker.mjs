@@ -1,6 +1,6 @@
 import { emitKeypressEvents } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
-import { parseHandoffTaskArgs } from "./handoff-tasks.mjs";
+import { handoffVerification, parseHandoffTaskArgs } from "./handoff-tasks.mjs";
 
 const terminal = { input: process.stdin, output: process.stdout };
 const states = ["ready", "later", "archived", "finished"];
@@ -39,6 +39,8 @@ function totals(counts) {
 }
 
 function age(task, now) {
+	if (task.state === "finished")
+		return task.result?.stage === "live_verified" ? "Verified live" : "Pending";
 	if (task.reason) return "Waiting";
 	if (!task.updatedAt) return "";
 	const minutes = Math.floor(Math.max(0, now - task.updatedAt) / 60000);
@@ -50,6 +52,7 @@ function age(task, now) {
 
 function details(task) {
 	return [
+		handoffVerification(task),
 		task.sourceClient,
 		task.reason,
 		task.nextAction,
@@ -72,6 +75,14 @@ function print(result, output) {
 		}
 	}
 	if (result.version) lines.push("Version " + result.version);
+	if (result.tasks?.some((task) => task.command)) {
+		lines.push(
+			...["codex", "claude-code"].map(
+				(provider) =>
+					`To prepare ${provider} workers for this selection, send Pharaoh handoff manager prepare ${provider} ${result.version} ${result.tasks.map((task) => task.pin).join(" ")}`,
+			),
+		);
+	}
 	if (result.nextCursor) lines.push("Next page --cursor " + result.nextCursor);
 	if (result.confirmation)
 		lines.push(

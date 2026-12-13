@@ -383,7 +383,7 @@ if (process.platform === "win32") {
 				imported: approved,
 				pin: refreshed.pin,
 			});
-			expect(inspect.command(`done ${refreshed.pin}`)).toEqual({ status: "retired" });
+			expect(inspect.command(`withdraw ${refreshed.pin}`)).toEqual({ status: "retired" });
 			expect(inspect.command("resume")).toMatchObject({
 				status: "opened",
 				taskId: newer.taskId,

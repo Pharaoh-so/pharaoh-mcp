@@ -10,6 +10,8 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { type MemoryHookClient, nativeMemoryClient } from "../project-memory/preferences.mjs";
 import {
+	handoffResultSummary,
+	handoffVerification,
 	type HandoffTaskRequest as Request,
 	type HandoffTaskResult as Result,
 	type HandoffTaskSummary as Task,
@@ -152,14 +154,7 @@ function row(t: Task) {
 		...(t.sourceClient ? { sourceClient: t.sourceClient } : {}),
 		...(t.nextAction ? { nextAction: t.nextAction } : {}),
 		...(t.command ? { command: t.command } : {}),
-		...(t.result
-			? {
-					result: {
-						summary: t.result.summary,
-						...(t.result.reference ? { reference: t.result.reference } : {}),
-					},
-				}
-			: {}),
+		...(t.result ? { result: handoffResultSummary(t.result) } : {}),
 	};
 }
 
@@ -182,7 +177,7 @@ function presentTasks(tasks: Task[], asTree: boolean) {
 				? "Waiting for " +
 					task.blockedBy.map((id) => byId.get(id)?.title ?? "another task").join(", ")
 				: "",
-			task.state === "finished" && !task.result ? "Awaiting verification" : "",
+			handoffVerification(task),
 			task.result?.summary,
 			task.result?.reference,
 		].filter(Boolean);
@@ -202,7 +197,8 @@ function presentTasks(tasks: Task[], asTree: boolean) {
 	return { ordered, lines };
 }
 
-function projection(result: Result, action: Request["action"]): CallToolResult {
+function projection(result: Result, request: Request, client?: MemoryHookClient): CallToolResult {
+	const { action } = request;
 	if (result.status !== "ok") {
 		if (result.status === "stale")
 			return refusal("Saved work changed. List tasks again before choosing.", "stale");
@@ -237,9 +233,38 @@ function projection(result: Result, action: Request["action"]): CallToolResult {
 	} else if (canOpen !== true) {
 		lines.push(`Free saves work. Trial and Pro can open it. ${terminal}`);
 	} else {
-		const display = presentTasks((result.tasks ?? []).map(row), action !== "select");
+		const tasks = result.tasks ?? [];
+		if (
+			action === "select" &&
+			(!opaqueId(version) ||
+				version !== request.version ||
+				!tasks.length ||
+				tasks.length !== request.pins?.length ||
+				new Set(tasks.map((t) => t.taskId)).size !== tasks.length ||
+				tasks.some(
+					(t, i) =>
+						!opaqueId(t.pin) ||
+						t.pin !== request.pins?.[i] ||
+						t.state !== "ready" ||
+						t.command !== `Pharaoh handoff resume ${t.pin}`,
+				))
+		)
+			return refusal("Saved work changed. List tasks again before choosing.", "stale");
+		const display = presentTasks(tasks.map(row), action !== "select");
 		data.tasks = display.ordered;
 		lines.push(...display.lines);
+		if (action === "select") {
+			const pins = display.ordered.map((t) => t.pin).join(" ");
+			if (client)
+				lines.push(
+					`View progress in this checkout with pharaoh-mcp handoff manager status --client ${client}.`,
+				);
+			lines.push(
+				"Choose one client. Preparation creates one Git worktree per task. Review the destinations in chat before sending the separate start command yourself.",
+			);
+			for (const provider of ["codex", "claude-code"])
+				lines.push(`Pharaoh handoff manager prepare ${provider} ${version} ${pins}`);
+		}
 		if (action === "list" && counts && (counts.later || counts.archived || counts.finished))
 			lines.push("List another category by setting state to ready, later, archived or finished.");
 		if (opaqueId(nextCursor)) {
@@ -248,7 +273,7 @@ function projection(result: Result, action: Request["action"]): CallToolResult {
 		}
 		lines.push(
 			action === "select"
-				? "Nothing started. Use one resume command per new session."
+				? "Nothing started. To resume a single task, send its resume command in a new chat."
 				: `Choose tasks by number. Use their exact pins and version to review resume commands. ${terminal}`,
 		);
 	}
@@ -332,7 +357,7 @@ export class HandoffConnection {
 				!capabilities?.extensions?.["codex/connection-lease"])
 		)
 			return;
-		return { bound, current: () => same() && bound.current() };
+		return { bound, client, current: () => same() && bound.current() };
 	}
 
 	async tools(signal: AbortSignal): Promise<Tool[]> {
@@ -448,7 +473,7 @@ export class HandoffConnection {
 				);
 				if (!check.current()) return refusal();
 			}
-			return scoped.current() ? projection(result, request.action) : refusal();
+			return scoped.current() ? projection(result, request, scoped.client) : refusal();
 		} catch {
 			// ALLOWED-CATCH: an unavailable catalog, cancellation or failed elicitation cannot disclose task data.
 			return refusal();

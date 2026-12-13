@@ -1,10 +1,12 @@
 /** The browser entry point has no runtime imports. Bundle it into the static MCP App with
  * node scripts/bundle-handoff-app.mjs --write after editing this file. */
+
 import type {
 	HandoffTaskRequest,
 	HandoffTaskState as State,
 	HandoffTaskSummary as Task,
 } from "../runtime/handoff-tasks.mjs";
+import type { HandoffManagerRequest } from "./handoff-manager.js";
 
 export type PickerQuery = Omit<HandoffTaskRequest, "confirmation">;
 type Snapshot = {
@@ -14,9 +16,13 @@ type Snapshot = {
 	nextCursor?: string;
 	migrationRequired?: boolean;
 };
+type Provider = Extract<HandoffManagerRequest, { action: "prepare" }>["provider"];
+type Intent =
+	| { action: "resume"; version: string; pins: [string] }
+	| { action: "prepare"; version: string; pins: string[]; provider: Provider };
 type Pending =
-	| { id: number; q: PickerQuery; message?: false }
-	| { id: number; message: true; q?: never };
+	| { id: number; q: PickerQuery; message?: false; intent?: Intent }
+	| { id: number; message: true; q?: never; intent: Intent };
 type HostMessage = {
 	jsonrpc?: string;
 	id?: number;
@@ -182,11 +188,11 @@ function initialRead(args: unknown): PickerQuery | null {
 		return { action, version, pins };
 	return null;
 }
-function ask(q: PickerQuery) {
+function ask(q: PickerQuery, intent?: Intent) {
 	if (pending || closed || !canCall) return;
 	const name = ["list", "select", "detail"].includes(q.action) ? read : write;
 	busy();
-	pending = { id: ++serial, q };
+	pending = { id: ++serial, q, intent };
 	deadline = window.setTimeout(
 		() => fallback("No reply from chat. Check your tasks before retrying."),
 		q.action === "delete" ? 80000 : 25000,
@@ -222,8 +228,9 @@ const wait = (t: Task) =>
 		: t.reason;
 const when = (t: number) =>
 	new Date(t).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+const verifiedLive = (t: Task) => t.state === "finished" && t.result?.stage === "live_verified";
 function badge(t: Task) {
-	if (t.state === "finished") return t.result ? "Verified" : "Awaiting verification";
+	if (t.state === "finished") return verifiedLive(t) ? "Verified live" : "Awaiting verification";
 	if (blocked(t)) return t.reason || "Waiting";
 	if (t.until) return `Until ${new Date(t.until).toLocaleDateString()}`;
 	return (t.pinned ? "Pinned · " : "") + age(t.updatedAt);
@@ -301,7 +308,7 @@ function line(t: Task, seen: Set<Task>, depth = 0): HTMLLIElement {
 	if (isGroup) name.append(el("span", "badge", String(group.length)));
 	if (rows.some((c) => c.title === t.title && c !== t))
 		name.append(el("span", "badge", t.pin.slice(-6)));
-	const status = el("span", `status${t.result ? " ok" : ""}`, badge(t));
+	const status = el("span", `status${verifiedLive(t) ? " ok" : ""}`, badge(t));
 	status.title = wait(t) || when(t.updatedAt);
 	bar.append(fold, box, name, status);
 	item.append(bar);
@@ -491,40 +498,57 @@ function back() {
 	if (before) document.getElementById(`task-${before}`)?.focus();
 	else actions.querySelector<HTMLElement>(".primary")?.focus();
 }
-function show(tasks: Task[], kind: "detail" | "select") {
+function show(tasks: Task[], kind: "detail" | "select", copy?: Intent) {
 	mode = kind;
 	chosen = tasks;
 	work.replaceChildren();
 	tabs.replaceChildren();
 	actions.replaceChildren();
 	tabs.append(button("‹ Back to tasks", back, "details"));
-	if (kind === "select" && !canSend) {
-		const panel = el("div", "info");
-		const field = el("textarea");
-		field.setAttribute("aria-label", "Request to paste into chat");
-		field.readOnly = true;
-		field.rows = 5;
-		field.value = resumeText();
+	actions.append(button("Back", back));
+	if (copy) {
+		const panel = el("section", "info");
+		const field = commandField("Command to paste into chat");
+		field.value = commandText(copy);
+		panel.append(el("h2", "", "Copy the request into chat"), field);
+		work.append(panel);
 		const select = button(
-			"Select request",
+			"Select command",
 			() => {
+				if (!reviewing(tasks)) return;
 				field.focus();
 				field.select();
 			},
-			"details",
+			"primary",
 		);
 		select.id = "select-request";
-		panel.append(el("h2", "", "Copy this request into chat"), field, select);
-		work.append(panel);
-	}
+		actions.append(select);
+	} else if (kind === "select" && snapshot) managerPanel(tasks, snapshot.version);
 	for (const t of tasks) {
 		const block = el("div", "detail");
 		block.append(el("h2", "", t.title), el("small", "", `${when(t.updatedAt)} · ${badge(t)}`));
 		if (t.nextAction) block.append(el("p", "", t.nextAction));
 		if (t.result)
-			block.append(el("p", "ok", t.result.summary), el("small", "", t.result.reference || ""));
+			block.append(
+				el("p", verifiedLive(t) ? "ok" : "sub", t.result.summary),
+				el("small", "", t.result.reference || ""),
+			);
 		if (wait(t) && wait(t) !== badge(t)) block.append(el("p", "sub", wait(t)));
-		if (kind === "select") block.append(el("code", "", t.command));
+		if (kind === "select" && snapshot && !copy) {
+			const intent: Intent = { action: "resume", version: snapshot.version, pins: [t.pin] };
+			const code = el("code", "", commandText(intent));
+			const single = button(
+				canSend ? "Resume only this task" : "Select this resume command",
+				() => {
+					if (!reviewing(tasks)) return;
+					if (canSend) sendRequest(intent);
+					else window.getSelection()?.selectAllChildren(code);
+				},
+				"details single-task",
+			);
+			single.setAttribute("aria-label", `${single.textContent} · ${t.title}`);
+			block.append(code, single);
+		}
 		if (kind === "detail" && (rows.length || t.state === "ready")) {
 			const pick = button(
 				!rows.length
@@ -546,34 +570,91 @@ function show(tasks: Task[], kind: "detail" | "select") {
 		work.append(block);
 	}
 	work.scrollTop = 0;
-	notice.textContent =
-		kind === "select"
+	notice.textContent = copy
+		? "Chat declined the request. Nothing was sent again."
+		: kind === "select"
 			? tasks.some(blocked)
 				? "Review dependencies before resuming."
-				: "Nothing started. Use this request or one command per chat."
+				: "Nothing started. Choose a client or resume one task."
 			: "Viewing a saved task.";
-	actions.append(button("Back", back));
-	if (kind === "select" && canSend)
-		actions.append(button("Ask this chat to resume", requestResume, "primary"));
 	tabs.querySelector("button")?.focus();
 }
-function resumeText() {
-	const data = snapshot;
-	if (!data) return "";
-	const pins = chosen.map((t) => t.pin);
-	return (
-		"Continue only these saved Pharaoh tasks in this checkout. Recheck them with pharaoh_handoff select, version " +
-		data.version +
-		", pins " +
-		pins.join(", ") +
-		". Check ownership and Git before acting. Leave the rest alone."
-	);
+
+function reviewing(tasks: Task[]) {
+	return snapshot?.canOpen && !pending && !closed && mode === "select" && chosen === tasks;
 }
-function requestResume() {
-	if (!snapshot || pending || !canSend || mode !== "select") return;
-	const text = resumeText();
+
+function commandText(intent: Intent) {
+	return intent.action === "resume"
+		? `Pharaoh handoff resume ${intent.pins[0]}`
+		: `Pharaoh handoff manager prepare ${intent.provider} ${intent.version} ${intent.pins.join(" ")}`;
+}
+function commandField(label: string) {
+	const field = el("textarea");
+	field.setAttribute("aria-label", label);
+	field.readOnly = true;
+	field.rows = 3;
+	return field;
+}
+function managerPanel(tasks: Task[], version: string) {
+	const panel = el("section", "info manager");
+	const group = el("div", "buttons providers");
+	group.setAttribute("role", "group");
+	group.setAttribute("aria-label", "Choose one client");
+	const field = commandField("Preparation command to paste into chat");
+	field.placeholder = "Choose a client to get the command.";
+	const pins = tasks.map((t) => t.pin);
+	let intent: Intent | undefined;
+	const prepare = button(
+		canSend ? "Prepare in chat" : "Select command",
+		() => {
+			if (!reviewing(tasks) || !intent) return;
+			if (canSend) sendRequest(intent);
+			else {
+				field.focus();
+				field.select();
+			}
+		},
+		"primary",
+	);
+	prepare.disabled = true;
+	if (!canSend) prepare.id = "select-request";
+	const providerButton = (provider: Provider, label: string) => {
+		const option = button(label, () => {
+			if (!reviewing(tasks)) return;
+			for (const client of group.querySelectorAll("button"))
+				client.setAttribute("aria-pressed", String(client === option));
+			intent = { action: "prepare", provider, version, pins };
+			field.value = commandText(intent);
+			prepare.textContent = canSend ? `Prepare for ${label}` : "Select command";
+			prepare.disabled = false;
+			notice.textContent = canSend
+				? "Review destinations before starting."
+				: "Paste the command into chat.";
+		});
+		option.id = `prepare-${provider}`;
+		option.setAttribute("aria-pressed", "false");
+		return option;
+	};
+	group.append(providerButton("codex", "Codex"), providerButton("claude-code", "Claude Code"));
+	panel.append(
+		el("h2", "", tasks.length === 1 ? "Prepare one task" : `Prepare ${tasks.length} tasks`),
+		group,
+		el(
+			"p",
+			"sub",
+			"Choose one client. Preparation creates a Git worktree for each task. Review the destinations in chat before sending the separate start command.",
+		),
+	);
+	if (!canSend) panel.append(field);
+	work.append(panel);
+	actions.append(prepare);
+}
+
+function sendRequest(intent: Intent) {
+	const text = commandText(intent);
 	busy();
-	pending = { id: ++serial, message: true };
+	pending = { id: ++serial, message: true, intent };
 	send({
 		id: pending.id,
 		method: "ui/message",
@@ -633,24 +714,26 @@ function matchesDetail(q: PickerQuery, tasks: Task[]) {
 }
 function response(m: HostMessage) {
 	if (!pending) return;
-	const { q, message } = pending;
+	const { q, message, intent } = pending;
 	pending = undefined;
 	clearTimeout(deadline);
 	if (message) {
-		const rejected = m.result?.isError === true || (isObject(m.error) && m.error.code !== -32001);
-		if (rejected && snapshot && chosen.length) {
+		const rejected =
+			m.error === undefined
+				? m.result?.isError === true
+				: isObject(m.error) && Number.isSafeInteger(m.error.code) && m.error.code !== -32001;
+		if (rejected && snapshot?.canOpen && snapshot.version === intent.version) {
 			// Recheck access and the exact selection before restoring a copyable request.
 			// A timeout leaves delivery uncertain. Never automatically send a second message.
-			const version = snapshot.version;
-			const pins = chosen.map((t) => t.pin);
+			const { version, pins } = intent;
 			canSend = false;
 			reset();
-			ask({ action: "select", version, pins });
+			ask({ action: "select", version, pins }, intent);
 			return;
 		}
 		fallback(
 			m.result && !m.error && !m.result.isError
-				? "Request sent. Check chat for progress."
+				? "Command sent. Review the reply in chat."
 				: "Check chat before sending another request.",
 		);
 		return;
@@ -723,7 +806,11 @@ function response(m: HostMessage) {
 		expanded = new Set(rows.map((t) => t.pin));
 		draw();
 	} else {
-		if ((snapshot && reply.version !== snapshot.version) || !matchesDetail(q, tasks)) {
+		if (
+			q.version !== reply.version ||
+			(snapshot && reply.version !== snapshot.version) ||
+			!matchesDetail(q, tasks)
+		) {
 			fallback("The selection changed. Refresh before continuing.");
 			return;
 		}
@@ -731,7 +818,7 @@ function response(m: HostMessage) {
 			snapshot = current;
 			state = tasks[0].state;
 		}
-		show(tasks, q.action);
+		show(tasks, q.action, intent);
 	}
 	armExpiry();
 }

@@ -399,7 +399,23 @@ async function refuseRuntime(args: string[], refusal: string): Promise<void> {
 /** Dispatch a named CLI command before interpreting flags for the interactive installer. */
 async function runSubcommand(args: string[]): Promise<boolean> {
 	if (args[0] === "handoff") {
-		const { runHandoffMoveCommand, runHandoffTaskCommand } = await import(
+		// Detached wake-ups carry a selector only. The supervisor reopens
+		// the authenticated checkout and claims the recorded launch exactly once.
+		if (args[1] === "--supervise") {
+			const [, , launchId, client, server] = args;
+			if (
+				(args.length !== 4 && args.length !== 5) ||
+				!/^[a-f0-9-]{36}$/.test(launchId) ||
+				!["codex", "claude-code"].includes(client)
+			) {
+				process.exitCode = 2;
+				return true;
+			}
+			const { runHandoffSupervisor } = await import("../runtime/handoff.mjs");
+			await runHandoffSupervisor(launchId, client, server);
+			return true;
+		}
+		const { runHandoffManagerCommand, runHandoffMoveCommand, runHandoffTaskCommand } = await import(
 			"../runtime/handoff-move-command.mjs"
 		);
 		const { worktreeHookAnalysis } = await import("./local-host.js");
@@ -410,9 +426,11 @@ async function runSubcommand(args: string[]): Promise<boolean> {
 			viaLauncher: Boolean(launcherInfo()),
 		};
 		process.exitCode =
-			args[1] === "tasks"
-				? await runHandoffTaskCommand(args.slice(2), deps)
-				: await runHandoffMoveCommand(args.slice(1), deps);
+			args[1] === "manager"
+				? await runHandoffManagerCommand(args.slice(2), deps)
+				: args[1] === "tasks"
+					? await runHandoffTaskCommand(args.slice(2), deps)
+					: await runHandoffMoveCommand(args.slice(1), deps);
 		return true;
 	}
 	if (args[0] === "design") {

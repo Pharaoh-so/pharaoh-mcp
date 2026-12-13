@@ -86,6 +86,7 @@ function installationPaths(installation, home, create = false) {
 	}
 	const name = `${installation}.json`;
 	return {
+		installation,
 		directory,
 		name,
 		catalog: join(directory, name),
@@ -183,7 +184,7 @@ function readCatalog(paths) {
 	}
 	const catalog = JSON.parse(bytes.toString("utf8"));
 	if (
-		![1, 2, 3].includes(catalog?.version) ||
+		![1, 2, 3, 4].includes(catalog?.version) ||
 		!Number.isSafeInteger(catalog.sequence) ||
 		catalog.sequence < 0 ||
 		(catalog.installationRef !== undefined && !token(catalog.installationRef, OPAQUE_ID)) ||
@@ -531,6 +532,7 @@ export function admitHandoff(
 		const tasks = scopedTasks(catalog, paths);
 		const task = tasks.find((candidate) => candidate.id === taskId);
 		if (!task || !available(catalog, paths, task)) return { status: "missing" };
+		if (task.runningAt) return { status: "stale" };
 		const writer = writerFor(task);
 		const previous = turnOwner(tasks, turnRef);
 		if (
@@ -559,14 +561,14 @@ export function admitHandoff(
 // Its opaque ID must still prevent a second admission. Never compact reservations.
 function compactSettled(paths, catalog, now) {
 	const remember = (id) => {
-		catalog.version = 3;
+		catalog.version = Math.max(3, catalog.version);
 		catalog.erased ??= {};
 		catalog.erased[replayKey(paths.scopeDigest, "receipt:" + id)] = true;
 	};
 	for (const task of scopedTasks(catalog, paths)) {
 		const ids = Object.keys(task.receipts ?? {});
 		if (ids.length <= MAX_RECENT_EVENTS && !task.receiptGroups) continue;
-		catalog.version = 3;
+		catalog.version = Math.max(3, catalog.version);
 		task.receiptGroups ??= [];
 		const groups = task.receiptGroups;
 		for (const id of ids.slice(0, Math.max(0, ids.length - MAX_RECENT_EVENTS))) {
@@ -644,7 +646,7 @@ export function committedHandoffEdit(
 	}
 }
 
-function refreshCheckpoint(paths, catalog, task, input, checkpoint) {
+function refreshCheckpoint(paths, catalog, task, input, checkpoint, persist = writeCatalog) {
 	if (!active(task) || task.snoozedUntil > Date.now()) return { status: "retired" };
 	if (task.legacyWriter || (isImport(task) && !task.writer)) return { status: "stale" };
 	const writer = writerFor(task);
@@ -661,13 +663,13 @@ function refreshCheckpoint(paths, catalog, task, input, checkpoint) {
 		recordEditReceipt(task, input, current.pin);
 		recordCursor(task, input);
 		recordTurn(task, input.turnRef, input.cardCursor);
-		return writeCatalog(paths, catalog) ? receipt("unchanged", task) : { status: "limit" };
+		return persist(paths, catalog) ? receipt("unchanged", task) : { status: "limit" };
 	}
 	if (input.cursor === task.observedCursor) return { status: "stale" };
-	return appendCheckpoint(paths, catalog, task, input, checkpoint, key);
+	return appendCheckpoint(paths, catalog, task, input, checkpoint, key, persist);
 }
 
-function appendCheckpoint(paths, catalog, task, input, checkpoint, key) {
+function appendCheckpoint(paths, catalog, task, input, checkpoint, key, persist = writeCatalog) {
 	const now = Date.now();
 	saveTaskMeta(key, task, input, JSON.parse(checkpoint));
 	if (input.links) validateAncestry(key, scopedTasks(catalog, paths), task);
@@ -693,7 +695,7 @@ function appendCheckpoint(paths, catalog, task, input, checkpoint, key) {
 	recordEditReceipt(task, input, revision.pin);
 	recordCursor(task, input);
 	recordTurn(task, input.turnRef, input.cardCursor);
-	return writeCatalog(paths, catalog) ? receipt("saved", task) : { status: "limit" };
+	return persist(paths, catalog) ? receipt("saved", task) : { status: "limit" };
 }
 
 function draftAuthority(tasks, reservations, { expected, sessionRef, turnRef, origin, grantRef }) {
@@ -709,6 +711,7 @@ function draftAuthority(tasks, reservations, { expected, sessionRef, turnRef, or
 	const task = tasks.find((task) => task.id === expected.taskId);
 	if (
 		!task ||
+		task.runningAt ||
 		!active(task) ||
 		task.snoozedUntil > Date.now() ||
 		task.legacyWriter ||
@@ -938,6 +941,7 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 			return { status: "stale" };
 		if (input.taskId) {
 			const task = tasks.find(({ id }) => id === input.taskId);
+			if (task?.runningAt) return { status: "stale" };
 			return task && (!admitted || admitted === task)
 				? refreshCheckpoint(paths, catalog, task, input, checkpoint)
 				: { status: "missing" };
@@ -1127,6 +1131,7 @@ export function activeHandoffTask(
 		const tasks = projected(readCatalog(paths), paths).filter(
 			(item) =>
 				active(item) &&
+				!item.runningAt &&
 				!item.snoozedUntil &&
 				(!isImport(item) || item.writer) &&
 				(!taskId || item.id === taskId) &&
@@ -1275,6 +1280,7 @@ export function continueHandoff(
 		const match = selectTask(tasks, pin);
 		if (!match) return { status: "missing" };
 		const { task, revision } = match;
+		if (task.runningAt) return { status: "assigned" };
 		if (!available(catalog, paths, task, now)) return { status: "retired" };
 		const admitted = turnOwner(tasks, turnRef);
 		if ((admitted && admitted !== task) || revision !== task.revisions[0])
@@ -1388,7 +1394,7 @@ export function handoffRetirementTarget(scope, reference, { home = homedir() } =
 	try {
 		const paths = storePaths(scope, home);
 		const task = retirementTask(scopedTasks(readCatalog(paths), paths), reference);
-		return task && !task.retiredAt
+		return task && !task.retiredAt && !task.parkedAt && !task.runningAt
 			? { pin: task.revisions[0].pin, writerRef: writerFor(task).ref }
 			: undefined;
 	} catch {
@@ -1397,7 +1403,15 @@ export function handoffRetirementTarget(scope, reference, { home = homedir() } =
 }
 
 /** Tombstone the exact task atomically. Retained pins record retirement without keeping payloads. */
-export function retireHandoff(scope, taskId, { home = homedir(), observed, sessionRef } = {}) {
+export function retireHandoff(scope, taskId, options = {}) {
+	return endHandoff(scope, taskId, options, false);
+}
+
+export function finishHandoff(scope, taskId, options) {
+	return endHandoff(scope, taskId, options, true);
+}
+
+function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, finish) {
 	if (!token(taskId, OPAQUE_ID)) return { status: "missing" };
 	return updateStore(scope, home, (paths, catalog) => {
 		const tasks = scopedTasks(catalog, paths);
@@ -1419,13 +1433,22 @@ export function retireHandoff(scope, taskId, { home = homedir(), observed, sessi
 				(!token(sessionRef, DIGEST) || (task.writer && writerFor(task).sessionRef !== sessionRef)))
 		)
 			return { status: "stale" };
+		if (finish) {
+			if (task.archivedAt) return { status: "stale" };
+			if (!observed || !token(sessionRef, DIGEST) || writerFor(task).sessionRef !== sessionRef)
+				return { status: "stale" };
+			if (task.finishedAt) return { status: "finished" };
+			markFinished(task);
+			const status = commitChanges(paths, catalog, task.finishedAt, () => true);
+			return { status: status === "ok" ? "finished" : status };
+		}
 		const sequence = catalog.sequence + 1;
 		if (!Number.isSafeInteger(sequence)) return { status: "limit" };
 		catalog.sequence = sequence;
 		catalog.pendingRetirements ??= {};
 		catalog.pendingRetirements[paths.scopeDigest] = { group: paths.groupDigest, sequence };
 		catalog.reservations = catalog.reservations?.filter((row) => row.taskId !== task.id);
-		erase(catalog, task, sequence);
+		erase(paths, catalog, task, sequence);
 		trimRetired(catalog);
 		return writeCatalog(paths, catalog) ? { status: "retired" } : { status: "limit" };
 	});
@@ -1544,7 +1567,7 @@ function saveTaskMeta(key, task, input, checkpoint) {
 function blockers(tasks) {
 	const closed = new Set(
 		tasks
-			.filter((t) => t.finishedAt)
+			.filter((t) => t.finishedAt && t.liveVerifiedAt)
 			.map((t) => t.protection?.identity)
 			.filter(Boolean),
 	);
@@ -1608,7 +1631,7 @@ function applyAging(paths, catalog, now) {
 		}
 		if (!due(task, catalog, protectedIds, now)) continue;
 		task.archivedAt = now;
-		catalog.version = 3;
+		catalog.version = Math.max(3, catalog.version);
 		pendingMembership(paths, catalog);
 	}
 }
@@ -1629,9 +1652,27 @@ function replayKey(scope, origin) {
 function erased(catalog, paths, origin) {
 	return origin && Object.hasOwn(catalog.erased ?? {}, replayKey(paths.scopeDigest, origin));
 }
-function erase(catalog, task, sequence) {
-	// The tombstone drops the original replay key. Only v3 understands its digest.
-	catalog.version = 3;
+function managerContext(paths) {
+	return Buffer.from(JSON.stringify(["handoff-manager-v1", paths.installation]));
+}
+
+function erase(paths, catalog, task, sequence) {
+	// Old clients must not replay a deleted task or rewrite a manager ledger.
+	catalog.version = Math.max(3, catalog.version);
+	if (catalog.manager) {
+		const key = readKey(paths);
+		const context = managerContext(paths);
+		const manager = JSON.parse(openPayload(key, context, catalog.manager));
+		if (manager.prepared)
+			manager.prepared = manager.prepared.filter(
+				(plan) =>
+					!plan.taskIds?.includes(task.id) &&
+					!plan.dispatch.selection.some((row) => task.revisions.some((r) => r.pin === row.pin)),
+			);
+		for (const run of manager.runs)
+			run.assignments = run.assignments.filter((assignment) => assignment.id !== task.id);
+		catalog.manager = sealPayload(key, context, JSON.stringify(manager));
+	}
 	if (task.origin) {
 		catalog.erased ??= {};
 		catalog.erased[replayKey(task.scope, task.origin)] = true;
@@ -1661,7 +1702,7 @@ function commitChanges(paths, catalog, now, current) {
 	)
 		return "limit";
 	pendingMembership(paths, catalog);
-	catalog.version = 3;
+	catalog.version = Math.max(3, catalog.version);
 	catalog.sequence++;
 	trimRetired(catalog);
 	if (!current()) return "unavailable";
@@ -1674,6 +1715,11 @@ function resultContext(task) {
 	);
 }
 
+function markFinished(task) {
+	task.finishedAt = Date.now();
+	task.closureId = opaqueId();
+}
+
 /** Manager-only closure. Finishing records no claim about publication. */
 export function closeHandoffTask(scope, { taskId, pin, writerRef }, { home = homedir() } = {}) {
 	return updateStore(scope, home, (paths, catalog) => {
@@ -1681,6 +1727,7 @@ export function closeHandoffTask(scope, { taskId, pin, writerRef }, { home = hom
 		if (
 			!task ||
 			task.retiredAt ||
+			task.runningAt ||
 			task.parkedAt ||
 			task.archivedAt ||
 			!token(writerRef, OPAQUE_ID) ||
@@ -1690,8 +1737,7 @@ export function closeHandoffTask(scope, { taskId, pin, writerRef }, { home = hom
 			return { status: "stale" };
 		if (task.finishedAt) return { status: "finished", closureId: task.closureId };
 		if (catalog.reservations?.some((row) => row.taskId === taskId)) return { status: "busy" };
-		task.finishedAt = Date.now();
-		task.closureId = opaqueId();
+		markFinished(task);
 		const status = commitChanges(paths, catalog, task.finishedAt, () => true);
 		return status === "ok" ? { status: "finished", closureId: task.closureId } : { status };
 	});
@@ -1703,25 +1749,52 @@ export function recordHandoffResultReceipt(
 	{ taskId, closureId, result },
 	{ home = homedir() } = {},
 ) {
+	return updateStore(scope, home, (paths, catalog) => {
+		const task = scopedTasks(catalog, paths).find((task) => task.id === taskId);
+		const prior = task?.result;
+		const status = recordResult(paths, catalog, task, closureId, result);
+		if (status.status !== "recorded" || prior === task.result) return status;
+		return { status: writeCatalog(paths, catalog) ? "recorded" : "limit" };
+	});
+}
+
+function recordResult(paths, catalog, task, closureId, result) {
 	if (
 		!plain(result?.summary, 280) ||
 		(result.reference !== undefined && !plain(result.reference, 240))
 	)
 		return { status: "invalidated" };
-	return updateStore(scope, home, (paths, catalog) => {
-		const task = scopedTasks(catalog, paths).find((task) => task.id === taskId);
-		if (!task?.finishedAt || !token(closureId, OPAQUE_ID) || closureId !== task.closureId)
-			return { status: "stale" };
-		const key = readKey(paths);
-		const payload = JSON.stringify({ summary: result.summary, reference: result.reference });
-		if (task.result)
-			return {
-				status:
-					openPayload(key, resultContext(task), task.result) === payload ? "recorded" : "stale",
-			};
-		task.result = sealPayload(key, resultContext(task), payload);
-		return { status: writeCatalog(paths, catalog) ? "recorded" : "limit" };
+	if (!task?.finishedAt || !token(closureId, OPAQUE_ID) || closureId !== task.closureId)
+		return { status: "stale" };
+	const key = readKey(paths);
+	const stages = ["local_commit", "merged", "published", "live_verified"];
+	const staged = result.stage !== undefined || result.operationId !== undefined;
+	if (
+		staged &&
+		(!stages.includes(result.stage) || !token(result.operationId, OPAQUE_ID) || !result.reference)
+	)
+		return { status: "invalidated" };
+	const payload = JSON.stringify({
+		summary: result.summary,
+		reference: result.reference,
+		stage: result.stage,
+		operationId: result.operationId,
 	});
+	if (task.result) {
+		const previous = openPayload(key, resultContext(task), task.result);
+		if (previous === payload) return { status: "recorded" };
+		const prior = JSON.parse(previous);
+		if (
+			!staged ||
+			prior.operationId !== result.operationId ||
+			stages.indexOf(prior.stage) >= stages.indexOf(result.stage)
+		)
+			return { status: "stale" };
+	}
+	if (staged) catalog.version = 4;
+	if (result.stage === "live_verified") task.liveVerifiedAt = Date.now();
+	task.result = sealPayload(key, resultContext(task), payload);
+	return { status: "recorded" };
 }
 
 function taskState(task) {
@@ -1810,6 +1883,39 @@ function deletionToken(key, version, request, now) {
 }
 
 /** One locked snapshot for both catalog adapters. Pins are never upgraded implicitly. */
+function catalogVersion(key, paths, catalog, tasks, head, generation, canOpen) {
+	return authTag(
+		key,
+		"tasks",
+		paths.scopeDigest,
+		head,
+		generation,
+		canOpen,
+		tasks.map((task) => {
+			const state = taskState(task);
+
+			return [
+				task.id,
+				task.revisions[0].pin,
+				task.writer,
+				task.legacyWriter,
+				task.runningAt,
+				task.meta,
+				task.protection,
+				task.result,
+				task.progressAt,
+				task.graceAt,
+				task.pinned,
+				task.snoozedUntil,
+				task.finishedAt,
+				task.changedAt,
+				state,
+			];
+		}),
+		catalog.reservations?.filter((row) => row.scope === paths.scopeDigest) ?? [],
+	);
+}
+
 export function catalogHandoff(scope, request, { home, generation, head, canOpen, current }) {
 	const response = updateStore(scope, home, (paths, catalog) => {
 		if (!current() || !generation || !head || typeof canOpen !== "boolean")
@@ -1822,36 +1928,8 @@ export function catalogHandoff(scope, request, { home, generation, head, canOpen
 			);
 			const counts = { ready: 0, later: 0, archived: 0, finished: 0 };
 			const states = Object.keys(counts);
-			const version = authTag(
-				key,
-				"tasks",
-				paths.scopeDigest,
-				head,
-				generation,
-				canOpen,
-				tasks.map((task) => {
-					const state = taskState(task);
-					counts[state]++;
-					return [
-						task.id,
-						task.revisions[0].pin,
-						task.writer,
-						task.legacyWriter,
-						task.runningAt,
-						task.meta,
-						task.protection,
-						task.result,
-						task.progressAt,
-						task.graceAt,
-						task.pinned,
-						task.snoozedUntil,
-						task.finishedAt,
-						task.changedAt,
-						state,
-					];
-				}),
-				catalog.reservations?.filter((row) => row.scope === paths.scopeDigest) ?? [],
-			);
+			for (const task of tasks) counts[taskState(task)]++;
+			const version = catalogVersion(key, paths, catalog, tasks, head, generation, canOpen);
 			tasks.sort(
 				(a, b) =>
 					states.indexOf(taskState(a)) - states.indexOf(taskState(b)) ||
@@ -1874,7 +1952,7 @@ export function catalogHandoff(scope, request, { home, generation, head, canOpen
 			};
 		const summarize = (task) => taskSummary(key, task, catalog);
 		if (action === "list") {
-			if (catalog.version !== 3) {
+			if (catalog.version < 3) {
 				summary.migrationRequired = true;
 				summary.message = migrationNotice;
 			}
@@ -1915,7 +1993,8 @@ export function catalogHandoff(scope, request, { home, generation, head, canOpen
 				})),
 			};
 		}
-		if (selected.some((task) => busy(catalog, task) && !task.finishedAt)) return blocked();
+		if (selected.some((task) => task.runningAt || (busy(catalog, task) && !task.finishedAt)))
+			return blocked();
 		if (action === "delete") {
 			const confirmation = deletionToken(key, version, request, now);
 			if (!request.confirmation)
@@ -1945,7 +2024,7 @@ export function catalogHandoff(scope, request, { home, generation, head, canOpen
 			task.changedAt = catalog.sequence + 1;
 			switch (action) {
 				case "delete":
-					erase(catalog, task, catalog.sequence + 1);
+					erase(paths, catalog, task, catalog.sequence + 1);
 					break;
 				case "restore":
 					delete task.archivedAt;
@@ -1979,4 +2058,444 @@ export function catalogHandoff(scope, request, { home, generation, head, canOpen
 		};
 	});
 	return ["busy", "invalidated"].includes(response.status) ? { status: "unavailable" } : response;
+}
+
+/** A local routing check keeps unmanaged interruptions free of authority requests.
+ * The following hook must still authenticate both scopes before recording anything. */
+export function hasNativeManagerSession(installation, { home, destination, client, sessionRef }) {
+	try {
+		const paths = installationPaths(installation, home);
+		const ledger = readManagerLedger(paths);
+		return (
+			ledger?.runs.some((run) =>
+				run.assignments.some(
+					(a) =>
+						!a.released &&
+						a.expectedSession === sessionRef &&
+						a.destination === destination &&
+						a.provider === (client === "claude-code" ? "claude" : client),
+				),
+			) === true
+		);
+	} catch {
+		return false;
+	}
+}
+
+function readManagerLedger(paths) {
+	const { manager } = readCatalog(paths);
+	return manager
+		? JSON.parse(openPayload(readKey(paths), managerContext(paths), manager))
+		: undefined;
+}
+
+/** Locate the single reservation in a verified destination. A match only locates
+ * the origin; its current consent, native binding and writer are checked again at use. */
+export function nativeManagerRoute(scope, { home, destination, client, sessionRef }) {
+	try {
+		const paths = storePaths(scope, home);
+		const ledger = readManagerLedger(paths);
+		if (!ledger) return;
+		const assignments = ledger.runs.flatMap((run) => run.assignments);
+		if (
+			assignments.some(
+				(a) => a.expectedSession === sessionRef && (a.released || a.destination !== destination),
+			)
+		)
+			return { status: "denied" };
+		const matches = assignments.filter((a) => !a.released && a.destination === destination);
+		if (!matches.length) return;
+		if (matches.length !== 1) return { status: "denied" };
+		const a = matches[0];
+		if (
+			!a.originScope ||
+			scopeKeys(a.originScope).groupDigest !== paths.groupDigest ||
+			a.provider !== (client === "claude-code" ? "claude" : client) ||
+			!a.spawnAdmitted
+		)
+			return { status: "denied" };
+		if (!a.expectedSession) return { status: "starting" };
+		if (a.expectedSession !== sessionRef) return { status: "denied" };
+		return {
+			status: "bound",
+			origin: a.origin,
+			originScope: a.originScope,
+			originBaseline: a.originBaseline,
+			destinationBranch: a.branch,
+			launchId: a.launchId,
+			generation: a.generation,
+			consentGeneration: a.consentGeneration,
+			head: a.head,
+			destinationIdentity: a.destinationIdentity,
+		};
+	} catch (error) {
+		if (error.code !== "ENOENT") return { status: "denied" };
+	}
+}
+
+/** The enclosing checkout consent lock is acquired first. Callback writes are
+ * discarded on throw, revocation, size overflow, or a failed atomic rename. */
+export function withHandoffManagerState(scope, options, write, operation) {
+	const { home, generation, current, canOpen } = options;
+	if (!generation || canOpen !== true || !current())
+		throw new Error("manager authority unavailable");
+	const paths = storePaths(scope, home, write);
+	const result = withLocalStateLock(paths.directory, paths.name, () => {
+		const catalog = readCatalog(paths);
+		const key = readKey(paths, write);
+		const context = managerContext(paths);
+		const state = catalog.manager
+			? JSON.parse(openPayload(key, context, catalog.manager))
+			: { runs: [] };
+		const authority = authTag(key, "manager", paths.scopeDigest, generation);
+		const task = (id) =>
+			scopedTasks(catalog, paths).find((item) => item.id === id && !item.retiredAt);
+		const owns = (run, a) => {
+			const item = task(a.id);
+			return (
+				state.runs.includes(run) &&
+				run.assignments.includes(a) &&
+				run.authority === authority &&
+				item?.managerLaunch === a.launchId &&
+				item.managerGeneration === a.generation
+			);
+		};
+		const advanceGeneration = (item) => {
+			const next = (item.managerGeneration ?? 0) + 1;
+			if (!Number.isSafeInteger(next)) throw new Error("invalid writer generation");
+			item.managerGeneration = next;
+			return next;
+		};
+		const access = {
+			authority,
+			task,
+			title: (item) => item && taskSummary(key, item, catalog).title,
+			currentGrant: (grant) => grant.authority === authority && current(),
+			validate: (entry, grant) => {
+				const tasks = projected(catalog, paths).filter((item) => !item.retiredAt && !item.parkedAt);
+				const item = task(entry.id);
+				if (!item || item.revisions[0].pin !== entry.pin) return false;
+				if (!item.finishedAt) {
+					const { baseline } = openRevision(paths, item, item.revisions[0]).checkpoint;
+					if (
+						baseline?.worktreeId !== scope.checkout ||
+						baseline.branch !== scope.branch ||
+						baseline.head !== options.head ||
+						entry.head !== options.head
+					)
+						return false;
+				}
+				return (
+					grant.version ===
+						catalogVersion(key, paths, catalog, tasks, options.head, generation, canOpen) &&
+					task(entry.id)?.revisions[0].pin === entry.pin &&
+					current()
+				);
+			},
+			snoozed: (item) => item.snoozedUntil > Date.now(),
+			verifiedResult: (item) => {
+				if (!item?.finishedAt || !item.result || !item.liveVerifiedAt) return null;
+				const receipt = taskSummary(key, item, catalog).result;
+				return receipt?.stage === "live_verified" && token(receipt.operationId, OPAQUE_ID)
+					? receipt
+					: null;
+			},
+			dependencyResult: (id) => {
+				const candidates = scopedTasks(catalog, paths).filter(
+					(item) => !item.retiredAt && (readTaskMeta(key, item).links?.logicalId ?? item.id) === id,
+				);
+				return candidates.length === 1 && Boolean(access.verifiedResult(candidates[0]));
+			},
+			pendingExternal: (item) => {
+				if (!item?.finishedAt || access.verifiedResult(item)) return null;
+				const receipt = item.result && taskSummary(key, item, catalog).result;
+				return {
+					stage: receipt?.stage ?? "finished",
+					operationId: receipt?.operationId ?? item.closureId,
+					...(receipt?.stage === "local_commit" && {
+						reference: receipt.reference,
+						summary: receipt.summary,
+					}),
+				};
+			},
+			reserveWriter(run, a) {
+				const item = task(a.id);
+				if (
+					!write ||
+					run.authority !== authority ||
+					!item ||
+					!available(catalog, paths, item) ||
+					item.protection?.waiting ||
+					busy(catalog, item) ||
+					item.revisions[0].pin !== a.pin ||
+					item.writer?.ref !== a.writer
+				)
+					return false;
+				const meta = readTaskMeta(key, item);
+				const links = validateLinks(meta.links);
+				a.groupId = links.groupId ?? authTag(key, "manager-group", run.authority, run.id);
+				a.logicalId = links.logicalId ?? item.id;
+				if (links.parentId && a.parent !== links.parentId) return false;
+				meta.links = validateLinks({
+					...links,
+					parentId: a.parent,
+					logicalId: a.logicalId,
+					groupId: a.groupId,
+				});
+				item.meta = sealPayload(key, metaContext(item), JSON.stringify(meta));
+				validateAncestry(key, scopedTasks(catalog, paths), item);
+				a.originScope = structuredClone(scope);
+				a.originBaseline = a.baseline;
+				a.priorWriter = structuredClone(writerFor(item));
+				a.consentGeneration = generation;
+				a.generation = advanceGeneration(item);
+				item.managerLaunch = a.launchId;
+				item.runningAt = Date.now();
+				return true;
+			},
+			recordInterruption(run, source) {
+				if (!write || !owns(run, source)) throw new Error("Interruption owner changed");
+				const interruptionId = authTag(key, "manager-interruption", run.id, source.launchId);
+				for (const a of run.assignments) {
+					if (!owns(run, a) || a.released) continue;
+					const item = task(a.id);
+					const meta = readTaskMeta(key, item);
+					a.interruptionId = interruptionId;
+					meta.links = { ...validateLinks(meta.links), interruptionId };
+					item.meta = sealPayload(key, metaContext(item), JSON.stringify(meta));
+				}
+			},
+			releaseUnstarted(run, a) {
+				if (!write || !owns(run, a) || a.spawnAdmitted) return false;
+				const item = task(a.id);
+				advanceGeneration(item);
+				delete item.managerLaunch;
+				delete item.runningAt;
+				return true;
+			},
+			expectSession(run, a, sessionRef) {
+				if (
+					!write ||
+					!current() ||
+					!owns(run, a) ||
+					run.paused ||
+					a.exit ||
+					a.released ||
+					!token(sessionRef, DIGEST) ||
+					(a.expectedSession && a.expectedSession !== sessionRef) ||
+					state.runs.some((candidate) =>
+						candidate.assignments.some(
+							(other) => other !== a && other.expectedSession === sessionRef,
+						),
+					) ||
+					(!a.expectedSession &&
+						catalog.tasks.some(
+							(item) =>
+								item.writer?.sessionRef === sessionRef ||
+								item.revisions.some((r) => r.sessionRef === sessionRef),
+						))
+				)
+					return false;
+				a.expectedSession = sessionRef;
+				return true;
+			},
+			bindWriter(run, a, event) {
+				if (
+					!write ||
+					!owns(run, a) ||
+					event.session !== a.expectedSession ||
+					!token(event.session, DIGEST) ||
+					options.verifyEvent?.(a, event) !== true
+				)
+					return false;
+				const item = task(a.id);
+				if (a.session)
+					return (
+						a.session === event.session &&
+						item.writer?.sessionRef === a.session &&
+						item.writer.ref === a.managedWriter
+					);
+				a.managedWriter = opaqueId();
+				item.writer = { sessionRef: event.session, ref: a.managedWriter, claimedPin: a.pin };
+				return true;
+			},
+			supervisorAuthorized: (launchId) =>
+				current() &&
+				options.supervisorAuthorized?.(launchId) === true &&
+				state.runs.some(
+					(run) =>
+						run.authority === authority &&
+						run.assignments.some((a) => a.launchId === launchId && owns(run, a)),
+				),
+			verifyEvent: (run, a, event) =>
+				write &&
+				owns(run, a) &&
+				(event.kind !== "opened" ||
+					(a.deliveredPin === event.pin && a.session === event.session)) &&
+				options.verifyEvent?.(a, event) === true &&
+				current(),
+			reviewedSettlement: (run, a, event) =>
+				owns(run, a) && options.reviewedSettlement?.(a, event) === true,
+			transferWriter(run, a, event) {
+				if (
+					!write ||
+					!owns(run, a) ||
+					options.reviewedSettlement?.(a, event) !== true ||
+					!a.exit ||
+					!run.paused ||
+					a.operations.some((op) => !op.receipt) ||
+					catalog.reservations?.some((row) => row.taskId === a.id)
+				)
+					return false;
+				const item = task(a.id);
+				if (!token(a.priorWriter?.sessionRef, DIGEST) || item.revisions[0].pin !== a.currentPin)
+					return false;
+				const writer = writerFor(item);
+				if (
+					writer.sessionRef !== (a.session ?? a.priorWriter.sessionRef) ||
+					writer.ref !== (a.session ? a.managedWriter : a.priorWriter.ref)
+				)
+					return false;
+				if (event.finish) {
+					if (!a.opened || !a.session || item.finishedAt) return false;
+					markFinished(item);
+					a.resultClosure = item.closureId;
+
+					const local = options.localCommit?.(a);
+					if (
+						local &&
+						recordResult(paths, catalog, item, item.closureId, {
+							operationId: item.closureId,
+							stage: "local_commit",
+							reference: local,
+							summary: "Local commit contains the observed edit.",
+						}).status !== "recorded"
+					)
+						throw new Error("Local result could not be recorded");
+					pendingMembership(paths, catalog);
+					if (!Number.isSafeInteger(++catalog.sequence)) throw new Error("Catalog limit");
+				}
+				item.writer = { sessionRef: a.priorWriter.sessionRef, ref: opaqueId() };
+				advanceGeneration(item);
+				delete item.managerLaunch;
+				delete item.runningAt;
+				return true;
+			},
+			settleOrigin(a, op, event) {
+				if (
+					!state.runs.some((run) => owns(run, a)) ||
+					!a.operations.includes(op) ||
+					op.id !== event.operationId ||
+					op.session !== event.session
+				)
+					return;
+				const item = task(a.id);
+				if (
+					!write ||
+					options.verifyEvent?.(a, event) !== true ||
+					!item ||
+					item.managerLaunch !== a.launchId ||
+					op.pin !== item.revisions[0].pin ||
+					op.baseline !== a.baseline ||
+					!token(event.afterBaseline, DIGEST) ||
+					!token(event.operationId, DIGEST)
+				)
+					return;
+				const prior = writerFor(item);
+				if (prior.sessionRef !== a.session || prior.ref !== a.managedWriter) return;
+				const input = {
+					sessionRef: prior.sessionRef,
+					writerRef: prior.ref,
+					expectedPin: op.pin,
+					taskId: item.id,
+					receiptId: event.operationId,
+					turnRef: event.turnRef,
+					cursor: item.observedCursor + 1,
+					checkpoint: event.checkpoint,
+					progress: true,
+				};
+				const checkpoint = checkpointInput(input);
+				if (Buffer.byteLength(checkpoint) > MAX_CHECKPOINT) return;
+				// The outer manager transaction commits the exact revision and its receipt together.
+				const result = refreshCheckpoint(paths, catalog, item, input, checkpoint, () => true);
+				if (!["saved", "unchanged"].includes(result.status)) return;
+				return {
+					taskId: item.id,
+					previousPin: op.pin,
+					pin: result.pin,
+					baseline: event.afterBaseline,
+				};
+			},
+			openOrigin(run, a, event) {
+				if (
+					!write ||
+					!owns(run, a) ||
+					run.paused ||
+					a.exit ||
+					!a.spawnAdmitted ||
+					a.session !== event.session ||
+					a.destination !== event.destination ||
+					a.generation !== event.generation ||
+					a.id !== event.taskId ||
+					options.verifyEvent?.(a, event) !== true ||
+					!current()
+				)
+					throw new Error("private delivery denied");
+				const item = task(a.id);
+				if (item.revisions[0].pin !== event.pin || a.pin !== event.pin)
+					throw new Error("stale manager pin");
+				const opened = openRevision(paths, item, item.revisions[0]);
+				a.deliveredPin = opened.pin;
+				return { taskId: opened.taskId, pin: opened.pin, checkpoint: opened.checkpoint };
+			},
+			canLaunch: (run, a) =>
+				owns(run, a) &&
+				!task(a.id).protection?.waiting &&
+				task(a.id).revisions[0].pin === a.pin &&
+				current(),
+		};
+		if (!current()) throw new Error("manager authority expired");
+		const value = operation(state, access);
+		if (value && typeof value.then === "function")
+			throw new Error("manager transaction must be synchronous");
+		if (!current()) throw new Error("manager authority expired");
+		if (write) {
+			catalog.manager = sealPayload(key, context, JSON.stringify(state));
+			catalog.version = 4;
+			if (!writeCatalog(paths, catalog)) throw new Error("manager ledger full");
+		}
+		return { value };
+	});
+	if (!result)
+		throw Object.assign(new Error("manager ledger busy"), { code: "HANDOFF_STORE_BUSY" });
+	return result.value;
+}
+
+/** Hold the writer fence until the synchronous move effect has completed. */
+export function withHandoffMoveOwnership(
+	scope,
+	pin,
+	operation,
+	{ home = homedir(), observed } = {},
+) {
+	const paths = storePaths(scope, home);
+	return withLocalStateLock(paths.directory, paths.name, () => {
+		const match = selectTask(scopedTasks(readCatalog(paths), paths), pin);
+		if (
+			!match ||
+			!active(match.task) ||
+			match.task.runningAt ||
+			match.task.managerLaunch ||
+			match.task.snoozedUntil > Date.now()
+		)
+			return;
+		if (
+			observed &&
+			(match.task.id !== observed.taskId ||
+				match.task.revisions[0].pin !== observed.currentPin ||
+				writerFor(match.task).ref !== observed.writerRef)
+		)
+			return;
+		return { value: operation() };
+	});
 }
