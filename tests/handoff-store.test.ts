@@ -4,23 +4,29 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { encodePortableBrief, newPortableSalt } from "../project-memory/handoff-portable.mjs";
 import {
 	acknowledgeHandoffManifest,
 	acknowledgeLegacyHandoffManifest,
 	activeHandoffTask,
+	admitHandoff,
+	closeHandoffTask,
 	continueHandoff,
 	describeHandoff,
 	discardHandoffReservations,
+	finishHandoff,
+	type HandoffWriterReview,
 	handoffDraftCipher,
 	handoffManifest,
 	handoffRetirementPending,
 	importHandoff,
+	initializeHandoffDraft,
 	legacyHandoffManifest,
 	localHandoffTaskIds,
 	openHandoff,
 	reconcileLegacyHandoff,
+	recoverHandoffWriter,
 	reserveHandoffEdit,
 	retireHandoff,
 	saveHandoff,
@@ -658,6 +664,269 @@ const checkpoint = {
 	automatic: true,
 	observedChanges: [{ path: "sample.ts", change: "modified" }],
 };
+
+const id = (character: string) => character.repeat(64);
+const proof = { digest: id("f"), paths: 1, changes: [] };
+const goalRef = id("1");
+function stoppedWriter(
+	imported = false,
+	gaps?: ReturnType<typeof portableImport>["baseline"]["gaps"],
+) {
+	const input = portableImport();
+	if (gaps) input.baseline = { ...input.baseline, gaps };
+	const checkpoint = { automatic: true, goalRef, baseline: input.baseline };
+	const original = imported
+		? saveImport(input)
+		: saveChecked({ sessionRef: sender, cursor: 0, checkpoint });
+	let { pin } = original;
+	const head = input.brief.head;
+	const selectHead = (sessionRef: string, turn: string) => {
+		const open = openHandoff(scope, { home, pin });
+		if (open.status !== "available") throw new Error("Missing fixture");
+		const observed = { taskId: original.taskId, writerRef: open.writerRef };
+		const choice = select({ ...original, pin }, sessionRef, id(turn));
+		return { ...choice, head, observed, ...(imported && { claimImport: () => true }) };
+	};
+	const selection = selectHead(receiver, turnRef[0]);
+	const grant = claimed(selection);
+	const options = { home, head, generation: "fixture", current: () => true };
+	const recover = (review?: HandoffWriterReview, editProof = () => proof) => {
+		const result = recoverHandoffWriter(scope, { pin, review }, { ...options, editProof });
+		if (result.status === "recovered") pin = result.pin;
+		return result;
+	};
+	const review = (scan?: () => typeof proof) => {
+		const result = recover(undefined, scan);
+		if (result.status !== "review") throw new Error(`Missing review: ${result.status}`);
+		onTestFinished(result.review.close);
+		return result.review;
+	};
+	return { original, input, grant, selection, selectHead, recover, review };
+}
+
+const fresh = id("e");
+const winner = id("f");
+const kinds = [false, true];
+it.each(kinds)("recovers a stopped writer and fences prior chats (import %s)", (imported) => {
+	const sibling = saveTask();
+	const { original, input, grant, selection, selectHead, recover, review } =
+		stoppedWriter(imported);
+	const { pin, taskId } = original;
+	const retry = (pin: string) =>
+		expect(importHandoff(scope, input, { home })).toEqual({ status: "unchanged", taskId, pin });
+	const loser = () => resume(selectHead(fresh, "2"));
+	expect(loser()).toMatchObject({ status: "assigned", recoverable: true });
+	if (imported) retry(pin);
+	const aged = readCatalog();
+	aged.tasks[1].progressAt = 1;
+	writeFileSync(catalogPath(), JSON.stringify(aged));
+	const version = review();
+	expect(readCatalog()).toEqual(aged);
+	expect(recover(version).status).toBe("recovered");
+	expect(recover(version).status).not.toBe("recovered");
+	const after = readCatalog();
+	expect(after.version).toBe(6);
+	expect(after.tasks[0]).toEqual(aged.tasks[0]);
+	const task = after.tasks[1];
+	expect(task).toMatchObject({ id: taskId, progressAt: 1 });
+	expect(task.revisions).toHaveLength(1);
+	const currentPin = task.revisions[0].pin;
+	expect(currentPin).not.toBe(pin);
+	expect(openHandoff(scope, { home, pin }).status).toBe("missing");
+	expect(loser().status).toBe("stale");
+	const drift = { ...selectHead(fresh, "3"), head: "f".repeat(40) };
+	expect(resume(drift).status).toBe("stale");
+	const repeat = { sessionRef: receiver, origin: id("3"), turnRef: id("4"), goalRef };
+	if (imported) retry(currentPin);
+	else
+		expect(initializeHandoffDraft(scope, repeat, vi.fn(), { home })).toEqual({
+			status: "assigned",
+		});
+	expect(activeHandoffTask(scope, receiver, { home })).toBeUndefined();
+	const writerRef = grant.writerRef;
+	const old = { ...original, writerRef, sessionRef: receiver, turnRef };
+	const edit = { ...old, id: id("3"), origin: id("4"), expected: old };
+	expect(resume(selection).status).toBe("missing");
+	expect(admitHandoff(scope, old, { home }).status).toBe("stale");
+	expect(reserveHandoffEdit(scope, edit, { home }).status).toBe("stale");
+	expect(closeHandoffTask(scope, old, { home }).status).toBe("stale");
+	for (const sessionRef of imported ? [receiver] : [sender, receiver]) {
+		const next = selectHead(sessionRef, "5");
+		const observed = { pin: currentPin, writerRef: next.observed.writerRef };
+		expect(resume(next).status).toBe("stale");
+		expect(resume({ ...next, handbackRef: grant.handbackRef }).status).toBe("stale");
+		expect(retireHandoff(scope, currentPin, { home, sessionRef }).status).toBe("stale");
+		expect(finishHandoff(scope, taskId, { home, sessionRef, observed }).status).toBe("stale");
+	}
+	const later = claimed(selectHead(fresh, "6"));
+	const stale = { ...revision(original), sessionRef: receiver, writerRef };
+	expect(saveHandoff(scope, stale, { home }).status).toBe("stale");
+	expect(recover(review()).status).toBe("recovered");
+	for (const prior of [fresh, receiver])
+		expect(resume(selectHead(prior, "7")).status).toBe("stale");
+	const claim = claimed(selectHead(winner, "8"));
+	expect(claim.writerRef).not.toBe(later.writerRef);
+	const saved = saveChecked({ ...revision(claim), sessionRef: winner, writerRef: claim.writerRef });
+	expect(saved.taskId).toBe(taskId);
+	expect(saved.pin).not.toBe(pin);
+	const other = openHandoff(scope, { home, pin: sibling.pin });
+	expect(other).toMatchObject({ taskId: sibling.taskId, currentPin: sibling.pin });
+});
+
+it("requires the replacement pin even on the latest recovered local task", () => {
+	const { recover, review, selectHead } = stoppedWriter();
+	expect(recover(review()).status).toBe("recovered");
+	const installDraft = vi.fn(() => true);
+	const bare = { ...selectHead(fresh, "5"), explicit: false, installDraft };
+	expect(resume(bare).status).toBe("stale");
+	expect(installDraft).not.toHaveBeenCalled();
+	expect(resume(selectHead(winner, "6")).status).toBe("continued");
+});
+
+const incomplete = [
+	"history-unavailable",
+	"saved-sources-omitted",
+	"baseline-unavailable",
+] as const;
+it.each(incomplete)("refuses an incomplete recovery baseline (%s)", (gap) => {
+	expect(stoppedWriter(false, [gap]).recover().status).toBe("blocked");
+});
+
+it("allows continuation in another checkout during both recovery scans", () => {
+	const sibling = { ...scope, checkout: "other-checkout" };
+	const saved = saveTask(sibling);
+	const { recover, review, selectHead } = stoppedWriter();
+	const admits: string[] = [];
+	const scan = () => {
+		const admission = { ...saved, sessionRef: sender, turnRef: id(String(admits.length)) };
+		admits.push(admitHandoff(sibling, admission, { home }).status);
+		return proof;
+	};
+	const first = review(scan);
+	expect(admits).toEqual(["admitted"]);
+	expect(recover(first).status).toBe("recovered");
+	claimed(selectHead(winner, "e"));
+	expect(recover(review(), scan).status).toBe("recovered");
+	expect(admits).toEqual(["admitted", "admitted"]);
+});
+
+it("allows one fresh process to claim the exact recovered pin", async () => {
+	const { original, recover, review, selectHead } = stoppedWriter();
+	const release = recover(review());
+	if (release.status !== "recovered") throw new Error("No release");
+	const claim = (turn: string) => runStore("continueHandoff", selectHead(id(turn), turn));
+	const results = await Promise.all([claim("e"), claim("f")]);
+	expect(results.map((r) => r.status).sort()).toEqual(["continued", "stale"]);
+	const selected = results.find((r) => r.status === "continued");
+	expect(selected).toMatchObject({ taskId: original.taskId, pin: release.pin });
+});
+
+it.each(kinds)("invalidates v6 recovery after settlement (taskless %s)", (taskless) => {
+	const { recover, review, selectHead } = stoppedWriter();
+	expect(recover(review()).status).toBe("recovered");
+	const expected = claimed(selectHead(fresh, "1"));
+	const version = review();
+	const base = {
+		id: id("2"),
+		origin: id("3"),
+		sessionRef: fresh,
+		turnRef: id(taskless ? "a" : "1"),
+	};
+	const edit = taskless ? base : { ...base, expected, writerRef: expected.writerRef };
+	expect(reserveHandoffEdit(scope, edit, { home }).status).toBe("admitted");
+	expect(recover().status).toBe("blocked");
+	expect(settleHandoffEdit(scope, edit, { home }).status).toBe("settled");
+	const pin = expected.pin;
+	expect(openHandoff(scope, { home, pin })).toMatchObject({ currentPin: pin });
+	expect(recover(version).status).toBe("stale");
+});
+
+function sealedTurn(branch = scope) {
+	const cipher = handoffDraftCipher(branch, { home });
+	if (!cipher) throw new Error("Missing fixture key");
+	const group = digest([scope.localInstallation, scope.checkout]);
+	const header = { binding: id("1"), group, ref: id("2"), expiresAt: Date.now() + 60000 };
+	const name = `handoff-turn-v2-${header.ref}.json`;
+	const path = join(home, ".pharaoh", "project-memory-client", name);
+	return (edits: object[], expected?: object, damaged = false) => {
+		const draft = { origin: id("3"), expected, edits, completed: [] };
+		const sealed = cipher.seal(header, draft);
+		const record = damaged ? { scope: cipher.scopeDigest, sealed: sealed.slice(2) } : { sealed };
+		writeFileSync(path, JSON.stringify({ ...header, ...record }), { mode: 0o600 });
+	};
+}
+
+it("authenticates another branch's older draft before excluding it from recovery", () => {
+	const { recover, review } = stoppedWriter();
+	const branch = { ...scope, branch: "previous-branch" };
+	saveTask(branch);
+	const write = sealedTurn(branch);
+	write([]);
+	const approval = review();
+	write([], undefined, true);
+	expect(recover(approval).status).toBe("blocked");
+	expect(recover().status).toBe("blocked");
+});
+
+it("requires matching idle sealed drafts even without a catalog reservation", () => {
+	const { grant, recover, review } = stoppedWriter();
+	const write = sealedTurn();
+	write([{ call: "unsettled" }], grant);
+	expect(recover().status).toBe("blocked");
+	write([{ call: "ambiguous" }]);
+	expect(recover().status).toBe("blocked");
+	write([], grant);
+	const before = review();
+	write([], grant);
+	expect(recover(before).status).toBe("stale");
+	expect(recover(review()).status).toBe("recovered");
+});
+
+it("refuses to install either same-pin draft when activity cannot be saved", () => {
+	const { grant, selection, selectHead } = stoppedWriter();
+	const admitted = { ...grant, sessionRef: receiver, turnRef: id("f") };
+	expect(admitHandoff(scope, admitted, { home }).status).toBe("admitted");
+	const state = { ...readCatalog(), padding: "" };
+	state.padding = "x".repeat(12 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(state)));
+	writeFileSync(catalogPath(), JSON.stringify(state));
+	const installDraft = vi.fn(() => true);
+	for (const continuation of [selection, selectHead(receiver, "f")]) {
+		expect(resume({ ...continuation, installDraft }).status).toBe("limit");
+	}
+	expect(installDraft).not.toHaveBeenCalled();
+});
+
+it("rejects recovery after same-pin activity or an edit even if the edit later settles", () => {
+	const { original, grant, selection, recover, review, selectHead } = stoppedWriter();
+	for (const continuation of [selection, selectHead(receiver, "1")]) {
+		const before = review();
+		expect(claimed(continuation).writerRef).toBe(grant.writerRef);
+		expect(recover(before).status).toBe("stale");
+	}
+	const version = review();
+	const edit = { id: id("5"), origin: id("6"), sessionRef: receiver, turnRef, expected: grant };
+	expect(reserveHandoffEdit(scope, edit, { home }).status).toBe("admitted");
+	expect(recover().status).toBe("blocked");
+	expect(recover(version).status).not.toBe("recovered");
+	const receipt = { ...edit, writerRef: grant.writerRef };
+	expect(settleHandoffEdit(scope, receipt, { home }).status).toBe("settled");
+	expect(recover(version).status).toBe("stale");
+	const handback = { ...selectHead(sender, "a"), handbackRef: grant.handbackRef };
+	expect(claimed(handback).pin).toBe(original.pin);
+});
+
+const inactive = ["archivedAt", "finishedAt", "parkedAt", "snoozedUntil"];
+const blockedStates = ["legacyWriter", "managerLaunch", "runningAt", "waiting", ...inactive];
+it.each(blockedStates)("denies stopped writer recovery for %s", (field) => {
+	const { recover } = stoppedWriter();
+	const catalog = readCatalog();
+	const task = catalog.tasks[0];
+	if (field === "waiting") task.protection.waiting = true;
+	else task[field] = Date.now() + 30_000;
+	writeFileSync(catalogPath(), JSON.stringify(catalog));
+	expect(recover().status).toBe("blocked");
+	expect(readCatalog()).toEqual(catalog);
+});
 function legacyDraft(
 	{ taskId, pin }: Head,
 	sessionRef: string,

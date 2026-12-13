@@ -435,7 +435,11 @@ export function pendingHandoffTurn({
 				if (!cipher) return false;
 				const { expiresAt, ...draft } = record;
 				const header = { ...identity, expiresAt };
-				const envelope = { ...header, sealed: cipher.seal(header, draft) };
+				const envelope = {
+					...header,
+					scope: cipher.scopeDigest,
+					sealed: cipher.seal(header, draft),
+				};
 				if (Buffer.byteLength(JSON.stringify(envelope)) > MAX_BYTES) return false;
 				writeRuntimeJSON(directory, file, envelope, MAX_BYTES);
 				return true;

@@ -25,6 +25,7 @@ import {
 	type ProjectAction,
 	projectHandoff,
 	recordHandoffResultReceipt,
+	recoverHandoffWriter,
 	reserveHandoffEdit,
 	retireHandoff,
 	saveHandoff,
@@ -353,9 +354,13 @@ function withdrawWithV4(file: string, taskId: string, sessionRef: string) {
 	return "retired";
 }
 
-function stores() {
+function stores(transferredEdit = false) {
 	const head = "a".repeat(40);
-	const edits = { digest: "b".repeat(64), paths: 3, changes: [] };
+	const index = `100644 ${"e".repeat(40)}`;
+	const path = "fixture.ts";
+	const digest = "d".repeat(64);
+	const changes = transferredEdit ? [{ path, head: index, index, saved: `100644 ${digest}` }] : [];
+	const edits = { digest: "b".repeat(64), paths: 3, changes };
 	const expiresAt = Date.now() + 3600000;
 	const side = (checkout: string, home = folders().home) => {
 		const scope = {
@@ -369,15 +374,11 @@ function stores() {
 			branch: "main",
 			checkout,
 		};
-		const baseline = {
-			version: 1 as const,
-			head,
-			branch: "main",
-			worktreeId: checkout,
-			capturedAt: Date.now(),
-			dirty: [],
-			gaps: [],
-		};
+
+		const fileState = { staged: false, unstaged: true, untracked: false, functions: null };
+		const dirty = transferredEdit ? [{ ...fileState, path, digest, indexEntry: index }] : [];
+		const identity = { head, branch: "main", worktreeId: checkout };
+		const baseline = { version: 1 as const, ...identity, capturedAt: Date.now(), dirty, gaps: [] };
 		const transaction = (input: ProjectAction) =>
 			projectHandoff(scope, input, { home, current: () => true });
 		const offer = (from?: string, pin?: string) => {
@@ -404,9 +405,10 @@ function stores() {
 		};
 		const accept = (message: ReturnType<typeof prepare>["message"]) =>
 			transaction({ action: "accept", message, expiresAt, baseline });
-		const save = (n: number, links = {}) => {
+		const save = (n: number, links = {}, automatic = false) => {
 			const sessionRef = String(n).padStart(64, "0");
 			const checkpoint = {
+				...(automatic && { automatic }),
 				authored: { task: `Task ${n}`, nextAction: `Review fixture ${n}` },
 				baseline,
 			};
@@ -417,6 +419,22 @@ function stores() {
 			);
 			if (saved.status !== "saved") throw new Error("Seed failed");
 			return { ...saved, sessionRef, checkpoint };
+		};
+
+		const release = (pin: string, interleave?: () => void) => {
+			const editProof = () => edits;
+			const options = { home, head, generation: "fixture", current: () => true, editProof };
+			const apply = (duringReview?: () => void) => {
+				const first = recoverHandoffWriter(scope, { pin }, options);
+				if (first.status !== "review") throw new Error("Missing review");
+				onTestFinished(first.review.close);
+				duringReview?.();
+				return recoverHandoffWriter(scope, { pin, review: first.review }, options);
+			};
+			if (interleave) expect(apply(interleave).status).toBe("stale");
+			const result = apply();
+			if (result.status !== "recovered") throw new Error("Missing release");
+			return result;
 		};
 		const file = join(
 			home,
@@ -440,6 +458,7 @@ function stores() {
 			file,
 			catalog: () => JSON.parse(readFileSync(file, "utf8")),
 			transaction,
+			release,
 			offer,
 			prepare,
 			accept,
@@ -659,6 +678,97 @@ if (process.platform !== "win32") {
 }
 
 if (process.platform !== "win32") {
+	it.each(["move", "manage"])("can %s the recovered local task before the next edit", (action) => {
+		const { a, b, head, edits } = stores();
+		const seed = a.save(3, {}, true);
+		const stopped = "5".repeat(64);
+		const claim = { pin: seed.pin, sessionRef: stopped, turnRef: "6".repeat(64), explicit: true };
+		expect(continueHandoff(a.scope, claim, { home: a.home }).status).toBe("continued");
+
+		const { pin } = a.release(seed.pin);
+		if (action === "move") {
+			const challenge = b.offer(seed.pin);
+			const request = a.transaction({ action: "prepare", pin, challenge, head, edits });
+			expect(request.status).toBe("wrong-sender");
+			const move = a.prepare(pin, b.offer(pin));
+			expect(move.park().status).toBe("parked");
+			expect(b.accept(move.message).status).toBe("accepted");
+		} else {
+			const opened = openHandoff(a.scope, { home: a.home, pin });
+			if (opened.status !== "available") throw new Error("Missing head");
+			const launch = { launchId: "fixture", generation: 0 };
+			const assignment = { ...launch, id: seed.taskId, pin, writer: opened.writerRef };
+			a.manager((ledger, store) => {
+				const run = { id: "fixture", authority: store.authority, assignments: [assignment] };
+				ledger.runs.push(run);
+				expect(store.reserveWriter(run, assignment)).toBe(true);
+				expect(store.expectSession(run, assignment, stopped)).toBe(false);
+				expect(store.expectSession(run, assignment, "7".repeat(64))).toBe(true);
+			}, true);
+		}
+		expect(a.catalog().version).toBe(6);
+	});
+
+	it.each([
+		true,
+		false,
+	])("returns a recovered project and blocks the old holder (dirty %s)", (transferredEdit) => {
+		const { a, b, head, edits, parent } = stores(transferredEdit);
+		const transfer = a.prepare(parent.pin, b.offer(parent.pin));
+		expect(transfer.park().status).toBe("parked");
+		const accepted = b.accept(transfer.message);
+		if (!accepted.pin || !accepted.ref) throw new Error("Missing import");
+		const stopped = "5".repeat(64);
+
+		const options = { home: b.home };
+		const claim = (pin: string, sessionRef: string, turn: string) => {
+			const input = { pin, sessionRef, turnRef: turn.repeat(64), claimImport: () => true };
+			return continueHandoff(b.scope, input, options);
+		};
+		expect(claim(accepted.pin, stopped, "6").status).toBe("continued");
+		const aged = b.catalog();
+		for (const task of aged.tasks) task.progressAt = 1;
+		writeFileSync(b.file, JSON.stringify(aged));
+		const challenge = a.offer(undefined, parent.pin);
+		expect(
+			b.transaction({ action: "prepare", pin: accepted.ref, challenge, head, edits }).status,
+		).toBe("in-flight");
+
+		expect(b.catalog().version).toBe(5);
+		b.release(accepted.pin, () => {
+			// The v5 client replaces the catalog without changing the task.
+			b.offer("x".repeat(32));
+			expect(b.catalog().version).toBe(5);
+		});
+		const returned = b.prepare(accepted.ref, challenge);
+		expect(returned.park().status).toBe("parked");
+		expect(a.accept(returned.message).status).toBe("accepted");
+		const current = handoffRetirementTarget(a.scope, parent.taskId, { home: a.home });
+		if (!current) throw new Error("Missing returned task");
+		const next = a.prepare(current.pin, b.offer(current.pin));
+		expect(next.park().status).toBe("parked");
+		const again = b.accept(next.message);
+		if (!again.pin) throw new Error("Missing reimport");
+		expect(b.catalog().tasks).toHaveLength(2);
+		expect(b.accept(transfer.message).state).toBe("parked");
+		expect(claim(again.pin, stopped, "7").status).toBe("stale");
+		const nextOwner = claim(again.pin, "8".repeat(64), "9");
+		if (nextOwner.status !== "continued") throw new Error("New claim refused");
+		const close = closeHandoffTask(b.scope, nextOwner, { home: b.home });
+		if (close.status !== "finished") throw new Error("New owner cannot close");
+
+		const operationId = "a".repeat(32);
+		const result = {
+			summary: "Reviewed",
+			reference: "PR #42",
+			stage: "live_verified" as const,
+			operationId,
+		};
+		const receipt = { taskId: nextOwner.taskId, closureId: close.closureId, result };
+		expect(recordHandoffResultReceipt(b.scope, receipt, options).status).toBe("recorded");
+		expect(b.catalog().version).toBe(6);
+	});
+
 	it("blocks a managed child at park, retry and return even while its running marker is absent", () => {
 		const { a, b, parent, child, head, edits } = stores();
 		const challenge = b.offer(parent.pin);

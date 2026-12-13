@@ -40,6 +40,7 @@ export function handoffDraftCipher(
 	options?: StoreOptions & { create?: boolean },
 ):
 	| {
+			readonly scopeDigest: string;
 			seal(header: DraftHeader, draft: object): string;
 			open<T>(header: DraftHeader, sealed: string): T | undefined;
 	  }
@@ -58,6 +59,7 @@ type OpenedHandoff<Checkpoint> = {
 	writerRef?: string;
 	writerSession: string;
 	legacyWriter?: boolean;
+	recovered?: boolean;
 	sessionRef: string;
 	checkpoint: Checkpoint & { imported?: Omit<PortableBrief, "salt"> };
 };
@@ -169,10 +171,38 @@ export function admitHandoff(
 	options?: StoreOptions,
 ): { status: "admitted" | Absent | WriteFailure | "stale" };
 
+export interface HandoffWriterReview {
+	readonly version: string;
+	close(): void;
+}
+export function recoverHandoffWriter(
+	scope: HandoffScope,
+	input: { pin: string; review?: HandoffWriterReview },
+	options: {
+		home: string;
+		head: string;
+		generation: string;
+		current(): boolean;
+		editProof(): ProjectEditProof | false | undefined;
+	},
+):
+	| { status: "review"; review: HandoffWriterReview }
+	| { status: "recovered"; pin: string }
+	| {
+			status:
+				| "blocked"
+				| "invalidated"
+				| "edits-mismatch"
+				| "proof-unavailable"
+				| "stale"
+				| WriteFailure;
+	  };
+
 export function continueHandoff(
 	scope: HandoffScope,
 	selection: {
 		explicit?: boolean;
+		head?: string;
 		legacyEnvelope?: LegacyEnvelope;
 		installDraft?: (expected: { taskId: string; pin: string; writerRef: string }) => boolean;
 		observed?: { taskId: string; writerRef?: string };
@@ -198,7 +228,8 @@ export function continueHandoff(
 			handbackRef?: string;
 			legacySettled?: boolean;
 	  }
-	| { status: Absent | WriteFailure | "stale" | "assigned" }
+	| { status: Absent | WriteFailure | "stale" }
+	| { status: "assigned"; recoverable?: true }
 	| { status: "unresolved"; receipt?: string; client?: "codex" | "claude-code" };
 
 export function retireHandoff(

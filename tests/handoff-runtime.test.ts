@@ -31,9 +31,13 @@ import {
 } from "../project-memory/handoff-store.mjs";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { handoffMoveConsent, runHandoff } from "../runtime/handoff.mjs";
+import { runHandoffMove } from "../runtime/handoff-move.mjs";
+import { createHandoffMoveAccess } from "../runtime/handoff-move-command.mjs";
 import { pendingHandoffTurn } from "../runtime/handoff-pending.mjs";
+import { readProjectEditProof } from "../src/handoff-project-edits.js";
 import { captureHandoffEvidence, type HandoffEvidence } from "../src/local/handoff-evidence.js";
 import { resolveLocalCheckout } from "../src/local/scope.js";
+import { worktreeHookAnalysis } from "../src/local-host.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
 const authority = {
@@ -753,6 +757,149 @@ async function nativeImport(session: string) {
 	const open = (pin: string) => openHandoff(taskScope, { home, pin });
 	return { fixture, home, taskScope, capture, save, open, repo: checkout.repoSlug };
 }
+
+async function recoveryFixture(kind: "clean" | "local" | "import") {
+	const setup = await nativeImport("startup");
+	const { fixture, home, taskScope, capture, save, repo } = setup;
+	const { cwd, analyzer, launcher: entry, command } = fixture;
+	const sibling = kind === "clean" ? undefined : fixture.seedCheckpoint();
+	const baseline = await capture();
+	if (!sibling) expect(baseline.dirty).toEqual([]);
+
+	const authored = { task: "Review the made-up caller." };
+	const checkpoint = { automatic: true, baseline, authored };
+	const input = { sessionRef: "a".repeat(64), cursor: 0, checkpoint };
+	const seed =
+		kind === "import"
+			? save(reviewedImport(repo, baseline, "unknown"))
+			: saveHandoff(taskScope, input, { home });
+	if (seed.status !== "saved" || !baseline.head) throw new Error("Missing fixture");
+	const { pin, taskId } = seed;
+	const body = `resume ${pin}`;
+	const plan = kind === "import" ? "trial" : "premium";
+	expect(command("stopped", body, plan)).toMatchObject({ status: "opened", pin });
+	const actor = { ...authority, canOpen: !sibling };
+	const requests: object[] = [];
+
+	const runtime = { home, cwd, entry, viaLauncher: true, env: {}, client: "codex" };
+	const analysis = { ...worktreeHookAnalysis, installedLocalAnalyzer: () => analyzer };
+	const access = createHandoffMoveAccess({
+		...runtime,
+		analysis,
+		readProjectEditProof,
+		fetcher: async (_url, init) => {
+			requests.push(JSON.parse(String(init?.body)));
+			return Response.json(actor);
+		},
+	});
+	const approveRecovery = vi.fn(async () => true);
+	const operator = { approveRecovery, edit: vi.fn(), approve: vi.fn() };
+	const recover = () => runHandoffMove({ operation: "recover", pin, access, operator });
+	const task = { ...seed, body, plan, head: baseline.head };
+	return { ...setup, task, sibling, actor, requests, approveRecovery, recover };
+}
+
+nativeTest.each(["tracked edit", "branch switch", "HEAD race"])(
+	"protects a clean local recovery against %s",
+	async (scenario) => {
+		const { fixture, open, home, task, approveRecovery, recover } = await recoveryFixture("clean");
+		const { head, pin } = task;
+		const { command, git, write, prompt } = fixture;
+		const before = open(pin);
+		if (scenario === "tracked edit") {
+			write("caller.ts", "export function seededCaller() { return 4; }\n");
+			expect((await recover()).status).toBe("edits-mismatch");
+			expect(approveRecovery).not.toHaveBeenCalled();
+			expect(open(pin)).toEqual(before);
+			return;
+		}
+		if (scenario === "branch switch") {
+			const drafts = () =>
+				readdirSync(memoryClientRoot(home)).filter((name) => name.startsWith("handoff-turn-v2-"));
+			const count = drafts().length;
+			git("switch", "-qc", "other-branch");
+			prompt("other-chat", "Fix the parser.", "premium");
+			expect(drafts().length).toBeGreaterThan(count);
+			git("switch", "-q", "main");
+		}
+		const result = await recover();
+		if (result.status !== "recovered") throw new Error(`Recovery failed: ${result.status}`);
+		const next = open(result.pin);
+		const resume = `resume ${result.pin}`;
+		if (scenario === "HEAD race") {
+			const receipt = command("new-chat", resume, "commit-after-analysis");
+			expect(git("rev-parse", "HEAD")).not.toBe(head);
+			expect(receipt.status).not.toBe("opened");
+			expect(open(result.pin)).toEqual(next);
+		} else {
+			expect(command("bare", "resume", "premium").status).not.toBe("opened");
+			expect(command("new-chat", resume, "premium").status).toBe("opened");
+		}
+	},
+	30000,
+);
+
+nativeTest.each([true, false])(
+	"guides only an eligible stopped writer recovery and saves the next native edit (import %s)",
+	async (imported) => {
+		const context = await recoveryFixture(imported ? "import" : "local");
+		const { fixture, open, repo, sibling, requests, approveRecovery, recover } = context;
+		const { taskId, pin, plan, body } = context.task;
+		const { command, claude, write, cwd, lastTurn, git } = fixture;
+
+		const denied = [
+			["free", 42],
+			[plan, 43],
+		] as const;
+		for (const [tier, actor] of denied) {
+			const reply = JSON.stringify(command("denied", body, tier, actor));
+			expect(reply).not.toContain("handoff recover");
+			expect(reply).not.toContain("amber");
+		}
+		const loser = "contender";
+		const blocked = command(loser, body, plan, 42, "claude-code");
+		const deniedTurn = lastTurn();
+		expect(blocked.message).toContain(`pharaoh-mcp handoff recover ${pin}`);
+		if (imported) expect(Object.keys(blocked).sort()).toEqual(["message", "pin", "status"]);
+		else expect(blocked.readOnly).toBe(true);
+
+		expect((await recover()).status).toBe("unavailable");
+		expect(approveRecovery).not.toHaveBeenCalled();
+		context.actor.canOpen = true;
+		approveRecovery.mockImplementationOnce(async () => {
+			if (imported) git("add", "target.ts");
+			else write("extra.ts", "// Made-up change");
+			return true;
+		});
+		expect((await recover()).status).toBe(imported ? "edits-mismatch" : "recovery-stale");
+		if (imported) git("restore", "--staged", "target.ts");
+		else rmSync(join(cwd, "extra.ts"));
+		const result = await recover();
+		expect(requests).toEqual(Array(5).fill({ repo }));
+		if (result.status !== "recovered") throw new Error(`Recovery failed: ${result.status}`);
+
+		const event = { hook_event_name: "UserPromptSubmit", session_id: loser, prompt_id: deniedTurn };
+		const redelivery = { ...event, prompt: `Pharaoh handoff ${body}` };
+		const replay = () => JSON.parse(claude(redelivery, plan).context);
+		expect(replay().status).not.toBe("opened");
+		const resume = `resume ${result.pin}`;
+		expect(command("stopped", resume, plan).status).not.toBe("opened");
+
+		const opened = command(loser, resume, plan, 42, "claude-code");
+		expect(opened).toMatchObject({ status: "opened", taskId, pin: result.pin });
+		const call = claudeEdit(join(cwd, "target.ts"), "next-edit", "return 2", "return 7");
+		const edit = { session_id: loser, prompt_id: lastTurn(), ...call };
+		claude({ ...edit, hook_event_name: "PreToolUse" }, plan);
+		write("target.ts", "export function target() { return 7; }\n");
+		const next = JSON.parse(claude(completedEdit(edit), plan).context);
+		expect(next.status).toBe("saved");
+		expect(open(next.pin)).toMatchObject({ taskId, currentPin: next.pin });
+		expect(next.pin).not.toBe(result.pin);
+		expect(open(sibling.pin)).toMatchObject({ taskId: sibling.taskId, currentPin: sibling.pin });
+		expect(replay().status).not.toBe("opened");
+	},
+	30000,
+);
 
 nativeTest(
 	"delivers the reviewed import in both native clients and advances only its claimed task",

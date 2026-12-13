@@ -15,6 +15,7 @@ import { runtimeScopeArguments, runtimeSettingsPath } from "./runtime-scope.mjs"
 import { ensurePrivateDirectory, privatePath, readRuntimeJSON } from "./runtime-storage.mjs";
 
 const usage = [
+	"pharaoh-mcp handoff recover <checkpoint-pin> [--client codex|claude-code]",
 	"pharaoh-mcp handoff export <checkpoint-pin> <file> [--client codex|claude-code]",
 	"pharaoh-mcp handoff import <file> [--client codex|claude-code]",
 	"pharaoh-mcp handoff project challenge <request> --from <root-pin>",
@@ -324,7 +325,8 @@ function parseMove(args) {
 	const project = args[0] === "project";
 	const tokens = project ? args.slice(1) : args.slice();
 	// Pins are base64url and can start with dashes, including a return pin.
-	const hasPin = ["export", "return", "retry"].includes(tokens[0]) && checkpointPin.test(tokens[1]);
+	const hasPin =
+		["export", "return", "retry", "recover"].includes(tokens[0]) && checkpointPin.test(tokens[1]);
 	const firstPin = hasPin ? tokens.splice(1, 1)[0] : undefined;
 	for (const key of ["--from", "--return"]) {
 		const flag = tokens.indexOf(key);
@@ -344,7 +346,7 @@ function parseMove(args) {
 	const [operation, ...paths] = positionals;
 	const pin =
 		firstPin ??
-		(["export", "return", "retry"].includes(operation) && checkpointPin.test(paths[0])
+		(["export", "return", "retry", "recover"].includes(operation) && checkpointPin.test(paths[0])
 			? paths.shift()
 			: undefined);
 	const { return: returns, from, ...options } = values;
@@ -358,6 +360,8 @@ function parseMove(args) {
 	)
 		throw new MoveError(usage);
 	if (!project) {
+		if (operation === "recover" && pin && !paths.length)
+			return { command: { operation, pin }, options };
 		if (paths.length !== 1 || !(operation === "import" || (operation === "export" && pin)))
 			throw new MoveError(usage);
 		return { command: { operation, pin, path: paths[0] }, options };
@@ -398,7 +402,9 @@ export async function runHandoffMoveCommand(args, deps) {
 			access: createHandoffMoveAccess({ ...deps, ...options }),
 			operator,
 		});
-		return ["exported", "imported", "cancelled", "challenge"].includes(result?.status) ? 0 : 1;
+		return ["exported", "imported", "cancelled", "challenge", "recovered"].includes(result?.status)
+			? 0
+			: 1;
 	} catch (error) {
 		process.stderr.write(
 			`${error instanceof MoveError ? error.message : "Handoff could not finish. Check the terminal, sign-in, and checkout, then try again."}\n`,

@@ -8,6 +8,12 @@ type EditableBrief = Pick<
 type Operation = "import" | "export";
 type ProjectOperation = "challenge" | "export" | "return" | "retry" | "import";
 export interface MoveOperator {
+	approveRecovery?(summary: {
+		pin: string;
+		repo: string;
+		branch: string;
+		head: string;
+	}): Promise<boolean>;
 	approveProject?(operation: ProjectOperation, bytes: Buffer): Promise<boolean>;
 	available?: boolean;
 	edit(draft: EditableBrief): Promise<EditableBrief | null>;
@@ -21,6 +27,7 @@ interface NoTerminal {
 	close?: undefined;
 }
 export type MoveResult =
+	| { status: "recovered"; pin: string }
 	| { status: "imported"; pin: string }
 	| {
 			status: "imported";
@@ -39,6 +46,8 @@ export type MoveResult =
 				| "stale"
 				| "already-parked"
 				| "in-flight"
+				| "recovery-blocked"
+				| "recovery-stale"
 				| "cancelled"
 				| "choose-client"
 				| "terminal-required"
@@ -59,18 +68,20 @@ export type MoveResult =
 export function createMoveOperator(): MoveOperator | NoTerminal;
 export function runHandoffMove(
 	options: {
-		path: string;
 		access(): Promise<MoveSession>;
 		operator: MoveOperator | NoTerminal;
 	} & (
-		| { operation: "export"; pin: string }
-		| { operation: "import" }
-		| {
-				operation: "project";
-				project: ProjectOperation;
-				pin?: string;
-				from?: string;
-				request?: string;
-		  }
+		| { operation: "recover"; pin: string }
+		| ({ path: string } & (
+				| { operation: "export"; pin: string }
+				| { operation: "import" }
+				| {
+						operation: "project";
+						project: ProjectOperation;
+						pin?: string;
+						from?: string;
+						request?: string;
+				  }
+		  ))
 	),
 ): Promise<MoveResult>;
