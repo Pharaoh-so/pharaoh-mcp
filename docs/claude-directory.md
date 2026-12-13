@@ -100,8 +100,14 @@ approvals, and require an up-to-date branch. Turn off
 [Require approval of the most recent reviewable push](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-a-pull-request-before-merging).
 Require all review conversations to be resolved.
 
-Require `quality` and `Claude Directory release gate` from GitHub Actions
-and `Pharaoh Claude Directory workflow integrity v1` from GitHub App `2881128`.
+Require all four checks and bind each to its source.
+
+| Required check | GitHub App ID |
+| --- | --- |
+| `quality` | GitHub Actions `15368` |
+| `review / directory` | GitHub Actions `15368` |
+| `Claude Directory release gate` | GitHub Actions `15368` |
+| `Pharaoh Claude Directory workflow integrity v1` | Pharaoh `2881128` |
 
 Block force pushes and deletions. Allow no bypasses.
 
@@ -117,24 +123,20 @@ protection stayed intact.
 
 A PR can change the workflow that reports a named GitHub Actions check.
 
-**Keep updates locked and the portal on its existing ref** until one of these
-controls applies to this repository and `refs/heads/claude-directory`.
+**Keep updates locked and the portal on its existing ref.** Before unlocking,
+verify that the effective rules for `refs/heads/claude-directory` require all
+four checks from the listed App IDs.
 
-- Pin `.github/workflows/claude-directory-gate.yml` at an approved full SHA
-  from protected `main` in an active [required workflow rule][workflow-rule].
+Open `Pharaoh Claude Directory workflow integrity v1` on the PR head. Confirm
+that App `2881128` reported success for the current head and base. Match both
+`.github/workflows` trees to the reviewed tree in the App's report.
 
-- Or require a check from a separately controlled GitHub App. Bind the rule
-  to its App ID. The App must run the same trusted review and verify the
-  report against the current PR head and base.
-
-Verify the effective rules and the exact workflow or App identity before
-removing only the update lock. Recheck all remaining protections. Stop if
-GitHub can't enforce the independent check.
+Stop if any check, source or commit differs. Remove only the update lock
+after the [promotion checks](#promote-an-update-by-pull-request) pass.
+Recheck all remaining protections.
 
 Keep the caller pin separate from the reusable reviewer pin. Update the
 caller through reviewed `main` and renew its pin before promoting a change to it.
-
-[workflow-rule]: https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
 
 ## Promote an update by pull request
 
@@ -142,7 +144,7 @@ caller through reviewed `main` and renew its pin before promoting a change to it
    retargeting, close and reopen the PR to trigger the required workflow
    and `quality`.
 
-2. Have the specialist verify the required workflow or App, the reviewer pin,
+2. Have the specialist verify the App result and ID, the reviewer pin,
    the logs, and the single JSON report for the current run and attempt.
    Match both full SHAs and root trees to Git. Keep every required result,
    the specialist's evidence and verdict for that pair, and the project
@@ -175,7 +177,9 @@ Verify the repository is `Pharaoh-so/pharaoh-mcp` and the folder is
 Run these checks immediately before **Save** and again before **Publish**
 or **Publish update**.
 
-- Confirm GitHub still requires the independent workflow or App.
+- Verify all four required checks and their App IDs. Confirm GitHub still
+  requires `Pharaoh Claude Directory workflow integrity v1` from App `2881128`.
+  Recheck the App result against the approved PR head and base.
 - Match the protected tip to the approved `candidate.sha` and the portal's
   current published SHA to `prior.sha`. A missing prior still requires proof
   of no previous publication.
