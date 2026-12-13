@@ -1836,14 +1836,13 @@ function taskSummary(key, task, catalog) {
 	const result = task.result
 		? JSON.parse(openPayload(key, resultContext(task), task.result))
 		: undefined;
-	const reason =
+	const hold =
 		busy(catalog, task) && active(task)
 			? "An assignment or edit is still open."
 			: task.protection?.waiting
 				? "Waiting on a session card."
-				: links.blockedBy.length
-					? "Check dependencies before continuing."
-					: undefined;
+				: undefined;
+	const dependencyOnly = !hold && links.blockedBy.length > 0;
 	return {
 		...links,
 		taskId: task.id,
@@ -1857,7 +1856,8 @@ function taskSummary(key, task, catalog) {
 		state,
 		pinned: Boolean(task.pinned),
 		until: task.snoozedUntil,
-		reason,
+		reason: dependencyOnly ? "Check dependencies before continuing." : hold,
+		...(state === "ready" && dependencyOnly && { dependencyOnly }),
 		result,
 		nextAction:
 			state === "ready"

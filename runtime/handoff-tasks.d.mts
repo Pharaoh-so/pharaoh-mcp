@@ -39,6 +39,8 @@ export interface HandoffTaskSummary {
 	interruptionId?: string;
 	blockedBy: string[];
 	reason?: string;
+	/** The catalog lists this task as ready with only a dependency warning. */
+	dependencyOnly?: true;
 	until?: number;
 	nextAction?: string;
 	/** Only on successful selection. Execution is a separate user action. */

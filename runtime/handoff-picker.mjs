@@ -271,16 +271,17 @@ export function pickHandoffTasks(page, run, { input, output } = terminal) {
 		function cancel() {
 			end();
 		}
-		function toggle(pins) {
-			if (pins.every((pin) => selected.has(pin))) {
+		function toggle(pins, { replace = false } = {}) {
+			if ((!replace || selected.size === pins.length) && pins.every((pin) => selected.has(pin))) {
 				for (const pin of pins) selected.delete(pin);
 			} else {
-				const rows = tasks.filter((task) => pins.includes(task.pin));
-				if (new Set([...selected.keys(), ...pins]).size > 16) {
+				const size = replace ? pins.length : new Set([...selected.keys(), ...pins]).size;
+				if (size > 16) {
 					note = "Choose up to 16 tasks at a time.";
 					return;
 				}
-				for (const task of rows) selected.set(task.pin, task);
+				if (replace) selected.clear();
+				for (const task of tasks) if (pins.includes(task.pin)) selected.set(task.pin, task);
 			}
 		}
 		async function submit(request, after = end) {
@@ -365,9 +366,15 @@ export function pickHandoffTasks(page, run, { input, output } = terminal) {
 							},
 						);
 					toggle(row.pins);
-				} else if (character === "*" && view === 0)
-					toggle(tasks.filter((task) => task.state === "ready").map((task) => task.pin));
-				else if (["a", "s", "r", "p", "d", "return"].includes(name)) {
+				} else if (character === "*" && view === 0) {
+					const ready = tasks.filter(
+						(task) => task.state === "ready" && (!task.reason || task.dependencyOnly),
+					);
+					toggle(
+						ready.map((task) => task.pin),
+						{ replace: true },
+					);
+				} else if (["a", "s", "r", "p", "d", "return"].includes(name)) {
 					const pins = [...selected.keys()];
 					if (!pins.length) note = "Choose work with Space or x first.";
 					else if (name === "d") return deletion({ pins });
