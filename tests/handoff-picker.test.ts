@@ -82,6 +82,65 @@ it("selects exactly 2, 5 and 8 in the terminal and the same dash-leading pins in
 	expect(t.input.listenerCount("keypress")).toBe(0);
 });
 
+it.each([
+	"none",
+	"x",
+	"space",
+])("selects only available pins with All ready after %s", async (prior) => {
+	const t = terminal();
+	const run = vi.fn(async () => page);
+	const busy = {
+		...tasks[0],
+		reason: "An assignment or edit is still open.",
+		blockedBy: [tasks[1].taskId],
+	};
+	const child = { ...tasks[1], parentId: busy.taskId };
+	const queued = {
+		...tasks[2],
+		parentId: busy.taskId,
+		blockedBy: [child.taskId],
+		reason: "Check dependencies before continuing.",
+		dependencyOnly: true as const,
+	};
+	const result = pickHandoffTasks(
+		{
+			...page,
+			tasks: [busy, child, queued, { ...tasks[3], state: "later" }],
+		},
+		run,
+		t,
+	);
+	if (prior !== "none") t.key(prior);
+	t.key("left");
+	t.key("*");
+	expect(run).not.toHaveBeenCalled();
+	t.key("return");
+	expect(run).toHaveBeenCalledExactlyOnceWith({
+		action: "select",
+		version,
+		pins: [pin(2), pin(3)],
+	});
+	await result;
+	expect(t.input.setRawMode.mock.calls).toEqual([[true], [false]]);
+});
+
+it("submits nothing when every task is waiting or All ready is toggled off", async () => {
+	for (const prior of ["none", "x", "*"]) {
+		const t = terminal();
+		const run = vi.fn(async () => page);
+		const row = prior === "*" ? tasks[0] : { ...tasks[0], reason: "Waiting on a session card." };
+		const done = pickHandoffTasks({ ...page, tasks: [row] }, run, t);
+		if (prior !== "none") t.key(prior);
+		t.key("*");
+		t.key("return");
+		t.key("escape");
+		expect(await done).toBeUndefined();
+		expect(run).not.toHaveBeenCalled();
+		expect(t.input.listenerCount("keypress")).toBe(0);
+		expect(t.output.listenerCount("resize")).toBe(0);
+	}
+});
+
 it("uses only known links for a branch, survives collapse and marks unselected siblings", async () => {
 	const t = terminal();
 	const children = tasks.map((task, i) =>

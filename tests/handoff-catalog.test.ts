@@ -125,6 +125,58 @@ it("prepares exactly the requested commands and preserves every writer and head"
 		(await run({ action: "list" }, { taskScope: { ...scope, actorId: 68 } })).counts?.ready,
 	).toBe(0);
 });
+it("distinguishes a queueable dependency from one with an active writer without writes", async () => {
+	const first = saved(1);
+	const links = { blockedBy: [first.taskId] };
+	const queued = saved(2, links);
+	const owned = saved(3, links);
+	expect(
+		continueHandoff(scope, { pin: owned.pin, sessionRef: ref(4), explicit: true }, { home }).status,
+	).toBe("continued");
+	const before = catalog();
+	const { tasks, version } = await run({ action: "list" });
+	expect(tasks?.filter((task) => task.dependencyOnly).map((task) => task.pin)).toEqual([
+		queued.pin,
+	]);
+	expect((await run({ action: "select", version, pins: [first.pin, queued.pin] })).status).toBe(
+		"ok",
+	);
+	expect((await run({ action: "select", version, pins: [owned.pin] })).status).toBe("blocked");
+	expect((await run({ action: "list" }, { canOpen: false })).tasks).toBeUndefined();
+	expect(catalog()).toBe(before);
+});
+
+it.each([
+	"archive",
+	"snooze",
+] as const)("keeps dependency advice but drops eligibility after %s", async (action) => {
+	const linked = saved(2, { blockedBy: [saved(1).taskId] });
+	const pins = [linked.pin];
+	const before = await run({ action: "list" });
+	const reason = "Check dependencies before continuing.";
+	expect(before.tasks?.find((task) => task.pin === linked.pin)).toMatchObject({
+		state: "ready",
+		reason,
+		dependencyOnly: true,
+	});
+	const { status, version } = await run({
+		action,
+		pins,
+		version: before.version,
+		...(action === "snooze" && { until: Date.now() + day }),
+	});
+	expect(status).toBe("ok");
+	const state = action === "archive" ? "archived" : "later";
+	for (const page of [
+		await run({ action: "list", state }),
+		await run({ action: "detail", pins, version }),
+	]) {
+		expect(page.tasks).toMatchObject([{ pin: linked.pin, state, reason }]);
+		expect(page.tasks?.[0]).not.toHaveProperty("dependencyOnly");
+	}
+	expect((await run({ action: "select", pins, version })).status).toBe("blocked");
+});
+
 it("projects age without writing, protects dependencies, and retains scope-local exact branches", async () => {
 	const root = saved(1, { logicalId: id(1), blockedBy: [id(3)] });
 	const child = saved(2, { logicalId: id(2), parentId: id(1) });
