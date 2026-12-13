@@ -476,7 +476,10 @@ export function projectHandoffCards(cards = [], observation, sessionRef) {
 		ids
 			.map((id) => nativeCardId(sessionRef, id))
 			.filter((id) => id !== parentCard.id && cards.some((card) => card.id === id));
-	const blockedBy = inScope(observation.blockedBy);
+	// A dependency can remain unresolved without creating a selectable card.
+	const blockedBy = (observation.blockedBy ?? [])
+		.map((id) => nativeCardId(sessionRef, id))
+		.filter((id) => id !== parentCard.id);
 	const blocks = inScope(observation.blocks);
 	if (!observation.status && !blockedBy.length && !blocks.length) return;
 	return cards.map((card) => {
@@ -484,11 +487,11 @@ export function projectHandoffCards(cards = [], observation, sessionRef) {
 			return {
 				...card,
 				status: observation.status ?? card.status,
-				blockedBy: [...new Set([...card.blockedBy, ...blockedBy])],
+				blockedBy: [...new Set([...card.blockedBy, ...blockedBy])].slice(0, 16),
 				evidence,
 			};
 		if (blocks.includes(card.id) && card.status !== "deleted")
-			return { ...card, blockedBy: [...new Set([...card.blockedBy, id])], evidence };
+			return { ...card, blockedBy: [...new Set([...card.blockedBy, id])].slice(0, 16), evidence };
 		return card;
 	});
 }
@@ -510,7 +513,8 @@ export function displayHandoffCards(authored = [], native = []) {
 			id,
 			label,
 			state:
-				incomplete.has(id) && blockedBy.some((id) => incomplete.has(id))
+				incomplete.has(id) &&
+				blockedBy.some((id) => incomplete.has(id) || !native.some((card) => card.id === id))
 					? "blocked"
 					: CARD_STATES[status],
 			evidence,

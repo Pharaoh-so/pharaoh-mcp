@@ -79,6 +79,16 @@ export function importHandoff(
 export function saveHandoff<Checkpoint extends object>(
 	scope: HandoffScope,
 	input: {
+		sourceClient?: "codex" | "claude-code";
+		progress?: boolean;
+		parentTaskId?: string;
+		links?: {
+			logicalId?: string;
+			parentId?: string;
+			blockedBy?: string[];
+			groupId?: string;
+			interruptionId?: string;
+		};
 		sessionRef: string;
 		cursor: number;
 		eventId?: string;
@@ -97,6 +107,22 @@ export function describeHandoff(
 	scope: HandoffScope,
 	options?: SelectionOptions,
 ): { status: "available"; count: number; pin: string } | { status: Absent; count: number };
+
+export function closeHandoffTask(
+	scope: HandoffScope,
+	expected: { taskId: string; pin: string; writerRef: string },
+	options?: StoreOptions,
+): { status: "finished"; closureId: string } | { status: "stale" | "invalidated" | WriteFailure };
+export function recordHandoffResultReceipt(
+	scope: HandoffScope,
+	proof: { taskId: string; closureId: string; result: { summary: string; reference?: string } },
+	options?: StoreOptions,
+): { status: "recorded" | "stale" | "invalidated" | WriteFailure };
+export function catalogHandoff(
+	scope: HandoffScope,
+	request: import("../runtime/handoff-tasks.mjs").HandoffTaskRequest,
+	options: { home: string; generation: string; head: string; canOpen: boolean; current(): boolean },
+): import("../runtime/handoff-tasks.mjs").HandoffTaskResult;
 
 export function localHandoffTaskIds(scope: HandoffScope, options?: StoreOptions): string[];
 
@@ -168,6 +194,7 @@ export function retireHandoff(
 ): { status: Absent | WriteFailure | "stale" };
 
 interface DraftAuthority {
+	parentPin?: string;
 	goalRef?: string;
 	origin: string;
 	sessionRef: string;
@@ -181,7 +208,7 @@ type LegacyEnvelope = DraftHeader & { sealed: string };
 export function initializeHandoffDraft(
 	scope: HandoffScope,
 	authority: DraftAuthority,
-	install: () => boolean,
+	install: (parentTaskId?: string) => boolean,
 	options?: StoreOptions,
 ): boolean | { status: "invalidated" | "busy" | "assigned" };
 

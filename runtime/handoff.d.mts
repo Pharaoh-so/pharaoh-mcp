@@ -35,6 +35,18 @@ export function handoffMoveConsent(
 	| undefined
 >;
 
+export const handoffCatalogConsent: typeof handoffMoveConsent;
+export function reconcileHandoff(
+	taskScope: HandoffScope,
+	home: string,
+	publish: (
+		manifest: import("../project-memory/handoff-store.mjs").HandoffManifest,
+		getManifest: typeof import("../project-memory/handoff-store.mjs").handoffManifest,
+		afterConfirmedWrite: boolean,
+	) => Promise<boolean>,
+	afterConfirmedWrite?: boolean,
+): Promise<boolean>;
+
 type HandoffAnalysisPort = Pick<
 	LocalWorktreeAnalysis,
 	| "handoffAuthority"
@@ -64,6 +76,7 @@ interface NativeTurn extends NativeCheckout {
 	eligibleCheckpoint?: boolean;
 	eligibleTaskCard?: string | false | null;
 	automaticPrompt?: string;
+	directPrompt?: boolean;
 	automaticEdit?: boolean;
 	quota?: boolean;
 	editFingerprints?(successful: boolean): Fingerprints;

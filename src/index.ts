@@ -343,7 +343,8 @@ async function main(): Promise<void> {
 	// Everything else reaches Pharaoh, or installs something that will: a runtime that
 	// can't make post-quantum connections stops here, before any request or install step.
 	const refusal = runtimeRefusal();
-	if (refusal && !args.some((arg) => LOCAL_ONLY.has(arg))) return refuseRuntime(args, refusal);
+	if (refusal && (args[0] === "handoff" || !args.some((arg) => LOCAL_ONLY.has(arg))))
+		return refuseRuntime(args, refusal);
 	const explicitInstall = args[0] === "install";
 	if (explicitInstall) args.shift();
 	if (!explicitInstall && (await runSubcommand(args))) return;
@@ -397,14 +398,20 @@ async function refuseRuntime(args: string[], refusal: string): Promise<void> {
 /** Dispatch a named CLI command before interpreting flags for the interactive installer. */
 async function runSubcommand(args: string[]): Promise<boolean> {
 	if (args[0] === "handoff") {
-		const { runHandoffMoveCommand } = await import("../runtime/handoff-move-command.mjs");
+		const { runHandoffMoveCommand, runHandoffTaskCommand } = await import(
+			"../runtime/handoff-move-command.mjs"
+		);
 		const { worktreeHookAnalysis } = await import("./local-host.js");
-		process.exitCode = await runHandoffMoveCommand(args.slice(1), {
+		const deps = {
 			analysis: worktreeHookAnalysis,
 			version: getPackageVersion(),
 			entry: runningEntry(fileURLToPath(import.meta.url)),
 			viaLauncher: Boolean(launcherInfo()),
-		});
+		};
+		process.exitCode =
+			args[1] === "tasks"
+				? await runHandoffTaskCommand(args.slice(2), deps)
+				: await runHandoffMoveCommand(args.slice(1), deps);
 		return true;
 	}
 	if (args[0] === "design") {

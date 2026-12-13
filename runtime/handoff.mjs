@@ -41,6 +41,7 @@ import {
 	screenHandoffPrompt,
 	withLegacyHandoffDraft,
 } from "./handoff-pending.mjs";
+import { parseHandoffTaskArgs, runHandoffTasks } from "./handoff-tasks.mjs";
 import {
 	captureHandoffTranscript,
 	displayHandoffCards,
@@ -137,6 +138,13 @@ function command(input) {
 	if (input.hook_event_name !== "UserPromptSubmit" || typeof input.prompt !== "string") return;
 	const prompt = input.prompt.trim();
 	if (!/^pharaoh handoff\b/i.test(prompt)) return;
+	const tasks = /^pharaoh handoff tasks(?: +([A-Za-z0-9_ -]+))?$/i.exec(prompt);
+	if (tasks) {
+		const args = parseHandoffTaskArgs(tasks[1]?.split(/ +/) ?? []);
+		return args
+			? { operation: "tasks", args }
+			: { syntax: "Send Pharaoh handoff tasks to review saved tasks." };
+	}
 	const handback = /^pharaoh handoff resume ([\w-]{32}) ([\w-]{32})$/i.exec(prompt);
 	if (handback) return { operation: "resume", pin: handback[1], handbackRef: handback[2] };
 	const match = /^pharaoh handoff ([\w-]+)(?: ([\w-]{32}))?(?:\r?\n([\s\S]+))?$/i.exec(prompt);
@@ -151,6 +159,13 @@ function command(input) {
 			return match && !pin && !body
 				? request
 				: { syntax: `Send Pharaoh handoff ${operation} on its own.` };
+		case "child":
+			return pin && body
+				? request
+				: {
+						syntax:
+							"Send Pharaoh handoff child PARENT_PIN and put the new coding task on the next line.",
+					};
 		case "checkpoint":
 			return match && body ? request : { syntax: CHECKPOINT };
 		case "resume":
@@ -312,7 +327,7 @@ export function handoffSessionNotice({ client, home, scope, entry, origin, check
 	const localInstallation = installationFor(entry, origin, scope);
 	const saved = choiceAt(home, localInstallation, checkout.worktreeId).read();
 	if (saved !== undefined && !activeChoice(saved)) return;
-	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume.";
+	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume. Send Pharaoh handoff tasks to choose saved work. Update every client before saving or organizing tasks. Older versions cannot read the new format.";
 }
 
 function scopeFor(authority, localInstallation, checkout, branch) {
@@ -331,7 +346,12 @@ function scopeFor(authority, localInstallation, checkout, branch) {
 }
 
 /** Bind a reviewed move to this managed checkout and its live Premium owner. */
-export async function handoffMoveConsent({
+export async function handoffMoveConsent(options) {
+	if (options.authority?.canOpen !== true) return;
+	return handoffCatalogConsent(options);
+}
+
+export async function handoffCatalogConsent({
 	home,
 	client,
 	entry,
@@ -342,7 +362,7 @@ export async function handoffMoveConsent({
 	branch,
 	current: verified,
 }) {
-	if (authority?.canOpen !== true || !checkout?.worktreeId || !branch) return;
+	if (typeof authority?.canOpen !== "boolean" || !checkout?.worktreeId || !branch) return;
 	const localInstallation = installationFor(entry, origin, scope);
 	const choice = choiceAt(home, localInstallation, checkout.worktreeId);
 	const owner = consentOwner(authority);
@@ -367,6 +387,23 @@ export async function handoffMoveConsent({
 			return choice.update(() => (current() ? action() : undefined)) ?? undefined;
 		},
 	};
+}
+
+/** Retry exactly the committed membership, including an empty last checkout. */
+export async function reconcileHandoff(taskScope, home, publish, afterConfirmedWrite = false) {
+	const legacy = legacyHandoffManifest(taskScope, { home });
+	if (
+		legacy &&
+		(!(await publish(legacy, legacyHandoffManifest, afterConfirmedWrite)) ||
+			acknowledgeLegacyHandoffManifest(taskScope, legacy, { home }) !== true)
+	)
+		return false;
+	const manifest = handoffManifest(taskScope, { home });
+	return (
+		!manifest ||
+		((await publish(manifest, handoffManifest, afterConfirmedWrite && !legacy)) &&
+			acknowledgeHandoffManifest(taskScope, manifest, { home }) === true)
+	);
 }
 
 function quoted(result) {
@@ -431,7 +468,19 @@ export async function runHandoff(input, options) {
 			message: checkout && binding && current() ? request.syntax : RETRY,
 		});
 	}
-	const screened = screenHandoffPrompt(automaticPrompt, input.prompt);
+	const child = request?.operation === "child";
+	const screened = child
+		? screenHandoffPrompt(request.body)
+		: screenHandoffPrompt(automaticPrompt, input.prompt);
+	if (
+		child &&
+		(!options.directPrompt ||
+			input.agent_id != null ||
+			input.agent_type != null ||
+			["plan", "read-only"].includes(input.permission_mode) ||
+			!screened?.task)
+	)
+		return quoted({ status: "invalid_checkpoint", message: RESTATE });
 	const continuation = isHandoffContinuation(automaticPrompt, input.prompt);
 	if (
 		!request &&
@@ -503,8 +552,9 @@ export async function runHandoff(input, options) {
 		const firstUse =
 			saved === undefined &&
 			mayEdit &&
-			((!request && screened) ||
+			(((!request || child) && screened) ||
 				operation === "resume" ||
+				operation === "tasks" ||
 				(operation === "checkpoint" && !request.pin && authoredTask(request.body)));
 		if (!firstUse && !activeChoice(saved) && operation !== "setup" && operation !== "consent")
 			return respond({ status: "consent_required", message: SETUP });
@@ -651,20 +701,35 @@ export async function runHandoff(input, options) {
 		};
 		const mirror = async ({ afterConfirmedWrite = false } = {}) => {
 			if (!analysis.handoffMirror || !canSend()) return false;
-			const legacy = legacyHandoffManifest(taskScope, { home });
-			if (
-				legacy &&
-				(!(await publish(legacy, legacyHandoffManifest, afterConfirmedWrite)) ||
-					acknowledgeLegacyHandoffManifest(taskScope, legacy, { home }) !== true)
-			)
-				return false;
-			const manifest = handoffManifest(taskScope, { home });
-			return (
-				!manifest ||
-				((await publish(manifest, handoffManifest, afterConfirmedWrite && !legacy)) &&
-					acknowledgeHandoffManifest(taskScope, manifest, { home }) === true)
-			);
+			return reconcileHandoff(taskScope, home, publish, afterConfirmedWrite);
 		};
+		if (operation === "tasks") {
+			if (!mayEdit || !live.head || !protect()) return unavailable();
+			const valid = () => stillEnabled() && sameCheckout(live.head);
+			return respond(
+				await runHandoffTasks(request.args, {
+					access: async () => ({
+						home,
+						taskScope,
+						generation: record.generation,
+						head: live.head,
+						canOpen: authority.canOpen,
+						current: valid,
+						withConsent: (action) => choice.update(() => valid() && action()),
+						confirm: async () => {
+							const latest = await authorize();
+							return (
+								latest?.canOpen === authority.canOpen &&
+								quoted(scopeFor(latest, localInstallation, checkout, live.branch)) ===
+									quoted(taskScope) &&
+								valid()
+							);
+						},
+						reconcile: () => mirror({ afterConfirmedWrite: true }),
+					}),
+				}),
+			);
+		}
 		const counts = async (local, reconciled) => {
 			if (
 				!analysis.handoffCount ||
@@ -673,9 +738,11 @@ export async function runHandoff(input, options) {
 				!(await confirm())
 			)
 				return { count: local };
-			const ids = localHandoffTaskIds(taskScope, { home });
-			if (ids.length !== local) return { count: local };
+			// Subtract every committed local ID from the hosted union, even when
+			// snooze or projected aging hides that task from the visible local count.
 			const manifest = handoffManifest(taskScope, { home });
+			const ids = localHandoffTaskIds(taskScope, { home });
+			if (ids.length < local) return { count: local };
 			try {
 				const { count: hosted, overlap } = await analysis.handoffCount(
 					checkout.repoSlug,
@@ -688,6 +755,7 @@ export async function runHandoff(input, options) {
 					!reconciled ||
 					!canSend() ||
 					handoffRetirementPending(taskScope, { home }) ||
+					describeHandoff(taskScope, { home }).count !== local ||
 					quoted(handoffManifest(taskScope, { home })) !== quoted(manifest)
 				)
 					return { count: local };
@@ -735,6 +803,7 @@ export async function runHandoff(input, options) {
 				sessionRef: binding.sessionRef,
 				grantRef,
 				goalRef: authored?.goalRef,
+				parentPin: child ? request.pin : undefined,
 			};
 			return (
 				stillEnabled() &&
@@ -1109,6 +1178,24 @@ export async function runHandoff(input, options) {
 			if (savedCard?.status === "saved") await mirror({ afterConfirmedWrite: true });
 			return;
 		}
+		if (child) {
+			// The user chose an exact parent. Never infer ancestry from a title, transcript or timing.
+			if (!protect() || !(await confirm(false, live.head))) return unavailable();
+			const objective = { ...screened, goalRef: digest(["child", request.pin, screened.goalRef]) };
+			const enrolled = await retryBusyLock(deadline, () => startDraft(objective, undefined));
+			return respond(
+				enrolled
+					? {
+							status: "pending",
+							message: "The first verified edit will save a child of the selected task.",
+						}
+					: {
+							status: "unavailable",
+							message:
+								"Check the parent in Pharaoh handoff tasks. Use its current pin and a fresh turn.",
+						},
+			);
+		}
 		if (screened) {
 			withLegacyHandoffDraft(
 				taskScope,
@@ -1395,7 +1482,7 @@ export async function runHandoff(input, options) {
 		const prior = draft && !draft.expected ? undefined : active;
 		if (!request && !draft && !prior) return;
 		if (request?.pin && active?.taskId !== request.pin) return respond({ status: "missing" });
-		const { goalRef, ...fields } =
+		const { goalRef, parentTaskId, ...fields } =
 			(request
 				? authoredTask(request.body)
 				: (draft?.authored ??
@@ -1475,11 +1562,13 @@ export async function runHandoff(input, options) {
 								observedChanges: changes ?? prior?.checkpoint.observedChanges,
 							}),
 						};
-			const storeCheckpoint = () =>
-				saveHandoff(
+			const storeCheckpoint = () => {
+				const result = saveHandoff(
 					taskScope,
 					{
-						...(draft && { receiptId, grantRef }),
+						...(draft && { receiptId, grantRef, parentTaskId }),
+						sourceClient: client,
+						progress: Boolean(changes?.length),
 						...(prior && {
 							taskId: prior.taskId,
 							expectedPin: draft?.expected?.pin ?? prior.pin,
@@ -1513,6 +1602,26 @@ export async function runHandoff(input, options) {
 					},
 					{ home },
 				);
+				// A matched, verified edit that hit storage limits is settled, but never saved.
+				// Keep its grant available for a new edit without carrying this admission forward.
+				if (
+					draft &&
+					result.status === "limit" &&
+					settleHandoffEdit(
+						taskScope,
+						{
+							id: receiptId,
+							grantRef,
+							sessionRef: binding.sessionRef,
+							turnRef,
+							writerRef: draft.expected?.writerRef,
+						},
+						{ home },
+					).status === "settled"
+				)
+					return { ...result, settled: true };
+				return result;
+			};
 			const save = draft ? storeCheckpoint : () => saveBoundary(prior, storeCheckpoint);
 			const savedRevision = choice.update(
 				() =>

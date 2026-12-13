@@ -37,4 +37,8 @@ interface MoveDependencies {
 	fetcher?: typeof fetch;
 }
 export function createHandoffMoveAccess(deps: MoveDependencies): () => Promise<MoveSession>;
+export function createHandoffCatalogAccess(
+	deps: MoveDependencies,
+): () => Promise<import("./handoff-tasks.mjs").HandoffCatalogSession>;
+export function runHandoffTaskCommand(args: string[], deps: MoveDependencies): Promise<number>;
 export function runHandoffMoveCommand(args: string[], deps: MoveDependencies): Promise<number>;
