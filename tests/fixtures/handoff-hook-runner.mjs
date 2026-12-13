@@ -143,6 +143,10 @@ const loadAnalysis = async () => ({
 		}
 		const evidence = await worktreeHookAnalysis.resumeHandoffEvidence(...args);
 		deliveryRace = ["expired-analysis", "superseded-analysis"].includes(plan);
+		if (plan === "commit-after-analysis")
+			execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "Advance fixture HEAD"], {
+				cwd: input.cwd,
+			});
 		if (plan === "fixture-timestamp-analysis")
 			return { ...evidence, capturedAt: Date.UTC(2030, 0, 1) };
 		callerSnapshotTime = evidence.capturedAt;

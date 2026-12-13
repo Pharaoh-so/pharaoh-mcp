@@ -14,6 +14,7 @@ import {
 import {
 	importHandoff,
 	openHandoff,
+	recoverHandoffWriter,
 	withHandoffMoveOwnership,
 } from "../project-memory/handoff-store.mjs";
 import { selectMoveFile } from "./handoff-move-file.mjs";
@@ -32,6 +33,9 @@ const warnings = {
 	unknown: "The source checkpoint had insufficient evidence about saved edits.",
 };
 const messages = {
+	"recovery-blocked":
+		"Check the current pin and checkout. Only a stopped chat with no pending edits can release this task.",
+	"recovery-stale": "The task or checkout changed. Review the current pin again.",
 	"proof-unavailable":
 		"Handoff could not verify all tracked and untracked files. Check for links, conflicts, missing files or files over 1 MB.",
 	"edits-mismatch":
@@ -625,6 +629,47 @@ async function projectMove({ project, pin, from, path, request, step, operator }
 	}
 }
 
+async function recoverWriter({ pin, step, operator }) {
+	if (!operator.approveRecovery) fail("terminal-required");
+	let review;
+	const transition = (session, identity, check) => {
+		const result = recoverHandoffWriter(
+			session.taskScope,
+			{ pin, review },
+			{
+				home: session.home,
+				head: identity.head,
+				generation: session.generation,
+				current: () => Boolean(check()),
+				editProof: () => session.editProof?.(identity, []),
+			},
+		);
+		if (["proof-unavailable", "edits-mismatch", "limit", "busy"].includes(result.status))
+			fail(result.status);
+		if (result.status === "invalidated") fail("unavailable");
+		if (result.status === "stale") fail("recovery-stale");
+		if (result.status === "blocked") fail("recovery-blocked");
+		return result;
+	};
+	try {
+		const approved = await step((session, identity, check) => {
+			const result = transition(session, identity, check);
+			requireCurrent(result.status === "review");
+			review = result.review;
+			check();
+			const { repo, branch, head } = identity;
+			return operator.approveRecovery({ pin, repo, branch, head });
+		});
+		if (approved !== true) fail("cancelled");
+		const released = await step(transition);
+		requireCurrent(released.status === "recovered");
+		report(operator, `In a fresh chat, send Pharaoh handoff resume ${released.pin}`);
+		return released;
+	} finally {
+		review?.close();
+	}
+}
+
 export async function runHandoffMove({
 	operation,
 	pin,
@@ -644,6 +689,7 @@ export async function runHandoffMove({
 			step: authorizedSteps(access),
 			select: (identity) => (file = fileAction(() => selectMoveFile(path, identity.root))),
 		};
+		if (operation === "recover") return await recoverWriter(deps);
 		if (operation === "project") {
 			if (!["challenge", "export", "return", "retry", "import"].includes(project))
 				fail("invalid-brief");
@@ -656,7 +702,10 @@ export async function runHandoffMove({
 		return result;
 	} catch (error) {
 		const status = error instanceof MoveFailure ? error.message : "unavailable";
-		report(operator, messages[status]);
+		report(
+			operator,
+			operation === "recover" && status === "cancelled" ? "Recovery cancelled." : messages[status],
+		);
 		return { status };
 	} finally {
 		file?.close();
@@ -693,6 +742,16 @@ export function createMoveOperator() {
 	};
 	return {
 		available: true,
+		async approveRecovery(summary) {
+			display(`${JSON.stringify(summary, null, 2).replace(/[\p{Cf}\p{Zp}\p{Zl}]/gu, " ")}\n`);
+			display(
+				"Recovery gives this task a new pin. The old chat loses write access. Your files stay in place. Older clients on this installation must update to read saved tasks.\n",
+			);
+			display(
+				"Pharaoh cannot stop a running command. Confirm only after the chat and all its commands have stopped.\n",
+			);
+			return (await line("Type STOPPED to confirm, or press Enter to cancel> ")) === "STOPPED";
+		},
 		async edit(draft) {
 			display(
 				"Edit the fields below. Enter keeps a value. A single - clears it. Separate refs with commas.\n",

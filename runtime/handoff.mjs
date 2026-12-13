@@ -1207,8 +1207,9 @@ export async function runHandoff(input, options) {
 			if (opened.status !== "available") return respond({ status: opened.status });
 			const { authored, baseline, transcript, nativeCards, nativeCardGap, imported } =
 				opened.checkpoint;
-			if (imported && !request.pin)
-				return stillEnabled() && sameCheckout()
+			const requiredHead = opened.recovered ? baseline.head : imported ? live.head : undefined;
+			if ((imported || opened.recovered) && !request.pin)
+				return stillEnabled() && sameCheckout(requiredHead)
 					? respond({
 							status: "pin_required",
 							pin: opened.pin,
@@ -1224,7 +1225,7 @@ export async function runHandoff(input, options) {
 				authored?.selector,
 				signal,
 				async () => {
-					confirmed = await confirm(true, imported ? live.head : undefined);
+					confirmed = await confirm(true, requiredHead);
 					return confirmed;
 				},
 			);
@@ -1232,17 +1233,17 @@ export async function runHandoff(input, options) {
 				!confirmed ||
 				evidence?.gaps?.includes("worktree-changed") ||
 				!stillEnabled() ||
-				!sameCheckout(imported ? live.head : undefined)
+				!sameCheckout(requiredHead)
 			)
 				return unavailable();
 			// The native hook invokes this after its final grant check, in the same
 			// synchronous delivery as the confirmed response.
 			const deliver = () => {
-				if (!stillEnabled() || !sameCheckout(imported ? live.head : undefined))
-					return unavailable();
+				if (!stillEnabled() || !sameCheckout(requiredHead)) return unavailable();
 				// Retirement or invalidation can race the analyzer. Recheck the exact revision before delivery.
 				const selection = () => ({
 					pin: opened.pin,
+					head: live.head,
 					observed: { taskId: opened.taskId, writerRef: opened.writerRef },
 					explicit: Boolean(request.pin),
 					handbackRef: request.handbackRef,
@@ -1259,10 +1260,10 @@ export async function runHandoff(input, options) {
 								...claimOptions,
 								installDraft: (expected) =>
 									stillEnabled() &&
-									sameCheckout(imported ? live.head : undefined) &&
+									sameCheckout(requiredHead) &&
 									install(expected) &&
 									stillEnabled() &&
-									sameCheckout(imported ? live.head : undefined),
+									sameCheckout(requiredHead),
 							},
 							{ home },
 						),
@@ -1271,6 +1272,7 @@ export async function runHandoff(input, options) {
 				let commitComparison;
 				let status;
 				let disposition;
+				const recover = `Another chat holds this task. Wait for that chat and all its commands to stop. Then open a terminal in this checkout and run the command below.\npharaoh-mcp handoff recover ${opened.pin}`;
 				if (imported) {
 					if (
 						!mayEdit ||
@@ -1299,6 +1301,14 @@ export async function runHandoff(input, options) {
 						sameCheckout(live.head) &&
 						stillEnabled();
 					const result = choice.update(() => claimWithDraft({ claimImport }));
+					if (
+						result?.status === "assigned" &&
+						result.recoverable &&
+						baseline.head === live.head &&
+						stillEnabled() &&
+						sameCheckout(live.head)
+					)
+						return respond({ status: "unavailable", pin: opened.pin, message: recover });
 					if (result?.status !== "continued") return unavailable();
 					status = "available";
 					if (result.handbackRef)
@@ -1331,7 +1341,9 @@ export async function runHandoff(input, options) {
 							...(result.receipt && { receipt: result.receipt, boundClient: result.client }),
 							message:
 								claim === "assigned"
-									? "Another session holds this checkpoint."
+									? result.recoverable && baseline.head === live.head && sameCheckout(live.head)
+										? recover
+										: "Another session holds this checkpoint."
 									: result.receipt
 										? "Check the session that started this edit. Its completion receipt is still unresolved."
 										: "Review this checkpoint in the original client session. The legacy draft has no verifiable completion receipt for this head.",

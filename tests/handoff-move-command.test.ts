@@ -10,6 +10,32 @@ import {
 } from "../runtime/handoff-move-command.mjs";
 import { worktreeHookAnalysis } from "../src/local-host.js";
 
+it("accepts only a recovery pin and reports the committed CLI result", async () => {
+	const pin = `--${"a".repeat(30)}`;
+	const deps = { analysis: worktreeHookAnalysis, entry: "/made-up/pharaoh" };
+	const run = vi
+		.spyOn(move, "runHandoffMove")
+		.mockResolvedValueOnce({ status: "recovered", pin })
+		.mockResolvedValue({ status: "stale" });
+	const operator = vi
+		.spyOn(move, "createMoveOperator")
+		.mockReturnValue({ available: false, notice: vi.fn() });
+	const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+	try {
+		for (const args of [[], ["not-a-pin"], [pin, "extra"], [pin, "--yes"]])
+			expect(await runHandoffMoveCommand(["recover", ...args], deps)).toBe(1);
+		expect(operator).not.toHaveBeenCalled();
+		const recover = () => runHandoffMoveCommand(["recover", pin, "--client", "codex"], deps);
+		expect(await recover()).toBe(0);
+		expect(run).toHaveBeenCalledWith(expect.objectContaining({ operation: "recover", pin }));
+		expect(await recover()).toBe(1);
+	} finally {
+		run.mockRestore();
+		operator.mockRestore();
+		write.mockRestore();
+	}
+});
+
 it("describes reviewed transfers without a separate enrollment step", async () => {
 	const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 	try {

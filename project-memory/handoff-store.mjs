@@ -7,7 +7,17 @@ import {
 	createPublicKey,
 	randomBytes,
 } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	fsyncSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { privateMemoryPath } from "./bundle.mjs";
@@ -27,6 +37,8 @@ const MAX_IMPORT_RESERVATIONS = 128;
 const MAX_REVISIONS = 8;
 const MAX_RECENT_EVENTS = 64;
 const MAX_CATALOG = 12 * 1024 * 1024;
+// The v5 project client does not enforce stopped-session exclusions.
+const RECOVERY_VERSION = 6;
 const CIPHER = "aes-256-gcm";
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -193,7 +205,7 @@ function readCatalog(paths) {
 	}
 	const catalog = JSON.parse(bytes.toString("utf8"));
 	if (
-		![1, 2, 3, 4, 5].includes(catalog?.version) ||
+		![1, 2, 3, 4, 5, RECOVERY_VERSION].includes(catalog?.version) ||
 		!Number.isSafeInteger(catalog.sequence) ||
 		catalog.sequence < 0 ||
 		(catalog.installationRef !== undefined && !token(catalog.installationRef, OPAQUE_ID)) ||
@@ -274,6 +286,19 @@ function openCheckpoint(key, task, revision) {
 	return openPayload(key, revisionContext(task, revision), revision.sealed);
 }
 
+function draftContext(scopeDigest, { binding, group, ref, expiresAt }) {
+	return Buffer.from(
+		JSON.stringify([
+			"pharaoh/project-memory/handoff-draft-v1",
+			scopeDigest,
+			binding,
+			group,
+			ref,
+			expiresAt,
+		]),
+	);
+}
+
 /** Drafts use the same installation key with a distinct, expiring scope. */
 export function handoffDraftCipher(scope, { home = homedir(), create = false } = {}) {
 	try {
@@ -290,18 +315,9 @@ export function handoffDraftCipher(scope, { home = homedir(), create = false } =
 			: readKey(paths);
 		// readKey returns a key or throws. Only the lock can decline the operation.
 		if (key === undefined) return null;
-		const context = ({ binding, group, ref, expiresAt }) =>
-			Buffer.from(
-				JSON.stringify([
-					"pharaoh/project-memory/handoff-draft-v1",
-					paths.scopeDigest,
-					binding,
-					group,
-					ref,
-					expiresAt,
-				]),
-			);
+		const context = (header) => draftContext(paths.scopeDigest, header);
 		return {
+			scopeDigest: paths.scopeDigest,
 			seal: (header, draft) => sealPayload(key, context(header), JSON.stringify(draft)),
 			open(header, sealed) {
 				if (header.expiresAt <= Date.now()) return;
@@ -372,6 +388,7 @@ function openRevision(paths, task, revision) {
 		cursor: revision.cursor,
 		currentPin: task.revisions[0].pin,
 		legacyWriter: task.legacyWriter,
+		...(task.writer?.recovered && { recovered: true }),
 		writerSession: writerFor(task).sessionRef,
 		writerRef: writerFor(task).ref,
 		sessionRef: revision.sessionRef,
@@ -748,6 +765,7 @@ function transferredObjective(paths, tasks, sessionRef, goalRef) {
 			!task.writer ||
 			task.writer.sessionRef === sessionRef ||
 			!(
+				task.stoppedSessions?.includes(sessionRef) ||
 				task.previousSessions?.includes(sessionRef) ||
 				task.writer.previousSession === sessionRef ||
 				task.revisions.some((revision) => revision.sessionRef === sessionRef)
@@ -848,6 +866,18 @@ export function reserveHandoffEdit(
 			return { status: same ? "admitted" : "stale" };
 		}
 		if (rows.length >= MAX_PENDING_EDITS) return { status: "limit" };
+		// A no-op settlement can erase all evidence of admission during review.
+		// projected() returns copies. Record activity on the actual task or,
+		// for an ambiguous first edit, the one affected scope.
+		if (catalog.version >= RECOVERY_VERSION) {
+			if (expected) {
+				const task = scopedTasks(catalog, paths).find((item) => item.id === expected.taskId);
+				task.writerActivity = opaqueId();
+			} else {
+				catalog.scopeActivity ??= {};
+				catalog.scopeActivity[paths.scopeDigest] = opaqueId();
+			}
+		}
 		rows.push({
 			id,
 			client,
@@ -1260,11 +1290,217 @@ export function reconcileLegacyHandoff(scope, sessionRef, envelope, { home = hom
 	});
 }
 
+function recoverableWriter(paths, catalog, task) {
+	if (
+		!task ||
+		!available(catalog, paths, task) ||
+		catalog.version === 1 ||
+		task.legacyWriter ||
+		task.managerLaunch ||
+		task.runningAt ||
+		task.protection?.waiting ||
+		task.closureId ||
+		task.result ||
+		!task.writer ||
+		task.writer.claimedPin !== task.revisions[0].pin ||
+		!token(task.writer.handbackRef, OPAQUE_ID) ||
+		!token(task.writer.previousSession, DIGEST) ||
+		catalog.reservations?.some(
+			(row) => row.taskId === task.id || (!row.taskId && row.scope === task.scope),
+		)
+	)
+		return;
+	const key = readKey(paths);
+	if (readTaskMeta(key, task).pendingOperationId) return;
+	if (catalog.manager) {
+		const ledger = JSON.parse(openPayload(key, managerContext(paths), catalog.manager));
+		if (ledger.runs.some((run) => run.assignments.some((a) => a.id === task.id && !a.released)))
+			return;
+	}
+	const { checkpoint } = openRevision(paths, task, task.revisions[0]);
+	if (isImport(task) ? checkpoint.imported : checkpoint.automatic === true)
+		return checkpoint.baseline;
+}
+
+// A checkout can contain live drafts from several branches. An envelope
+// hint alone never excuses a failed authentication. Older drafts can be
+// matched against the scopes already recorded in this installation.
+function authenticatedSibling(key, envelope, scope, catalog) {
+	const candidates = envelope.scope
+		? [envelope.scope]
+		: new Set([
+				...catalog.tasks.map((task) => task.scope),
+				...(catalog.reservations ?? []).map((row) => row.scope),
+			]);
+	for (const candidate of candidates) {
+		if (candidate === scope || !token(candidate, DIGEST)) continue;
+		try {
+			openPayload(key, draftContext(candidate, envelope), envelope.sealed);
+			return true;
+		} catch {
+			// Only a verified scope can exclude the draft from this review.
+		}
+	}
+	return false;
+}
+
+// Native observation writes the sealed envelope before reserving the edit.
+// Never take a draft lock inside the store lock. A later reservation must
+// independently match the current writer after this transaction.
+function reviewedDrafts(scope, home, task, key, catalog) {
+	const root = memoryClientRoot(home);
+	const group = checkoutGroup(scope.localInstallation, scope.checkout);
+	const evidence = [];
+	for (const file of readdirSync(root).sort()) {
+		if (!/^handoff-turn-v2-[a-f0-9]{64}\.json$/.test(file)) continue;
+		const envelope = JSON.parse(privateBytes(join(root, file), 65_536).toString("utf8"));
+		if (envelope.group !== group || envelope.expiresAt <= Date.now()) continue;
+		const draft = openLegacyDraft(scope, home, envelope);
+		if (!draft) {
+			if (authenticatedSibling(key, envelope, task.scope, catalog)) continue;
+			return;
+		}
+		if (draft.expected && draft.expected.taskId !== task.id) continue;
+		if (!Array.isArray(draft.edits) || draft.edits.length) return;
+		if (draft.expected?.writerRef !== task.writer.ref) continue;
+		evidence.push([file, envelope]);
+	}
+	return evidence;
+}
+
+// Older clients cannot record activity nonces. Keep the reviewed inode alive
+// until the terminal closes its review, detecting replacement even if another
+// client already settled its last reservation and pruned the receipt.
+const writerReviews = new WeakMap();
+function writerReview(paths, version, legacy) {
+	const fd = legacy
+		? openSync(paths.catalog, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+		: null;
+	const review = Object.freeze({
+		version,
+		close() {
+			if (writerReviews.delete(review) && fd !== null) closeSync(fd);
+		},
+	});
+	writerReviews.set(review, fd);
+	return review;
+}
+
+function matchesReview(paths, review, version) {
+	if (!writerReviews.has(review) || review.version !== version) return false;
+	const fd = writerReviews.get(review);
+	if (fd === null) return true;
+	const before = fstatSync(fd, { bigint: true });
+	const now = lstatSync(paths.catalog, { bigint: true });
+	return before.dev === now.dev && before.ino === now.ino;
+}
+
+/** The authorized terminal owns the review handle. Each call runs under fresh consent. */
+export function recoverHandoffWriter(
+	scope,
+	{ pin, review },
+	{ home, head, generation, current, editProof },
+) {
+	if (!token(pin, OPAQUE_ID) || !generation || !token(head, /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/))
+		return { status: "invalidated" };
+	// The complete Git scan can take seconds. Leave the installation lock
+	// available for native edits in other checkouts throughout the scan.
+	let proof;
+	try {
+		if (!current()) return { status: "invalidated" };
+		proof = editProof();
+	} catch {
+		return { status: "invalidated" };
+	}
+	if (!token(proof?.digest, DIGEST) || !Array.isArray(proof.changes))
+		return { status: "proof-unavailable" };
+	return updateStore(scope, home, (paths, catalog) => {
+		if (!current()) return { status: "invalidated" };
+		const task = scopedTasks(catalog, paths).find((item) => item.revisions[0]?.pin === pin);
+		const baseline = recoverableWriter(paths, catalog, task);
+		if (
+			!baseline ||
+			baseline.version !== 1 ||
+			baseline.head !== head ||
+			baseline.branch !== scope.branch ||
+			baseline.worktreeId !== scope.checkout ||
+			!Array.isArray(baseline.dirty) ||
+			!Array.isArray(baseline.gaps) ||
+			baseline.gaps.some(
+				(gap) =>
+					!["shallow-history", "dirty-functions-omitted", "source-parser-unsupported"].includes(
+						gap,
+					),
+			)
+		)
+			return { status: "blocked" };
+		const changes = new Map(proof.changes.map((change) => [change.path, change]));
+		for (const file of baseline.dirty) {
+			const change = changes.get(file.path);
+			if (
+				!change ||
+				change.index !== file.indexEntry ||
+				(change.saved?.slice(7) ?? null) !== file.digest
+			)
+				return { status: "edits-mismatch" };
+			changes.delete(file.path);
+		}
+		if (changes.size || baseline.dirty.length !== proof.changes.length)
+			return { status: review ? "stale" : "edits-mismatch" };
+		const key = readKey(paths);
+		const drafts = reviewedDrafts(scope, home, task, key, catalog);
+		if (!drafts) return { status: "blocked" };
+		const version = authTag(
+			key,
+			"recover-v1",
+			paths.scopeDigest,
+			generation,
+			head,
+			proof,
+			task,
+			drafts,
+			catalog.scopeActivity?.[paths.scopeDigest],
+		);
+		if (!current()) return { status: "invalidated" };
+		if (review === undefined)
+			return {
+				status: "review",
+				review: writerReview(paths, version, catalog.version < RECOVERY_VERSION),
+			};
+		if (!matchesReview(paths, review, version)) return { status: "stale" };
+		const revision = task.revisions[0];
+		const plaintext = openCheckpoint(key, task, revision);
+		task.stoppedSessions = [
+			...new Set([
+				...(task.stoppedSessions ?? []),
+				...(task.previousSessions ?? []),
+				task.writer.previousSession,
+				task.writer.sessionRef,
+				...task.revisions.map((r) => r.sessionRef),
+			]),
+		];
+		// A pre-upgrade denial might never have been recorded. No replay of
+		// that pinned command can claim the newly sealed copy of the same work.
+		revision.pin = opaqueId();
+		revision.sealed = sealCheckpoint(key, task, revision, plaintext);
+		task.writer = { sessionRef: randomBytes(32).toString("hex"), ref: opaqueId(), recovered: true };
+		task.turns = [];
+		delete task.cardTurn;
+		task.graceAt = Date.now();
+		catalog.version = Math.max(RECOVERY_VERSION, catalog.version);
+		if (!current()) return { status: "invalidated" };
+		return writeCatalog(paths, catalog)
+			? { status: "recovered", pin: revision.pin }
+			: { status: "limit" };
+	});
+}
+
 /** Bind an ordinary latest task, or an explicitly pinned import after its native privacy check. */
 export function continueHandoff(
 	scope,
 	{
 		pin,
+		head,
 		sessionRef,
 		turnRef,
 		cardCursor,
@@ -1289,6 +1525,12 @@ export function continueHandoff(
 		const match = selectTask(tasks, pin);
 		if (!match) return { status: "missing" };
 		const { task, revision } = match;
+		if (task.stoppedSessions?.includes(sessionRef)) return { status: "stale" };
+		if (
+			task.writer?.recovered &&
+			(!explicit || openRevision(paths, task, revision).checkpoint.baseline.head !== head)
+		)
+			return { status: "stale" };
 		if (task.runningAt) return { status: "assigned" };
 		if (!available(catalog, paths, task, now)) return { status: "retired" };
 		const admitted = turnOwner(tasks, turnRef);
@@ -1299,6 +1541,10 @@ export function continueHandoff(
 		} else if (claimImport || (!explicit && task.id !== latest(projected(catalog, paths, now))?.id))
 			return { status: "stale" };
 		const writer = writerFor(task);
+		const markContinuation = () => {
+			task.writerActivity = opaqueId();
+			return writeCatalog(paths, catalog);
+		};
 		const prepared = (writerRef) =>
 			!installDraft || installDraft({ taskId: task.id, pin, writerRef }) === true;
 		const handbackPin = writer.handbackPin ?? writer.claimedPin;
@@ -1312,6 +1558,7 @@ export function continueHandoff(
 				writer.sessionRef !== sessionRef
 			)
 				return { status: "stale" };
+			if (!markContinuation()) return { status: "limit" };
 			if (!prepared(writer.ref)) return { status: "busy" };
 			return {
 				...receipt("continued", task),
@@ -1336,8 +1583,17 @@ export function continueHandoff(
 			writer.sessionRef !== sessionRef &&
 			task.writer?.claimedPin === pin &&
 			!(handbackRef && writer.handbackRef === handbackRef && writer.previousSession === sessionRef)
-		)
+		) {
+			if (turnRef && !handbackRef && recoverableWriter(paths, catalog, task)) {
+				// A redelivery can have a new native epoch for the same turn.
+				task.turnBindings ??= {};
+				task.turnBindings[turnRef] = null;
+				return writeCatalog(paths, catalog)
+					? { status: "assigned", recoverable: true }
+					: { status: "limit" };
+			}
 			return { status: "assigned" };
+		}
 		if (
 			handbackRef &&
 			(handbackPin !== pin ||
@@ -1346,9 +1602,12 @@ export function continueHandoff(
 		)
 			return { status: "stale" };
 		const writerRef = (writer.sessionRef === sessionRef && writer.ref) || opaqueId();
-		if (!prepared(writerRef)) return { status: "busy" };
 		const renewHandback = writer.ref === writerRef && writer.handbackRef && handbackPin !== pin;
-		if (!renewHandback && !legacySettled && writer.ref === writerRef && (!turnRef || admitted))
+		const continuing =
+			!renewHandback && !legacySettled && writer.ref === writerRef && (!turnRef || admitted);
+		if (continuing && !markContinuation()) return { status: "limit" };
+		if (!prepared(writerRef)) return { status: "busy" };
+		if (continuing)
 			return {
 				...receipt("continued", task),
 				writerRef,
@@ -1439,7 +1698,8 @@ function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, f
 		if (
 			catalog.reservations?.some((row) => row.taskId === task.id) ||
 			(sessionRef !== undefined &&
-				((task.projectReturned && !task.writer) ||
+				(task.stoppedSessions?.includes(sessionRef) ||
+					(task.projectReturned && !task.writer) ||
 					!token(sessionRef, DIGEST) ||
 					(task.writer && writerFor(task).sessionRef !== sessionRef)))
 		)
@@ -2315,6 +2575,7 @@ export function withHandoffManagerState(scope, options, write, operation) {
 					a.released ||
 					!token(sessionRef, DIGEST) ||
 					(a.expectedSession && a.expectedSession !== sessionRef) ||
+					task(a.id)?.stoppedSessions?.includes(sessionRef) ||
 					state.runs.some((candidate) =>
 						candidate.assignments.some(
 							(other) => other !== a && other.expectedSession === sessionRef,
@@ -2336,6 +2597,7 @@ export function withHandoffManagerState(scope, options, write, operation) {
 					!write ||
 					!owns(run, a) ||
 					event.session !== a.expectedSession ||
+					task(a.id)?.stoppedSessions?.includes(event.session) ||
 					!token(event.session, DIGEST) ||
 					options.verifyEvent?.(a, event) !== true
 				)
@@ -2910,13 +3172,20 @@ function currentProject(ctx, row) {
 		: { ...base, state: "blocked" };
 }
 
-function installProjectNode(ctx, message, node, task, baseline) {
+function installProjectNode(ctx, message, node, task, baseline, priorTasks) {
 	const { catalog, key, paths } = ctx;
 	const sessionRef = moveHash(
 		JSON.stringify(["handoff-project-v2", ctx.id, message.destination, node.id]),
 	);
 	if (!task) {
 		task = { id: opaqueId(), scope: ctx.id, revisions: [], events: [] };
+		// Repeated exports replace acknowledged parked rows. Read exclusions
+		// from the scoped snapshot taken before cleanup, by logical task.
+		const identity = authTag(key, "task-link", ctx.id, node.id);
+		const excluded = priorTasks
+			.filter((row) => row.protection?.identity === identity)
+			.flatMap((row) => row.stoppedSessions ?? []);
+		if (excluded.length) task.stoppedSessions = [...new Set(excluded)];
 		catalog.tasks.push(task);
 	} else {
 		if (task.origin && !task.projectReturned) {
@@ -3117,7 +3386,7 @@ function receiveProject(ctx, { action, message, baseline, expiresAt }) {
 	}
 	const ids = [];
 	for (const [i, node] of message.nodes.entries()) {
-		const id = installProjectNode(ctx, message, node, old?.[i], encoded);
+		const id = installProjectNode(ctx, message, node, old?.[i], encoded, tasks);
 		if (!id) return { status: "limit" };
 		ids.push(id);
 	}
