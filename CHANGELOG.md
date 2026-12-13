@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.125] - 2026-12-13 (prepared)
+## [0.3.126] - 2026-12-13 (prepared)
+
+### Changed
+- Updated `src/doctor.ts`, `src/helpers.ts`, `src/install.ts`.
+
+## [0.3.125] - 2026-12-13
 
 ### Changed
 - Updated `project-memory/install-scope.d.mts`, `project-memory/install-scope.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/proxy-server.ts`.

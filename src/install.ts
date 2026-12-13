@@ -54,6 +54,7 @@ import {
 	abortOnEnter,
 	askYesNo,
 	DEFAULT_SERVER,
+	handoffGuidance,
 	INSTALL_COMMAND,
 	NPX_COMMAND,
 	type Progress,
@@ -1497,6 +1498,7 @@ async function attachRuntimeAnalytics(run: ConnectedInstall): Promise<void> {
 function writeSummary({
 	options,
 	dependencies,
+	codingClients,
 	outcomes,
 	notes,
 	targets,
@@ -1513,6 +1515,8 @@ function writeSummary({
 		codexHookUntrusted(dirname(codex.path))
 	)
 		write("! Codex: trust the Pharaoh hook in /hooks");
+	// Registration alone skips project memory setup. The CLI supplies afterConfigure.
+	if (options.afterConfigure && codingClients.length) write(...handoffGuidance());
 	// Always print once for editors install does not auto-write (VS Code, Windsurf, …).
 	write(`Other MCP clients: ${remoteMcpUrl(options.server)}`);
 	return connected;
