@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { projectHandoff } from "../project-memory/handoff-store.mjs";
 import * as api from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
@@ -16,6 +17,13 @@ import { ensurePrivateDirectory, privatePath, readRuntimeJSON } from "./runtime-
 const usage = [
 	"pharaoh-mcp handoff export <checkpoint-pin> <file> [--client codex|claude-code]",
 	"pharaoh-mcp handoff import <file> [--client codex|claude-code]",
+	"pharaoh-mcp handoff project challenge <request> --from <root-pin>",
+	"pharaoh-mcp handoff project challenge <request> --return <parked-pin>",
+	"pharaoh-mcp handoff project export <root-pin> <request> <file>",
+	"pharaoh-mcp handoff project import <file>",
+	"pharaoh-mcp handoff project return <project-ref> <request> <file>",
+	"pharaoh-mcp handoff project retry <parked-pin> <new-file>",
+	"Create the request in the receiving checkout. Carry it to the sender, then bring the reviewed file back. Transfer Git edits separately.",
 	"Run in the source checkout for export or the destination checkout for import. Choose a private folder for the file.",
 ].join("\n");
 const checkpointPin = /^[\w-]{32}$/;
@@ -109,6 +117,7 @@ export function createHandoffCatalogAccess(deps) {
 function verifiedAccess(
 	{
 		analysis,
+		readProjectEditProof,
 		entry,
 		version,
 		viaLauncher = false,
@@ -254,6 +263,9 @@ function verifiedAccess(
 					};
 			},
 			withConsent: (action) => consent.withConsent(() => current() && action()),
+			project: (action) => projectHandoff(consent.taskScope, action, { home, current }),
+			editProof: (identity, required) =>
+				current() && readProjectEditProof?.(checkout, analyzer.reader, identity, required),
 			sourceTreeVerified: (head) =>
 				current() &&
 				analysis.verifyHandoffSourceTree(checkout, analyzer, head, AbortSignal.timeout(2500)),
@@ -308,6 +320,69 @@ export async function runHandoffTaskCommand(args, deps) {
 	}
 }
 
+function parseMove(args) {
+	const project = args[0] === "project";
+	const tokens = project ? args.slice(1) : args.slice();
+	// Pins are base64url and can start with dashes, including a return pin.
+	const hasPin = ["export", "return", "retry"].includes(tokens[0]) && checkpointPin.test(tokens[1]);
+	const firstPin = hasPin ? tokens.splice(1, 1)[0] : undefined;
+	for (const key of ["--from", "--return"]) {
+		const flag = tokens.indexOf(key);
+		if (flag >= 0 && checkpointPin.test(tokens[flag + 1]))
+			tokens.splice(flag, 2, key + "=" + tokens[flag + 1]);
+	}
+	const { positionals, values } = parseArgs({
+		args: tokens,
+		allowPositionals: true,
+		options: {
+			client: { type: "string" },
+			server: { type: "string" },
+			return: { type: "string", multiple: true },
+			from: { type: "string", multiple: true },
+		},
+	});
+	const [operation, ...paths] = positionals;
+	const pin =
+		firstPin ??
+		(["export", "return", "retry"].includes(operation) && checkpointPin.test(paths[0])
+			? paths.shift()
+			: undefined);
+	const { return: returns, from, ...options } = values;
+	const bindings = [...(returns ?? []), ...(from ?? [])];
+	if (values.client && !["codex", "claude-code"].includes(values.client))
+		throw new MoveError(usage);
+	if (
+		project && operation === "challenge"
+			? bindings.length !== 1 || !checkpointPin.test(bindings[0])
+			: bindings.length !== 0
+	)
+		throw new MoveError(usage);
+	if (!project) {
+		if (paths.length !== 1 || !(operation === "import" || (operation === "export" && pin)))
+			throw new MoveError(usage);
+		return { command: { operation, pin, path: paths[0] }, options };
+	}
+	const outgoing = operation === "export" || operation === "return";
+	if (
+		outgoing
+			? !pin || paths.length !== 2 || paths[0] === paths[1]
+			: paths.length !== 1 ||
+				!(operation === "challenge" || operation === "import" || (operation === "retry" && pin))
+	)
+		throw new MoveError(usage);
+	return {
+		command: {
+			operation: "project",
+			project: operation,
+			pin: pin ?? returns?.[0],
+			from: from?.[0],
+			request: outgoing ? paths[0] : undefined,
+			path: paths.at(-1),
+		},
+		options,
+	};
+}
+
 export async function runHandoffMoveCommand(args, deps) {
 	if (args.length === 0 || args.includes("--help")) {
 		process.stdout.write(`${usage}\n`);
@@ -315,36 +390,15 @@ export async function runHandoffMoveCommand(args, deps) {
 	}
 	let operator;
 	try {
-		// In the documented export form this slot is a pin, even when base64url starts with a dash.
-		const dashPin = args[0] === "export" && args[1]?.startsWith("-") && checkpointPin.test(args[1]);
-		const { positionals, values } = parseArgs({
-			args: dashPin ? [args[0], ...args.slice(2)] : args,
-			allowPositionals: true,
-			options: {
-				client: { type: "string" },
-				server: { type: "string" },
-			},
-		});
-		if (dashPin) positionals.splice(1, 0, args[1]);
-		const [operation] = positionals;
-		if (
-			(values.client && !["codex", "claude-code"].includes(values.client)) ||
-			!(
-				(operation === "import" && positionals.length === 2) ||
-				(operation === "export" && positionals.length === 3 && checkpointPin.test(positionals[1]))
-			)
-		)
-			throw new MoveError(usage);
+		const { command, options } = parseMove(args);
 		const { runHandoffMove, createMoveOperator } = await import("./handoff-move.mjs");
 		operator = await createMoveOperator();
 		const result = await runHandoffMove({
-			operation,
-			pin: operation === "export" ? positionals[1] : undefined,
-			path: positionals.at(-1),
-			access: createHandoffMoveAccess({ ...deps, ...values }),
+			...command,
+			access: createHandoffMoveAccess({ ...deps, ...options }),
 			operator,
 		});
-		return ["exported", "imported", "cancelled"].includes(result?.status) ? 0 : 1;
+		return ["exported", "imported", "cancelled", "challenge"].includes(result?.status) ? 0 : 1;
 	} catch (error) {
 		process.stderr.write(
 			`${error instanceof MoveError ? error.message : "Handoff could not finish. Check the terminal, sign-in, and checkout, then try again."}\n`,

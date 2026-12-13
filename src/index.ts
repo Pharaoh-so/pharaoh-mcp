@@ -419,7 +419,9 @@ async function runSubcommand(args: string[]): Promise<boolean> {
 			"../runtime/handoff-move-command.mjs"
 		);
 		const { worktreeHookAnalysis } = await import("./local-host.js");
+		const { readProjectEditProof } = await import("./handoff-project-edits.js");
 		const deps = {
+			readProjectEditProof,
 			analysis: worktreeHookAnalysis,
 			version: getPackageVersion(),
 			entry: runningEntry(fileURLToPath(import.meta.url)),
