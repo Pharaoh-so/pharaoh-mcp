@@ -53,7 +53,7 @@ When automatic Project Memory hooks may be active, use the connected Pharaoh too
 
 ### Handoff
 
-**Pick up an unfinished task in a fresh Claude Code or Codex chat.** After a verified edit, Handoff saves an encrypted copy of the task on your computer. Your edits stay in the working tree.
+**Pick up an unfinished task in a new chat.** After a verified edit, Handoff saves an encrypted copy of the task on your computer. Your edits stay in the working tree.
 
 On Free, you can save tasks and see a private count. During an active free trial or on paid Pro, you can also resume or move a task.
 
@@ -63,7 +63,7 @@ Follow your client's hook review and trust steps. Handoff needs project memory h
 
 When you ask for a change Handoff can save, your client sends Pharaoh the repo name to check access before the first edit.
 
-To resume, send this message on its own in a fresh chat in the same client, checkout and branch.
+To resume, send this message on its own in a fresh Claude Code or Codex chat in the same checkout and branch.
 
 ```text
 Pharaoh handoff resume
