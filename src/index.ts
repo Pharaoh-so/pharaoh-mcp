@@ -24,6 +24,7 @@ import {
 import { logUpdate } from "../runtime/launcher-v1.mjs";
 import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
 import { AuthRequiredBackend, createSseBackend } from "./backend.js";
+import { verifiedCodingClients } from "./client-install.js";
 import { type Credentials, readCredentials, takeCredentialsForLogout } from "./credentials.js";
 import { createGateway } from "./gateway.js";
 import {
@@ -909,7 +910,8 @@ async function runProxy(
 	const outcome = await loadAndRefresh(server);
 	// Direct registrations keep the existing single-client installer. Only
 	// the signed launcher can establish a release to repair across clients.
-	const memoryRepair = launcherInfo()
+	const launcher = launcherInfo();
+	const memoryRepair = launcher
 		? managedMemoryRepair({
 				server,
 				serverArgv,
@@ -920,7 +922,21 @@ async function runProxy(
 				scope,
 			})
 		: undefined;
-	await memoryRepair?.run(outcome?.ok ? outcome.creds : null);
+	// A launch without feed flags can be shared. Only negotiation can identify
+	// the caller for repair, but an exact Codex registration can defer setup.
+	const install =
+		launcher &&
+		outcome?.ok &&
+		(feedClient === "codex" ||
+			(!feedClient &&
+				verifiedCodingClients({
+					scope,
+					runningLaunch: { command: process.execPath, args: [launcher.path, ...args] },
+					requireExactArgs: true,
+				}).includes("codex")))
+			? (current: () => boolean) => installSkillsQuietly(args, scope, server, current)
+			: undefined;
+	if (!install) await memoryRepair?.run(outcome?.ok ? outcome.creds : null);
 	const nativeFeed =
 		feedClient && feedRegistration
 			? new NativeFeedRuntime({
@@ -931,7 +947,7 @@ async function runProxy(
 					credentials: outcome?.ok ? outcome.creds : undefined,
 				})
 			: undefined;
-	await installSkillsQuietly(args, scope, server);
+	if (!install) await installSkillsQuietly(args, scope, server);
 
 	// Needs auth: either no creds file OR refresh token is terminally rejected.
 	// Both cases: start in auth-required mode, wait for the user to complete
@@ -949,7 +965,7 @@ async function runProxy(
 		handleRefreshFailure(outcome.action, outcome.message);
 		return; // unreachable — handleRefreshFailure calls process.exit
 	}
-	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair);
+	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair, install);
 }
 
 /**
@@ -964,7 +980,6 @@ async function proxyScope(args: string[]): Promise<InstallScope | undefined> {
 		throw new Error("Invalid scoped Pharaoh launch. Run the Local installer again.");
 	}
 	const scope: InstallScope = { kind: "local", root: args[rootFlag + 1] ?? "" };
-	const { verifiedCodingClients } = await import("./setup.js");
 	if (
 		!memoryScopeMatches(process.cwd(), scope) ||
 		!verifiedCodingClients({
@@ -989,9 +1004,10 @@ async function installSkillsQuietly(
 	args: string[],
 	scope: InstallScope | undefined,
 	server: string,
+	current = () => true,
 ): Promise<void> {
 	try {
-		const { verifiedCodingClients } = await import("./setup.js");
+		if (!current()) return;
 		const entry = runningEntry(fileURLToPath(import.meta.url));
 		const runningLaunch = { command: process.execPath, args: [entry, ...args] };
 		const clients = verifiedCodingClients({
@@ -1001,8 +1017,9 @@ async function installSkillsQuietly(
 		if (clients.length) runInstallSkills(undefined, { clients, scope });
 		if (clients.length && server === DEFAULT_SERVER) {
 			const { installedLocalAnalyzer } = await import("./local/worker-host.js");
-			if (!installedLocalAnalyzer()) return;
+			if (!current() || !installedLocalAnalyzer()) return;
 			const { repairLocalWorktreeHooks } = await import("../runtime/runtime-hooks.mjs");
+			if (!current()) return;
 			const launcher = launcherInfo();
 			const hookPath =
 				launcher?.path ??
@@ -1069,10 +1086,11 @@ async function serveSignedIn(
 	scope: InstallScope | undefined,
 	nativeFeed: NativeFeedRuntime | undefined,
 	memoryRepair?: ReturnType<typeof managedMemoryRepair>,
+	install?: (current: () => boolean) => Promise<void>,
 ): Promise<void> {
 	printLines(`Pharaoh: token valid for ${formatTtl(creds.expires_at)} — connecting`);
 	activeCreds = creds;
-	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair);
+	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair, install);
 	if (!memoryRepair) await proxy.setMemoryCredentials(creds);
 	// Sign-ins from before project memory have no hint: ask once, in the background.
 	void updateMemoryHint(server, {
