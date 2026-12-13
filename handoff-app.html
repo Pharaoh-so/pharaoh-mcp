@@ -1,0 +1,1133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Pharaoh Handoff</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --ink: light-dark(#262522, #f2f0ec);
+        --dim: light-dark(#67635f, #b7b3b0);
+        --paper: light-dark(#fffefa, #222120);
+        --quiet: light-dark(#f6f5f1, #2c2b29);
+        --line: light-dark(#e4e1db, #45433f);
+        --edge: light-dark(#c8c2ba, #6c6965);
+        --accent: light-dark(#6945ae, #c5a0ff);
+        --picked: light-dark(#f3eefb, #352d40);
+        --solid: light-dark(#352b41, #f0e9fa);
+        --rev: light-dark(#fffefa, #28212f);
+        --verified: light-dark(#23704c, #8ed4ad);
+        --danger: light-dark(#ae392c, #ff998d);
+        --step: 1.35rem;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        font:
+          0.9rem/1.4 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+        letter-spacing: -0.01em;
+      }
+      main {
+        border: 1px solid var(--line);
+        background: var(--paper);
+        border-radius: 1rem;
+        height: 39rem;
+        overflow: hidden;
+        display: grid;
+        grid-template-rows: auto auto minmax(0, 1fr) auto;
+      }
+      header,
+      nav,
+      .bar,
+      .line,
+      .actions,
+      .buttons {
+        display: flex;
+        align-items: center;
+        gap: 0.3rem;
+      }
+      .bar {
+        padding: 0.34rem 0.8rem;
+        background: var(--quiet);
+        border-bottom: 1px solid var(--line);
+        font-size: 0.8rem;
+      }
+      .bar span {
+        display: flex;
+        align-items: center;
+        gap: 0.38rem;
+        font-weight: 550;
+      }
+      svg {
+        color: var(--accent);
+      }
+      .push {
+        margin-left: auto;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      h1 {
+        font-size: 1.3rem;
+        line-height: 1.26;
+        letter-spacing: -0.035em;
+        font-weight: 600;
+      }
+      h2 {
+        font-size: 1rem;
+        font-weight: 600;
+      }
+      .title {
+        padding: 0.78rem 1rem 0.56rem;
+      }
+      #context {
+        margin-top: 0.2rem;
+      }
+      small,
+      .sub,
+      .status,
+      .badge {
+        color: var(--dim);
+        font-size: 0.8rem;
+      }
+      button,
+      select {
+        appearance: none;
+        cursor: pointer;
+        border: 0;
+        border-radius: 0.48rem;
+        background: transparent;
+        min-height: 2rem;
+        padding: 0.25rem 0.56rem;
+        font: inherit;
+        letter-spacing: inherit;
+        color: inherit;
+      }
+      button:enabled:hover,
+      select:enabled:hover {
+        background: var(--quiet);
+      }
+      input {
+        height: 1rem;
+        width: 1rem;
+        accent-color: var(--accent);
+        margin: 0 0.12rem;
+        flex: none;
+        cursor: pointer;
+      }
+      button:disabled,
+      select:disabled,
+      input:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      nav {
+        border-bottom: 1px solid var(--line);
+        gap: 0.16rem;
+        margin: 0 0.75rem;
+        padding-bottom: 0.48rem;
+        font-size: 0.83rem;
+        overflow: auto;
+      }
+      nav button {
+        white-space: nowrap;
+        color: var(--dim);
+        line-height: 1.1;
+        min-height: 2.1rem;
+      }
+      nav button[aria-pressed="true"] {
+        background: var(--quiet);
+        font-weight: 600;
+        color: var(--ink);
+      }
+      nav .push {
+        color: var(--accent);
+      }
+      .badge {
+        margin-left: 0.36rem;
+        font-variant-numeric: tabular-nums;
+      }
+      #work {
+        overflow: auto;
+        overscroll-behavior: contain;
+        padding: 0.36rem 0.65rem;
+        scrollbar-gutter: stable;
+        min-height: 0;
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      li ul {
+        margin-left: var(--step);
+        border-left: 1px solid var(--line);
+      }
+      .line {
+        min-height: 2.6rem;
+        border-radius: 0.53rem;
+        padding: 0 0.56rem 0 0;
+        gap: 0.15rem;
+        margin-block: 0.1rem;
+      }
+      .line:hover {
+        background: var(--quiet);
+      }
+      .line.on {
+        background: var(--picked);
+      }
+      .twist {
+        flex: 0 0 1.62rem;
+        display: grid;
+        place-items: center;
+        padding: 0;
+        margin: 0;
+      }
+      .twist svg {
+        color: var(--dim);
+      }
+      .twist[aria-expanded="true"] svg {
+        transform: rotate(90deg);
+      }
+      .name {
+        text-align: left;
+        flex: 1;
+        min-width: 2rem;
+        overflow-wrap: anywhere;
+        line-height: 1.26;
+        padding: 0.34rem 0.44rem;
+      }
+      .group .name {
+        font-weight: 600;
+      }
+      .name:hover {
+        text-decoration: underline;
+        text-underline-offset: 0.18rem;
+      }
+      .status {
+        text-align: right;
+        max-width: 36%;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+      .ok {
+        color: var(--verified);
+      }
+      .info,
+      .detail {
+        padding: 1rem 0.52rem;
+        display: grid;
+        gap: 0.7rem;
+        justify-items: start;
+      }
+      textarea {
+        width: 100%;
+        min-width: 0;
+        font: inherit;
+        line-height: 1.45;
+        color: var(--ink);
+        background: var(--quiet);
+        border: 1px solid var(--edge);
+        border-radius: 0.45rem;
+        padding: 0.52rem;
+        resize: vertical;
+        overflow-wrap: anywhere;
+      }
+      code {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-width: 100%;
+        font:
+          0.82rem/1.5 ui-monospace,
+          monospace;
+        background: var(--quiet);
+        padding: 0.55rem;
+        border-radius: 0.4rem;
+      }
+      footer {
+        padding: 0.7rem 0.88rem;
+        background: var(--quiet);
+        border-top: 1px solid var(--line);
+      }
+      #notice {
+        min-height: 1.35rem;
+        line-height: 1.35;
+        overflow-wrap: anywhere;
+        font-size: 0.84rem;
+      }
+      .actions {
+        min-height: 2.5rem;
+        gap: 0.35rem;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        margin-top: 0.26rem;
+        font-size: 0.84rem;
+      }
+      .actions button:enabled:hover,
+      .actions select:enabled:hover {
+        background: var(--paper);
+      }
+      .actions .primary,
+      .actions .primary:enabled:hover {
+        background: var(--solid);
+        color: var(--rev);
+        font-weight: 550;
+        min-height: 2.18rem;
+        padding: 0.4rem 0.88rem;
+      }
+      .actions .primary:enabled:hover {
+        box-shadow: 0 0 0 2px var(--accent);
+      }
+      .actions select {
+        appearance: auto;
+        max-width: 100%;
+        border: 1px solid var(--line);
+      }
+      .actions .remove {
+        color: var(--danger);
+      }
+      .details {
+        color: var(--accent);
+      }
+      @media (min-width: 31.01rem) {
+        main {
+          grid-template-rows: auto 2.65rem minmax(0, 1fr) 4.15rem;
+        }
+        footer {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 0.4rem;
+          overflow: auto;
+        }
+        .actions {
+          flex-shrink: 0;
+          margin-top: 0;
+        }
+        .line {
+          min-height: 2.17rem;
+        }
+        .detail {
+          padding-block: 0.68rem;
+        }
+        nav {
+          min-height: 2.65rem;
+        }
+      }
+      @media (max-width: 31rem) {
+        :root {
+          --step: 0.69rem;
+        }
+        .bar {
+          padding: 0.24rem 0.56rem;
+        }
+        nav {
+          margin: 0 0.46rem;
+          gap: 0;
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
+        nav button {
+          padding: 0.14rem 0.08rem;
+          font-size: 0.76rem;
+          white-space: normal;
+        }
+        nav .details {
+          grid-column: 1/-1;
+          justify-self: start;
+          padding-inline: 0.42rem;
+        }
+        nav .push {
+          grid-column: 1/-1;
+          min-height: 1.62rem;
+          padding: 0.08rem 0.38rem;
+        }
+        .badge {
+          margin-left: 0.19rem;
+          font-size: 0.73rem;
+        }
+        #work {
+          padding: 0.32rem;
+        }
+        .line {
+          padding-right: 0.24rem;
+          gap: 0.1rem;
+        }
+        .name {
+          padding-inline: 0.25rem;
+        }
+        .title {
+          padding-inline: 0.75rem;
+        }
+        main {
+          grid-template-rows: auto 4.4rem minmax(0, 1fr) 6.6rem;
+        }
+        footer {
+          padding: 0.56rem;
+          overflow: auto;
+        }
+        .actions {
+          gap: 0.2rem;
+        }
+        .actions button,
+        .actions select {
+          padding-inline: 0.42rem;
+          font-size: 0.79rem;
+        }
+        .actions .primary {
+          padding-inline: 0.67rem;
+        }
+      }
+      @media (forced-colors: active) {
+        .line.on,
+        button[aria-pressed="true"] {
+          outline: 1px solid Highlight;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div>
+        <div class="bar">
+          <span
+            ><svg
+              aria-hidden="true"
+              width="16"
+              height="16"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.55"
+            >
+              <circle cx="4" cy="3" r="1.9" />
+              <circle cx="4" cy="13" r="1.9" />
+              <circle cx="12" cy="10" r="1.9" />
+              <path d="M4 5v6m0-6c0 4 2 5 6 5" /></svg
+            >Pharaoh Handoff</span
+          >
+          <button class="push" id="refresh" disabled>Refresh</button>
+        </div>
+        <div class="title">
+          <h1>What would you like to continue?</h1>
+          <p id="context" class="sub">Saved work in this checkout</p>
+        </div>
+      </div>
+      <nav id="tabs" aria-label="Task status"></nav>
+      <section id="work" aria-label="Saved tasks" tabindex="-1">
+        <div class="info">
+          <p>Use the task list in chat or run this in your checkout.</p>
+          <code>pharaoh-mcp handoff tasks</code>
+          <p class="sub">If the command is missing, use the installed launcher.</p>
+          <code>node "$HOME/.pharaoh/runtimes/mcp/launcher-v1.mjs" handoff tasks</code>
+        </div>
+      </section>
+      <footer>
+        <div id="notice" role="status" aria-live="polite">Connecting to chat…</div>
+        <div class="actions" id="actions"></div>
+      </footer>
+    </main>
+    <script>
+"use strict";
+(() => {
+  // src/handoff-controller.ts
+  function required(id) {
+    const node = document.getElementById(id);
+    if (!node) throw new Error("Incomplete Handoff page.");
+    return node;
+  }
+  var work = required("work");
+  var actions = required("actions");
+  var tabs = required("tabs");
+  var refresh = required("refresh");
+  var notice = required("notice");
+  var context = required("context");
+  var labels = { ready: "Ready", later: "Later", archived: "Archive", finished: "Finished" };
+  var read = "pharaoh_handoff";
+  var write = "pharaoh_handoff_manage";
+  var protocol = "2026-01-26";
+  var isObject = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+  var opaque = (x) => typeof x === "string" && /^[a-zA-Z0-9_-]{32}$/.test(x);
+  var el = (tag, cls = "", text = "") => {
+    const node = document.createElement(tag);
+    node.className = cls;
+    node.textContent = text;
+    return node;
+  };
+  var button = (label, fn, cls = "") => {
+    const node = el("button", cls, label);
+    node.onclick = fn;
+    return node;
+  };
+  var serial = 0;
+  var pending;
+  var initiating;
+  var deadline;
+  var expiry;
+  var hostOrigin;
+  var ready = false;
+  var closed = false;
+  var canCall = false;
+  var canSend = false;
+  var state = "ready";
+  var snapshot;
+  var rows = [];
+  var mode = "list";
+  var expanded = /* @__PURE__ */ new Set();
+  var selected = /* @__PURE__ */ new Set();
+  var page = [];
+  var chosen = [];
+  var before;
+  var send = (message) => {
+    if (!closed && window.parent !== window)
+      window.parent.postMessage(
+        { jsonrpc: "2.0", ...message },
+        hostOrigin && hostOrigin !== "null" ? hostOrigin : "*"
+      );
+  };
+  var size = () => send({
+    method: "ui/notifications/size-changed",
+    params: { height: document.body.scrollHeight, width: document.body.clientWidth }
+  });
+  var showContext = (ctx) => {
+    if (!isObject(ctx)) return;
+    if (ctx?.theme === "dark" || ctx?.theme === "light")
+      document.documentElement.style.colorScheme = ctx.theme;
+  };
+  function reset() {
+    clearTimeout(deadline);
+    clearTimeout(expiry);
+    pending = void 0;
+    initiating = void 0;
+    snapshot = void 0;
+    before = void 0;
+    mode = "list";
+    rows = [];
+    chosen = [];
+    expanded.clear();
+    selected.clear();
+    page = [];
+    boxes.clear();
+    work.replaceChildren();
+    actions.replaceChildren();
+    tabs.replaceChildren();
+    work.inert = false;
+    tabs.inert = false;
+    actions.inert = false;
+    work.removeAttribute("aria-busy");
+    context.textContent = "Saved work in this checkout";
+    notice.textContent = "";
+    refresh.disabled = !canCall;
+  }
+  function fallback(message) {
+    reset();
+    const panel = el("div", "info");
+    panel.append(
+      el("h2", "", message),
+      el("p", "sub", "Use the task list in chat or run this in your checkout."),
+      el("code", "", "pharaoh-mcp handoff tasks"),
+      el("p", "sub", "If the command is missing, use the installed launcher."),
+      el("code", "", 'node "$HOME/.pharaoh/runtimes/mcp/launcher-v1.mjs" handoff tasks')
+    );
+    work.append(panel);
+    notice.textContent = canCall ? "Refresh to check your saved work." : "You can still use the terminal.";
+  }
+  function busy() {
+    clearTimeout(expiry);
+    work.inert = true;
+    tabs.inert = true;
+    actions.inert = true;
+    work.setAttribute("aria-busy", "true");
+    refresh.disabled = true;
+    notice.textContent = "Checking saved work\u2026";
+  }
+  function initialRead(args) {
+    if (!isObject(args) || Object.keys(args).length !== 1 || !isObject(args.handoff)) return null;
+    const q = args.handoff;
+    const { action, state: state2, branch: branch2, pins, cursor, version } = q;
+    const only = (...keys) => Object.keys(q).every((k) => ["action", "version", ...keys].includes(k));
+    if (version !== void 0 && !opaque(version)) return null;
+    if (action === "list") {
+      if (!only("state", "cursor") || state2 !== void 0 && (typeof state2 !== "string" || !Object.hasOwn(labels, state2)) || cursor !== void 0 && (!opaque(cursor) || !version))
+        return null;
+      return { ...q, action, state: state2 ?? "ready" };
+    }
+    if (!version) return null;
+    if (action === "detail" && opaque(branch2) && only("branch")) return { action, version, branch: branch2 };
+    if ((action === "detail" || action === "select") && only("pins") && Array.isArray(pins) && pins.length > 0 && pins.length <= (action === "detail" ? 1 : 16) && new Set(pins).size === pins.length && Array.from(pins).every(opaque))
+      return { action, version, pins };
+    return null;
+  }
+  function ask(q) {
+    if (pending || closed || !canCall) return;
+    const name = ["list", "select", "detail"].includes(q.action) ? read : write;
+    busy();
+    pending = { id: ++serial, q };
+    deadline = window.setTimeout(
+      () => fallback("No reply from chat. Check your tasks before retrying."),
+      q.action === "delete" ? 8e4 : 25e3
+    );
+    send({ id: pending.id, method: "tools/call", params: { name, arguments: { handoff: q } } });
+  }
+  function list(filter = state, cursor, version) {
+    if (pending) return;
+    const previous = cursor ? page : [];
+    reset();
+    state = filter;
+    page = previous;
+    ask({ action: "list", state, ...cursor ? { cursor, version } : {} });
+  }
+  function checked(node, items) {
+    const n = items.filter((t) => selected.has(t.pin)).length;
+    node.indeterminate = n > 0 && n < items.length;
+    node.checked = n === items.length;
+  }
+  var age = (t) => {
+    const minutes = Math.max(0, Math.floor((Date.now() - t) / 6e4));
+    if (minutes < 1) return "Now";
+    if (minutes < 60) return `${minutes}m ago`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
+    return `${Math.floor(minutes / 1440)}d ago`;
+  };
+  var byId = (id) => rows.find((t) => (t.logicalId ?? t.taskId) === id);
+  var children = (t) => rows.filter((c) => c.parentId && byId(c.parentId) === t && c !== t);
+  var blocked = (t) => !!(t.reason || t.blockedBy.length);
+  var wait = (t) => t.blockedBy.length ? `Waiting for ${t.blockedBy.map((id) => byId(id)?.title || "another task").join(", ")}` : t.reason;
+  var when = (t) => new Date(t).toLocaleString(void 0, { dateStyle: "medium", timeStyle: "short" });
+  function badge(t) {
+    if (t.state === "finished") return t.result ? "Verified" : "Awaiting verification";
+    if (blocked(t)) return t.reason || "Waiting";
+    if (t.until) return `Until ${new Date(t.until).toLocaleDateString()}`;
+    return (t.pinned ? "Pinned \xB7 " : "") + age(t.updatedAt);
+  }
+  function branch(t, seen = /* @__PURE__ */ new Set()) {
+    if (seen.has(t)) return [];
+    seen.add(t);
+    return [t, ...children(t).flatMap((c) => branch(c, seen))];
+  }
+  var boxes = /* @__PURE__ */ new Map();
+  function updateSelection(items, on) {
+    const change = new Set(selected);
+    for (const t of items) {
+      if (on) change.add(t.pin);
+      else change.delete(t.pin);
+    }
+    if (change.size > 16) notice.textContent = "Choose up to 16 tasks at a time.";
+    else {
+      selected = change;
+      bottom();
+    }
+    for (const [box, tasks] of boxes) checked(box, tasks);
+  }
+  function line(t, seen, depth = 0) {
+    seen.add(t);
+    const group = branch(t), isGroup = group.length > 1, open = expanded.has(t.pin);
+    const item = el("li"), bar = el("div", `line${isGroup ? " group" : ""}`);
+    const fold = isGroup ? button(
+      "",
+      () => {
+        if (open) expanded.delete(t.pin);
+        else expanded.add(t.pin);
+        tree();
+        document.getElementById(`fold-${t.pin}`)?.focus();
+      },
+      "twist"
+    ) : el("span", "twist");
+    if (isGroup) {
+      fold.id = `fold-${t.pin}`;
+      fold.setAttribute("aria-expanded", String(open));
+      fold.setAttribute("aria-label", (open ? "Collapse " : "Expand ") + t.title);
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      const path = document.createElementNS(svg.namespaceURI, "path");
+      svg.setAttribute("height", "12");
+      svg.setAttribute("width", "12");
+      svg.setAttribute("aria-hidden", "true");
+      path.setAttribute("d", "M4 1.5 8.5 6 4 10.5");
+      path.setAttribute("stroke", "currentColor");
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke-width", "1.5");
+      svg.append(path);
+      fold.append(svg);
+    }
+    const box = el("input");
+    box.type = "checkbox";
+    box.setAttribute("aria-label", t.title + (isGroup ? " and its visible branch" : ""));
+    box.onchange = () => updateSelection(group, box.checked);
+    boxes.set(box, group);
+    checked(box, group);
+    const name = button(
+      t.title,
+      () => {
+        before = t.pin;
+        if (snapshot) ask({ action: "detail", version: snapshot.version, pins: [t.pin] });
+      },
+      "name"
+    );
+    name.id = `task-${t.pin}`;
+    name.dir = "auto";
+    if (isGroup) name.append(el("span", "badge", String(group.length)));
+    if (rows.some((c) => c.title === t.title && c !== t))
+      name.append(el("span", "badge", t.pin.slice(-6)));
+    const status = el("span", `status${t.result ? " ok" : ""}`, badge(t));
+    status.title = wait(t) || when(t.updatedAt);
+    bar.append(fold, box, name, status);
+    item.append(bar);
+    if (open && isGroup) {
+      const list2 = el("ul");
+      if (depth >= 4) list2.style.marginLeft = "0";
+      for (const child of children(t))
+        if (!seen.has(child)) list2.append(line(child, seen, depth + 1));
+      item.append(list2);
+    } else for (const child of group) seen.add(child);
+    return item;
+  }
+  function tree() {
+    const data = snapshot;
+    if (!data) return;
+    const top = work.scrollTop;
+    work.replaceChildren();
+    boxes.clear();
+    const forest = el("ul"), seen = /* @__PURE__ */ new Set();
+    for (const t of rows)
+      if ((!t.parentId || !byId(t.parentId)) && !seen.has(t)) forest.append(line(t, seen));
+    for (const t of rows) if (!seen.has(t)) forest.append(line(t, seen));
+    if (data.migrationRequired)
+      work.append(
+        el(
+          "p",
+          "sub",
+          "Update all Pharaoh clients before changing saved tasks. Older versions cannot open them after the change."
+        )
+      );
+    work.append(forest);
+    if (!rows.length)
+      work.append(
+        el("div", "info", state === "ready" ? "No tasks ready in this checkout." : "No tasks here.")
+      );
+    const pager = el("div", "buttons");
+    if (page.length) pager.append(button("First page", () => list()));
+    const next = data.nextCursor;
+    if (next)
+      pager.append(
+        button("Next page", () => {
+          page.push(next);
+          list(state, data.nextCursor, data.version);
+        })
+      );
+    work.append(pager);
+    work.scrollTop = top;
+    bottom();
+  }
+  function bottom() {
+    const data = snapshot;
+    if (!data) return;
+    actions.replaceChildren();
+    const picked = rows.filter((t) => selected.has(t.pin)), pins = picked.map((t) => t.pin);
+    const count = pins.length;
+    for (const [box, group] of boxes) {
+      const row = box.parentElement;
+      row?.classList.toggle("on", selected.has(group[0].pin));
+    }
+    const all = document.getElementById("all");
+    if (all) all.textContent = count === rows.length && count ? "Clear selection" : "Select all";
+    const waiting = picked.filter(blocked).length;
+    notice.textContent = count ? `${count} selected${waiting ? ` \xB7 ${waiting} waiting` : ""}` : "Choose tasks or open a title to see its next step.";
+    const command = (action) => ask({
+      action,
+      pins,
+      version: data.version,
+      ...action === "snooze" ? { until: Date.now() + 7 * 864e5 } : {}
+    });
+    const menu = el("select");
+    menu.setAttribute("aria-label", "Manage selected tasks");
+    const choices = /* @__PURE__ */ new Map();
+    const option = (value, text) => {
+      if (value) choices.set(value, value);
+      const opt = el("option", "", text);
+      opt.value = value;
+      menu.append(opt);
+    };
+    option("", "Manage\u2026");
+    if (state === "ready") option("snooze", "Snooze 7 days");
+    if (state === "ready" || state === "later") {
+      const pinned = picked.length && picked.every((t) => t.pinned);
+      option(pinned ? "unpin" : "pin", pinned ? "Unpin" : "Pin");
+      option("archive", "Archive");
+    }
+    if (state === "archived" || state === "later") option("restore", "Restore");
+    option("delete", "Review deletion\u2026");
+    menu.disabled = !count;
+    actions.append(menu);
+    const main = state === "ready" ? button(`Review${count ? ` ${count}` : ""} to resume`, () => command("select"), "primary") : state === "finished" ? button("Review deletion", () => command("delete"), "remove") : button("Restore", () => command("restore"), "primary");
+    main.disabled = !count;
+    const apply = button(
+      "Apply",
+      () => {
+        const action = choices.get(menu.value);
+        if (action) command(action);
+      },
+      "primary"
+    );
+    apply.id = "apply";
+    apply.hidden = true;
+    menu.onchange = () => {
+      main.hidden = !!menu.value;
+      apply.hidden = !menu.value;
+    };
+    actions.append(main, apply);
+  }
+  function draw() {
+    const data = snapshot;
+    if (!data) return;
+    mode = "list";
+    tabs.replaceChildren();
+    actions.replaceChildren();
+    for (const key of Object.keys(labels)) {
+      const label = labels[key];
+      const b = button(label, () => {
+        list(key);
+      });
+      b.append(el("span", "badge", String(data.counts[key])));
+      b.setAttribute("aria-pressed", String(key === state));
+      b.disabled = !data.canOpen;
+      tabs.append(b);
+    }
+    if (!data.canOpen) {
+      const info = el("div", "info");
+      info.append(
+        el("h2", "", "Free saves your work"),
+        el("p", "sub", "Open tasks with Trial or Pro. You can delete saved tasks on any plan.")
+      );
+      if (data.migrationRequired)
+        info.append(
+          el(
+            "p",
+            "sub",
+            "Update all Pharaoh clients before deleting tasks. Older versions cannot open them after the change."
+          )
+        );
+      work.replaceChildren(info);
+      notice.textContent = "Only task counts are visible.";
+      if (Object.values(data.counts).some(Boolean))
+        actions.append(
+          button(
+            "Review deletion of all tasks",
+            () => ask({ action: "delete", purge: true, version: data.version }),
+            "remove"
+          )
+        );
+      return;
+    }
+    const all = button(
+      "Select all",
+      () => updateSelection(rows, selected.size !== rows.length),
+      "push"
+    );
+    all.id = "all";
+    all.disabled = !rows.length || rows.length > 16;
+    if (rows.length > 16) all.textContent = "Choose up to 16";
+    tabs.append(all);
+    const sources = new Set(rows.map((t) => t.sourceClient));
+    const source = sources.size === 1 && sources.has("claude-code") ? "Claude Code" : sources.size === 1 && sources.has("codex") ? "Codex" : "Saved work";
+    context.textContent = source + " \xB7 This checkout" + (data.nextCursor || page.length ? ` \xB7 Page ${page.length + 1}` : "");
+    tree();
+  }
+  function back() {
+    if (!rows.length) return list();
+    draw();
+    if (before) document.getElementById(`task-${before}`)?.focus();
+    else actions.querySelector(".primary")?.focus();
+  }
+  function show(tasks, kind) {
+    mode = kind;
+    chosen = tasks;
+    work.replaceChildren();
+    tabs.replaceChildren();
+    actions.replaceChildren();
+    tabs.append(button("\u2039 Back to tasks", back, "details"));
+    if (kind === "select" && !canSend) {
+      const panel = el("div", "info");
+      const field = el("textarea");
+      field.setAttribute("aria-label", "Request to paste into chat");
+      field.readOnly = true;
+      field.rows = 5;
+      field.value = resumeText();
+      const select = button(
+        "Select request",
+        () => {
+          field.focus();
+          field.select();
+        },
+        "details"
+      );
+      select.id = "select-request";
+      panel.append(el("h2", "", "Copy this request into chat"), field, select);
+      work.append(panel);
+    }
+    for (const t of tasks) {
+      const block = el("div", "detail");
+      block.append(el("h2", "", t.title), el("small", "", `${when(t.updatedAt)} \xB7 ${badge(t)}`));
+      if (t.nextAction) block.append(el("p", "", t.nextAction));
+      if (t.result)
+        block.append(el("p", "ok", t.result.summary), el("small", "", t.result.reference || ""));
+      if (wait(t) && wait(t) !== badge(t)) block.append(el("p", "sub", wait(t)));
+      if (kind === "select") block.append(el("code", "", t.command));
+      if (kind === "detail" && (rows.length || t.state === "ready")) {
+        const pick = button(
+          !rows.length ? "Review this task" : selected.has(t.pin) ? "Deselect this task" : "Select this task",
+          () => {
+            if (!rows.length && snapshot)
+              return ask({ action: "select", pins: [t.pin], version: snapshot.version });
+            const on = !selected.has(t.pin);
+            updateSelection([t], on);
+            back();
+          },
+          "details"
+        );
+        block.append(pick);
+      }
+      work.append(block);
+    }
+    work.scrollTop = 0;
+    notice.textContent = kind === "select" ? tasks.some(blocked) ? "Review dependencies before resuming." : "Nothing started. Use this request or one command per chat." : "Viewing a saved task.";
+    actions.append(button("Back", back));
+    if (kind === "select" && canSend)
+      actions.append(button("Ask this chat to resume", requestResume, "primary"));
+    tabs.querySelector("button")?.focus();
+  }
+  function resumeText() {
+    const data = snapshot;
+    if (!data) return "";
+    const pins = chosen.map((t) => t.pin);
+    return "Continue only these saved Pharaoh tasks in this checkout. Recheck them with pharaoh_handoff select, version " + data.version + ", pins " + pins.join(", ") + ". Check ownership and Git before acting. Leave the rest alone.";
+  }
+  function requestResume() {
+    if (!snapshot || pending || !canSend || mode !== "select") return;
+    const text = resumeText();
+    busy();
+    pending = { id: ++serial, message: true };
+    send({
+      id: pending.id,
+      method: "ui/message",
+      params: { role: "user", content: [{ type: "text", text }] }
+    });
+    deadline = window.setTimeout(
+      () => fallback("Check whether your request reached chat before sending it again."),
+      15e3
+    );
+  }
+  function validTask(t) {
+    return isObject(t) && opaque(t.taskId) && opaque(t.pin) && typeof t.title === "string" && typeof t.pinned === "boolean" && Number.isFinite(t.updatedAt) && typeof t.state === "string" && Object.hasOwn(labels, t.state) && Array.isArray(t.blockedBy) && t.blockedBy.every(opaque) && (!t.parentId || opaque(t.parentId)) && (!t.logicalId || opaque(t.logicalId)) && (!t.result || isObject(t.result) && typeof t.result.summary === "string" && t.result.summary.trim().length > 0);
+  }
+  function validCounts(value) {
+    if (!isObject(value)) return false;
+    return Object.keys(labels).every((k) => {
+      const count = value[k];
+      return typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+    });
+  }
+  function matchesDetail(q, tasks) {
+    if (q.action === "detail" && q.branch) {
+      const root = tasks.find((t) => t.pin === q.branch);
+      if (!root) return false;
+      const family = /* @__PURE__ */ new Set([root]);
+      for (const t of family)
+        for (const child of tasks)
+          if (child.parentId === (t.logicalId ?? t.taskId)) family.add(child);
+      return family.size === tasks.length;
+    }
+    return tasks.length === q.pins?.length && tasks.every(
+      (t, i) => q.pins?.[i] === t.pin && (q.action !== "select" || t.state === "ready" && t.command === `Pharaoh handoff resume ${t.pin}`)
+    );
+  }
+  function response(m) {
+    if (!pending) return;
+    const { q, message } = pending;
+    pending = void 0;
+    clearTimeout(deadline);
+    if (message) {
+      const rejected = m.result?.isError === true || isObject(m.error) && m.error.code !== -32001;
+      if (rejected && snapshot && chosen.length) {
+        const version = snapshot.version;
+        const pins = chosen.map((t) => t.pin);
+        canSend = false;
+        reset();
+        ask({ action: "select", version, pins });
+        return;
+      }
+      fallback(
+        m.result && !m.error && !m.result.isError ? "Request sent. Check chat for progress." : "Check chat before sending another request."
+      );
+      return;
+    }
+    const value = m.result?.structuredContent;
+    const reply = isObject(value) ? value : void 0;
+    if (m.error || m.result?.isError || !reply || reply.status !== "ok") {
+      if (reply?.status === "stale") fallback("Saved work changed. Refresh before continuing.");
+      else if (reply?.status === "blocked") fallback("Check for active edits before continuing.");
+      else if (reply?.status === "limit")
+        fallback("Check available space and the limit of 16 active tasks.");
+      else if (q.action === "delete")
+        fallback(
+          q.purge ? "Deletion unconfirmed. Press p in the terminal to review deleting all saved tasks here." : "Deletion unconfirmed. Press Space to choose tasks in the terminal, then d to review."
+        );
+      else fallback("Saved work is unavailable.");
+      return;
+    }
+    if (q.action !== "list" && q.action !== "select" && q.action !== "detail") {
+      list();
+      return;
+    }
+    if (!opaque(reply.version) || q.version !== void 0 && q.version !== reply.version || !validCounts(reply.counts) || reply.nextCursor !== void 0 && !opaque(reply.nextCursor)) {
+      fallback("Refresh to confirm your access.");
+      return;
+    }
+    resetBusy();
+    if (reply.canOpen === false) {
+      reset();
+      snapshot = {
+        version: reply.version,
+        counts: reply.counts,
+        canOpen: false,
+        migrationRequired: reply.migrationRequired === true
+      };
+      draw();
+      armExpiry();
+      return;
+    }
+    const tasks = reply.tasks;
+    if (reply.canOpen !== true || !Array.isArray(tasks) || tasks.length > 48 || !tasks.every(validTask) || new Set(tasks.map((t) => t.taskId)).size !== tasks.length || new Set(tasks.map((t) => t.pin)).size !== tasks.length) {
+      fallback("Refresh to confirm your saved work.");
+      return;
+    }
+    const current = {
+      version: reply.version,
+      counts: reply.counts,
+      canOpen: true,
+      migrationRequired: reply.migrationRequired === true,
+      nextCursor: reply.nextCursor
+    };
+    if (q.action === "list") {
+      snapshot = current;
+      rows = tasks.filter((t) => t.state === state);
+      expanded = new Set(rows.map((t) => t.pin));
+      draw();
+    } else {
+      if (snapshot && reply.version !== snapshot.version || !matchesDetail(q, tasks)) {
+        fallback("The selection changed. Refresh before continuing.");
+        return;
+      }
+      if (!snapshot) {
+        snapshot = current;
+        state = tasks[0].state;
+      }
+      show(tasks, q.action);
+    }
+    armExpiry();
+  }
+  function resetBusy() {
+    work.inert = false;
+    tabs.inert = false;
+    actions.inert = false;
+    work.removeAttribute("aria-busy");
+    refresh.disabled = false;
+  }
+  function armExpiry() {
+    clearTimeout(expiry);
+    expiry = window.setTimeout(() => fallback("Refresh to check your current access."), 6e4);
+  }
+  refresh.onclick = () => list();
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && mode !== "list" && snapshot && !pending) back();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && (snapshot || pending)) fallback("Refresh when you're ready.");
+  });
+  window.addEventListener("message", (event) => {
+    const m = event.data;
+    if (closed || window.parent === window || event.source !== window.parent || !isObject(m) || m.jsonrpc !== "2.0" || hostOrigin && event.origin !== hostOrigin)
+      return;
+    if (m.method === "ui/resource-teardown") {
+      reset();
+      send({ id: m.id, result: {} });
+      closed = true;
+      return;
+    }
+    if (!ready && m.id === 0 && !m.method) {
+      clearTimeout(deadline);
+      if (m.error || m.result?.protocolVersion !== protocol) {
+        fallback("This chat supports the text view.");
+        return;
+      }
+      hostOrigin = event.origin;
+      ready = true;
+      showContext(m.result.hostContext);
+      canCall = isObject(m.result.hostCapabilities?.serverTools);
+      canSend = isObject(m.result.hostCapabilities?.message);
+      send({ method: "ui/notifications/initialized", params: {} });
+      if (!canCall) fallback("Open the task list in chat.");
+      else {
+        refresh.disabled = false;
+        notice.textContent = "Waiting for the saved task list\u2026";
+        deadline = window.setTimeout(() => fallback("Refresh to load your tasks."), 1e4);
+      }
+      size();
+      return;
+    }
+    if (!ready) return;
+    if (m.method === "ui/notifications/host-context-changed") showContext(m.params);
+    else if (m.method === "ui/notifications/tool-cancelled") fallback("Request cancelled.");
+    else if (m.method === "ui/notifications/tool-result" && canCall) {
+      const q = initiating;
+      const result = m.params?.structuredContent;
+      reset();
+      if (m.params?.isError || result?.status !== "ok" || q === null || !opaque(result.version) || q?.version !== void 0 && q.version !== result.version) {
+        fallback("Refresh to check your current access.");
+        return;
+      }
+      state = q?.state ?? "ready";
+      ask({ ...q ?? { action: "list", state }, version: result.version });
+    } else if (m.method === "ui/notifications/tool-input" && canCall) {
+      reset();
+      initiating = initialRead(m.params?.arguments);
+      armExpiry();
+    } else if (pending && m.id === pending.id && !m.method) response(m);
+  });
+  if (window.parent !== window) {
+    deadline = window.setTimeout(() => fallback("This chat supports the text view."), 8e3);
+    send({
+      id: 0,
+      method: "ui/initialize",
+      params: {
+        appInfo: { name: "Pharaoh Handoff", version: "1.0.0" },
+        appCapabilities: { availableDisplayModes: ["inline"] },
+        protocolVersion: protocol
+      }
+    });
+    new ResizeObserver(() => {
+      if (ready) size();
+    }).observe(document.body);
+  } else fallback("Open Handoff in a coding chat.");
+})();
+    </script>
+  </body>
+</html>
