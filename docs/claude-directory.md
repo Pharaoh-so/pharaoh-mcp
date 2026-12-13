@@ -130,23 +130,25 @@ from the listed App IDs before lifting the lock.
 Open `Pharaoh Claude Directory workflow integrity v1` on the PR head. Confirm
 that App `2881128` reported success for the current head and base.
 
-Match both `.github/workflows` trees to the reviewed tree in the App's report.
+Use `git rev-parse <sha>:.github/workflows` on each commit. For unchanged
+workflows, match both tree IDs to the reviewed tree in the App's report.
+Stop if any check, source or commit differs.
 
-Stop if any check, source or commit differs. Remove only the update lock
-after the [promotion checks](#promote-an-update-by-pull-request) pass.
-Recheck all remaining protections.
+### When a workflow changes
 
-### When the caller changes
+Merge workflow changes through reviewed `main` first. In the caller,
+`claude-directory-gate.yml`, the SHA in `jobs.review.uses` pins the reusable
+reviewer.
 
-Merge the reviewed change to `claude-directory-gate.yml` into `main` first.
-The SHA in `jobs.review.uses` pins the reusable reviewer.
+**Keep updates locked unless App `2881128` verifies the exact transition.**
+claude-directory still has the old tree. Replacing a single trusted tree or
+rerunning the check cannot verify both versions.
 
-Run `git rev-parse <reviewed-main-sha>:.github/workflows` to get the approved
-tree ID. Have the App maintainer update the trusted workflow tree for App
-`2881128` to that ID.
+Match the approved base SHA to the old tree in the App's report and the
+head SHA to the new tree from reviewed `main`. If the App can only check
+one tree, stop.
 
-Request a fresh App check. Keep updates locked until the report confirms
-that the current PR head and base both match the approved tree.
+After the merge, confirm the App trusts the new tree for future promotions.
 
 ## Promote an update by pull request
 
@@ -159,7 +161,7 @@ that the current PR head and base both match the approved tree.
    Match both full SHAs and root trees to Git.
 
    Keep every required result, the specialist's evidence and verdict for that
-   pair, and the project owner's sign-off on the head SHA.
+   pair, and the project owner's sign-off on the PR number and both full SHAs.
 
    Confirm GitHub enforced the independent check on the first promotion.
 
@@ -174,7 +176,30 @@ that the current PR head and base both match the approved tree.
    commits still match. Verify the new report against the current head and
    base, then repeat the review and sign-off.
 
-4. Compare the merged root tree with the approved head. Stop on a mismatch.
+4. **Keep the lock until the owner has exclusive merge access.** The four
+   checks do not enforce sign-off.
+
+   Verify that only the owner can update either ref. Check team access,
+   Apps, deploy keys and workflows.
+
+   claude-directory must have just one open PR, the one the owner signed.
+   Stop if auto-merge, a queue or another session could merge anything else.
+
+5. The owner's release process must reject every other PR number and commit
+   pair. Keep the lock if you can't enforce this. Hold exclusive access
+   through step 6.
+
+   Remove only **Restrict updates**. Recheck the remaining protections and
+   both SHAs.
+
+   Bind the merge request to the signed PR number. Pass the approved head
+   as [GitHub's `sha` parameter](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request).
+
+6. **Immediately restore Restrict updates** after the merge or any failed,
+   interrupted or abandoned attempt. Verify the effective lock has no
+   bypasses. Stop until GitHub confirms it.
+
+7. Compare the merged root tree with the approved head. Stop on a mismatch.
    Repeat the manual workflow, specialist review and sign-off on the merged SHA.
    The published SHA can differ from the PR base.
 
