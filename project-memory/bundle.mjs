@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
 import {
+	closeSync,
+	constants,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -53,6 +58,91 @@ export const MEMORY_RUNTIME_FILES = [
 
 function digest(files) {
 	return createHash("sha256").update(JSON.stringify(files)).digest("hex");
+}
+
+// These modules share conversation state with saved-worktree analysis. Both
+// dispatch and upgrade must agree on which pinned copies can still use it.
+const GUARDED_MEMORY_FILES = [
+	"local.mjs",
+	"diagnostics-collector.mjs",
+	"memory-api.mjs",
+	"hook-events.mjs",
+	"execute-turn.mjs",
+	"pharaoh-memory-hook.mjs",
+];
+
+export function guardedMemoryMatches(source, readInstalled) {
+	return GUARDED_MEMORY_FILES.every((name) =>
+		readInstalled(name)?.equals(readFileSync(new URL(name, source))),
+	);
+}
+
+// A release can retire a pin even when its conversation guards are unchanged.
+const INCOMPATIBLE_PINS = new Set();
+
+// Releases added these files together, newest first. Walk back only whole
+// additions, preserving the original JSON order. A missing file from a newer
+// receipt still fails its digest check, even at an exact inventory boundary.
+function installedInventory(directory) {
+	let inventory = MEMORY_RUNTIME_FILES;
+	for (const added of [
+		["runtime/pharaoh-tls.mjs"],
+		["change-review.mjs", "change-review-proof.mjs", "runtime/feed-signin.mjs"],
+		["install-scope.mjs"],
+		["client-settings.mjs"],
+		["capture.mjs"],
+		["diagnostics-collector.mjs", "diagnostics-sender.mjs"],
+		["bundle.mjs", "graph-cues.mjs", "preferences.mjs", "route-grep.mjs"],
+	]) {
+		if (added.some((name) => lstatSync(join(directory, name), { throwIfNoEntry: false })))
+			return inventory;
+		inventory = inventory.filter((name) => !added.includes(name));
+	}
+	return LEGACY_MEMORY_RUNTIME_FILES;
+}
+
+/** Verify the receipt against the entire immutable closure before retaining or
+ * moving a pin. 0.3.105 and 0.3.115 used this same ordered inventory. */
+export function compatibleMemoryPin(root, pin, packageRoot = new URL("../", import.meta.url)) {
+	if (!/^[a-f0-9]{64}$/.test(pin)) throw new Error("Invalid memory pin.");
+	const directory = join(root, pin);
+	privateMemoryPath(root, true);
+	privateMemoryPath(directory, true);
+	privateMemoryPath(join(directory, "runtime"), true);
+	// A valid earlier inventory can be replaced, never retained on the
+	// strength of only the subset of guards it happened to include.
+	const inventory = installedInventory(directory);
+	const guards = new Map();
+	let total = Buffer.byteLength(JSON.stringify(inventory.map((name) => [name, ""])));
+	const files = inventory.map((name) => {
+		const path = join(directory, name);
+		const stat = privateMemoryPath(path, false);
+		total += 4 * Math.ceil(stat.size / 3);
+		if (stat.size > FILE_LIMIT || total >= BUNDLE_LIMIT || stat.nlink !== 1)
+			throw new Error("Invalid installed memory bundle.");
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			const opened = fstatSync(fd);
+			const bytes = Buffer.alloc(stat.size + 1);
+			if (
+				opened.ino !== stat.ino ||
+				opened.dev !== stat.dev ||
+				readSync(fd, bytes, 0, bytes.length, 0) !== stat.size
+			)
+				throw new Error("Memory bundle changed during inspection.");
+			const content = bytes.subarray(0, stat.size);
+			if (GUARDED_MEMORY_FILES.includes(name)) guards.set(name, content);
+			return [name, content.toString("base64")];
+		} finally {
+			closeSync(fd);
+		}
+	});
+	if (digest(files) !== pin) throw new Error("Installed memory bundle does not match its pin.");
+	return (
+		inventory === MEMORY_RUNTIME_FILES &&
+		!INCOMPATIBLE_PINS.has(pin) &&
+		guardedMemoryMatches(new URL("project-memory/", packageRoot), (name) => guards.get(name))
+	);
 }
 
 export function privateMemoryPath(path, directory) {

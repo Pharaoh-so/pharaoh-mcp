@@ -1048,6 +1048,8 @@ describe("checkout-scoped installation", () => {
 		syncLocalWorktreeHooks("codex", hook, registration);
 		const installed = readJson(path);
 		syncLocalWorktreeHooks("codex", null, registration);
+		installed.hooks.Stop.unshift({ hooks: [{ type: "command", command: "user-before" }] });
+		installed.hooks.PostToolUse.push({ hooks: [{ type: "command", command: "user-after" }] });
 		const legacy = JSON.parse(
 			JSON.stringify(installed, (key, value) => (key === "timeout" ? 3 : value)),
 		);
@@ -1065,7 +1067,18 @@ describe("checkout-scoped installation", () => {
 			}
 			write(config, config === user ? "" : original);
 		}
-		for (const client of verify()) repairLocalWorktreeHooks(client, hook, registration);
+		for (let start = 0; start < 2; start++) {
+			for (const client of verify()) repairLocalWorktreeHooks(client, hook, registration);
+			expect(readJson(path)).toEqual({
+				...legacy,
+				hooks: {
+					...legacy.hooks,
+					PreCompact: installed.hooks.PreCompact,
+					PostCompact: installed.hooks.PostCompact,
+				},
+			});
+		}
+		syncLocalWorktreeHooks("codex", hook, registration);
 		expect(readJson(path)).toEqual(installed);
 	});
 

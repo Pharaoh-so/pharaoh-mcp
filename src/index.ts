@@ -17,6 +17,7 @@ import { memoryScopeMatches, setMemoryInstallScope } from "../project-memory/ins
 import { resetHookPreferences, setMemoryCapture } from "../project-memory/preferences.mjs";
 import {
 	applyMemoryHookChoices,
+	type CodexMemoryLaunch,
 	chooseMemoryHooks,
 	configureChangeReview,
 	syncMemoryHooks,
@@ -97,6 +98,7 @@ async function setupMemoryHooks(
 	note: (...lines: string[]) => void,
 	scope?: InstallScope,
 	portable = false,
+	codexLaunch?: CodexMemoryLaunch,
 ) {
 	try {
 		if (requested) setMemoryCapture(true);
@@ -109,7 +111,7 @@ async function setupMemoryHooks(
 		});
 		// Memory runs on its own (DECIDED 2026-11-10: hands-off), so install reports only its
 		// failures, which start "Pharaoh:". The Codex trust step is the summary's own check.
-		const notices = applyMemoryHookChoices(decision, { credentials, scope, portable });
+		const notices = applyMemoryHookChoices(decision, { credentials, scope, portable, codexLaunch });
 		note(...notices.filter((notice) => notice.startsWith("Pharaoh:")));
 	} catch {
 		note("Pharaoh: could not finish local project memory setup. MCP remains available.");
@@ -795,8 +797,8 @@ async function runInteractiveInstall(
 		...(explicitInstall &&
 			args.includes("--native-delegation") && { offerNativeDelegation: offerDelegationGuidance }),
 		// Questions print as they're asked; the outcomes wait for the install summary.
-		afterConfigure: (credentials, clients, note, scope, portable) =>
-			configureExtras(args, credentials, clients, note, scope, portable),
+		afterConfigure: (credentials, clients, note, scope, portable, codexLaunch) =>
+			configureExtras(args, credentials, clients, note, scope, portable, codexLaunch),
 	});
 }
 
@@ -842,6 +844,7 @@ async function configureExtras(
 	note: (...lines: string[]) => void,
 	scope: InstallScope,
 	portable: boolean,
+	codexLaunch?: CodexMemoryLaunch,
 ): Promise<void> {
 	setMemoryInstallScope(scope);
 	const codingClients = clients.filter(
@@ -861,6 +864,7 @@ async function configureExtras(
 		note,
 		scope,
 		portable,
+		codexLaunch,
 	);
 	if (extraFailures) throw new Error("Optional client setup needs attention.");
 }

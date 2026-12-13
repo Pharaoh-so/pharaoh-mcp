@@ -665,7 +665,16 @@ export function repairLocalWorktreeHooks(client, hookPath, options = {}) {
 	const path = runtimeSettingsPath(client, options);
 	const old = readHookSettings(client, path, undefined, true);
 	const expected = expectedWorktreeHandlers(client, hookPath, options);
-	upgradeWorktreeHooks(client, path, old, hookPath, options, expected);
+	upgradeWorktreeHooks(
+		client,
+		path,
+		old,
+		hookPath,
+		options,
+		expected,
+		old.config.hooks,
+		client === "codex",
+	);
 }
 
 function upgradeWorktreeHooks(
@@ -675,12 +684,16 @@ function upgradeWorktreeHooks(
 	hookPath,
 	options,
 	expected,
-	installed = old.config.hooks,
+	installed,
+	preserveTimeouts = false,
 ) {
 	const { config, exists, identity } = old;
-	if (config.disableAllHooks === true) return;
-	const hooks = repairHandoffTimeouts(installed, client, expected);
-	const prompt = factoryGroup(hooks.UserPromptSubmit, expected, undefined, RESUME_HOOK_SECONDS);
+	if (!installed || config.disableAllHooks === true) return;
+	// Codex reviews each occupied slot, including its timeout. Only reinstall migrates it.
+	const hooks = preserveTimeouts ? installed : repairHandoffTimeouts(installed, client, expected);
+	const prompt =
+		factoryGroup(hooks.UserPromptSubmit, expected, undefined, RESUME_HOOK_SECONDS) ??
+		(preserveTimeouts && factoryGroup(hooks.UserPromptSubmit, expected, undefined, 3));
 	if (!prompt || !worktreeRegistered(config, expected, client, options)) {
 		// A customized or partial install can still have untouched slots. Only
 		// migrate those timeouts. Do not add a handler, quota adapter or receipt.
