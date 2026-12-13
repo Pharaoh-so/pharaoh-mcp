@@ -25,7 +25,12 @@ import {
 import { logUpdate } from "../runtime/launcher-v1.mjs";
 import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
 import { AuthRequiredBackend, createSseBackend } from "./backend.js";
-import { verifiedCodingClients } from "./client-install.js";
+import {
+	CLAUDE_DISPATCH,
+	CLAUDE_GENERATION,
+	resolveClaudeDispatch,
+	verifiedCodingClients,
+} from "./client-install.js";
 import { type Credentials, readCredentials, takeCredentialsForLogout } from "./credentials.js";
 import { createGateway } from "./gateway.js";
 import {
@@ -217,6 +222,16 @@ async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promi
 	const { syncLocalWorktreeHooks, syncUpdateNoticeHook } = await import(
 		"../runtime/runtime-hooks.mjs"
 	);
+	// Revoke the checkout before waiting on any remote runtime cleanup.
+	let outcomes: ReturnType<typeof cleanupManagedClients> | undefined;
+	if (client === "claude-code" && scope.kind === "local") {
+		try {
+			outcomes = cleanupManagedClients({ scope, client });
+		} catch {
+			printLines(RECORD_UNREADABLE);
+			return { ok: false, removed: false };
+		}
+	}
 	const notices = syncMemoryHooks({ clients: [client], scope });
 	notices.push(...cleanupInstallExtras(scope, [client]));
 	let runtimeCleaned = false;
@@ -232,9 +247,8 @@ async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promi
 	} catch {
 		notices.push("Pharaoh: scoped runtime cleanup needs attention. Retry the cleanup command.");
 	}
-	let outcomes: ReturnType<typeof cleanupManagedClients>;
 	try {
-		outcomes = cleanupManagedClients({ scope, client });
+		outcomes ??= cleanupManagedClients({ scope, client });
 	} catch {
 		notices.push(RECORD_UNREADABLE);
 		printLines(...notices);
@@ -343,6 +357,26 @@ const LOCAL_ONLY = new Set([
 
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
+	// .124 exits for an unknown question tool on supported Node and refuses
+	// the named command on older Node. Never fall through to bare stdio.
+	// Named commands own their option values. A stray private flag on the
+	// commandless proxy path must still fail before runtime refusal or stdio.
+	const flags = args[0]?.startsWith("-") ? args : [unknownTopLevelFlag(args)];
+	if (
+		args[0] === CLAUDE_DISPATCH ||
+		flags.some((flag) => flag === CLAUDE_GENERATION || flag?.startsWith(`${CLAUDE_GENERATION}=`))
+	) {
+		const scoped = resolveClaudeDispatch(args, runningEntry(fileURLToPath(import.meta.url)));
+		if (!scoped) {
+			printLines("Pharaoh Local is not active for this Claude checkout.");
+			process.exitCode = 1;
+			return;
+		}
+		const refusal = runtimeRefusal();
+		if (refusal) return refuseRuntime(args, refusal);
+		process.argv.splice(2, args.length, ...scoped);
+		return runProxy(scoped, parseArgs(scoped), true);
+	}
 	// Everything else reaches Pharaoh, or installs something that will: a runtime that
 	// can't make post-quantum connections stops here, before any request or install step.
 	const refusal = runtimeRefusal();
@@ -928,8 +962,9 @@ interface ProxyLaunch {
 async function runProxy(
 	args: string[],
 	{ server, serverArgv, feedClient, feedRegistration }: ProxyLaunch,
+	claudeDispatch = false,
 ): Promise<void> {
-	const scope = await proxyScope(args);
+	const scope = await proxyScope(args, claudeDispatch);
 	setMemoryInstallScope(scope);
 	const outcome = await loadAndRefresh(server);
 	// Direct registrations keep the existing single-client installer. Only
@@ -996,7 +1031,10 @@ async function runProxy(
  * The Local scope a managed launch names (--install-scope local --install-root
  * <root>), checked against this checkout; undefined for a Global launch.
  */
-async function proxyScope(args: string[]): Promise<InstallScope | undefined> {
+async function proxyScope(
+	args: string[],
+	claudeDispatch: boolean,
+): Promise<InstallScope | undefined> {
 	const scopeFlag = args.indexOf("--install-scope");
 	const rootFlag = args.indexOf("--install-root");
 	if (scopeFlag < 0 && rootFlag < 0) return undefined;
@@ -1008,11 +1046,12 @@ async function proxyScope(args: string[]): Promise<InstallScope | undefined> {
 		!memoryScopeMatches(process.cwd(), scope) ||
 		!verifiedCodingClients({
 			scope,
+			requireExactArgs: claudeDispatch,
 			runningLaunch: {
 				command: process.execPath,
 				args: [runningEntry(fileURLToPath(import.meta.url)), ...args],
 			},
-		}).length
+		}).some((client) => !claudeDispatch || client === "claude-code")
 	)
 		throw new Error("Pharaoh Local is not active for this checkout. Run the Local installer here.");
 	return scope;

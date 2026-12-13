@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "48491f74d18c5adf7ef92bc29780e7fd30d41309",
-  "payloadSha256": "dee2947900ac213c810a3c8c398137214f1d2009df3edf6141a0319bc5abb5a9",
+  "commit": "c41685d68a5d56fb492a48fe545629aea667ff08",
+  "payloadSha256": "ed971e07b492ba368fdae2d17401e993a395ebc78c306aac4f6338df7a38d97a",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -206,12 +206,12 @@
     },
     {
       "path": "project-memory/install-scope.d.mts",
-      "sha256": "e1069fed0ffbed1380201ee196459f82f850c1142f347a46f1be46c75580eba4",
+      "sha256": "5dfa676d6472e448203b53d57318f994a66bb878bcef48e10a3dffc8a7b1c312",
       "mode": "100644"
     },
     {
       "path": "project-memory/install-scope.mjs",
-      "sha256": "c458a11f420499c6ad795173c8304ad932915c026fdfe5b351aabdcf77703aae",
+      "sha256": "a32efdf2dd430e017bc0cf967f43650b981c572ead1ad9a3433dc774a213f2af",
       "mode": "100644"
     },
     {
@@ -491,12 +491,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "dd280492dad61b6746118f2f2695cfc917883f9bab15c740b2a1ecf871d041d4",
+      "sha256": "4c1d9cabaf261f2ba77e611d4ed891a6dbf735ec78c613831758a702bef2512c",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "2380167c3201122055a35f643e0a77790f38861cadcea1a1ba63a4cf539d3948",
+      "sha256": "bdc53a6a6dcb1a70641f6c08d6305a4410312a44be6b3b62c91e2d182cb5a656",
       "mode": "100644"
     },
     {
@@ -681,7 +681,7 @@
     },
     {
       "path": "src/client-install.ts",
-      "sha256": "7fdd187726a0bc94adfcbe3aa0ea8afa6b145e32ea69d5373b7e54b320d8faa2",
+      "sha256": "183b9e9125e9e614d735c61c5e0ba54131aef0da46e140ae6214804fddf92589",
       "mode": "100644"
     },
     {
@@ -776,7 +776,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "116b727307de6b7f218a8f6920094b3e7b021583d7474826d15721d5cb7c962c",
+      "sha256": "01cf68f4addd7cc94d61c68f6de1423248da6664363757eee2aba4973afa7916",
       "mode": "100644"
     },
     {
@@ -811,7 +811,7 @@
     },
     {
       "path": "src/local-host.ts",
-      "sha256": "8d6e69c7015257242361dfcabc880877d0b638b5c109f290eae4ededcd26d470",
+      "sha256": "a85ecd8776bf318596122179a30ef4848bc6c52a56ed47f76157522b487527a9",
       "mode": "100644"
     },
     {
@@ -886,7 +886,7 @@
     },
     {
       "path": "src/proxy-server.ts",
-      "sha256": "58e94c3e12fcff10b429bc57c2084af15ece7ba7db0b8b05edcc9e92e88fe00f",
+      "sha256": "b0dd54479e5b3446606b55659d0265933d2eef1c2761fecdc360a9e21e87631e",
       "mode": "100644"
     },
     {
@@ -956,7 +956,7 @@
     },
     {
       "path": "tests/client-install.test.ts",
-      "sha256": "835b09022e927bf1cb4c6046e4a8993a783ef8595cf126746c1a3e75c08225e7",
+      "sha256": "3c72280310b461a24049ddf87965c95dba3295470b3af547660122a412c50c57",
       "mode": "100644"
     },
     {
@@ -1176,7 +1176,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "c101e202d6976010ae393de009d16a942ce8be1bd6cc5edf76c802af7684e320",
+      "sha256": "45ff7414cc6d3080d62e9aa31f983c1d98835919efed0ff04688b87b1c2b032a",
       "mode": "100644"
     },
     {

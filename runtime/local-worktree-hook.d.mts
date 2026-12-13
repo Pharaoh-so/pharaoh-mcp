@@ -234,6 +234,9 @@ export interface LocalWorktreeAnalysis {
 	verifiedCodingClients(options: {
 		runningLaunch: { command: string; args: string[] };
 		rejectProjectOverrides: true;
+		scope?: RuntimeScope;
+		/** Only the first scoped Claude SessionStart check may repair discovery. */
+		sessionStartEntry?: string;
 	}): ReadonlyArray<"claude-code" | "codex">;
 }
 
