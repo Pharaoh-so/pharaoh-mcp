@@ -39,7 +39,8 @@ export function validHandoffTaskRequest(request) {
 			!Array.from(pins).every((pin) => typeof pin === "string" && opaque.test(pin)))
 	)
 		return false;
-	if (action === "detail") return branch ? !pins : pins?.length === 1;
+	if (action === "detail")
+		return branch ? !pins : pins?.length === 1 || Boolean(version && pins?.length);
 	if (!version || (purge !== undefined && purge !== true)) return false;
 	if (action === "snooze" && !Number.isSafeInteger(until)) return false;
 	return purge ? !pins : Boolean(pins);
@@ -73,6 +74,33 @@ export function parseHandoffTaskArgs(args) {
 		}
 	}
 	if (validHandoffTaskRequest(request)) return request;
+}
+
+// The ledger needs the operation ID for replay and reconciliation. A client
+// receives only the human-readable evidence and a recognized receipt stage.
+export function handoffResultSummary({ summary, reference, stage }) {
+	return {
+		...(summary && { summary }),
+		...(reference && { reference }),
+		...(["local_commit", "merged", "published", "live_verified"].includes(stage) && { stage }),
+	};
+}
+
+export function handoffVerification(task) {
+	if (task.state !== "finished") return;
+	return task.result?.stage === "live_verified" ? "Verified live" : "Awaiting verification";
+}
+
+function visibleTasks(result) {
+	if (!result.tasks) return result;
+	return {
+		...result,
+		tasks: result.tasks.map((task) => ({
+			...task,
+			...(task.result && { result: handoffResultSummary(task.result) }),
+			...(task.state === "finished" && { verification: handoffVerification(task) }),
+		})),
+	};
 }
 
 const unavailable = () => ({
@@ -116,15 +144,15 @@ export async function runHandoffTasks(input, { access, current = () => true }) {
 		if (result.status === "ok") {
 			await session.reconcile().catch(() => false);
 		}
-		if (!result.version) return result;
+		if (!result.version) return visibleTasks(result);
 		if (!enabled() || !(await session.confirm()) || !enabled()) return committed ?? unavailable();
 		// Revalidate the version after the network wait. A selected pin can be replaced
 		// without the checkout or scope changing. Never repeat a committed mutation.
 		if (readOnly) {
 			const latest = evaluate({ ...request, version: result.version });
-			return latest && enabled() ? latest : unavailable();
+			return latest && enabled() ? visibleTasks(latest) : unavailable();
 		}
-		return result;
+		return visibleTasks(result);
 	} catch (error) {
 		if (committed) return committed;
 		if (error?.code === "choose-client")

@@ -616,6 +616,18 @@ native.each([
 				expect(first).toMatchObject({ ...recoveredTask, pin });
 				if (revise) {
 					expect(first).toMatchObject({ taskId: expect.any(String), nextAction });
+					// Inspection keeps the sender in charge. Claim the same pin and return it.
+					expect(first.readOnly).toBe(true);
+					const taken = JSON.parse(prompt(receiver, `${resume} ${pin}`).context);
+					expect(taken).toMatchObject({ taskId: first.taskId, pin });
+					expect(taken.handbackCommand).toMatch(
+						new RegExp("^Pharaoh handoff resume " + pin + " [A-Za-z0-9_-]{32}$"),
+					);
+					expect(JSON.parse(prompt(sender, taken.handbackCommand).context)).toMatchObject({
+						status: "opened",
+						taskId: first.taskId,
+						pin,
+					});
 					const step = "Check the empty input.";
 					prompt(sender, bulleted(step));
 					const change = { ...turnId(client, turn), tool_input: targetEdit(2) };
@@ -825,8 +837,13 @@ native.each([
 			expect(context).not.toContain(excluded);
 		// After the refusal cases, the original task must still open intact.
 		if (access) return;
-		const done = prompt(receiver, `Pharaoh handoff done ${opened.pin}`, "free", "mirror-offline");
-		expect(JSON.parse(done.context).status).toBe("retired");
+		const withdrawal = prompt(
+			receiver,
+			`Pharaoh handoff withdraw ${opened.pin}`,
+			"free",
+			"mirror-offline",
+		);
+		expect(JSON.parse(withdrawal.context).status).toBe("retired");
 		expect(openPin()).toMatchObject({ status: "retired", count: 0 });
 		const staleHosted = hosted("mirror-offline");
 		expect(staleHosted.hostedRequests).toEqual(["mirror", "count"]);

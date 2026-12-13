@@ -1,12 +1,16 @@
 import { PassThrough } from "node:stream";
 import { expect, it, vi } from "vitest";
+import { runHandoffManagerCommand } from "../runtime/handoff-move-command.mjs";
+import * as picker from "../runtime/handoff-picker.mjs";
 import { pickHandoffTasks, runHandoffPicker } from "../runtime/handoff-picker.mjs";
+import * as catalog from "../runtime/handoff-tasks.mjs";
 import {
 	type HandoffTaskRequest,
 	type HandoffTaskResult,
 	type HandoffTaskSummary,
 	parseHandoffTaskArgs,
 } from "../runtime/handoff-tasks.mjs";
+import { worktreeHookAnalysis } from "../src/local-host.js";
 
 const pin = (i: number) => String(i).padStart(32, "-");
 const version = "Q".repeat(32);
@@ -217,5 +221,114 @@ it("lets x choose a parent alone and Space fetch a missing page without selectin
 			version,
 			pins: single ? [pin(1)] : [pin(1), pin(2)],
 		});
+	}
+});
+
+it("keeps unfinished proof pending in terminal lists and details", async () => {
+	for (const stage of [
+		"local_commit",
+		"merged",
+		"published",
+		"live_verified",
+		"legacy",
+		"absent",
+	] as const) {
+		const task: HandoffTaskSummary = {
+			...tasks[0],
+			state: "finished",
+			result:
+				stage === "absent"
+					? undefined
+					: { summary: "Fictional receipt", stage: stage === "legacy" ? undefined : stage },
+		};
+		const io = terminal();
+		const result = { ...page, tasks: [task] };
+		const run = async () => result;
+		const label = stage === "live_verified" ? "Verified live" : "Awaiting verification";
+		expect(await runHandoffPicker(["list", "--state", "finished"], run, io)).toBe(0);
+		expect(io.text()).toContain(label);
+		const tty = terminal();
+		const picked = pickHandoffTasks(result, run, tty);
+		for (let i = 0; i < 3; i++) {
+			tty.key("tab");
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		}
+		expect(tty.text()).toContain(label);
+		tty.key("escape");
+		await picked;
+	}
+});
+
+it.each([
+	"escape",
+	"stale",
+	"blocked",
+	"unavailable",
+	"denied",
+	"changed",
+	"revoked",
+] as const)("manager picker shows each state and reports %s", async (status) => {
+	const io = terminal();
+	const states = ["ready", "later", "archived", "finished"] as const;
+	const rows = states.map((state, i) => ({ ...tasks[i], state }));
+	const original = picker.pickHandoffTasks;
+	const run = vi.spyOn(catalog, "runHandoffTasks").mockImplementation(async (request) => {
+		if (request.action === "list") {
+			if (request.cursor && status === "changed") return { ...page, version: pin(8) };
+			return {
+				...page,
+				counts: { ready: 1, later: 1, archived: 1, finished: 1 },
+				tasks: request.cursor ? rows.slice(2) : rows.slice(0, 2),
+				nextCursor: request.cursor ? undefined : pin(6),
+			};
+		}
+		if (status === "revoked")
+			return { status: "ok", canOpen: false, message: "Check the selected task." };
+		return {
+			status: status === "escape" || status === "changed" ? "unavailable" : status,
+			message: "Check the selected task.",
+		};
+	});
+	const choose = vi.spyOn(picker, "pickHandoffTasks").mockImplementation((data, read) => {
+		const selection = original(data, read, io);
+		for (let i = 0; i < 4; i++) io.key("tab");
+		if (status === "escape") io.key("escape");
+		else {
+			io.key("space");
+			io.key("return");
+		}
+		return selection;
+	});
+	const error = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+	const streams = [process.stdin, process.stdout];
+	const tty = streams.map((s) => Object.getOwnPropertyDescriptor(s, "isTTY"));
+	try {
+		for (const s of streams) Object.defineProperty(s, "isTTY", { value: true, configurable: true });
+		const exit = await runHandoffManagerCommand([], {
+			analysis: worktreeHookAnalysis,
+			entry: "/made-up/pharaoh",
+		});
+		expect(run.mock.calls[0]?.[0]).toEqual({ action: "list" });
+		expect(run.mock.calls[1]?.[0]).toEqual({ action: "list", cursor: pin(6), version });
+		if (status === "changed") {
+			expect(exit).toBe(1);
+			expect(choose).not.toHaveBeenCalled();
+			expect(error.mock.calls.flat().join("")).toContain("stale");
+			return;
+		}
+		expect(choose).toHaveBeenCalledOnce();
+		for (const row of rows) expect(io.text()).toContain(row.title);
+		expect(exit).toBe(status === "escape" ? 0 : 1);
+		if (status === "escape") expect(error).not.toHaveBeenCalled();
+		else expect(error.mock.calls.flat().join("")).toContain("Check the selected task.");
+	} finally {
+		streams.forEach((s, i) => {
+			const desc = tty[i];
+			if (desc) Object.defineProperty(s, "isTTY", desc);
+			else Reflect.deleteProperty(s, "isTTY");
+		});
+		error.mockRestore();
+		choose.mockRestore();
+		run.mockRestore();
 	}
 });

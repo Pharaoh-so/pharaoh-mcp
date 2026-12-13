@@ -93,3 +93,99 @@ export function runHandoff(
 	input: Record<string, unknown> & { hook_event_name: string },
 	options: NativeTurn,
 ): Promise<string | undefined>;
+
+export type HandoffManagerRequest =
+	| {
+			action: "prepare";
+			provider: "codex" | "claude-code";
+			version: string;
+			pins: string[];
+			parents?: Array<{ child: number; parent: number }>;
+			afterCommit?: Array<{ child: number; prerequisite: number }>;
+	  }
+	| { action: "start"; runId: string }
+	| { action: "review" | "handback" | "finish"; runId: string; pin: string }
+	| { action: "status"; runId?: string }
+	| { action: "status"; runId: string; selectionMode: "all" }
+	| { action: "status"; runId: string; selectionMode: "selected"; pins: string[] }
+	| { action: "pause" | "recover" | "retry"; runId: string }
+	| {
+			action: "dispatch";
+			runId: string;
+			provider: "codex" | "claude-code";
+			version: string;
+			selection: { pin: string; destination: string }[];
+			parents?: Array<{ child: number; parent: number }>;
+			afterCommit?: Array<{ child: number; prerequisite: number }>;
+	  };
+export interface HandoffManagerResult {
+	status:
+		| "ok"
+		| "terminal_required"
+		| "invalid"
+		| "blocked"
+		| "unavailable"
+		| "denied"
+		| "stale"
+		| "limit";
+	message?: string;
+	runId?: string;
+	runs?: string[];
+	planned?: Array<{
+		title: string;
+		role: string;
+		destination?: string;
+		state?: "finished";
+		verification?: "Verified live" | "Awaiting verification";
+		blockedBy: string[];
+	}>;
+	paused?: boolean;
+	tasks?: Array<{
+		taskId: string;
+		pin: string;
+		phase: string;
+		terminal: boolean;
+		writerReleased: boolean;
+		title?: string;
+		role?: string;
+		failure?: string;
+		exited?: boolean;
+		unresolvedOperations?: number;
+		provider: "codex" | "claude";
+		coverage?: "partial";
+		parentId?: string;
+		logicalId?: string;
+		groupId?: string;
+		interruptionId?: string;
+		blockedBy: string[];
+		afterCommit?: string;
+		unresolvedDependencies?: string[];
+		opened: boolean;
+		progressAt?: number;
+		proof?: { stage: "live_verified"; summary: string; reference: string };
+		external?: {
+			stage: "finished" | "local_commit" | "merged" | "published";
+			summary?: string;
+			reference?: string;
+		};
+	}>;
+}
+export type HandoffManagerSession = import("./handoff-tasks.mjs").HandoffCatalogSession & {
+	root: string;
+	client: "codex" | "claude-code";
+	server?: string;
+};
+export interface HandoffManagerServices {
+	access: () => Promise<HandoffManagerSession>;
+	/** Independently verified root-user action. Never derive this from model-generated tool arguments. */
+	rootIntent: () => HandoffManagerRequest | undefined | Promise<HandoffManagerRequest | undefined>;
+}
+export function runAuthorizedHandoffManager(
+	request: HandoffManagerRequest,
+	services: HandoffManagerServices,
+): Promise<HandoffManagerResult>;
+export function runHandoffSupervisor(
+	launchId: string,
+	client: string,
+	server?: string,
+): Promise<void>;

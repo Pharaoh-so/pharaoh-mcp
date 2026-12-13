@@ -9,7 +9,11 @@ import {
 	newPortableSalt,
 	savedWorkState,
 } from "../project-memory/handoff-portable.mjs";
-import { importHandoff, openHandoff } from "../project-memory/handoff-store.mjs";
+import {
+	importHandoff,
+	openHandoff,
+	withHandoffMoveOwnership,
+} from "../project-memory/handoff-store.mjs";
 import { selectMoveFile } from "./handoff-move-file.mjs";
 
 const fields = {
@@ -152,6 +156,12 @@ function authorizedSteps(access) {
 function sourceRevision(session, pin) {
 	const selected = openHandoff(session.taskScope, { home: session.home, pin });
 	if (selected.status !== "available") fail(selected.status === "retired" ? "retired" : "missing");
+	requireCurrent(
+		withHandoffMoveOwnership(session.taskScope, pin, () => true, {
+			home: session.home,
+			observed: selected,
+		}),
+	);
 	if (selected.checkpoint.imported) fail("original-required");
 	return selected;
 }
@@ -231,7 +241,14 @@ async function exportMove({ pin, operator, step, select }) {
 	return step((session, _identity, check) => {
 		verifySource(session, check);
 		requireProof(proof);
-		fileAction(() => file.publish(envelope(bytes, proof), proof.expiresAt));
+		requireCurrent(
+			withHandoffMoveOwnership(
+				session.taskScope,
+				pin,
+				() => fileAction(() => file.publish(envelope(bytes, proof), proof.expiresAt)),
+				{ home: session.home, observed: selected },
+			),
+		);
 		return { status: "exported" };
 	});
 }

@@ -33,6 +33,8 @@ import { resolveFeedCheckout } from "./feed-identity.mjs";
 import { pharaohFetch } from "./pharaoh-tls.mjs";
 import { nativeIdentifier } from "./runtime-native.mjs";
 import {
+	localEntryUrl,
+	localHostUrl,
 	runtimeScopeArguments,
 	runtimeScopeFromArguments,
 	runtimeScopeMatches,
@@ -1916,7 +1918,7 @@ export function renderFirstPromptCue(result, cue, managed) {
  * place in this package's build. runtime/ imports nothing from src/: the hook
  * names only this file, and the LocalWorktreeAnalysis it exports is declared here.
  */
-const ANALYSIS = new URL("../dist/local-host.js", import.meta.url);
+const ANALYSIS = localHostUrl();
 
 async function handoffTurn(input, options) {
 	const {
@@ -2141,10 +2143,7 @@ export async function runHook(
 	} = analysis;
 	// What registrations name: the stable launcher when it started this hook, as for the proxy.
 	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
-	const entry =
-		typeof launcher === "string"
-			? launcher
-			: fileURLToPath(new URL("../dist/index.js", import.meta.url));
+	const entry = typeof launcher === "string" ? launcher : fileURLToPath(localEntryUrl());
 	const serverIndex = argv.indexOf("--server");
 	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
 	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
@@ -2232,7 +2231,10 @@ export async function runHook(
 		return;
 	}
 	// Save while the closing turn is still bound. Its ordinary reset runs even after a refusal.
-	if (analysis.handoffAuthority && input.hook_event_name === "Stop")
+	if (
+		analysis.handoffAuthority &&
+		["Stop", "StopFailure", "Interrupt"].includes(input.hook_event_name)
+	)
 		await handoffTurn(input, handoffOptions);
 	let currentTurn;
 	let promptGrant;
@@ -2245,7 +2247,7 @@ export async function runHook(
 		scope,
 		binding,
 		memoryRuntime: registered ? nativeMemoryRuntimeBinding(client, entry, scope) : undefined,
-		resolveCheckout: resolveLocalCheckout,
+		resolveCheckout: (cwd) => resolveLocalCheckout(cwd, analyzer?.reader),
 		home,
 		...saveOptions,
 	});

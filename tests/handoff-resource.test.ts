@@ -216,10 +216,41 @@ it("gives text hosts the same ten tasks and exact continuation commands for all,
 		const req = { action: "select", version, pins: subset.map((t) => t.pin) };
 		const r = await call(req);
 		expect(r.structuredContent?.tasks).toEqual(chosen);
-		for (const { command } of chosen) expect(JSON.stringify(r.content)).toContain(command);
+		const text = JSON.stringify(r.content);
+		for (const { command } of chosen) expect(text).toContain(command);
+		for (const client of ["codex", "claude-code"])
+			expect(text).toContain(
+				`Pharaoh handoff manager prepare ${client} ${version} ${req.pins.join(" ")}`,
+			);
+		expect(text).toContain("separate start command");
+		expect(text).not.toMatch(/manager (start|dispatch) /);
 		expect(run.mock.calls.at(-1)?.[0]).toEqual(req);
 	}
 	expect(forwarded).not.toHaveBeenCalled();
+});
+
+it("rejects stale or mismatched selections before showing any command", async () => {
+	const { run, call } = await harness();
+	const picked = [1, 4, 7].map((i) => ({
+		...tasks[i],
+		command: `Pharaoh handoff resume ${pin(i)}`,
+	}));
+	for (const change of [
+		{ version: pin(9) },
+		{ tasks: picked.slice().reverse() },
+		{ tasks: picked.map((t) => ({ ...t, taskId: picked[0].taskId })) },
+		{
+			tasks: [
+				{ ...picked[0], command: "Pharaoh handoff manager start private" },
+				...picked.slice(1),
+			],
+		},
+	]) {
+		run.mockResolvedValueOnce({ ...snapshot, tasks: picked, ...change });
+		const result = await call(selected);
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result)).not.toMatch(/manager |Fictional run|private/);
+	}
 });
 
 it("keeps direct access closed on a one-shot or unverified client, mixed roots or a global unbound directory", async () => {
@@ -639,4 +670,49 @@ it("defaults to Ready in text as well as chat and allows explicit history", asyn
 	expect(run.mock.calls.at(-1)?.[0]).toEqual({ action: "list", state: "ready" });
 	await call({ action: "list", state: "archived" });
 	expect(run.mock.calls.at(-1)?.[0]).toEqual({ action: "list", state: "archived" });
+});
+
+it("exposes only live receipts as verified and keeps private operation IDs out of chat", async () => {
+	const { run, call } = await harness();
+	const stages = [
+		"local_commit",
+		"merged",
+		"published",
+		"live_verified",
+		"legacy",
+		"absent",
+		"unexpected",
+	];
+	for (const stage of stages) {
+		const result =
+			stage === "absent"
+				? undefined
+				: {
+						summary: "Fictional finding",
+						reference: "fixture",
+						operationId: "private-id",
+						...(stage === "legacy" ? {} : { stage }),
+					};
+		run.mockResolvedValueOnce({ ...snapshot, tasks: [{ ...tasks[4], state: "finished", result }] });
+		const response = await call({ action: "list", state: "finished" });
+		const text = JSON.stringify(response.content);
+		expect(text).toContain(stage === "live_verified" ? "Verified live" : "Awaiting verification");
+		expect(JSON.stringify(response)).not.toMatch(
+			/operationId|private-id|unexpected|Pharaoh handoff resume/,
+		);
+		expect(response.structuredContent?.tasks).toMatchObject([
+			{
+				state: "finished",
+				...(result
+					? {
+							result: {
+								summary: result.summary,
+								reference: result.reference,
+								...(["legacy", "unexpected"].includes(stage) ? {} : { stage }),
+							},
+						}
+					: {}),
+			},
+		]);
+	}
 });

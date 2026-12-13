@@ -1,4 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -6,6 +15,7 @@ import {
 	closeHandoffTask,
 	committedHandoffEdit,
 	continueHandoff,
+	type HandoffManagerTransaction,
 	handoffManifest,
 	openHandoff,
 	recordHandoffResultReceipt,
@@ -41,7 +51,11 @@ afterEach(() => {
 	vi.useRealTimers();
 	rmSync(home, { recursive: true, force: true });
 });
-function saved(n: number, links?: { logicalId?: string; parentId?: string; blockedBy?: string[] }) {
+function saved(
+	n: number,
+	links?: { logicalId?: string; parentId?: string; blockedBy?: string[] },
+	baseline?: { worktreeId: string; branch: string; head: string },
+) {
 	const task = saveHandoff(
 		scope,
 		{
@@ -52,6 +66,7 @@ function saved(n: number, links?: { logicalId?: string; parentId?: string; block
 			links,
 			checkpoint: {
 				objective: "PRIVATE_SENTINEL",
+				baseline,
 				observedChanges: [{ path: "src/parcel-" + n + ".ts", change: "modified" }],
 			},
 		},
@@ -171,7 +186,11 @@ it("retains receipts separately, erases on confirmed deletion, and refuses delay
 		recordHandoffResultReceipt(scope, { ...proof, result: { summary: "Other" } }, { home }).status,
 	).toBe("stale");
 	expect(catalog()).not.toContain("Made-up result");
-	expect((await run({ action: "list" })).tasks?.[0].result).toEqual(proof.result);
+	expect((await run({ action: "list" })).tasks?.[0]).toMatchObject({
+		state: "finished",
+		verification: "Awaiting verification",
+		result: proof.result,
+	});
 	const access = { canOpen: false };
 	const page = await run({ action: "list" }, access);
 	expect(page.tasks).toBeUndefined();
@@ -357,7 +376,9 @@ it("keeps full capacity and erased replay guards through more than 64 retirement
 	expect((await run({ action: "list" })).counts?.ready).toBe(0);
 });
 
-it("bounds repeated receipt metadata without losing live, undated or unresolved proof", () => {
+it.each([
+	3, 4,
+])("bounds repeated receipt metadata without losing live, undated or unresolved proof in v%i", async (format) => {
 	const expiresAt = Date.now() + 300_000;
 	const origin = ref(3000);
 	const sessionRef = ref(700);
@@ -385,12 +406,23 @@ it("bounds repeated receipt metadata without losing live, undated or unresolved 
 		if (receipt.status !== "saved") throw new Error("Expected edit " + cursor);
 		expected = { taskId: receipt.taskId, pin: receipt.pin };
 		pins.push(receipt.pin);
-		if (cursor === 63) expect(JSON.parse(catalog()).version).toBe(2);
+		if (cursor === 63) {
+			expect(JSON.parse(catalog()).version).toBe(2);
+			if (format === 4) {
+				const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
+				withHandoffManagerState(
+					scope,
+					{ home, current, canOpen: true, generation: "generation" },
+					true,
+					() => {},
+				);
+			}
+		}
 	}
 	const bytes = catalog().length;
 	const proof = (n: number) =>
 		committedHandoffEdit(scope, ref(n), sessionRef, turnRef, { home, grantRef });
-	expect(JSON.parse(catalog()).version).toBe(3);
+	expect(JSON.parse(catalog()).version).toBe(format);
 	expect(Object.keys(JSON.parse(catalog()).tasks[0].receipts).length).toBeLessThanOrEqual(64);
 	expect(JSON.parse(catalog()).tasks[0].revisions).toHaveLength(8);
 	for (const n of [0, 1, 64, 128, 399]) expect(proof(n)?.committedPin).toBe(pins[n]);
@@ -402,6 +434,7 @@ it("bounds repeated receipt metadata without losing live, undated or unresolved 
 	vi.setSystemTime(expiresAt + 1);
 	saved(999);
 	expect(catalog().length).toBeLessThan(bytes);
+	expect(JSON.parse(catalog()).version).toBe(format);
 	expect(JSON.parse(catalog()).reservations.map((r: { id: string }) => r.id)).toEqual([
 		unresolved.id,
 	]);
@@ -572,4 +605,414 @@ it("acknowledges confirmed deletion without details after final authorization fa
 	expect(confirm).toHaveBeenCalledTimes(2);
 	expect(result).toEqual({ status: "ok", message: "Removed the selected saved context." });
 	expect(openHandoff(scope, { home, pin: task.pin }).status).toBe("retired");
+});
+
+it("fences a selected writer, including older catalog readers, in the manager transaction", async () => {
+	const task = saved(19);
+	const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
+	const options = { home, current, canOpen: true, generation: "generation" };
+	const before = catalog();
+	expect(() =>
+		withHandoffManagerState(scope, options, true, (state, store) => {
+			expect(
+				store.reserveWriter(
+					{ authority: store.authority },
+					{ id: task.taskId, pin: task.pin, launchId: "fixture", generation: 1 },
+				),
+			).toBe(true);
+			state.runs.push({ id: "fictional", authority: store.authority, assignments: [] });
+			throw new Error("rollback");
+		}),
+	).toThrow("rollback");
+	expect(catalog()).toBe(before);
+	withHandoffManagerState(scope, options, true, (state, store) => {
+		expect(
+			store.reserveWriter(
+				{ authority: store.authority },
+				{ id: task.taskId, pin: task.pin, launchId: "fixture", generation: 1 },
+			),
+		).toBe(true);
+		state.runs.push({ id: "fictional", authority: store.authority, assignments: [] });
+	});
+	expect(JSON.parse(catalog()).version).toBe(4);
+	expect(catalog()).not.toContain("fictional");
+	const view = await run({ action: "list" });
+	expect((await run({ action: "archive", version: view.version, pins: [task.pin] })).status).toBe(
+		"blocked",
+	);
+	expect(
+		continueHandoff(scope, { pin: task.pin, sessionRef: ref(20), explicit: true }, { home }).status,
+	).toBe("assigned");
+});
+
+it("reconciles external receipts by operation and requires independent live evidence", async () => {
+	const task = saved(7);
+	const writer = continueHandoff(scope, { pin: task.pin, sessionRef: ref(8) }, { home });
+	if (writer.status !== "continued") throw new Error("fixture writer");
+	const closed = closeHandoffTask(
+		scope,
+		{ taskId: task.taskId, pin: task.pin, writerRef: writer.writerRef },
+		{ home },
+	);
+	if (closed.status !== "finished") throw new Error("fixture closure");
+	const dependent = saved(70, { blockedBy: [task.taskId] });
+	const store = await import("../project-memory/handoff-store.mjs");
+	const observe = () =>
+		store.withHandoffManagerState(
+			scope,
+			{ home, current, canOpen: true, generation: "generation" },
+			false,
+			(_s, view) => {
+				const row = view.task(task.taskId);
+				return { pending: view.pendingExternal(row), proof: view.verifiedResult(row) };
+			},
+		);
+	const updated = (stage: "merged" | "published" | "live_verified", operationId = id(1)) =>
+		recordHandoffResultReceipt(
+			scope,
+			{
+				taskId: task.taskId,
+				closureId: closed.closureId,
+				result: {
+					stage,
+					operationId,
+					summary: "Fixture observation",
+					reference: "fixture receipt",
+				},
+			},
+			{ home },
+		);
+	expect(updated("merged").status).toBe("recorded");
+	vi.setSystemTime(Date.now() + 15 * day);
+	expect((await run({ action: "detail", pins: [dependent.pin] })).tasks?.[0].state).toBe("ready");
+	expect(observe()).toEqual({ pending: { stage: "merged", operationId: id(1) }, proof: null });
+	expect(updated("published", id(2)).status).toBe("stale");
+	expect(updated("published").status).toBe("recorded");
+	expect(updated("published").status).toBe("recorded");
+	expect(observe().proof).toBeNull();
+	expect(updated("live_verified").status).toBe("recorded");
+	expect(observe().proof).toMatchObject({ stage: "live_verified", operationId: id(1) });
+	const visible = await run({ action: "detail", pins: [task.pin] });
+	expect(visible.tasks?.[0]).toMatchObject({
+		state: "finished",
+		verification: "Verified live",
+		result: { stage: "live_verified" },
+	});
+	expect(JSON.stringify(visible)).not.toContain("operationId");
+	expect((await run({ action: "detail", pins: [dependent.pin] })).tasks?.[0].state).toBe(
+		"archived",
+	);
+});
+
+it("dispatches only an explicit selection through the real private installation transaction", async () => {
+	const origin = join(home, "fictional-origin"),
+		destination = join(home, "fictional-destination");
+	execFileSync("git", ["init", "--quiet", origin]);
+	execFileSync("git", [
+		"-C",
+		origin,
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"-c",
+		"commit.gpgsign=false",
+		"commit",
+		"--allow-empty",
+		"-qm",
+		"fixture",
+	]);
+	execFileSync("git", ["-C", origin, "worktree", "add", "--quiet", "--detach", destination]);
+	const head = execFileSync("git", ["-C", origin, "rev-parse", "HEAD"], {
+		encoding: "utf8",
+	}).trim();
+	const session = {
+		home,
+		root: realpathSync(origin),
+		client: "codex" as const,
+		taskScope: scope,
+		generation: "generation",
+		head,
+		canOpen: true,
+		current,
+		confirm: async () => true,
+		reconcile,
+		withConsent: <T>(f: () => T) => f(),
+	};
+	const access = async () => session;
+	const task = saved(22, undefined, { worktreeId: scope.checkout, branch: scope.branch, head });
+	// The exact parent remains selectable even though a branch preview exceeds the cap.
+	for (const n of [100, 200]) {
+		const pins = Array.from({ length: 8 }, (_, i) => saved(n + i, { parentId: task.taskId }).pin);
+		const { version } = await runHandoffTasks({ action: "list" }, { access });
+		expect((await runHandoffTasks({ action: "archive", pins, version }, { access })).status).toBe(
+			"ok",
+		);
+	}
+	expect((await runHandoffTasks({ action: "detail", branch: task.pin }, { access })).status).toBe(
+		"limit",
+	);
+	const { version } = await runHandoffTasks({ action: "list" }, { access });
+	if (!version) throw new Error("Missing fixture catalog version");
+	const request = {
+		action: "dispatch" as const,
+		runId: "d98ef376-9e13-454c-8350-6ad7c61dfc87",
+		provider: "codex" as const,
+		version,
+		selection: [{ pin: task.pin, destination: realpathSync(destination) }],
+	};
+	const { runInstalledHandoffManager, installedHandoffSupervisor, recordHandoffEvent } =
+		await import("../runtime/handoff-manager.mjs");
+	const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
+	const wakes: string[] = [];
+	const deps = {
+		access,
+		preflight: async () => true,
+		wake: async (_id: string, launch: string) => {
+			wakes.push(launch);
+		},
+	};
+	const before = catalog();
+	expect(await runInstalledHandoffManager({ action: "status" }, deps)).toEqual({
+		status: "ok",
+		runs: [],
+	});
+	expect(
+		(await runInstalledHandoffManager(request, { ...deps, preflight: async () => false })).status,
+	).toBe("unavailable");
+	expect(wakes).toEqual([]);
+	expect(catalog()).toBe(before);
+	const run = await runInstalledHandoffManager(request, deps);
+	expect(run).toMatchObject({ status: "ok", tasks: [{ taskId: task.taskId, phase: "reserved" }] });
+	expect(wakes).toHaveLength(1);
+	const fixtureOptions = { ...session, verifyEvent: () => true, reviewedSettlement: () => true };
+	const transact = <T>(action: HandoffManagerTransaction<T>) =>
+		withHandoffManagerState(scope, fixtureOptions, true, action);
+	const bin = join(home, "fixture-clients");
+	mkdirSync(bin, { mode: 0o700 });
+	const executable = join(bin, "codex");
+	const marker = join(home, "native-first-prompt.json");
+	const nativeId = "7474a41d-1eef-477f-bae2-c6f631507983";
+	const { conversationMemoryBinding } = await import("../project-memory/local.mjs");
+	writeFileSync(
+		executable,
+		`#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(marker)},JSON.stringify(process.argv.slice(2)));console.log(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(nativeId)}}));setTimeout(()=>{},3000);\n`,
+		{ mode: 0o700 },
+	);
+	const supervisor = installedHandoffSupervisor(wakes[0], access, {
+		authorized: () => true,
+		verifyEvent: () => true,
+		verifyBaseline: () => true,
+		verifyInstallation: () => ({
+			trustedCheckout: true,
+			hooksVerified: true,
+			binDirectory: realpathSync(bin),
+			verifiedExecutable: realpathSync(executable),
+		}),
+		openLaunchChannel: () => ({ environment: {}, close: async () => {} }),
+	});
+	const { superviseHandoffWorker } = await import("../runtime/handoff-workers.mjs");
+	const controller = new AbortController();
+	const child = superviseHandoffWorker(wakes[0], supervisor, controller.signal);
+	try {
+		await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 2500, interval: 10 });
+		expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual([
+			"exec",
+			"--json",
+			`Pharaoh handoff resume ${task.pin}`,
+		]);
+		const binding = conversationMemoryBinding("codex", nativeId);
+		if (!binding) throw new Error("Missing fixture session binding");
+		const base = {
+			launchId: wakes[0],
+			taskId: task.taskId,
+			pin: task.pin,
+			generation: 1,
+			destination: realpathSync(destination),
+			session: binding.sessionRef,
+			observedAt: 3,
+		};
+		const event = (kind: string, detail: Record<string, unknown> = {}) =>
+			transact((state, store) => recordHandoffEvent(state, store, { ...base, ...detail, kind }));
+		expect(() => event("bind", { session: ref(24) })).toThrow();
+		expect(() => event("bind", { destination: origin })).toThrow();
+		await vi.waitFor(() => event("bind"), { timeout: 1000, interval: 10 });
+		expect(() => event("opened")).toThrow("unverified worker event");
+		expect(
+			transact((state, store) =>
+				store.openOrigin(state.runs[0], state.runs[0].assignments[0], base),
+			).taskId,
+		).toBe(task.taskId);
+		event("opened");
+		const edit = {
+			operationId: ref(25),
+			digest: ref(26),
+			turnRef: ref(27),
+			afterBaseline: ref(28),
+			receipt: ref(29),
+			checkpoint: { objective: "Updated fictional task" },
+		};
+		event("admit", edit);
+		const paused = await runInstalledHandoffManager(
+			{ action: "pause", runId: request.runId },
+			deps,
+		);
+		expect(paused).toMatchObject({ status: "ok", paused: true, tasks: [{ phase: "claimed" }] });
+		expect(() => event("admit", { ...edit, operationId: ref(30) })).toThrow();
+		controller.abort();
+		await child;
+		expect(() => event("handback")).toThrow();
+		const settled = event("settle", edit);
+		expect(settled.currentPin).not.toBe(task.pin);
+		expect(event("settle", edit).currentPin).toBe(settled.currentPin);
+		expect(openHandoff(scope, { pin: settled.currentPin, home })).toMatchObject({
+			taskId: task.taskId,
+			sessionRef: base.session,
+			writerSession: base.session,
+			checkpoint: { objective: "Updated fictional task" },
+		});
+		expect(event("handback").released).toBe(true);
+		expect(openHandoff(scope, { pin: settled.currentPin, home })).toMatchObject({
+			sessionRef: base.session,
+			writerSession: ref(22),
+		});
+		expect(wakes).toHaveLength(1);
+	} finally {
+		controller.abort();
+		await child;
+	}
+});
+
+it("reopens only the verified result and leaves its merged sibling pending through the installed seam", async () => {
+	const { runAuthorizedHandoffManager } = await import("../src/handoff-manager.js");
+	const session = {
+		home,
+		root: home,
+		client: "codex" as const,
+		taskScope: scope,
+		generation: "generation",
+		head: "a".repeat(40),
+		canOpen: true,
+		current,
+		confirm: async () => true,
+		withConsent: <T>(f: () => T) => f(),
+		reconcile,
+	};
+	const access = async () => session;
+	const tasks = [saved(32), saved(33), saved(34)];
+	const closures: string[] = [];
+	for (const [index, task] of tasks.entries()) {
+		const claim = continueHandoff(
+			scope,
+			{ pin: task.pin, explicit: true, sessionRef: ref(70 + index) },
+			{ home },
+		);
+		if (claim.status !== "continued") throw new Error("fixture claim");
+		const closure = closeHandoffTask(
+			scope,
+			{ taskId: task.taskId, pin: task.pin, writerRef: claim.writerRef },
+			{ home },
+		);
+		if (closure.status !== "finished") throw new Error("fixture closure");
+		closures.push(closure.closureId);
+		const result = {
+			summary: "Fixture result",
+			reference: "fixture result reference",
+			stage: index === 0 ? ("live_verified" as const) : ("merged" as const),
+			operationId: id(70 + index),
+		};
+		expect(
+			recordHandoffResultReceipt(
+				scope,
+				{ taskId: task.taskId, closureId: closure.closureId, result },
+				{ home },
+			).status,
+		).toBe("recorded");
+	}
+	const { version } = await runHandoffTasks({ action: "list" }, { access });
+	if (!version) throw new Error("Missing fixture catalog version");
+	const runId = "dddf06ce-667e-4b6b-a309-9dee526ef70d";
+	const request = {
+		action: "dispatch" as const,
+		runId,
+		provider: "codex" as const,
+		version,
+		selection: tasks.map((task) => ({ pin: task.pin, destination: home })),
+	};
+	const recover = { action: "recover" as const, runId };
+	expect(await runAuthorizedHandoffManager(request, { access, rootIntent: () => recover })).toEqual(
+		{ status: "denied" },
+	);
+	for (const response of [
+		await runAuthorizedHandoffManager(request, { access, rootIntent: () => request }),
+		await runAuthorizedHandoffManager(recover, { access, rootIntent: () => recover }),
+		await runAuthorizedHandoffManager(request, { access, rootIntent: () => request }),
+	]) {
+		expect(JSON.stringify(response)).not.toContain("operationId");
+		expect(response).toMatchObject({
+			status: "ok",
+			tasks: [
+				{ phase: "verified", taskId: tasks[0].taskId, proof: { stage: "live_verified" } },
+				{ phase: "awaiting_result", taskId: tasks[1].taskId, external: { stage: "merged" } },
+				{ phase: "awaiting_result", taskId: tasks[2].taskId, external: { stage: "merged" } },
+			],
+		});
+	}
+	const prepare = {
+		action: "prepare" as const,
+		version,
+		provider: "codex" as const,
+		pins: tasks.map((t) => t.pin),
+	};
+	const plan = await runAuthorizedHandoffManager(prepare, { access, rootIntent: () => prepare });
+	expect(plan.planned?.map((row) => row.state)).toEqual(["finished", "finished", "finished"]);
+	expect(plan.message).toContain("Verified live");
+	expect(plan.message?.match(/Awaiting verification/g)).toHaveLength(2);
+	expect(existsSync(join(home, ".pharaoh", "worktrees"))).toBe(false);
+	if (!plan.runId) throw new Error("Missing prepared run");
+	const start = { action: "start" as const, runId: plan.runId };
+	expect(
+		(await runAuthorizedHandoffManager(start, { access, rootIntent: () => start })).tasks?.map(
+			(row) => row.phase,
+		),
+	).toEqual(["verified", "awaiting_result", "awaiting_result"]);
+	expect(
+		recordHandoffResultReceipt(
+			scope,
+			{
+				taskId: tasks[1].taskId,
+				closureId: closures[1],
+				result: {
+					stage: "live_verified",
+					operationId: id(71),
+					summary: "Verified fixture",
+					reference: "fixture target",
+				},
+			},
+			{ home },
+		).status,
+	).toBe("recorded");
+	for (const handle of [runId, plan.runId]) {
+		const refresh = { action: "recover" as const, runId: handle };
+		expect(
+			(
+				await runAuthorizedHandoffManager(refresh, { access, rootIntent: () => refresh })
+			).tasks?.map((row) => row.phase),
+		).toEqual(["verified", "verified", "awaiting_result"]);
+	}
+	const remove = {
+		action: "delete" as const,
+		pins: [tasks[0].pin],
+		version: (await runHandoffTasks({ action: "list" }, { access })).version,
+	};
+	const preview = await runHandoffTasks(remove, { access });
+	expect(preview.status).toBe("confirm");
+	expect(
+		(await runHandoffTasks({ ...remove, confirmation: preview.confirmation }, { access })).status,
+	).toBe("ok");
+	const remaining = await runAuthorizedHandoffManager(
+		{ action: "status", runId },
+		{ access, rootIntent: () => undefined },
+	);
+	expect(remaining.tasks?.map((task) => task.taskId)).toEqual([tasks[1].taskId, tasks[2].taskId]);
 });

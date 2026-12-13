@@ -44,8 +44,20 @@ export interface HandoffTaskSummary {
 	/** Only on successful selection. Execution is a separate user action. */
 	command?: string;
 	sourceClient?: "codex" | "claude-code";
-	result?: { summary: string; reference?: string };
+	verification?: "Verified live" | "Awaiting verification";
+	result?: {
+		summary: string;
+		reference?: string;
+		stage?: "local_commit" | "merged" | "published" | "live_verified";
+	};
 }
+
+export function handoffResultSummary(
+	result: NonNullable<HandoffTaskSummary["result"]>,
+): NonNullable<HandoffTaskSummary["result"]>;
+export function handoffVerification(
+	task: Pick<HandoffTaskSummary, "state" | "result">,
+): HandoffTaskSummary["verification"];
 
 export interface HandoffTaskResult {
 	status: "ok" | "confirm" | "denied" | "stale" | "blocked" | "limit" | "invalid" | "unavailable";
