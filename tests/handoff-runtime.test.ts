@@ -24,8 +24,10 @@ import {
 import {
 	activeHandoffTask,
 	describeHandoff,
+	handoffManifest,
 	importHandoff,
 	openHandoff,
+	saveHandoff,
 } from "../project-memory/handoff-store.mjs";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { handoffMoveConsent, runHandoff } from "../runtime/handoff.mjs";
@@ -196,7 +198,9 @@ it("stops a busy draft at expiry or revocation", async () => {
 
 function guardFixture() {
 	const home = temporaryHome();
-	const requests = vi.fn(async () => authority);
+	const requests = vi.fn(
+		async (): Promise<Parameters<typeof handoffMoveConsent>[0]["authority"]> => authority,
+	);
 	const checkout = {
 		root: home,
 		repoSlug: "fixture/project",
@@ -1458,4 +1462,159 @@ it("saves both native posts when the second file lands during the first file's e
 	expect(reservations).toHaveLength(0);
 	expect(tasks).toHaveLength(1);
 	expect(tasks[0].revisions).toHaveLength(3);
+});
+
+it("guards task disclosure and destructive confirmation across entitlement and consent changes", async () => {
+	const { move, prompt, protect, requests, baseline, identity } = guardFixture();
+	const access = await handoffMoveConsent(move);
+	assert.isDefined(access);
+	const free = { ...authority, canOpen: false };
+	expect(await handoffMoveConsent({ ...move, authority: free })).toBeUndefined();
+	const task = importHandoff(
+		access.taskScope,
+		reviewedImport(move.checkout.repoSlug, baseline, "unknown"),
+		{ home: move.home },
+	);
+	if (task.status !== "saved") throw new Error("Expected private import");
+	const catalog = join(
+		memoryClientRoot(move.home),
+		"handoff-v1",
+		access.taskScope.localInstallation + ".json",
+	);
+	const initial = readFileSync(catalog, "utf8");
+	const list = async () => JSON.parse(await prompt("tasks"));
+	const page = await list();
+	expect(page.tasks[0].sourceClient).toBeUndefined();
+	expect(
+		JSON.parse(await prompt("tasks select --version " + page.version + " -- " + task.pin)).tasks[0]
+			.command,
+	).toBe("Pharaoh handoff resume " + task.pin);
+	expect(readFileSync(catalog, "utf8")).toBe(initial);
+	expect(JSON.parse(initial).tasks[0].writer).toBeUndefined();
+	protect.mockReturnValueOnce(false);
+	expect((await list()).status).toBe("unavailable");
+	requests.mockResolvedValueOnce(authority).mockResolvedValueOnce(free);
+	expect((await list()).tasks).toBeUndefined();
+	requests
+		.mockImplementationOnce(async () => authority)
+		.mockImplementationOnce(async () => {
+			identity.head = "d".repeat(40);
+			return authority;
+		});
+	expect((await list()).status).toBe("unavailable");
+	identity.head = baseline.head;
+	const remove = "tasks delete --version " + page.version;
+	const preview = JSON.parse(await prompt(remove + " -- " + task.pin));
+	expect(preview.status).toBe("confirm");
+	await prompt("off");
+	await prompt("setup");
+	await prompt("consent");
+	const reply = await prompt(remove + " --confirm " + preview.confirmation + " -- " + task.pin);
+	expect(JSON.parse(reply).status).toBe("stale");
+	expect(readFileSync(catalog, "utf8")).toBe(initial);
+});
+
+it("uses an explicit checkpoint after the previous automatic grant expires", async () => {
+	const { options, turn, baseline } = guardFixture();
+	const sessionRef = options.binding.sessionRef;
+	await turn(sessionRef, fixtureObjective);
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		vi.setSystemTime(options.expiresAt + 1);
+		const analysis = { ...options.analysis, captureHandoffEvidence: async () => baseline };
+		const expired = await runHandoff(
+			{
+				hook_event_name: "PostToolUse",
+				tool_name: "apply_patch",
+				tool_use_id: "expired-call",
+				tool_response: { success: true },
+			},
+			{ ...options, analysis, automaticEdit: true, eligibleCheckpoint: true },
+		);
+		expect(expired).toBeUndefined();
+		const fresh = {
+			...options,
+			analysis,
+			turnRef: "new-turn",
+			nativeTurn: "new-turn",
+			epoch: "new-epoch",
+			expiresAt: Date.now() + 60_000,
+		};
+		const reply = await runHandoff(
+			{ hook_event_name: "UserPromptSubmit", prompt: "Pharaoh handoff " + checkpoint },
+			fresh,
+		);
+		expect(JSON.parse(reply ?? "null")).toMatchObject({ status: "saved" });
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+async function savedCatalogFixture() {
+	const fixture = guardFixture();
+	const { prompt, turn, options, edit } = fixture;
+	await turn(options.binding.sessionRef, fixtureObjective);
+	const save = async (file: string) => {
+		const work = edit(file);
+		await work.pre();
+		const task = JSON.parse((await work.post()) ?? "null");
+		expect(task.status).toBe("saved");
+		return task.pin as string;
+	};
+	const ask = async (command: string) => JSON.parse(await prompt(command));
+	return { ...fixture, save, ask, pin: await save("parcel.ts") };
+}
+
+it("makes archived withdrawal irreversible through the native prompt", async () => {
+	const { ask, save, pin: prior, catalog } = await savedCatalogFixture();
+	const pin = await save("shipment.ts");
+	const change = async (action: string) =>
+		ask(`tasks ${action} --version ${(await ask("tasks")).version} -- ${pin}`);
+	expect((await change("archive")).counts.archived).toBe(1);
+	expect((await ask("withdraw " + prior)).status).toBe("stale");
+	expect((await ask("withdraw " + catalog().tasks[0].id)).status).toBe("retired");
+	expect((await change("restore")).status).toBe("stale");
+	expect((await ask("resume " + pin)).status).toBe("retired");
+	expect(catalog().tasks[0].revisions).toEqual([{ pin }, { pin: prior }]);
+});
+
+it("counts other checkouts when the only local task is snoozed", async () => {
+	const { ask, options, move, pin } = await savedCatalogFixture();
+	const access = await handoffMoveConsent(move);
+	assert.isDefined(access);
+	const { taskScope } = access;
+	const other = { ...taskScope, checkout: "second-checkout" };
+	const { home } = move;
+	expect(
+		saveHandoff(
+			other,
+			{ sessionRef: "7".repeat(64), cursor: 0, checkpoint: { madeUp: true } },
+			{ home },
+		).status,
+	).toBe("saved");
+	const {
+		version,
+		tasks: [{ taskId }],
+	} = await ask("tasks");
+	const snooze = `tasks snooze --version ${version} --until ${Date.now() + 86400000} -- ${pin}`;
+	expect((await ask(snooze)).counts.later).toBe(1);
+	const ids = new Set(
+		[taskScope, other].flatMap((scope) => handoffManifest(scope, { home })?.taskIds ?? []),
+	);
+	const count = vi.fn(async (_repo: string, _scope: unknown, local: string[]) => ({
+		count: ids.size,
+		overlap: local.filter((id) => ids.has(id)).length,
+	}));
+	Object.assign(options.analysis, {
+		handoffCount: count,
+		handoffMirror: async () => ({ status: "mirrored" }),
+	});
+	const reply = await ask("resume");
+	expect(reply).toMatchObject({
+		status: "missing",
+		count: 1,
+		sources: { local: 0, hosted: 2, overlap: 1 },
+	});
+	expect(reply.message).toContain("original checkout");
+	expect(count.mock.calls[0][2]).toEqual([taskId]);
 });

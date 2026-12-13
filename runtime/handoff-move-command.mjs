@@ -80,18 +80,29 @@ function registeredSetup(options, version) {
 	);
 }
 
-export function createHandoffMoveAccess({
-	analysis,
-	entry,
-	version,
-	viaLauncher = false,
-	home = homedir(),
-	cwd = process.cwd(),
-	env = process.env,
-	client,
-	server,
-	fetcher,
-}) {
+export function createHandoffMoveAccess(deps) {
+	return verifiedAccess(deps, false);
+}
+
+export function createHandoffCatalogAccess(deps) {
+	return verifiedAccess(deps, true);
+}
+
+function verifiedAccess(
+	{
+		analysis,
+		entry,
+		version,
+		viaLauncher = false,
+		home = homedir(),
+		cwd = process.cwd(),
+		env = process.env,
+		client,
+		server,
+		fetcher,
+	},
+	catalog,
+) {
 	return async () => {
 		const analyzer = analysis.installedLocalAnalyzer();
 		if (!analyzer) unavailable();
@@ -125,8 +136,16 @@ export function createHandoffMoveAccess({
 		const authority = await api.requestHandoffAuthority(checkout.repoSlug, credentials, request);
 		const live = () => analysis.readHandoffCheckout(checkout, analyzer, AbortSignal.timeout(4000));
 		const first = live();
-		if (!authority?.canOpen || !first?.branch || !first.head || !localCurrent()) unavailable();
-		const consent = await handoff.handoffMoveConsent({
+		if (
+			!authority ||
+			(!catalog && !authority.canOpen) ||
+			!first?.branch ||
+			!first.head ||
+			!localCurrent()
+		)
+			unavailable();
+		const consentFor = catalog ? handoff.handoffCatalogConsent : handoff.handoffMoveConsent;
+		const consent = await consentFor({
 			...selected,
 			home,
 			origin,
@@ -145,6 +164,48 @@ export function createHandoffMoveAccess({
 		});
 		if (!consent) unavailable();
 		const current = () => localCurrent() && consent.current();
+		if (catalog) {
+			const valid = () => {
+				if (!current()) return false;
+				const now = live();
+				return (
+					now?.worktreeId === checkout.worktreeId &&
+					now.branch === first.branch &&
+					now.head === first.head
+				);
+			};
+			const { taskScope, generation } = consent;
+			const confirm = async () => {
+				if (!valid()) return false;
+				const latest = await api.requestHandoffAuthority(checkout.repoSlug, credentials, request);
+				return JSON.stringify(latest) === JSON.stringify(authority) && valid();
+			};
+			return {
+				home,
+				taskScope,
+				generation,
+				head: first.head,
+				canOpen: authority.canOpen,
+				current: valid,
+				confirm,
+				withConsent: (action) => consent.withConsent(() => valid() && action()),
+				reconcile: () =>
+					handoff.reconcileHandoff(taskScope, home, async (manifest, getManifest) => {
+						const canSend = () =>
+							valid() &&
+							JSON.stringify(getManifest(taskScope, { home })) === JSON.stringify(manifest);
+						if (!canSend()) return false;
+						const { status } = await api.requestHandoffMirror(
+							checkout.repoSlug,
+							authority,
+							manifest,
+							credentials,
+							{ ...request, canSend },
+						);
+						return ["mirrored", "unchanged"].includes(status) && canSend();
+					}),
+			};
+		}
 		return {
 			home,
 			taskScope: consent.taskScope,
@@ -174,6 +235,39 @@ export function createHandoffMoveAccess({
 				}),
 		};
 	};
+}
+
+export async function runHandoffTaskCommand(args, deps) {
+	const params = {};
+	const command = [];
+	let pins = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--") pins = true;
+		if (!pins && ["--client", "--server"].includes(arg)) {
+			const key = arg.slice(2);
+			const value = args[++i];
+			if (
+				!value ||
+				Object.hasOwn(params, key) ||
+				(key === "client" && !["codex", "claude-code"].includes(value))
+			)
+				return 2;
+			if (key === "server" && !URL.canParse(value)) return 2;
+			params[key] = value;
+		} else command.push(arg);
+	}
+	const { runHandoffPicker } = await import("./handoff-picker.mjs");
+	const { runHandoffTasks } = await import("./handoff-tasks.mjs");
+	const access = createHandoffCatalogAccess({ ...deps, ...params });
+	let active = true;
+	try {
+		return await runHandoffPicker(command, (request) =>
+			runHandoffTasks(request, { access, current: () => active }),
+		);
+	} finally {
+		active = false;
+	}
 }
 
 export async function runHandoffMoveCommand(args, deps) {

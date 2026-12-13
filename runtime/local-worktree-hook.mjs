@@ -1912,6 +1912,8 @@ async function handoffTurn(input, options) {
 			deadline,
 			eligibleCheckpoint,
 			automaticPrompt,
+			directPrompt:
+				options.handoffPrompt && firstPromptRequest(input.prompt).prompt === input.prompt.trim(),
 			promptReady: options.promptReady,
 			automaticEdit,
 			eligibleTaskCard,

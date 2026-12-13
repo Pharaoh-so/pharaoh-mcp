@@ -450,8 +450,15 @@ export function pendingHandoffTurn({
 					return previous.origin === origin && sameExpected(previous.expected, expected);
 				return catalogLock(directory, () => {
 					if (pruneDrafts(directory, undefined, file) >= MAX_DRAFTS) return false;
-					const install = () =>
-						write({ expiresAt, authored, expected, origin, edits: [], completed: [] });
+					const install = (parentTaskId) =>
+						write({
+							expiresAt,
+							authored: parentTaskId ? { ...authored, parentTaskId } : authored,
+							expected,
+							origin,
+							edits: [],
+							completed: [],
+						});
 					return authorize ? authorize(install) : install();
 				});
 			}, !authorize);
@@ -570,6 +577,7 @@ export function pendingHandoffTurn({
 				const result = save();
 				if (result?.status === "saved" || result?.status === "unchanged")
 					write({ ...atRevision(finish(previous, call), result), authored: undefined });
+				else if (result?.status === "limit" && result.settled) write(finish(previous, call));
 				return result;
 			});
 		},

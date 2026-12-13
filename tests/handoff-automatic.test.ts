@@ -9,13 +9,23 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
+import { saveHandoff } from "../project-memory/handoff-store.mjs";
+import {
+	createHandoffCatalogAccess,
+	createHandoffMoveAccess,
+	runHandoffTaskCommand,
+} from "../runtime/handoff-move-command.mjs";
 import {
 	isHandoffContinuation,
 	pendingHandoffTurn,
 	screenHandoffPrompt as screen,
 } from "../runtime/handoff-pending.mjs";
+import { pickHandoffTasks } from "../runtime/handoff-picker.mjs";
+import { type HandoffTaskSummary, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
+import { worktreeHookAnalysis } from "../src/local-host.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
 const draftScope = {
@@ -1212,4 +1222,225 @@ native(
 		expect(catalog().reservations).toEqual(reserved);
 	},
 	30_000,
+);
+
+native(
+	"lists ten interrupted edits, prepares 2, 5 and 8, and permits Free removal through real adapters",
+	async () => {
+		const home = temporaryHome();
+		const { cwd, analyzer, launcher, send, git, write } = checkoutFixture(home, "caller");
+		let serial = 0;
+		const query = (args: string, plan: string) => {
+			const response = send(
+				{
+					hook_event_name: "UserPromptSubmit",
+					session_id: "catalog-reader",
+					turn_id: "reader-" + ++serial,
+					prompt: "Pharaoh handoff tasks" + args,
+				},
+				{ plan },
+			);
+			expect(response.context).not.toContain("SENTINEL");
+			return JSON.parse(response.context);
+		};
+		const fixture = (n: number, parent?: string) => {
+			const path = "parcel-" + n + ".ts";
+			const turn = { session_id: "sender-" + n, turn_id: "write-" + n };
+			write(path, "export const parcel = 1;\n");
+			const promptReply = send(
+				{
+					...turn,
+					hook_event_name: "UserPromptSubmit",
+					prompt:
+						(parent ? "Pharaoh handoff child " + parent + "\n" : "") +
+						"Fix the made-up SENTINEL parcel " +
+						n +
+						".",
+				},
+				{},
+			);
+			if (parent) expect(JSON.parse(promptReply.context)).toMatchObject({ status: "pending" });
+			return (attempt: number) => {
+				const call = {
+					...turn,
+					tool_name: "apply_patch",
+					tool_use_id: "save-" + n + "-" + attempt,
+					tool_input: {
+						command: "*** Begin Patch\n*** Update File: " + path + "\n@@\n+fixture\n*** End Patch",
+					},
+				};
+				send({ ...call, hook_event_name: "PreToolUse" }, {});
+				write(path, "export const parcel = " + (attempt + 1) + ";\n");
+				return send(
+					{
+						...call,
+						hook_event_name: "PostToolUse",
+						tool_response: "Success. Updated the following files:\nM " + path,
+					},
+					{},
+				);
+			};
+		};
+		const missingParent = send(
+			{
+				hook_event_name: "UserPromptSubmit",
+				session_id: "invalid-parent",
+				turn_id: "incorrect-pin",
+				prompt: "Pharaoh handoff child " + "X".repeat(32) + "\nFix the made-up invalid parent.",
+			},
+			{},
+		);
+		expect(JSON.parse(missingParent.context)).toMatchObject({ status: "unavailable" });
+		const pins: string[] = [];
+		for (let n = 1; n <= 10; n++) {
+			const post = fixture(n, n === 10 ? pins[8] : undefined)(1);
+			expect(post.context).toContain('"saved"');
+			pins.push(JSON.parse(post.context).pin);
+		}
+		const root = join(memoryClientRoot(home), "handoff-v1");
+		const path = join(root, readdirSync(root).find((name) => name.endsWith(".json")) ?? "missing");
+		const snapshot = () => readFileSync(path, "utf8");
+		const initial = snapshot();
+		expect(initial).not.toMatch(/SENTINEL|parcel-/);
+		let tier = "free";
+		let offline = false;
+		const mirrored: unknown[] = [];
+		const fetcher: typeof fetch = async (url, request) => {
+			if (String(url).endsWith("/authority"))
+				return Response.json({
+					actor: 42,
+					tenantId: "fixture-tenant",
+					installationId: 3,
+					githubRepoId: 7,
+					repoAccessEpoch: 1,
+					canOpen: tier === "trial" || tier === "premium",
+				});
+			expect(String(url)).toMatch(/\/mirror$/);
+			mirrored.push(JSON.parse(String(request?.body)));
+			return offline ? new Response(null, { status: 503 }) : Response.json({ status: "mirrored" });
+		};
+		const deps = {
+			analysis: { ...worktreeHookAnalysis, installedLocalAnalyzer: () => analyzer },
+			home,
+			cwd,
+			entry: launcher,
+			env: {},
+			viaLauncher: true,
+			fetcher,
+		};
+		const access = createHandoffCatalogAccess(deps);
+		const cli = async (args: string[]) => {
+			const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+			try {
+				const status = await runHandoffTaskCommand(["--client", "codex", ...args], deps);
+				const text = out.mock.calls.map((call) => call[0]).join("");
+				expect(text).not.toContain("SENTINEL");
+				return { text, status };
+			} finally {
+				out.mockRestore();
+			}
+		};
+		const free = query("", "free");
+		expect(free).toMatchObject({ status: "ok", counts: { ready: 10 }, canOpen: false });
+		expect(free.tasks).toBeUndefined();
+		expect((await cli(["list"])).text).not.toContain("parcel-");
+		await expect(createHandoffMoveAccess(deps)()).rejects.toThrow("Premium");
+		for (tier of ["trial", "premium"]) {
+			const page = query("", tier);
+			expect(page.status).toBe("ok");
+			const resolved = [2, 5, 8].map(
+				(n) =>
+					page.tasks.find((task: HandoffTaskSummary) => task.title.includes("parcel-" + n + ".ts"))
+						.pin,
+			);
+			expect(resolved).toEqual([pins[1], pins[4], pins[7]]);
+			expect(query(" detail " + resolved[0], tier).tasks[0].sourceClient).toBe("codex");
+			const commands = resolved.map((pin) => "Pharaoh handoff resume " + pin);
+			expect(
+				query(" select --version " + page.version + " -- " + resolved.join(" "), tier).tasks.map(
+					(t: HandoffTaskSummary) => t.command,
+				),
+			).toEqual(commands);
+			const detail = await cli(["detail", resolved[0]]);
+			expect(detail.text).toContain("parcel-2.ts");
+			const output = await cli(["select", "--version", page.version, "--", ...resolved]);
+			expect(
+				output.text.split("\n").filter((line) => line.startsWith("Pharaoh handoff resume ")),
+			).toEqual(commands);
+			expect(snapshot()).toBe(initial);
+		}
+		const previous = await runHandoffTasks({ action: "list" }, { access });
+		// The last save was a child of task 9. The first visible root is 9, not 10.
+		const input = Object.assign(new PassThrough(), {
+			isTTY: true,
+			isRaw: false,
+			setRawMode: vi.fn(),
+		});
+		const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 20 });
+		output.resume();
+		const picked = pickHandoffTasks(previous, (request) => runHandoffTasks(request, { access }), {
+			input,
+			output,
+		});
+		for (const name of ["space", "return"]) input.emit("keypress", name, { name });
+		expect((await picked)?.tasks?.map((t) => t.pin).sort()).toEqual(pins.slice(8).sort());
+		git("commit", "--allow-empty", "-m", "Advance made-up HEAD");
+		const sends = mirrored.length;
+		expect(
+			(
+				await runHandoffTasks(
+					{ action: "select", version: previous.version, pins: [pins[0]] },
+					{ access },
+				)
+			).status,
+		).toBe("stale");
+		expect(mirrored).toHaveLength(sends);
+		const { taskScope } = await access();
+		const filler = [];
+		for (let i = 10; i < 16; i++) {
+			const receipt = saveHandoff(
+				taskScope,
+				{ sessionRef: String(i).padStart(64, "f"), cursor: 0, checkpoint: { madeUp: i } },
+				{ home },
+			);
+			if (receipt.status !== "saved") throw new Error("Expected a made-up slot.");
+			filler.push(receipt.pin);
+		}
+		const full = fixture(17);
+		const failure = full(1);
+		expect(failure.context).toContain("unsaved");
+		expect(JSON.parse(snapshot()).reservations).toEqual([]);
+		const all = await runHandoffTasks({ action: "list" }, { access });
+		expect(all.counts?.ready).toBe(16);
+		expect(
+			(await runHandoffTasks({ action: "archive", pins: filler, version: all.version }, { access }))
+				.status,
+		).toBe("ok");
+		const retried = full(2);
+		expect(retried.context).toContain('"saved"');
+		expect(JSON.parse(snapshot()).reservations).toEqual([]);
+		const recovered = await runHandoffTasks({ action: "list" }, { access });
+		expect(recovered.tasks?.filter((task) => task.title.includes("parcel-17.ts"))).toHaveLength(1);
+		tier = "free";
+		const fresh = query("", "free");
+		const deletion = " delete --version " + fresh.version;
+		const preview = query(deletion + " -- " + pins[0], "free");
+		expect(preview.status).toBe("confirm");
+		expect(
+			query(deletion + " --confirm " + preview.confirmation + " -- " + pins[0], "free").counts
+				.ready,
+		).toBe(10);
+		const version = (await runHandoffTasks({ action: "list" }, { access })).version;
+		const remove = { action: "delete" as const, purge: true as const, version };
+		const { confirmation } = await runHandoffTasks(remove, { access });
+		offline = true;
+		expect((await runHandoffTasks({ ...remove, confirmation }, { access })).counts?.ready).toBe(0);
+		const pending = mirrored.at(-1);
+		expect(pending).toMatchObject({ taskIds: [] });
+		offline = false;
+		expect((await cli(["list"])).status).toBe(0);
+		expect(mirrored.at(-1)).toEqual(pending);
+		expect(JSON.stringify(mirrored)).not.toMatch(/SENTINEL|parcel-|codex/);
+	},
+	180_000,
 );

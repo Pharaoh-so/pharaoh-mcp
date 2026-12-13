@@ -1,9 +1,10 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { privateMemoryPath } from "./bundle.mjs";
 import { memoryClientRoot } from "./client-settings.mjs";
+import { safeRecap } from "./execute-turn.mjs";
 import { encodePortableBrief } from "./handoff-portable.mjs";
 import { atomicWrite, REPO, withLocalStateLock } from "./local.mjs";
 
@@ -182,7 +183,7 @@ function readCatalog(paths) {
 	}
 	const catalog = JSON.parse(bytes.toString("utf8"));
 	if (
-		![1, 2].includes(catalog?.version) ||
+		![1, 2, 3].includes(catalog?.version) ||
 		!Number.isSafeInteger(catalog.sequence) ||
 		catalog.sequence < 0 ||
 		(catalog.installationRef !== undefined && !token(catalog.installationRef, OPAQUE_ID)) ||
@@ -198,6 +199,7 @@ function readCatalog(paths) {
 
 function writeCatalog(paths, catalog, protect = true) {
 	pruneNoChanges(catalog);
+	if (protect && paths.scopeDigest) compactSettled(paths, catalog, Date.now());
 	if (catalog.version === 1) {
 		if (protect) catalog.version = 2;
 		else for (const task of catalog.tasks) delete task.legacyWriter;
@@ -306,7 +308,7 @@ function scopedTasks(catalog, paths) {
 }
 
 function activeIds(tasks) {
-	const ids = tasks.filter((task) => !task.retiredAt).map((task) => task.id);
+	const ids = tasks.filter(active).map((task) => task.id);
 	if (
 		ids.length > MAX_ACTIVE_TASKS ||
 		ids.some((id) => !token(id, OPAQUE_ID)) ||
@@ -318,7 +320,7 @@ function activeIds(tasks) {
 
 function latest(tasks) {
 	return tasks
-		.filter((task) => !task.retiredAt)
+		.filter((task) => active(task) && !task.snoozedUntil)
 		.sort((a, b) => {
 			const order = b.revisions[0].sequence - a.revisions[0].sequence;
 			if (order || a.id === b.id) return order;
@@ -455,6 +457,7 @@ export function importHandoff(
 			if (expiry <= now) delete reservations[ref];
 		const tasks = scopedTasks(catalog, paths);
 		const replay = tasks.find((task) => task.origin === origin);
+		if (erased(catalog, paths, origin)) return { status: "retired" };
 		const reserved = reservations[sessionRef];
 		if (!reserved && Object.keys(reservations).length >= MAX_IMPORT_RESERVATIONS)
 			return { status: "limit" };
@@ -462,10 +465,12 @@ export function importHandoff(
 		if (replay || reserved) {
 			if (reserved !== reservations[sessionRef] && !writeCatalog(paths, catalog))
 				return { status: "limit" };
-			return replay && !replay.retiredAt ? receipt("unchanged", replay) : { status: "retired" };
+			return replay && available(catalog, paths, replay, now)
+				? receipt("unchanged", replay)
+				: { status: "retired" };
 		}
-		if (tasks.filter((item) => !item.retiredAt).length >= MAX_ACTIVE_TASKS)
-			return { status: "limit" };
+		applyAging(paths, catalog, now);
+		if (tasks.filter(active).length >= MAX_ACTIVE_TASKS) return { status: "limit" };
 		const key = readKey(paths, !catalog.sequence);
 		const task = { id: opaqueId(), scope: paths.scopeDigest, origin, revisions: [], events: [] };
 		task.imported = sealPayload(key, importContext(task), JSON.stringify(approved));
@@ -525,7 +530,7 @@ export function admitHandoff(
 	return updateStore(scope, home, (paths, catalog) => {
 		const tasks = scopedTasks(catalog, paths);
 		const task = tasks.find((candidate) => candidate.id === taskId);
-		if (!task || task.retiredAt) return { status: "missing" };
+		if (!task || !available(catalog, paths, task)) return { status: "missing" };
 		const writer = writerFor(task);
 		const previous = turnOwner(tasks, turnRef);
 		if (
@@ -549,11 +554,57 @@ export function admitHandoff(
 	});
 }
 
+// Up to 64 ordinary edits keep the v2 layout. Beyond that, store the exact grant and
+// writer once per group. Only an expired, sealed draft may lose its acknowledgement.
+// Its opaque ID must still prevent a second admission. Never compact reservations.
+function compactSettled(paths, catalog, now) {
+	const remember = (id) => {
+		catalog.version = 3;
+		catalog.erased ??= {};
+		catalog.erased[replayKey(paths.scopeDigest, "receipt:" + id)] = true;
+	};
+	for (const task of scopedTasks(catalog, paths)) {
+		const ids = Object.keys(task.receipts ?? {});
+		if (ids.length <= MAX_RECENT_EVENTS && !task.receiptGroups) continue;
+		catalog.version = 3;
+		task.receiptGroups ??= [];
+		const groups = task.receiptGroups;
+		for (const id of ids.slice(0, Math.max(0, ids.length - MAX_RECENT_EVENTS))) {
+			const { pin, grantRef, sessionRef, turnRef, writerRef, expiresAt } = task.receipts[id];
+			let group = groups.find(
+				(g) =>
+					g.sessionRef === sessionRef &&
+					g.turnRef === turnRef &&
+					g.grantRef === grantRef &&
+					g.writerRef === writerRef &&
+					g.expiresAt === expiresAt,
+			);
+			if (!group) {
+				group = { sessionRef, turnRef, grantRef, writerRef, expiresAt, pins: {} };
+				groups.push(group);
+			}
+			group.pins[id] = pin;
+			delete task.receipts[id];
+		}
+		for (const group of groups)
+			if (group.expiresAt <= now) for (const id of Object.keys(group.pins)) remember(id);
+		task.receiptGroups = groups.filter((group) => !(group.expiresAt <= now));
+	}
+}
+
+function editReceipt(task, id) {
+	const recent = task.receipts?.[id];
+	if (recent) return recent;
+	const group = task.receiptGroups?.find((group) => Object.hasOwn(group.pins, id));
+	if (group) return { ...group, pin: group.pins[id] };
+}
+
 function recordEditReceipt(task, input, pin) {
 	if (!input.receiptId) return;
 	task.receipts ??= {};
 	task.receipts[input.receiptId] = {
 		pin,
+		expiresAt: input.draftExpiresAt,
 		grantRef: input.grantRef,
 		sessionRef: input.sessionRef,
 		turnRef: input.turnRef,
@@ -573,10 +624,12 @@ export function committedHandoffEdit(
 	try {
 		const paths = storePaths(scope, home);
 		for (const task of scopedTasks(readCatalog(paths), paths)) {
-			const committed = task.receipts?.[id];
+			const committed = editReceipt(task, id);
 			if (
-				task.retiredAt ||
+				!active(task) ||
+				task.snoozedUntil > Date.now() ||
 				!committed ||
+				committed.expiresAt <= Date.now() ||
 				committed.turnRef !== turnRef ||
 				committed.grantRef !== grantRef ||
 				committed.sessionRef !== sessionRef
@@ -592,7 +645,7 @@ export function committedHandoffEdit(
 }
 
 function refreshCheckpoint(paths, catalog, task, input, checkpoint) {
-	if (task.retiredAt) return { status: "retired" };
+	if (!active(task) || task.snoozedUntil > Date.now()) return { status: "retired" };
 	if (task.legacyWriter || (isImport(task) && !task.writer)) return { status: "stale" };
 	const writer = writerFor(task);
 	if (input.sessionRef !== writer.sessionRef || input.writerRef !== writer.ref)
@@ -615,6 +668,12 @@ function refreshCheckpoint(paths, catalog, task, input, checkpoint) {
 }
 
 function appendCheckpoint(paths, catalog, task, input, checkpoint, key) {
+	const now = Date.now();
+	saveTaskMeta(key, task, input, JSON.parse(checkpoint));
+	if (input.links) validateAncestry(key, scopedTasks(catalog, paths), task);
+	if (!task.revisions.length || input.progress === true || input.receiptId) task.progressAt = now;
+	applyAging(paths, catalog, now);
+	if (!active(task)) return { status: "retired" };
 	const sequence = catalog.sequence + 1;
 	if (!Number.isSafeInteger(sequence)) return { status: "limit" };
 	const revision = {
@@ -648,7 +707,13 @@ function draftAuthority(tasks, reservations, { expected, sessionRef, turnRef, or
 	if (!expected)
 		return !admitted && !tasks.some((task) => task.origin === `${sessionRef}:${origin}`);
 	const task = tasks.find((task) => task.id === expected.taskId);
-	if (!task || task.retiredAt || task.legacyWriter || (isImport(task) && !task.writer))
+	if (
+		!task ||
+		!active(task) ||
+		task.snoozedUntil > Date.now() ||
+		task.legacyWriter ||
+		(isImport(task) && !task.writer)
+	)
 		return false;
 	const writer = writerFor(task);
 	return (
@@ -692,6 +757,11 @@ export function initializeHandoffDraft(scope, authority, install, { home = homed
 		)
 			return { status: "assigned" };
 		if (
+			!authority.expected &&
+			erased(catalog, paths, authority.sessionRef + ":" + authority.origin)
+		)
+			return { status: "stale" };
+		if (
 			!draftAuthority(
 				tasks,
 				catalog.reservations?.filter((row) => row.scope === paths.scopeDigest),
@@ -700,11 +770,17 @@ export function initializeHandoffDraft(scope, authority, install, { home = homed
 		)
 			return false;
 		const task = authority.expected && tasks.find((item) => item.id === authority.expected.taskId);
+		if (task && !available(catalog, paths, task)) return false;
+		const parent =
+			authority.parentPin && tasks.find((t) => t.revisions?.[0]?.pin === authority.parentPin);
+		if (authority.parentPin && (!parent || !available(catalog, paths, parent) || task))
+			return false;
 		if (task) recordTurn(task, authority.turnRef);
-		readKey(paths, !catalog.sequence);
+		const key = readKey(paths, !catalog.sequence);
+		if (parent) JSON.parse(openCheckpoint(key, parent, parent.revisions[0]));
 		if ((task || !catalog.sequence || catalog.version === 1) && !writeCatalog(paths, catalog))
 			return false;
-		return install();
+		return install(parent?.id);
 	});
 }
 
@@ -722,7 +798,8 @@ export function reserveHandoffEdit(
 		// Save the migration before any early return, including a replay or a
 		// reservation that still cannot fit. A retry must see the same deadline.
 		if (pruneNoChanges(catalog) && !writeCatalog(paths, catalog)) return { status: "limit" };
-		const tasks = scopedTasks(catalog, paths);
+		const tasks = projected(catalog, paths);
+		if (!expected && erased(catalog, paths, sessionRef + ":" + origin)) return { status: "stale" };
 		if (
 			!draftAuthority(
 				tasks,
@@ -743,7 +820,8 @@ export function reserveHandoffEdit(
 		if (
 			Object.hasOwn(catalog.noChange ?? {}, key) ||
 			Object.hasOwn(catalog.noChange ?? {}, compactLegacyKey(key)) ||
-			tasks.some((task) => Object.hasOwn(task.receipts ?? {}, id))
+			erased(catalog, paths, "receipt:" + id) ||
+			tasks.some((task) => editReceipt(task, id))
 		)
 			return { status: "completed" };
 		const existing = rows.find((row) => row.scope === paths.scopeDigest && row.id === id);
@@ -775,7 +853,7 @@ export function reserveHandoffEdit(
 	});
 }
 
-/** A verified no-change callback settles just the reservation from its original grant. */
+/** A verified callback with no committed revision settles only its original admission. */
 export function settleHandoffEdit(
 	scope,
 	{ id, sessionRef, turnRef, grantRef, writerRef },
@@ -822,21 +900,24 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 			);
 		if (input.receiptId) {
 			if (!reservation) {
-				const committed = tasks.find((task) => Object.hasOwn(task.receipts ?? {}, input.receiptId));
+				const committed = tasks.find((task) => editReceipt(task, input.receiptId));
+				const prior = committed && editReceipt(committed, input.receiptId);
 				if (
 					committed &&
-					!committed.retiredAt &&
-					committed.receipts[input.receiptId].turnRef === input.turnRef &&
-					committed.receipts[input.receiptId].grantRef === input.grantRef &&
-					committed.receipts[input.receiptId].writerRef === input.writerRef &&
+					available(catalog, paths, committed) &&
+					!(prior.expiresAt <= Date.now()) &&
+					prior.turnRef === input.turnRef &&
+					prior.grantRef === input.grantRef &&
+					prior.writerRef === input.writerRef &&
 					writerFor(committed).sessionRef === input.sessionRef &&
 					writerFor(committed).ref === input.writerRef &&
-					committed.receipts[input.receiptId].pin === committed.revisions[0].pin
+					prior.pin === committed.revisions[0].pin
 				)
 					return receipt("unchanged", committed);
 				return { status: "stale" };
 			}
 			if (
+				reservation.expiresAt <= Date.now() ||
 				reservation.sessionRef !== input.sessionRef ||
 				reservation.turnRef !== input.turnRef ||
 				reservation.grantRef !== input.grantRef ||
@@ -844,6 +925,7 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 				reservation.writerRef !== input.writerRef
 			)
 				return { status: "stale" };
+			input = { ...input, draftExpiresAt: reservation.expiresAt };
 			catalog.reservations = catalog.reservations.filter((row) => row !== reservation);
 		}
 		const admitted = turnOwner(tasks, input.turnRef);
@@ -862,8 +944,9 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 		}
 		const origin = input.eventId && `${input.sessionRef}:${input.eventId}`;
 		const replay = origin && tasks.find((task) => task.origin === origin);
+		if (erased(catalog, paths, origin)) return { status: "retired" };
 		if (replay) {
-			if (replay.retiredAt) return { status: "retired" };
+			if (!available(catalog, paths, replay)) return { status: "retired" };
 			const writer = writerFor(replay);
 			return writer.sessionRef === input.sessionRef && writer.ref === input.writerRef
 				? receipt("unchanged", replay)
@@ -876,8 +959,17 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 		)
 			return { status: "stale" };
 		// Only heads this scope can retire use its slots. writeCatalog bounds all scopes by bytes.
-		if (tasks.filter((item) => !item.retiredAt).length >= MAX_ACTIVE_TASKS)
-			return { status: "limit" };
+		applyAging(paths, catalog, Date.now());
+		if (tasks.filter(active).length >= MAX_ACTIVE_TASKS) return { status: "limit" };
+		const key = readKey(paths, !catalog.sequence);
+		if (input.parentTaskId) {
+			// The sealed draft holds the stable ID checked at prompt time. Its parent may have progressed.
+			const parent = tasks.find((t) => t.id === input.parentTaskId);
+			if (!parent || !available(catalog, paths, parent)) return { status: "stale" };
+			JSON.parse(openCheckpoint(key, parent, parent.revisions[0]));
+			const { logicalId, groupId } = readTaskMeta(key, parent).links ?? {};
+			input = { ...input, links: { parentId: logicalId ?? parent.id, groupId } };
+		}
 		const task = { id: opaqueId(), scope: paths.scopeDigest, origin, revisions: [], events: [] };
 		catalog.tasks.push(task);
 		if (reservation)
@@ -889,14 +981,7 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 				)
 					row.taskId = task.id;
 			}
-		return appendCheckpoint(
-			paths,
-			catalog,
-			task,
-			input,
-			checkpoint,
-			readKey(paths, !catalog.sequence),
-		);
+		return appendCheckpoint(paths, catalog, task, input, checkpoint, key);
 	});
 }
 
@@ -904,11 +989,11 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 export function describeHandoff(scope, { pin, home = homedir() } = {}) {
 	try {
 		const paths = storePaths(scope, home);
-		const tasks = scopedTasks(readCatalog(paths), paths);
-		const count = tasks.filter((task) => !task.retiredAt).length;
+		const tasks = projected(readCatalog(paths), paths);
+		const count = tasks.filter((task) => active(task) && !task.snoozedUntil).length;
 		const match = selectTask(tasks, pin);
 		if (!match) return { status: "missing", count };
-		if (match.task.retiredAt) return { status: "retired", count };
+		if (!active(match.task) || match.task.snoozedUntil) return { status: "retired", count };
 		return { status: "available", count, pin: match.revision.pin };
 	} catch (error) {
 		return { status: error.code === "ENOENT" ? "missing" : "invalidated", count: 0 };
@@ -991,6 +1076,8 @@ export function acknowledgeHandoffManifest(scope, manifest, { home = homedir() }
 		if (
 			pending &&
 			current?.installationRef === manifest.installationRef &&
+			current.sequence === manifest.sequence &&
+			JSON.stringify(current.taskIds) === JSON.stringify(manifest.taskIds) &&
 			pending.sequence <= manifest.sequence
 		) {
 			delete catalog.pendingRetirements[paths.scopeDigest];
@@ -1015,9 +1102,9 @@ export function handoffRetirementPending(scope, { home = homedir() } = {}) {
 export function openHandoff(scope, { pin, home = homedir() } = {}) {
 	try {
 		const paths = storePaths(scope, home);
-		const match = selectTask(scopedTasks(readCatalog(paths), paths), pin);
+		const match = selectTask(projected(readCatalog(paths), paths), pin);
 		if (!match) return { status: "missing" };
-		if (match.task.retiredAt) return { status: "retired" };
+		if (!active(match.task) || match.task.snoozedUntil) return { status: "retired" };
 		try {
 			return openRevision(paths, match.task, match.revision);
 		} catch {
@@ -1037,9 +1124,10 @@ export function activeHandoffTask(
 	if (!token(sessionRef, DIGEST)) return;
 	try {
 		const paths = storePaths(scope, home);
-		const tasks = scopedTasks(readCatalog(paths), paths).filter(
+		const tasks = projected(readCatalog(paths), paths).filter(
 			(item) =>
-				!item.retiredAt &&
+				active(item) &&
+				!item.snoozedUntil &&
 				(!isImport(item) || item.writer) &&
 				(!taskId || item.id === taskId) &&
 				(!turnRef || item.turns?.includes(turnRef)) &&
@@ -1146,7 +1234,7 @@ export function reconcileLegacyHandoff(scope, sessionRef, envelope, { home = hom
 		const task = scopedTasks(catalog, paths).find((task) => task.id === draft.expected.taskId);
 		if (
 			!task?.legacyWriter ||
-			task.retiredAt ||
+			!active(task) ||
 			writerFor(task).sessionRef !== sessionRef ||
 			!settledLegacyDraft(paths, task, draft)
 		)
@@ -1182,17 +1270,19 @@ export function continueHandoff(
 	)
 		return { status: "invalidated" };
 	return updateStore(scope, home, (paths, catalog) => {
+		const now = Date.now();
 		const tasks = scopedTasks(catalog, paths);
 		const match = selectTask(tasks, pin);
 		if (!match) return { status: "missing" };
 		const { task, revision } = match;
-		if (task.retiredAt) return { status: "retired" };
+		if (!available(catalog, paths, task, now)) return { status: "retired" };
 		const admitted = turnOwner(tasks, turnRef);
 		if ((admitted && admitted !== task) || revision !== task.revisions[0])
 			return { status: "stale" };
 		if (isImport(task)) {
 			if (!turnRef || claimImport?.(Boolean(task.writer)) !== true) return { status: "stale" };
-		} else if (claimImport || (!explicit && task !== latest(tasks))) return { status: "stale" };
+		} else if (claimImport || (!explicit && task.id !== latest(projected(catalog, paths, now))?.id))
+			return { status: "stale" };
 		const writer = writerFor(task);
 		const prepared = (writerRef) =>
 			!installDraft || installDraft({ taskId: task.id, pin, writerRef }) === true;
@@ -1314,6 +1404,7 @@ export function retireHandoff(scope, taskId, { home = homedir(), observed, sessi
 		const task = retirementTask(tasks, taskId);
 		if (!task) return { status: "missing" };
 		if (task.retiredAt) return { status: "retired" };
+		if (task.parkedAt || task.runningAt) return { status: "stale" };
 		if (
 			observed &&
 			(task.revisions[0].pin !== observed.pin || writerFor(task).ref !== observed.writerRef)
@@ -1334,21 +1425,558 @@ export function retireHandoff(scope, taskId, { home = homedir(), observed, sessi
 		catalog.pendingRetirements ??= {};
 		catalog.pendingRetirements[paths.scopeDigest] = { group: paths.groupDigest, sequence };
 		catalog.reservations = catalog.reservations?.filter((row) => row.taskId !== task.id);
-		task.retiredAt = sequence;
-		task.revisions = task.revisions.map(({ pin, sessionRef }) => ({ pin, sessionRef }));
-		task.events = [];
-		delete task.imported;
-		delete task.writer;
-		delete task.legacySettlement;
-		delete task.claims;
-		delete task.receipts;
-		delete task.previousSessions;
-		delete task.cardTurn;
-		const retired = catalog.tasks
-			.filter((item) => item.retiredAt)
-			.sort((a, b) => b.retiredAt - a.retiredAt);
-		const expired = new Set(retired.slice(MAX_RETIRED_TASKS));
-		catalog.tasks = catalog.tasks.filter((item) => !expired.has(item));
+		erase(catalog, task, sequence);
+		trimRetired(catalog);
 		return writeCatalog(paths, catalog) ? { status: "retired" } : { status: "limit" };
 	});
+}
+
+const ARCHIVE_AFTER = 14 * 86400000;
+const migrationNotice =
+	"Update every client before saving or organizing tasks. Older versions cannot read the new format.";
+
+function active(task) {
+	return !task.retiredAt && !task.archivedAt && !task.finishedAt && !task.parkedAt;
+}
+
+function busy(catalog, task) {
+	return Boolean(
+		task.runningAt ||
+			task.legacyWriter ||
+			(task.writer?.claimedPin && task.writer.claimedPin === task.revisions[0]?.pin) ||
+			catalog.reservations?.some((row) => row.scope === task.scope && row.taskId === task.id),
+	);
+}
+
+function authTag(key, ...parts) {
+	return createHmac("sha256", key)
+		.update(JSON.stringify(parts))
+		.digest()
+		.subarray(0, 24)
+		.toString("base64url");
+}
+
+function plain(value, max) {
+	return (
+		safeText(value, max) &&
+		value.trim() === value &&
+		!/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>\x60]/u.test(value) &&
+		safeRecap(value)
+	);
+}
+
+function metaContext(task) {
+	return Buffer.from(JSON.stringify(["pharaoh/handoff/task-v1", task.scope, task.id]));
+}
+
+function readTaskMeta(key, task) {
+	return task.meta ? JSON.parse(openPayload(key, metaContext(task), task.meta)) : {};
+}
+
+function validateLinks(links = {}) {
+	const { logicalId, parentId, groupId, interruptionId, blockedBy = [] } = links;
+	if (
+		!Array.isArray(blockedBy) ||
+		blockedBy.length > 16 ||
+		new Set(blockedBy).size !== blockedBy.length ||
+		blockedBy.some((id) => !token(id, OPAQUE_ID)) ||
+		[logicalId, parentId, groupId, interruptionId].some(
+			(id) => id !== undefined && !token(id, OPAQUE_ID),
+		) ||
+		(logicalId && (parentId === logicalId || blockedBy.includes(logicalId)))
+	)
+		throw new Error("Invalid task links.");
+	return { logicalId, parentId, groupId, interruptionId, blockedBy };
+}
+
+function validateAncestry(key, tasks, changed) {
+	const parents = new Map();
+	let focus;
+	for (const task of tasks) {
+		if (task.retiredAt || task.parkedAt) continue;
+		const links = readTaskMeta(key, task).links;
+		const id = links?.logicalId ?? task.id;
+		if (parents.has(id) || links?.blockedBy?.includes(id))
+			throw new Error("Invalid Handoff identity.");
+		parents.set(id, links?.parentId);
+		if (task === changed) focus = id;
+	}
+	const seen = new Set();
+	for (let id = focus; id; id = parents.get(id)) {
+		if (seen.has(id)) throw new Error("Circular Handoff branch.");
+		seen.add(id);
+	}
+}
+
+function saveTaskMeta(key, task, input, checkpoint) {
+	const meta = readTaskMeta(key, task);
+	if (!task.revisions.length && ["claude-code", "codex"].includes(input.sourceClient))
+		meta.sourceClient = input.sourceClient;
+	const links = validateLinks(input.links ?? meta.links);
+	const alias = (id) => authTag(key, "task-link", task.scope, id);
+	const native = checkpoint.nativeCards ?? [];
+	const incomplete = (card) => !["completed", "deleted"].includes(card.status);
+	const resolved = new Set(native.filter((card) => !incomplete(card)).map((card) => card.id));
+	// Retention needs only opaque dependency matches, even on Free. Labels stay sealed.
+	task.protection = {
+		identity: alias(links.logicalId ?? task.id),
+		needs: links.blockedBy.map(alias),
+		waiting: native.some(
+			(card) => incomplete(card) && card.blockedBy?.some((id) => !resolved.has(id)),
+		),
+	};
+	meta.links = links;
+	const edit = checkpoint.observedChanges?.[0];
+	const basename = typeof edit?.path === "string" ? edit.path.split(/[/\\]/).at(-1) : undefined;
+	const subject = native.find(
+		(card) => incomplete(card) && card.evidence?.source === "claude-task",
+	)?.label;
+	const title =
+		plain(basename, 96) && ["added", "modified", "removed"].includes(edit.change)
+			? basename + " · " + edit.change
+			: plain(subject, 96)
+				? subject
+				: undefined;
+	if (title) meta.title = title;
+	task.meta = sealPayload(key, metaContext(task), JSON.stringify(meta));
+}
+
+function blockers(tasks) {
+	const closed = new Set(
+		tasks
+			.filter((t) => t.finishedAt)
+			.map((t) => t.protection?.identity)
+			.filter(Boolean),
+	);
+	const protectedIds = new Set();
+	for (const task of tasks.filter(active)) {
+		const data = task.protection;
+		if (!data) continue;
+		if (data.waiting) protectedIds.add(data.identity);
+		for (const need of data.needs)
+			if (!closed.has(need)) {
+				protectedIds.add(data.identity);
+				protectedIds.add(need);
+			}
+	}
+	return protectedIds;
+}
+
+function due(task, catalog, protectedIds, now) {
+	// Legacy cards may have unresolved dependencies. Wait for the next verified
+	// checkpoint to supply protection without opening sealed content for counts.
+	if (!task.protection) return false;
+	if (
+		!active(task) ||
+		task.pinned ||
+		task.snoozedUntil > now ||
+		busy(catalog, task) ||
+		protectedIds.has(task.protection?.identity)
+	)
+		return false;
+	const last = Math.max(task.progressAt ?? 0, task.graceAt ?? 0, task.snoozedUntil ?? 0);
+	return last > 0 && now - last >= ARCHIVE_AFTER;
+}
+
+function projected(catalog, paths, now = Date.now()) {
+	const tasks = scopedTasks(catalog, paths);
+	const protectedIds = blockers(tasks);
+	return tasks.map((task) => ({
+		...task,
+		archivedAt: due(task, catalog, protectedIds, now) ? now : task.archivedAt,
+		snoozedUntil: task.snoozedUntil > now ? task.snoozedUntil : undefined,
+	}));
+}
+function available(catalog, paths, task, now = Date.now()) {
+	return (
+		active(task) &&
+		!(task.snoozedUntil > now) &&
+		!due(task, catalog, blockers(scopedTasks(catalog, paths)), now)
+	);
+}
+
+// The next successful membership write publishes the aged set at the higher sequence.
+// Reads never change the committed IDs or sequence used by a mirror retry.
+function applyAging(paths, catalog, now) {
+	const tasks = scopedTasks(catalog, paths);
+	const protectedIds = blockers(tasks);
+	for (const task of tasks.filter(active)) {
+		if (!task.progressAt && !task.graceAt && task.revisions.length) task.graceAt = now;
+		if (task.snoozedUntil <= now) {
+			task.graceAt = task.snoozedUntil;
+			delete task.snoozedUntil;
+		}
+		if (!due(task, catalog, protectedIds, now)) continue;
+		task.archivedAt = now;
+		catalog.version = 3;
+		pendingMembership(paths, catalog);
+	}
+}
+
+function pendingMembership(paths, catalog) {
+	catalog.pendingRetirements ??= {};
+	catalog.pendingRetirements[paths.scopeDigest] = {
+		group: paths.groupDigest,
+		sequence: catalog.sequence + 1,
+	};
+}
+
+function replayKey(scope, origin) {
+	return createHash("sha256")
+		.update(JSON.stringify([scope, origin]))
+		.digest("hex");
+}
+function erased(catalog, paths, origin) {
+	return origin && Object.hasOwn(catalog.erased ?? {}, replayKey(paths.scopeDigest, origin));
+}
+function erase(catalog, task, sequence) {
+	// The tombstone drops the original replay key. Only v3 understands its digest.
+	catalog.version = 3;
+	if (task.origin) {
+		catalog.erased ??= {};
+		catalog.erased[replayKey(task.scope, task.origin)] = true;
+	}
+	const tombstone = {
+		scope: task.scope,
+		id: task.id,
+		group: task.group,
+		retiredAt: sequence,
+		revisions: task.revisions.map(({ pin }) => ({ pin })),
+	};
+	catalog.tasks[catalog.tasks.indexOf(task)] = tombstone;
+}
+function trimRetired(catalog) {
+	const retired = catalog.tasks
+		.filter((task) => task.retiredAt)
+		.sort((a, b) => b.retiredAt - a.retiredAt);
+	const expired = new Set(retired.slice(MAX_RETIRED_TASKS));
+	catalog.tasks = catalog.tasks.filter((task) => !expired.has(task));
+}
+
+function commitChanges(paths, catalog, now, current) {
+	applyAging(paths, catalog, now);
+	if (
+		!Number.isSafeInteger(catalog.sequence + 1) ||
+		scopedTasks(catalog, paths).filter(active).length > MAX_ACTIVE_TASKS
+	)
+		return "limit";
+	pendingMembership(paths, catalog);
+	catalog.version = 3;
+	catalog.sequence++;
+	trimRetired(catalog);
+	if (!current()) return "unavailable";
+	return writeCatalog(paths, catalog) ? "ok" : "limit";
+}
+
+function resultContext(task) {
+	return Buffer.from(
+		JSON.stringify(["pharaoh/handoff/result-v1", task.scope, task.id, task.closureId]),
+	);
+}
+
+/** Manager-only closure. Finishing records no claim about publication. */
+export function closeHandoffTask(scope, { taskId, pin, writerRef }, { home = homedir() } = {}) {
+	return updateStore(scope, home, (paths, catalog) => {
+		const task = scopedTasks(catalog, paths).find((task) => task.id === taskId);
+		if (
+			!task ||
+			task.retiredAt ||
+			task.parkedAt ||
+			task.archivedAt ||
+			!token(writerRef, OPAQUE_ID) ||
+			task.writer?.ref !== writerRef ||
+			task.revisions[0].pin !== pin
+		)
+			return { status: "stale" };
+		if (task.finishedAt) return { status: "finished", closureId: task.closureId };
+		if (catalog.reservations?.some((row) => row.taskId === taskId)) return { status: "busy" };
+		task.finishedAt = Date.now();
+		task.closureId = opaqueId();
+		const status = commitChanges(paths, catalog, task.finishedAt, () => true);
+		return status === "ok" ? { status: "finished", closureId: task.closureId } : { status };
+	});
+}
+
+/** Called only with verified evidence. Never authorize a result from a checkpoint pin alone. */
+export function recordHandoffResultReceipt(
+	scope,
+	{ taskId, closureId, result },
+	{ home = homedir() } = {},
+) {
+	if (
+		!plain(result?.summary, 280) ||
+		(result.reference !== undefined && !plain(result.reference, 240))
+	)
+		return { status: "invalidated" };
+	return updateStore(scope, home, (paths, catalog) => {
+		const task = scopedTasks(catalog, paths).find((task) => task.id === taskId);
+		if (!task?.finishedAt || !token(closureId, OPAQUE_ID) || closureId !== task.closureId)
+			return { status: "stale" };
+		const key = readKey(paths);
+		const payload = JSON.stringify({ summary: result.summary, reference: result.reference });
+		if (task.result)
+			return {
+				status:
+					openPayload(key, resultContext(task), task.result) === payload ? "recorded" : "stale",
+			};
+		task.result = sealPayload(key, resultContext(task), payload);
+		return { status: writeCatalog(paths, catalog) ? "recorded" : "limit" };
+	});
+}
+
+function taskState(task) {
+	if (task.finishedAt) return "finished";
+	if (task.archivedAt) return "archived";
+	return task.snoozedUntil ? "later" : "ready";
+}
+
+function taskSummary(key, task, catalog) {
+	const meta = readTaskMeta(key, task);
+	const state = taskState(task);
+	const links = validateLinks(meta.links);
+	const result = task.result
+		? JSON.parse(openPayload(key, resultContext(task), task.result))
+		: undefined;
+	const reason =
+		busy(catalog, task) && active(task)
+			? "An assignment or edit is still open."
+			: task.protection?.waiting
+				? "Waiting on a session card."
+				: links.blockedBy.length
+					? "Check dependencies before continuing."
+					: undefined;
+	return {
+		...links,
+		taskId: task.id,
+		pin: task.revisions[0].pin,
+		sourceClient: meta.sourceClient,
+		title:
+			(meta.title ?? (isImport(task) ? "Imported task" : "Saved task")) +
+			" · " +
+			task.id.slice(0, 6),
+		updatedAt: task.progressAt ?? task.graceAt ?? 0,
+		state,
+		pinned: Boolean(task.pinned),
+		until: task.snoozedUntil,
+		reason,
+		result,
+		nextAction:
+			state === "ready"
+				? "Check the current files against the saved work."
+				: state === "finished"
+					? undefined
+					: "Restore this task to continue.",
+	};
+}
+
+function branchTasks(root, tasks, key) {
+	const links = tasks.map((task) => ({ task, ...validateLinks(readTaskMeta(key, task).links) }));
+	const result = [root];
+	for (let index = 0; index < result.length; index++) {
+		const parent = links.find((item) => item.task === result[index]);
+		const id = parent.logicalId ?? parent.task.id;
+		for (const child of links)
+			if (child.parentId === id && !result.includes(child.task)) result.push(child.task);
+		if (result.length > MAX_ACTIVE_TASKS) break;
+	}
+	return result;
+}
+
+const stale = () => ({
+	status: "stale",
+	message: "Saved work changed. Open the list and review your selection again.",
+});
+const blocked = () => ({
+	status: "blocked",
+	message: "Check task state and finish any active edits before trying again.",
+});
+const limit = () => ({
+	status: "limit",
+	message:
+		"Check available space and the limit of 16 active tasks. Archive or remove older work, then try again.",
+});
+
+function deletionToken(key, version, request, now) {
+	// Prefix a four-byte deadline to a 160-bit tag. Keep the same opaque format as a pin.
+	const supplied = request.confirmation && Buffer.from(request.confirmation, "base64url");
+	const deadline = supplied ? supplied.readUInt32BE() : Math.floor(now / 1000) + 120;
+	if (deadline <= now / 1000) return;
+	const header = Buffer.alloc(4);
+	header.writeUInt32BE(deadline);
+	const tag = authTag(key, "delete", deadline, version, request.purge ? "purge" : request.pins);
+	return Buffer.concat([header, Buffer.from(tag, "base64url").subarray(0, 20)]).toString(
+		"base64url",
+	);
+}
+
+/** One locked snapshot for both catalog adapters. Pins are never upgraded implicitly. */
+export function catalogHandoff(scope, request, { home, generation, head, canOpen, current }) {
+	const response = updateStore(scope, home, (paths, catalog) => {
+		if (!current() || !generation || !head || typeof canOpen !== "boolean")
+			return { status: "unavailable" };
+		const now = Date.now();
+		const key = readKey(paths, !catalog.sequence);
+		const view = () => {
+			const tasks = projected(catalog, paths, now).filter(
+				(task) => !task.retiredAt && !task.parkedAt,
+			);
+			const counts = { ready: 0, later: 0, archived: 0, finished: 0 };
+			const states = Object.keys(counts);
+			const version = authTag(
+				key,
+				"tasks",
+				paths.scopeDigest,
+				head,
+				generation,
+				canOpen,
+				tasks.map((task) => {
+					const state = taskState(task);
+					counts[state]++;
+					return [
+						task.id,
+						task.revisions[0].pin,
+						task.writer,
+						task.legacyWriter,
+						task.runningAt,
+						task.meta,
+						task.protection,
+						task.result,
+						task.progressAt,
+						task.graceAt,
+						task.pinned,
+						task.snoozedUntil,
+						task.finishedAt,
+						task.changedAt,
+						state,
+					];
+				}),
+				catalog.reservations?.filter((row) => row.scope === paths.scopeDigest) ?? [],
+			);
+			tasks.sort(
+				(a, b) =>
+					states.indexOf(taskState(a)) - states.indexOf(taskState(b)) ||
+					Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+					b.revisions[0].sequence - a.revisions[0].sequence,
+			);
+			return { tasks, summary: { status: "ok", counts, version, canOpen } };
+		};
+		const { tasks, summary } = view();
+		const { version } = summary;
+		const { action, pins, state, cursor, branch } = request;
+		if (request.version !== undefined && request.version !== version) return stale();
+		if (!["list", "detail"].includes(action) && request.version !== version) return stale();
+		if (!canOpen && !["list", "delete"].includes(action))
+			return {
+				status: "denied",
+				canOpen: false,
+				counts: summary.counts,
+				message: "Trial and Pro can open saved work.",
+			};
+		const summarize = (task) => taskSummary(key, task, catalog);
+		if (action === "list") {
+			if (catalog.version !== 3) {
+				summary.migrationRequired = true;
+				summary.message = migrationNotice;
+			}
+			if (!canOpen) return summary;
+			const filtered = state ? tasks.filter((task) => taskState(task) === state) : tasks;
+			const next = (task) => authTag(key, "page", version, state, task.id);
+			const start = cursor ? filtered.findIndex((task) => next(task) === cursor) + 1 : 0;
+			if (cursor && !start) return stale();
+			const page = filtered.slice(start, start + 48);
+			if (filtered.length > start + 48) summary.nextCursor = next(page.at(-1));
+			return { ...summary, tasks: page.map(summarize) };
+		}
+		const selected = request.purge
+			? tasks
+			: (branch ? [branch] : pins).map((pin) =>
+					tasks.find((task) => task.revisions[0].pin === pin),
+				);
+		if (!selected.length || selected.some((task) => !task)) return stale();
+		if (action === "detail") {
+			const matches = branch ? branchTasks(selected[0], tasks, key) : selected;
+			if (matches.length > MAX_ACTIVE_TASKS) return limit();
+			return { ...summary, tasks: matches.map(summarize) };
+		}
+		if (action === "select") {
+			if (selected.some((task) => taskState(task) !== "ready" || busy(catalog, task)))
+				return blocked();
+			// Validate each sealed head and any imported brief before offering commands.
+			// No checkpoint text is returned or used as a display label.
+			for (const task of selected) {
+				JSON.parse(openCheckpoint(key, task, task.revisions[0]));
+				if (isImport(task)) JSON.parse(openPayload(key, importContext(task), task.imported));
+			}
+			return {
+				...summary,
+				tasks: selected.map((task) => ({
+					...summarize(task),
+					command: "Pharaoh handoff resume " + task.revisions[0].pin,
+				})),
+			};
+		}
+		if (selected.some((task) => busy(catalog, task) && !task.finishedAt)) return blocked();
+		if (action === "delete") {
+			const confirmation = deletionToken(key, version, request, now);
+			if (!request.confirmation)
+				return {
+					...summary,
+					status: "confirm",
+					confirmation,
+					message: `Delete ${selected.length} saved task${selected.length === 1 ? "" : "s"} from this checkout and branch? Files and commits stay in place.`,
+					...(canOpen && !request.purge ? { tasks: selected.map(summarize) } : {}),
+				};
+			if (!confirmation || confirmation !== request.confirmation) return stale();
+		} else {
+			if (
+				selected.some(
+					(task) =>
+						task.finishedAt || (action === "restore" ? taskState(task) === "ready" : !active(task)),
+				)
+			)
+				return blocked();
+			if (action === "snooze" && (!(request.until > now) || request.until > 8640000000000000))
+				return { status: "invalid" };
+		}
+		for (const selectedTask of selected) {
+			const task = catalog.tasks.find(
+				(task) => task.scope === paths.scopeDigest && task.id === selectedTask.id,
+			);
+			task.changedAt = catalog.sequence + 1;
+			switch (action) {
+				case "delete":
+					erase(catalog, task, catalog.sequence + 1);
+					break;
+				case "restore":
+					delete task.archivedAt;
+					delete task.snoozedUntil;
+					task.graceAt = now;
+					break;
+				case "archive":
+					task.archivedAt = now;
+					delete task.snoozedUntil;
+					break;
+				case "snooze":
+					task.snoozedUntil = request.until;
+					break;
+				case "pin":
+					task.pinned = true;
+					break;
+				case "unpin":
+					delete task.pinned;
+					break;
+				default:
+					return { status: "invalid" };
+			}
+		}
+		const status = commitChanges(paths, catalog, now, current);
+		if (status === "limit") return limit();
+		if (status !== "ok") return { status };
+		return {
+			...view().summary,
+			message:
+				action === "delete" ? "Removed the selected saved context." : "Updated the selected tasks.",
+		};
+	});
+	return ["busy", "invalidated"].includes(response.status) ? { status: "unavailable" } : response;
 }

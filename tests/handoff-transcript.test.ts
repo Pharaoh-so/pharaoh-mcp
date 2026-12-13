@@ -9,11 +9,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { catalogHandoff, saveHandoff } from "../project-memory/handoff-store.mjs";
 import { conversationMemoryBinding } from "../project-memory/local.mjs";
 import {
 	captureHandoffTranscript,
+	displayHandoffCards,
 	mergeHandoffTranscript,
+	projectHandoffCards,
 } from "../runtime/handoff-transcript.mjs";
 
 const session = "11111111-1111-4111-8111-111111111111";
@@ -273,6 +276,77 @@ it("only observes the paired structured result for the exact root Claude task to
 		},
 	});
 	expect(JSON.stringify(first)).not.toContain("Private");
+	if (!first.card) throw new Error("Expected the observed card");
+	const cards = projectHandoffCards(undefined, first.card, session);
+	const outside = makeUse("missing-blocker", "TaskUpdate", { taskId: "7", addBlockedBy: ["88"] });
+	const confirmed = makeResult("missing-blocker", {
+		taskId: "7",
+		success: true,
+		updatedFields: ["blockedBy"],
+	});
+	appendFileSync(input.transcript_path, outside + confirmed);
+	const observed = captureHandoffTranscript(
+		{ ...event, tool_name: "TaskUpdate", tool_use_id: "missing-blocker" },
+		{ ...options, previous: first },
+	);
+	if (!observed.card) throw new Error("Expected a verified blocker-only update");
+	const nativeCards = projectHandoffCards(cards, observed.card, session);
+	expect(displayHandoffCards([], nativeCards)).toMatchObject([
+		{ label: subject, state: "blocked" },
+	]);
+	const scope = {
+		localInstallation: "a".repeat(64),
+		tenantId: "fixture",
+		installationId: 3,
+		githubRepoId: 7,
+		repoAccessEpoch: 1,
+		actorId: 42,
+		repo: "made-up/catalog",
+		branch: "main",
+		checkout: checkoutRoot,
+	};
+	const access = {
+		home,
+		generation: "made-up",
+		head: "a".repeat(40),
+		current: () => true,
+		canOpen: true,
+	};
+	const blocked = saveHandoff(
+		scope,
+		{ sessionRef: "a".repeat(64), cursor: 0, checkpoint: { nativeCards } },
+		{ home },
+	);
+	if (blocked.status !== "saved") throw new Error("Missing blocked task");
+	expect(
+		saveHandoff(
+			scope,
+			{ sessionRef: "b".repeat(64), cursor: 0, checkpoint: { nativeCards: cards } },
+			{ home },
+		).status,
+	).toBe("saved");
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		vi.setSystemTime(Date.now() + 15 * 86400000);
+		const { counts, version } = catalogHandoff(scope, { action: "list" }, access);
+		expect(counts).toMatchObject({ ready: 1, archived: 1 });
+		const selected = catalogHandoff(
+			scope,
+			{ action: "select", version, pins: [blocked.pin] },
+			access,
+		);
+		expect(selected.tasks).toMatchObject([
+			{ reason: "Waiting on a session card.", command: "Pharaoh handoff resume " + blocked.pin },
+		]);
+		expect(
+			catalogHandoff(scope, { action: "detail", branch: blocked.pin, version }, access).tasks?.map(
+				(t) => t.taskId,
+			),
+		).toEqual([blocked.taskId]);
+	} finally {
+		vi.useRealTimers();
+	}
+	writeFileSync(input.transcript_path, create + created + update + updated);
 	const next = { ...event, tool_name: "TaskUpdate", tool_use_id: "task-update" };
 	expect(captureHandoffTranscript(next, { ...options, previous: first })).toMatchObject({
 		card: {
