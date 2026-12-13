@@ -71,12 +71,13 @@ import { loadBundledCatalog } from "./catalog.js";
 import { verifiedCodingClients } from "./client-install.js";
 import { type Credentials, readCredentials } from "./credentials.js";
 import { createGateway, type DeviceFlowGateway } from "./gateway.js";
+import { HandoffConnection, type HandoffHost, reservedHandoff } from "./handoff-tools.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
 import type { InstallScope } from "./install-types.js";
 import { type LocalBlastRuntime, type LocalDelivery, localRefusal } from "./local/contracts.js";
 import { selectBlastRoute } from "./local/dispatch.js";
 import { createLocalBlastRuntime } from "./local/runtime.js";
-import { localHost } from "./local-host.js";
+import { handoffHost, localHost } from "./local-host.js";
 import { NATIVE_SHARE_TOOL, type NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { sameCredentialSnapshot } from "./refresh.js";
@@ -418,6 +419,8 @@ function deferHostedBackend(backend: Backend): Backend {
 
 	const deferred: Backend = {
 		name: "sse",
+		matchesCredentials: (credentials) =>
+			!stopped && backend.matchesCredentials?.(credentials) === true,
 		async listTools(options) {
 			try {
 				await ensureStarted();
@@ -619,6 +622,7 @@ export class ProxyServer {
 	private transportClosed: Promise<void>;
 	private transportClosedResolve!: () => void;
 	private readonly deferHosted: boolean;
+	private readonly handoff: HandoffConnection;
 
 	constructor(
 		initialBackend: Backend,
@@ -629,6 +633,8 @@ export class ProxyServer {
 		private readonly nativeFeed?: NativeFeedRuntime,
 		private readonly designServer = "https://mcp.pharaoh.so",
 		private readonly memoryRepair?: MemoryRepair,
+		handoff?: HandoffHost,
+		credentials?: Credentials,
 	) {
 		this.deferHosted =
 			localBlast?.invocation.kind === "checkout" || localBlast?.canDeferHostedStartup?.() === true;
@@ -647,8 +653,9 @@ export class ProxyServer {
 		this.transportClosed = new Promise<void>((resolve) => {
 			this.transportClosedResolve = resolve;
 		});
+		this.handoff = new HandoffConnection(this.server, () => this.backend, handoff, credentials);
 		this.registerHandlers();
-		registerTraceResource(this.server);
+		registerTraceResource(this.server, () => this.handoff.available());
 		this.server.oninitialized = () => {
 			if (this.clientInitialized) return;
 			this.clientInitialized = true;
@@ -679,7 +686,7 @@ export class ProxyServer {
 			}
 			// Warm startup happens before the frontend initializes. Replace that
 			// conservative connection only when real UI support is negotiated.
-			this.capabilityUpdate = this.setBackend(next).catch((error) => {
+			this.capabilityUpdate = this.replaceBackend(next, true).catch((error) => {
 				if (error instanceof TokenExpiredError || error instanceof TenantSuspendedError)
 					throw error;
 				// UI negotiation is optional: keep the already-started plain-text
@@ -734,7 +741,9 @@ export class ProxyServer {
 					? await this.backend.listTools({ signal: extra.signal })
 					: await this.catalogDiscovery.discoverTools(extra.signal);
 			// Only the installed transport can read a checkout. Drop any legacy hosted placeholder.
-			const tools = catalog.filter((tool) => tool.name !== "design_context");
+			const tools = catalog.filter(
+				(tool) => tool.name !== "design_context" && !reservedHandoff(tool.name),
+			);
 			const { DESIGN_CONTEXT_TOOL, localDesignCheckout } = await import("./design-evaluate.js");
 			try {
 				const { checkout } = localDesignCheckout();
@@ -744,6 +753,7 @@ export class ProxyServer {
 				// ALLOWED-CATCH: absence of a verified checkout removes this optional local capability.
 			}
 			if (this.nativeFeed?.available()) tools.push(NATIVE_SHARE_TOOL);
+			tools.push(...(await this.handoff.tools(extra.signal)));
 			return {
 				tools: this.localBlast?.canCheckReadiness?.() ? [...tools, LOCAL_READINESS] : tools,
 			};
@@ -752,6 +762,9 @@ export class ProxyServer {
 			extra.signal.throwIfAborted();
 			const { name } = req.params;
 			let args = req.params.arguments ?? {};
+			// Never submit private operations to hosted handlers or their sign-in replay.
+			if (reservedHandoff(name) || Object.hasOwn(args, "handoff"))
+				return this.handoff.call(name, args, extra.signal, req.params._meta?.threadId);
 			if (name === "design_context") {
 				const { agentDesignContext, localDesignCheckout, readDesignContext } = await import(
 					"./design-evaluate.js"
@@ -912,6 +925,9 @@ export class ProxyServer {
 	 */
 	async setMemoryCredentials(creds: Credentials | null): Promise<void> {
 		this.memoryCredentials = creds;
+		// A client may have cached the list announced during recovery, before credential handback.
+		if (this.handoff.adopt(creds) && this.clientInitialized && !this.stopping)
+			await this.server.sendToolListChanged();
 		if (this.memoryRepair && !(await this.memoryRepair.run(creds))) return;
 		if (this.clientInitialized) this.ensureHooks(this.server.getClientVersion());
 	}
@@ -1110,6 +1126,10 @@ export class ProxyServer {
 	 * to whichever backend is current at dispatch time.
 	 */
 	async setBackend(next: Backend): Promise<void> {
+		return this.replaceBackend(next, false);
+	}
+
+	private async replaceBackend(next: Backend, negotiating: boolean): Promise<void> {
 		next = next.withClientCapabilities?.(this.clientCapabilities) ?? next;
 		if (this.deferHosted) next = deferHostedBackend(next);
 		const prev = this.backend;
@@ -1120,12 +1140,14 @@ export class ProxyServer {
 		// race window where an in-flight request could arrive between the
 		// reference swap and a slow SSE handshake.
 		if (next.start) await next.start();
-		if (this.stopping) {
+		if (this.stopping || (negotiating && this.backend !== prev)) {
 			await next.stop?.();
 			return;
 		}
 		if (this.backend !== next) this.catalogDiscovery.reset();
 		this.backend = next;
+		// Only a capability upgrade of this exact session keeps its authenticated binding.
+		if (!negotiating) this.handoff.adopt();
 		// Read the client after start: it may have initialized during the await.
 		if (this.downstream) next.identifyClient?.(this.downstream);
 		this.capabilityUpdate = Promise.resolve();
@@ -1149,6 +1171,7 @@ export class ProxyServer {
 
 	async stop(): Promise<void> {
 		this.stopping = true;
+		this.handoff.adopt();
 		this.catalogDiscovery.reset();
 		this.nativeFeed?.close();
 		this.localBlast?.disconnect?.();
@@ -1221,6 +1244,7 @@ export async function startInAuthRequiredMode(
 		opts.nativeFeed,
 		server,
 		opts.memoryRepair,
+		handoffHost(opts.scope, opts.nativeFeed),
 	);
 	await proxy.start();
 	return { proxy, gateway };
@@ -1246,6 +1270,8 @@ export async function startInSseMode(
 		nativeFeed,
 		new URL(creds.sse_url).origin,
 		memoryRepair,
+		handoffHost(scope, nativeFeed),
+		creds,
 	);
 	await proxy.start();
 	return proxy;
