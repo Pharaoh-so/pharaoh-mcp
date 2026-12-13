@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "7ff347311dfb7193643bc985f987a4d75c831bd4",
-  "payloadSha256": "402949fa28fedf8c5ac609f82fc43a3af5ea24911e307a79cf58644e012dbf9f",
+  "commit": "811d5b54fdac5c865a4d2deda234d954449d33f2",
+  "payloadSha256": "83d61ae473d558ca79ff22561153e73c2cd8877a49463ab076c81bcf362d3040",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -486,7 +486,7 @@
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "c5be9d569d23b99db4bc90cfc6f5a5881b74ee68d03a14c390ac149cf5991c0c",
+      "sha256": "0e885c7b8b3e835ad32c9206f3e6442a857dff5c20c9fff70e21cdb7650c74fe",
       "mode": "100644"
     },
     {
@@ -756,7 +756,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "ea0137a6c2a3538cd1c4659b28d9ea640c6a742dc1ae3fcbe84b3d8047a15943",
+      "sha256": "a7d819e930eda3fe3643a1349532c40f4d84e76a7bfe550fcff01b81520f6e83",
       "mode": "100644"
     },
     {
@@ -866,7 +866,7 @@
     },
     {
       "path": "src/proxy-server.ts",
-      "sha256": "62a92687757e6c0eb3428cb1d1c56b93825562d413cec5c428975392d7318052",
+      "sha256": "56184997c65002f4224e2eef34b969d85e1653bf9d7a70669060169573c21d8b",
       "mode": "100644"
     },
     {
@@ -926,7 +926,7 @@
     },
     {
       "path": "tests/backend.integration.test.ts",
-      "sha256": "530c9fc7ef14b0f85f5b204bd8fed007b19f149df64975cb8fba96c18303ead8",
+      "sha256": "4e81b02fb5e460ad09579297f6bbefe0f27788ccbdc9b0af9cf70601def614a7",
       "mode": "100644"
     },
     {
@@ -1156,7 +1156,7 @@
     },
     {
       "path": "tests/local-worktree-hook.test.ts",
-      "sha256": "a227cdc4dd84f4660ba3db41fcab28371eca22e8b7c3e44e5cd29833f430a3ea",
+      "sha256": "3d41a7fdf80994b50a518e41831f02c1606f93e392227ff2c48599e3ea7cbfb0",
       "mode": "100644"
     },
     {
@@ -1206,7 +1206,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "e301032450d61e63f61a44d93f0263dc69ce5d61dbe5cbb4080172c92e0a8da5",
+      "sha256": "cf92e858a112cf023c326f5a8389001f515900a104bbe2beca9831f708deba47",
       "mode": "100644"
     },
     {

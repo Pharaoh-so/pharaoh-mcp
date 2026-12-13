@@ -1,10 +1,11 @@
 /** Permission-neutral native handoff. Scope records and dispatch proof stay on-device. */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, watch } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+	memoryActivePath,
 	memoryClientRoot,
 	readActiveMemoryClients,
 	readMemoryActivations,
@@ -169,18 +170,19 @@ function validMarker(marker) {
 	);
 }
 
-function validAttachment(attachment) {
+function validAttachment(attachment, generation = TOKEN) {
 	return (
 		attachment &&
-		TOKEN.test(attachment.generation ?? "") &&
+		typeof attachment.generation === "string" &&
+		generation.test(attachment.generation) &&
 		Number.isSafeInteger(attachment.pid) &&
 		attachment.pid > 0 &&
 		attachment.pid <= 0x7fffffff
 	);
 }
 
-function attachmentAlive(attachment) {
-	if (!validAttachment(attachment)) return false;
+function attachmentAlive(attachment, generation = TOKEN) {
+	if (!validAttachment(attachment, generation)) return false;
 	try {
 		process.kill(attachment.pid, 0);
 		return true;
@@ -943,9 +945,14 @@ export function handleLocalWorktreeHook(input, options) {
 			const prior = currentEpoch(directory, session);
 			const epoch = resetEpoch(directory, session, turn);
 			if (prior) options.onReset?.(nativeSession, prior.epoch);
-			options.onPrompt?.(() => currentEpoch(directory, session)?.epoch === epoch);
+			// Recovery may issue the ordinary challenge, never reserve a second turn.
+			const grant = (binding, resolveCheckout = options.resolveCheckout) => {
+				const proof = { client, binding, resolveCheckout, now };
+				return newGrant(directory, input, proof, session, turn, epoch);
+			};
+			options.onPrompt?.(() => currentEpoch(directory, session)?.epoch === epoch, turn && grant);
 			if (binding && turn) {
-				const cue = newGrant(directory, input, { ...options, binding, now }, session, turn, epoch);
+				const cue = grant(binding);
 				if (cue) return cue;
 			}
 			return context(event, "");
@@ -1310,6 +1317,155 @@ export function memoryRuntimeStates(
 function checkoutMemoryReady(home, scope, root) {
 	if (!root || (scope?.kind === "local" && scope.root !== root)) return false;
 	return localWorktreeDiagnosticsReady(home, { kind: "local", root });
+}
+
+/** A repair signal only justifies waiting. The receipt still has to pass the ordinary checks. */
+function waitForActivation(home, local, prefix, deadline, current) {
+	const root = memoryClientRoot(home);
+	const signal = `${prefix}.json`;
+	let watchedOwner;
+	const remaining = () => {
+		privatePath(dirname(root), true);
+		privatePath(root, true);
+		const entries = readRuntimeJSON(join(root, signal), 4096);
+		if (!Array.isArray(entries) || entries.length > 32) return 0;
+		const now = Date.now();
+		for (const id of entries) {
+			if (typeof id !== "string" || !SHA.test(id)) continue;
+			const name = `${prefix}.${id}.json`;
+			const entry = readRuntimeJSON(join(root, name), 256);
+			if (
+				entry?.generation === id &&
+				Number.isSafeInteger(entry.expiresAt) &&
+				entry.expiresAt > now &&
+				entry.expiresAt <= now + 3000 &&
+				attachmentAlive(entry, SHA)
+			) {
+				watchedOwner = name;
+				return entry.expiresAt - now;
+			}
+		}
+		return 0;
+	};
+	if (!remaining()) return;
+	const names = [memoryActivePath(root), memoryActivePath(root, local)].map((path) =>
+		basename(path),
+	);
+	return new Promise((resolve) => {
+		const watcher = watch(root);
+		let settled = false;
+		let timer;
+		const close = () => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			watcher.removeAllListeners("change");
+			watcher.close();
+			resolve();
+		};
+		const check = (receipt = false) => {
+			try {
+				clearTimeout(timer);
+				const left = Math.min(remaining(), deadline - performance.now());
+				if (left <= 0 || !current()) return close();
+				if (receipt && localWorktreeDiagnosticsReady(home, local)) return close();
+				// A crashed owner cannot send a final change event.
+				timer = setTimeout(check, Math.min(100, left));
+			} catch {
+				close();
+			}
+		};
+		watcher.once("error", close);
+		watcher.on("change", (_, name) => {
+			if (!name || name === signal || name === watchedOwner || names.includes(name)) check(true);
+		});
+		check(true);
+	});
+}
+
+/** A signed upgrade can publish while the first Codex prompt is already running. */
+async function recoverPrompt(input, options, current, grant, deadline) {
+	const { client, home, scope, entry, server, analyzer, analysis, managed } = options;
+	if (typeof process.getuid !== "function" || (server && server !== PROJECT_MEMORY_ORIGIN)) return;
+	if (typeof input.cwd !== "string" || !isAbsolute(input.cwd) || performance.now() >= deadline)
+		return;
+	try {
+		const resolve = () => analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+		const initial = resolve();
+		const { checkout } = initial;
+		if (
+			initial.kind !== "checkout" ||
+			!validCheckout(checkout) ||
+			resolveFeedCheckout(checkout.root) !== checkout.root ||
+			(scope.kind === "local" && scope.root !== checkout.root)
+		)
+			return;
+		const local = { kind: "local", root: checkout.root };
+		const stale = memoryRuntimeStates(home, local).filter(
+			({ state }) => state !== "current" && state !== "absent",
+		);
+		if (stale.some(({ state }) => state !== "stale" && state !== "split")) return;
+		const eligible = () => {
+			const preferences = readHookPreferences(home);
+			if (
+				preferences[client]?.memory === false ||
+				stale.some(({ client }) => preferences[client]?.memory === false)
+			)
+				return;
+			const credentials = readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536);
+			const binding = localWorktreeBinding(client, entry, credentials, scope);
+			if (
+				binding &&
+				typeof credentials.access_token === "string" &&
+				credentials.access_token &&
+				Date.parse(credentials.expires_at) > Date.now() &&
+				matchingMemoryHint({ repo: checkout.repoSlug }, projectMemoryHint(credentials))
+			)
+				return { credentials, binding };
+		};
+		const before = eligible();
+		if (
+			!before ||
+			!managed(true) ||
+			legacyMemoryHooksMayRun(client, checkout.root, conversationStorage)
+		)
+			return;
+		if (stale.length) {
+			const version = globalThis[Symbol.for("pharaoh.launcher")]?.version;
+			const { access_token, project_memory } = before.credentials;
+			const key = [checkout.root, checkout.repoSlug, version, access_token, project_memory];
+			const prefix = `repair-${hash(JSON.stringify(key))}`;
+			if (version) await waitForActivation(home, local, prefix, deadline, current);
+			// A writer can finish between the stale read and checking its signal, even before watch().
+			if (!localWorktreeDiagnosticsReady(home, local)) return;
+		}
+		if (
+			performance.now() >= deadline ||
+			!current() ||
+			!runtimeScopeMatches(scope, { inputCwd: input.cwd })
+		)
+			return;
+		const evidence = resolve();
+		if (
+			evidence.kind !== "checkout" ||
+			!sameCheckout(checkout, evidence.checkout) ||
+			resolveFeedCheckout(checkout.root) !== checkout.root ||
+			!managed(true) ||
+			!localWorktreeDiagnosticsReady(home, local)
+		)
+			return;
+		const after = eligible();
+		if (
+			after?.binding !== before.binding ||
+			after.credentials.access_token !== before.credentials.access_token ||
+			performance.now() >= deadline
+		)
+			return;
+		const cue = grant(after.binding, () => evidence);
+		if (cue) return { ...after, cue };
+	} catch {
+		// An unavailable watcher or changed checkout leaves the original silent prompt intact.
+	}
 }
 
 /** Check the diagnostic privacy prerequisites without changing user state. */
@@ -1992,13 +2148,14 @@ export async function runHook(
 	const serverIndex = argv.indexOf("--server");
 	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
 	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
-	const managed = () =>
+	const managed = (requireWorktreeHooks = false) =>
 		verifiedCodingClients({
 			runningLaunch: {
 				command: process.execPath,
 				args: [entry, ...(server ? ["--server", server] : []), ...runtimeScopeArguments(scope)],
 			},
 			rejectProjectOverrides: true,
+			requireWorktreeHooks,
 			projectRoot: input.cwd,
 			scope,
 		}).includes(client);
@@ -2017,11 +2174,11 @@ export async function runHook(
 		}
 		return checkoutMemoryReady(home, scope, root);
 	};
-	const verified = analyzer && ready();
-	const credentials = verified
+	let verified = analyzer && ready();
+	let credentials = verified
 		? readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536)
 		: undefined;
-	const binding = localWorktreeBinding(client, entry, credentials, scope);
+	let binding = localWorktreeBinding(client, entry, credentials, scope);
 	const saveOptions =
 		save && analyzer && binding
 			? {
@@ -2078,9 +2235,11 @@ export async function runHook(
 	if (analysis.handoffAuthority && input.hook_event_name === "Stop")
 		await handoffTurn(input, handoffOptions);
 	let currentTurn;
-	const result = handleLocalWorktreeHook(input, {
-		onPrompt: (check) => {
+	let promptGrant;
+	let result = handleLocalWorktreeHook(input, {
+		onPrompt: (check, grant) => {
 			currentTurn = check;
+			promptGrant = grant;
 		},
 		client,
 		scope,
@@ -2090,6 +2249,20 @@ export async function runHook(
 		home,
 		...saveOptions,
 	});
+	if (promptGrant && !verified && analyzer && client === "codex" && typeof launcher === "string") {
+		const recovered = await recoverPrompt(
+			input,
+			{ ...handoffOptions, analyzer },
+			currentTurn,
+			promptGrant,
+			designDeadline,
+		);
+		if (recovered) {
+			verified = true;
+			({ credentials, binding, cue: result } = recovered);
+			Object.assign(handoffOptions, { credentials, binding, analyzer });
+		}
+	}
 	// The grant reset fences late callbacks. Sealed receipts survive until settlement or expiry.
 	// Start authorization after the reset without consuming the first-prompt read window.
 	// A blocked edit may have a fixed notice to append after the independent reads.
