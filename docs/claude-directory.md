@@ -123,13 +123,14 @@ protection stayed intact.
 
 A PR can change the workflow that reports a named GitHub Actions check.
 
-**Keep updates locked and the portal on its existing ref.** Before unlocking,
-verify that the effective rules for `refs/heads/claude-directory` require all
-four checks from the listed App IDs.
+**Keep updates locked and the portal on its existing ref.** Verify that the
+effective rules for `refs/heads/claude-directory` require all four checks
+from the listed App IDs before lifting the lock.
 
 Open `Pharaoh Claude Directory workflow integrity v1` on the PR head. Confirm
-that App `2881128` reported success for the current head and base. Match both
-`.github/workflows` trees to the reviewed tree in the App's report.
+that App `2881128` reported success for the current head and base.
+
+Match both `.github/workflows` trees to the reviewed tree in the App's report.
 
 Stop if any check, source or commit differs. Remove only the update lock
 after the [promotion checks](#promote-an-update-by-pull-request) pass.
@@ -146,10 +147,12 @@ caller through reviewed `main` and renew its pin before promoting a change to it
 
 2. Have the specialist verify the App result and ID, the reviewer pin,
    the logs, and the single JSON report for the current run and attempt.
-   Match both full SHAs and root trees to Git. Keep every required result,
-   the specialist's evidence and verdict for that pair, and the project
-   owner's sign-off on the head SHA. Confirm GitHub enforced the independent
-   check on the first promotion.
+   Match both full SHAs and root trees to Git.
+
+   Keep every required result, the specialist's evidence and verdict for that
+   pair, and the project owner's sign-off on the head SHA.
+
+   Confirm GitHub enforced the independent check on the first promotion.
 
 3. Immediately before merge, recheck both commits and the review inputs.
    If either SHA moved, push the updated branch or close and reopen the PR
@@ -177,9 +180,9 @@ Verify the repository is `Pharaoh-so/pharaoh-mcp` and the folder is
 Run these checks immediately before **Save** and again before **Publish**
 or **Publish update**.
 
-- Verify all four required checks and their App IDs. Confirm GitHub still
-  requires `Pharaoh Claude Directory workflow integrity v1` from App `2881128`.
-  Recheck the App result against the approved PR head and base.
+- Verify all four required checks and App IDs. GitHub must still require
+  `Pharaoh Claude Directory workflow integrity v1` from App `2881128`.
+  Match its result to the approved PR head and base.
 - Match the protected tip to the approved `candidate.sha` and the portal's
   current published SHA to `prior.sha`. A missing prior still requires proof
   of no previous publication.
