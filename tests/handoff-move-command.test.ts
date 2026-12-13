@@ -110,3 +110,87 @@ it("resolves the active installed launcher and requires a choice for mixed prefe
 		rmSync(home, { recursive: true, force: true });
 	}
 });
+
+it.each([
+	["challenge", ["request", "--from", "-".repeat(32)], { from: "-".repeat(32) }],
+	["challenge", ["request", "--return", "a".repeat(32)], { pin: "a".repeat(32) }],
+	["export", ["-".repeat(32), "request", "project"], { pin: "-".repeat(32), request: "request" }],
+	["return", ["b".repeat(32), "request", "project"], { pin: "b".repeat(32), request: "request" }],
+	["retry", ["c".repeat(32), "project"], { pin: "c".repeat(32) }],
+	["import", ["project"], {}],
+] as const)("routes project %s without changing single-checkpoint parsing", async (project, args, extra) => {
+	const run = vi.spyOn(move, "runHandoffMove").mockResolvedValue({ status: "exported" });
+	const operator = vi
+		.spyOn(move, "createMoveOperator")
+		.mockReturnValue({ available: false, notice: vi.fn() });
+	try {
+		const exit = await runHandoffMoveCommand(["project", project, ...args, "--client", "codex"], {
+			analysis: worktreeHookAnalysis,
+			entry: "/made-up/pharaoh",
+		});
+		expect(exit).toBe(0);
+		expect(run).toHaveBeenCalledWith(
+			expect.objectContaining({
+				operation: "project",
+				project,
+				path: project === "challenge" ? "request" : "project",
+				...extra,
+			}),
+		);
+	} finally {
+		run.mockRestore();
+		operator.mockRestore();
+	}
+});
+
+it("requires a distinct reviewed request and file for every outgoing project", async () => {
+	const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+	const operator = vi.spyOn(move, "createMoveOperator");
+	try {
+		for (const args of [
+			["export", "root", "a", "b"],
+			["export", "a".repeat(32), "file"],
+			["return", "a".repeat(32), "same", "same"],
+			["retry", "missing", "file"],
+			["import", "file", "other"],
+			["challenge", "file"],
+			["challenge", "file", "--from", "unknown"],
+			["challenge", "file", "--from", "a".repeat(32), "--return", "b".repeat(32)],
+			["challenge", "file", "--from", "a".repeat(32), "--from", "b".repeat(32)],
+			["challenge", "file", "--return", "unknown"],
+			["challenge", "file", "--return", "a".repeat(32), "--return", "b".repeat(32)],
+		])
+			expect(
+				await runHandoffMoveCommand(["project", ...args], {
+					analysis: worktreeHookAnalysis,
+					entry: "/made-up/pharaoh",
+				}),
+			).toBe(1);
+		expect(operator).not.toHaveBeenCalled();
+	} finally {
+		operator.mockRestore();
+		write.mockRestore();
+	}
+});
+
+it("keeps legacy client options before a single-checkpoint command", async () => {
+	const run = vi.spyOn(move, "runHandoffMove").mockResolvedValue({ status: "exported" });
+	const operator = vi
+		.spyOn(move, "createMoveOperator")
+		.mockReturnValue({ available: false, notice: vi.fn() });
+	try {
+		const pin = "p".repeat(32);
+		expect(
+			await runHandoffMoveCommand(["--client", "codex", "export", pin, "path"], {
+				analysis: worktreeHookAnalysis,
+				entry: "/made-up/pharaoh",
+			}),
+		).toBe(0);
+		expect(run).toHaveBeenCalledWith(
+			expect.objectContaining({ operation: "export", pin, path: "path" }),
+		);
+	} finally {
+		operator.mockRestore();
+		run.mockRestore();
+	}
+});

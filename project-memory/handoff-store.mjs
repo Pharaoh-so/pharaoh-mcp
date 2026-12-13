@@ -1,17 +1,26 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync } from "node:fs";
+import {
+	createCipheriv,
+	createDecipheriv,
+	createHash,
+	createHmac,
+	createPrivateKey,
+	createPublicKey,
+	randomBytes,
+} from "node:crypto";
+import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { privateMemoryPath } from "./bundle.mjs";
 import { memoryClientRoot } from "./client-settings.mjs";
 import { safeRecap } from "./execute-turn.mjs";
-import { encodePortableBrief } from "./handoff-portable.mjs";
+import { encodePortableBrief, encodeProjectMove, signProjectMove } from "./handoff-portable.mjs";
 import { atomicWrite, REPO, withLocalStateLock } from "./local.mjs";
 
 const DIGEST = /^[a-f0-9]{64}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_-]{32}$/;
 const MAX_CHECKPOINT = 64 * 1024;
 const MAX_ACTIVE_TASKS = 16;
+const resultStages = ["local_commit", "merged", "published", "live_verified"];
 const MAX_PENDING_EDITS = 2048;
 const MAX_RETIRED_TASKS = 64;
 const MAX_IMPORT_RESERVATIONS = 128;
@@ -184,7 +193,7 @@ function readCatalog(paths) {
 	}
 	const catalog = JSON.parse(bytes.toString("utf8"));
 	if (
-		![1, 2, 3, 4].includes(catalog?.version) ||
+		![1, 2, 3, 4, 5].includes(catalog?.version) ||
 		!Number.isSafeInteger(catalog.sequence) ||
 		catalog.sequence < 0 ||
 		(catalog.installationRef !== undefined && !token(catalog.installationRef, OPAQUE_ID)) ||
@@ -1430,7 +1439,9 @@ function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, f
 		if (
 			catalog.reservations?.some((row) => row.taskId === task.id) ||
 			(sessionRef !== undefined &&
-				(!token(sessionRef, DIGEST) || (task.writer && writerFor(task).sessionRef !== sessionRef)))
+				((task.projectReturned && !task.writer) ||
+					!token(sessionRef, DIGEST) ||
+					(task.writer && writerFor(task).sessionRef !== sessionRef)))
 		)
 			return { status: "stale" };
 		if (finish) {
@@ -1465,6 +1476,7 @@ function active(task) {
 function busy(catalog, task) {
 	return Boolean(
 		task.runningAt ||
+			task.managerLaunch ||
 			task.legacyWriter ||
 			(task.writer?.claimedPin && task.writer.claimedPin === task.revisions[0]?.pin) ||
 			catalog.reservations?.some((row) => row.scope === task.scope && row.taskId === task.id),
@@ -1564,10 +1576,14 @@ function saveTaskMeta(key, task, input, checkpoint) {
 	task.meta = sealPayload(key, metaContext(task), JSON.stringify(meta));
 }
 
+function confirmedResult(task) {
+	return task.finishedAt && task.result && task.liveVerifiedAt && !task.parkedAt && !task.retiredAt;
+}
+
 function blockers(tasks) {
 	const closed = new Set(
 		tasks
-			.filter((t) => t.finishedAt && t.liveVerifiedAt)
+			.filter(confirmedResult)
 			.map((t) => t.protection?.identity)
 			.filter(Boolean),
 	);
@@ -1728,6 +1744,7 @@ export function closeHandoffTask(scope, { taskId, pin, writerRef }, { home = hom
 			!task ||
 			task.retiredAt ||
 			task.runningAt ||
+			task.managerLaunch ||
 			task.parkedAt ||
 			task.archivedAt ||
 			!token(writerRef, OPAQUE_ID) ||
@@ -1743,6 +1760,15 @@ export function closeHandoffTask(scope, { taskId, pin, writerRef }, { home = hom
 	});
 }
 
+function advancesResult(prior, result, pendingOperationId) {
+	const previousId = prior.operationId ?? pendingOperationId;
+	return Boolean(
+		previousId &&
+			previousId === result?.operationId &&
+			resultStages.indexOf(prior.stage) < resultStages.indexOf(result.stage),
+	);
+}
+
 /** Called only with verified evidence. Never authorize a result from a checkpoint pin alone. */
 export function recordHandoffResultReceipt(
 	scope,
@@ -1751,6 +1777,8 @@ export function recordHandoffResultReceipt(
 ) {
 	return updateStore(scope, home, (paths, catalog) => {
 		const task = scopedTasks(catalog, paths).find((task) => task.id === taskId);
+		if (task?.parkedAt || task?.retiredAt || task?.runningAt || task?.managerLaunch)
+			return { status: "stale" };
 		const prior = task?.result;
 		const status = recordResult(paths, catalog, task, closureId, result);
 		if (status.status !== "recorded" || prior === task.result) return status;
@@ -1767,13 +1795,16 @@ function recordResult(paths, catalog, task, closureId, result) {
 	if (!task?.finishedAt || !token(closureId, OPAQUE_ID) || closureId !== task.closureId)
 		return { status: "stale" };
 	const key = readKey(paths);
-	const stages = ["local_commit", "merged", "published", "live_verified"];
 	const staged = result.stage !== undefined || result.operationId !== undefined;
 	if (
 		staged &&
-		(!stages.includes(result.stage) || !token(result.operationId, OPAQUE_ID) || !result.reference)
+		(!resultStages.includes(result.stage) ||
+			!token(result.operationId, OPAQUE_ID) ||
+			!result.reference)
 	)
 		return { status: "invalidated" };
+	const pendingId = readTaskMeta(key, task).pendingOperationId;
+	if (staged && pendingId && pendingId !== result.operationId) return { status: "stale" };
 	const payload = JSON.stringify({
 		summary: result.summary,
 		reference: result.reference,
@@ -1784,14 +1815,9 @@ function recordResult(paths, catalog, task, closureId, result) {
 		const previous = openPayload(key, resultContext(task), task.result);
 		if (previous === payload) return { status: "recorded" };
 		const prior = JSON.parse(previous);
-		if (
-			!staged ||
-			prior.operationId !== result.operationId ||
-			stages.indexOf(prior.stage) >= stages.indexOf(result.stage)
-		)
-			return { status: "stale" };
+		if (!advancesResult(prior, result, pendingId)) return { status: "stale" };
 	}
-	if (staged) catalog.version = 4;
+	if (staged) catalog.version = Math.max(4, catalog.version);
 	if (result.stage === "live_verified") task.liveVerifiedAt = Date.now();
 	task.result = sealPayload(key, resultContext(task), payload);
 	return { status: "recorded" };
@@ -2149,7 +2175,9 @@ export function withHandoffManagerState(scope, options, write, operation) {
 			: { runs: [] };
 		const authority = authTag(key, "manager", paths.scopeDigest, generation);
 		const task = (id) =>
-			scopedTasks(catalog, paths).find((item) => item.id === id && !item.retiredAt);
+			scopedTasks(catalog, paths).find(
+				(item) => item.id === id && !item.retiredAt && !item.parkedAt,
+			);
 		const owns = (run, a) => {
 			const item = task(a.id);
 			return (
@@ -2202,7 +2230,10 @@ export function withHandoffManagerState(scope, options, write, operation) {
 			},
 			dependencyResult: (id) => {
 				const candidates = scopedTasks(catalog, paths).filter(
-					(item) => !item.retiredAt && (readTaskMeta(key, item).links?.logicalId ?? item.id) === id,
+					(item) =>
+						!item.retiredAt &&
+						!item.parkedAt &&
+						(readTaskMeta(key, item).links?.logicalId ?? item.id) === id,
 				);
 				return candidates.length === 1 && Boolean(access.verifiedResult(candidates[0]));
 			},
@@ -2211,7 +2242,8 @@ export function withHandoffManagerState(scope, options, write, operation) {
 				const receipt = item.result && taskSummary(key, item, catalog).result;
 				return {
 					stage: receipt?.stage ?? "finished",
-					operationId: receipt?.operationId ?? item.closureId,
+					operationId:
+						receipt?.operationId ?? readTaskMeta(key, item).pendingOperationId ?? item.closureId,
 					...(receipt?.stage === "local_commit" && {
 						reference: receipt.reference,
 						summary: receipt.summary,
@@ -2461,7 +2493,7 @@ export function withHandoffManagerState(scope, options, write, operation) {
 		if (!current()) throw new Error("manager authority expired");
 		if (write) {
 			catalog.manager = sealPayload(key, context, JSON.stringify(state));
-			catalog.version = 4;
+			catalog.version = Math.max(4, catalog.version);
 			if (!writeCatalog(paths, catalog)) throw new Error("manager ledger full");
 		}
 		return { value };
@@ -2497,5 +2529,651 @@ export function withHandoffMoveOwnership(
 		)
 			return;
 		return { value: operation() };
+	});
+}
+
+// Project moves share the checkpoint catalog's installation lock. A challenge's
+// public key can travel. Its private key and the assignment snapshot stay sealed
+// to this checkout. Only opaque IDs and digests are needed to recognize a replay.
+const moveHash = (value) => createHash("sha256").update(value).digest("hex");
+const moveDigest = (message) => moveHash(encodeProjectMove(message));
+const moveContext = (paths, role, digest) =>
+	Buffer.from(JSON.stringify(["pharaoh/handoff/project-v2", paths.scopeDigest, role, digest]));
+const exportKey = (key) => key.export({ type: "pkcs8", format: "der" }).toString("base64url");
+const privateKey = (key) =>
+	createPrivateKey({ key: Buffer.from(key, "base64url"), format: "der", type: "pkcs8" });
+const publicKey = (key) => key.export({ type: "spki", format: "der" }).toString("base64url");
+
+function sealMove(ctx, role, message, state) {
+	return sealPayload(
+		ctx.key,
+		moveContext(ctx.paths, role, moveDigest(message)),
+		JSON.stringify(state),
+	);
+}
+function readMove(ctx, role, digest, seal) {
+	return JSON.parse(openPayload(ctx.key, moveContext(ctx.paths, role, digest), seal));
+}
+function moveScope(scope) {
+	return { repo: scope.repo, githubRepoId: scope.githubRepoId, branch: scope.branch };
+}
+function sameMoveScope(ctx, message) {
+	return (
+		message.repo.toLowerCase() === ctx.scope.repo.toLowerCase() &&
+		message.githubRepoId === ctx.scope.githubRepoId &&
+		message.branch === ctx.scope.branch
+	);
+}
+
+function syncMoves(paths) {
+	// The key and any newly created directories must also survive a power loss.
+	for (const path of [
+		paths.key,
+		paths.catalog,
+		paths.directory,
+		dirname(paths.directory),
+		dirname(dirname(paths.directory)),
+	]) {
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	}
+}
+function commitMove({ paths, catalog, current }, membership = false) {
+	if (membership) {
+		if (
+			!Number.isSafeInteger(catalog.sequence + 1) ||
+			scopedTasks(catalog, paths).filter(active).length > MAX_ACTIVE_TASKS
+		)
+			return "limit";
+		pendingMembership(paths, catalog);
+		catalog.sequence++;
+	}
+	// v4 can still withdraw a returned task by its former stable ID.
+	catalog.version = Math.max(5, catalog.version);
+	if (!current()) return "invalidated";
+	try {
+		if (!writeCatalog(paths, catalog)) return "limit";
+		syncMoves(paths);
+	} catch {
+		// A rename may have completed before its acknowledgement failed. Never
+		// issue another assignment on an uncertain write.
+		if (JSON.stringify(readCatalog(paths)) !== JSON.stringify(catalog)) return "invalidated";
+		syncMoves(paths);
+	}
+	return "ok";
+}
+
+// Every operation on an outstanding move needs the same, still parked, idle tree.
+function parkedProjectStatus(ctx, send) {
+	if (!send?.seal || send.scope !== ctx.id) return "stale";
+	const tasks = scopedTasks(ctx.catalog, ctx.paths);
+	for (const id of send.ids) {
+		const task = tasks.find((t) => t.id === id);
+		if (!task?.parkedAt || task.parkedFor !== send.digest || task.retiredAt) return "stale";
+		if (
+			task.managerLaunch ||
+			task.runningAt ||
+			ctx.catalog.reservations?.some((r) => r.taskId === id)
+		)
+			return "in-flight";
+	}
+}
+
+// A fresh revision pin has 192 random bits. The request publishes a commitment
+// to its digest, not the pin or even the preimage that must accompany the export.
+function moveToken(domain, value) {
+	return createHash("sha256")
+		.update(JSON.stringify(["project-v2", domain, value]))
+		.digest("base64url")
+		.slice(0, 32);
+}
+
+// Ed25519 seeds use the RFC 8410 PKCS#8 prefix. Separate checkout and role
+// keys make a signed request recoverable without reserving a catalog slot.
+function projectKey(ctx, role) {
+	const seed = createHmac("sha256", ctx.key)
+		.update(JSON.stringify(["handoff-project-keys-v2", ctx.id, role]))
+		.digest();
+	return createPrivateKey({
+		type: "pkcs8",
+		format: "der",
+		key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]),
+	});
+}
+function projectFamily(ctx, signer, root) {
+	return authTag(ctx.key, "project-family-v2", ctx.id, signer, root);
+}
+
+function projectRequest(ctx, assignment, send) {
+	const receiver = projectKey(ctx, "receive");
+	const message = signProjectMove(
+		{
+			version: 2,
+			kind: "challenge",
+			...moveScope(ctx.scope),
+			nonce: moveToken("request", assignment),
+			direction: send ? "return" : "export",
+			assignment: send ? assignment : null,
+			predecessor: send?.digest ?? null,
+			generation: send ? 2 : 1,
+			...(send && { recipient: publicKey(createPublicKey(receiver)) }),
+		},
+		send ? projectKey(ctx, "send") : receiver,
+	);
+	return { message, key: exportKey(receiver) };
+}
+
+function issueProject(ctx, pin, from) {
+	const returning = pin !== undefined;
+	if (returning ? from !== undefined : !token(from, OPAQUE_ID)) return { status: "invalidated" };
+	const send = returning
+		? ctx.sends.find((row) => row.scope === ctx.id && row.pin === pin && row.seal && !row.returning)
+		: undefined;
+	if (returning && !send) return { status: "missing" };
+	const blocked = returning && parkedProjectStatus(ctx, send);
+	if (blocked) return { status: blocked };
+	const assignment = returning
+		? readMove(ctx, "send", send.digest, send.seal).message.assignment
+		: moveToken("revision", from);
+	const { message } = projectRequest(ctx, assignment, send);
+	return {
+		status: "challenge",
+		message,
+		seal: sealMove(ctx, "challenge", message, { assignment }),
+	};
+}
+
+function saveChallenge(ctx, { message, seal }) {
+	if (message.kind !== "challenge" || !sameMoveScope(ctx, message))
+		return { status: "invalidated" };
+	const digest = moveDigest(message);
+	readMove(ctx, "challenge", digest, seal);
+	if (message.direction === "return") {
+		const blocked = parkedProjectStatus(
+			ctx,
+			ctx.sends.find((row) => row.digest === message.predecessor),
+		);
+		if (blocked) return { status: blocked };
+	}
+	if (ctx.received.some((row) => row.destination === digest)) return { status: "stale" };
+	// Persist the version fence and sync the installation key before publication.
+	// Losing this file is harmless. Repeating the request reproduces its digest.
+	const status = commitMove(ctx);
+	return status === "ok" ? { status: "challenge", message } : { status };
+}
+
+function reviewedNode(ctx, task, root) {
+	const meta = readTaskMeta(ctx.key, task);
+	const links = validateLinks(meta.links);
+	const checkpoint = openRevision(ctx.paths, task, task.revisions[0]).checkpoint;
+	const source = checkpoint.imported;
+	const authored = checkpoint.authored;
+	const result = task.result && JSON.parse(openPayload(ctx.key, resultContext(task), task.result));
+	if ((result?.stage === "live_verified") !== Boolean(task.liveVerifiedAt))
+		throw new Error("Inconsistent completion evidence");
+	const objective = authored?.task ?? source?.objective ?? meta.title ?? null;
+	const changes = checkpoint.observedChanges?.map(({ path }) => path) ?? [];
+	const refs = Array.from(new Set([...changes, ...(source?.refs ?? [])]));
+	return {
+		id: links.logicalId ?? task.id,
+		parentId: task === root ? null : links.parentId,
+		blockedBy: links.blockedBy,
+		...(meta.sourceClient && { sourceClient: meta.sourceClient }),
+		...(links.groupId && { groupId: links.groupId }),
+		...(links.interruptionId && { interruptionId: links.interruptionId }),
+		title: meta.title ?? objective ?? "Saved task",
+		objective,
+		reason: source?.reason ?? null,
+		blocker: source?.blocker ?? null,
+		nextAction:
+			authored?.nextAction ??
+			source?.nextAction ??
+			(refs.length ? "Check the saved edits and affected callers." : null),
+		refs,
+		...(task.finishedAt &&
+			!result?.stage && { pendingOperationId: meta.pendingOperationId ?? task.closureId }),
+		result: result ? { ...result, reference: result.reference ?? null } : null,
+	};
+}
+
+function selectedProject(ctx, pin, challenge) {
+	const { catalog, paths, key } = ctx;
+	const returning = challenge.direction === "return";
+	const prior =
+		returning && ctx.received.find((row) => row.scope === ctx.id && row.ref === pin && row.seal);
+	const tasks = scopedTasks(catalog, paths);
+	const root = returning
+		? tasks.find((t) => t.id === prior?.ids[0])
+		: tasks.find((t) => t.revisions[0]?.pin === pin);
+	if (!root || root.retiredAt || root.parkedAt) return { status: "missing" };
+	if (returning) {
+		if (
+			!prior ||
+			prior.ref !== challenge.assignment ||
+			prior.digest !== challenge.predecessor ||
+			prior.generation + 1 !== challenge.generation ||
+			prior.signer !== challenge.signer
+		)
+			return { status: "stale" };
+	}
+	const tree = branchTasks(
+		root,
+		tasks.filter((item) => !item.retiredAt && !item.parkedAt),
+		key,
+	);
+	if (tree.length > MAX_ACTIVE_TASKS) return { status: "limit" };
+	const now = Date.now();
+	for (const task of tree) {
+		if (
+			task.retiredAt ||
+			task.parkedAt ||
+			task.archivedAt ||
+			task.snoozedUntil > now ||
+			(!task.finishedAt && !available(catalog, paths, task, now)) ||
+			(task.finishedAt && !token(task.closureId, OPAQUE_ID)) ||
+			task.protection?.waiting ||
+			task.runningAt ||
+			task.managerLaunch ||
+			(!task.finishedAt && busy(catalog, task)) ||
+			catalog.reservations?.some((row) => row.taskId === task.id)
+		)
+			return { status: "in-flight" };
+		if (
+			returning
+				? !prior.ids.includes(task.id)
+				: task.projectHolder || (isImport(task) && !task.projectReturned)
+		)
+			return { status: "stale" };
+	}
+	if (returning && tree.length !== prior.ids.length) return { status: "stale" };
+	return { status: "selected", tree, root, prior, snapshot: moveHash(JSON.stringify(tree)) };
+}
+
+function sendProject(ctx, input) {
+	const { challenge, pin } = input;
+	if (!token(pin, OPAQUE_ID) || challenge.kind !== "challenge" || !sameMoveScope(ctx, challenge))
+		return { status: "invalidated" };
+	const assignment = challenge.assignment ?? moveToken("revision", pin);
+	if (challenge.nonce !== moveToken("request", assignment)) return { status: "wrong-sender" };
+	const destination = moveDigest(challenge);
+	const existing = ctx.sends.find((row) => row.destination === destination);
+	if (existing) {
+		if (existing.pin !== pin || input.action !== "prepare") return { status: "stale" };
+		const blocked = parkedProjectStatus(ctx, existing);
+		return blocked ? { status: blocked } : { status: "parked", pin };
+	}
+	const selected = selectedProject(ctx, pin, challenge);
+	if (selected.status !== "selected") return selected;
+	const { tree, root, prior, snapshot } = selected;
+	if (input.action === "prepare") {
+		const writer = prior
+			? privateKey(readMove(ctx, "holder", prior.digest, prior.seal).key)
+			: projectKey(ctx, "send");
+		try {
+			const nodes = tree.map((task) => reviewedNode(ctx, task, root));
+			const family = projectFamily(ctx, challenge.signer, nodes[0].id);
+			const acknowledged = !prior && ctx.received.find((row) => row.family === family)?.digest;
+			const message = signProjectMove(
+				{
+					version: 2,
+					kind: "project",
+					...(acknowledged && { acknowledged }),
+					...moveScope(ctx.scope),
+					direction: challenge.direction,
+					assignment,
+					generation: challenge.generation,
+					predecessor: challenge.predecessor,
+					recipient: challenge.recipient ?? challenge.signer,
+					destination,
+					head: input.head,
+					edits: input.edits,
+					nodes,
+				},
+				writer,
+			);
+			return {
+				status: "prepared",
+				message,
+				seal: sealMove(ctx, "send", message, { message, key: exportKey(writer), snapshot }),
+			};
+		} catch {
+			return { status: "invalid-brief" };
+		}
+	}
+	const digest = moveDigest(input.message);
+	const sealed = readMove(ctx, "send", digest, input.seal);
+	if (sealed.snapshot !== snapshot || sealed.message.destination !== destination)
+		return { status: "stale" };
+	if (!Number.isSafeInteger(input.expiresAt) || Date.now() >= input.expiresAt)
+		return { status: "expired" };
+	for (const task of tree) {
+		task.parkedAt = Date.now();
+		task.parkedFor = digest;
+	}
+	ctx.sends.push({
+		scope: ctx.id,
+		pin,
+		digest,
+		destination,
+		ids: tree.map((task) => task.id),
+		returning: Boolean(prior),
+		predecessor: prior?.digest,
+		seal: input.seal,
+	});
+	// An older return remains spent even after the same local IDs come home again.
+	for (const row of ctx.received) {
+		if (row.scope === ctx.id && row.ids.some((id) => tree.some((task) => task.id === id))) {
+			delete row.seal;
+			row.parked = true;
+		}
+	}
+	const status = commitMove(ctx, true);
+	return status === "ok" ? { status: "parked", pin } : { status };
+}
+
+function retryProject(ctx, pin) {
+	const row = ctx.sends.find((item) => item.scope === ctx.id && item.pin === pin && item.seal);
+	if (!row) return { status: "missing" };
+	const blocked = parkedProjectStatus(ctx, row);
+	if (blocked) return { status: blocked };
+	const { message } = readMove(ctx, "send", row.digest, row.seal);
+	syncMoves(ctx.paths);
+	return { status: "parked", message, pin };
+}
+
+function currentProject(ctx, row) {
+	const base = { status: "accepted", ref: row.ref };
+	if (row.parked) return { ...base, state: "parked" };
+	const scope = projected(ctx.catalog, ctx.paths);
+	const tasks = row.ids.map((id) => scope.find((t) => t.id === id));
+	if (tasks.some((t) => !t || t.retiredAt)) return { ...base, state: "retired" };
+	if (tasks.some((t) => t.parkedAt)) return { ...base, state: "parked" };
+	if (tasks.every(confirmedResult)) return { ...base, state: "complete" };
+	const done = new Set(tasks.filter(confirmedResult).map((t) => t.protection.identity));
+	// Children are staged in breadth-first order. Start with an unblocked leaf.
+	const ready = tasks
+		.reverse()
+		.find(
+			(t) =>
+				active(t) &&
+				!t.snoozedUntil &&
+				!busy(ctx.catalog, t) &&
+				!t.protection.waiting &&
+				t.protection.needs.every((id) => done.has(id)),
+		);
+	return ready
+		? { ...base, state: "ready", pin: ready.revisions[0].pin }
+		: { ...base, state: "blocked" };
+}
+
+function installProjectNode(ctx, message, node, task, baseline) {
+	const { catalog, key, paths } = ctx;
+	const sessionRef = moveHash(
+		JSON.stringify(["handoff-project-v2", ctx.id, message.destination, node.id]),
+	);
+	if (!task) {
+		task = { id: opaqueId(), scope: ctx.id, revisions: [], events: [] };
+		catalog.tasks.push(task);
+	} else {
+		if (task.origin && !task.projectReturned) {
+			catalog.erased ??= {};
+			catalog.erased[replayKey(ctx.id, task.origin)] = true;
+		}
+		for (const key of [
+			"writer",
+			"parkedAt",
+			"parkedFor",
+			"finishedAt",
+			"liveVerifiedAt",
+			"closureId",
+			"result",
+			"legacyWriter",
+			"runningAt",
+			"cardTurn",
+		])
+			delete task[key];
+	}
+	task.origin = `import:${sessionRef}`;
+	task.projectHolder = message.direction === "export";
+	task.projectReturned = !task.projectHolder;
+	task.imported = sealPayload(
+		key,
+		importContext(task),
+		JSON.stringify({
+			version: 1,
+			...moveScope(ctx.scope),
+			head: message.head,
+			localEdits: message.edits.changes.length ? "observed" : "none-observed-in-inspected-files",
+			objective: node.objective,
+			reason: node.reason,
+			blocker: node.blocker,
+			nextAction: node.nextAction,
+			refs: node.refs,
+		}),
+	);
+	const original = readTaskMeta(key, task).links;
+	const links = {
+		logicalId: node.id,
+		parentId: node.parentId ?? original?.parentId,
+		blockedBy: node.blockedBy,
+		groupId: node.groupId ?? original?.groupId,
+		interruptionId: node.interruptionId ?? original?.interruptionId,
+	};
+	const result = appendCheckpoint(
+		paths,
+		catalog,
+		task,
+		{
+			sessionRef,
+			cursor: 0,
+			eventId: sessionRef,
+			progress: true,
+			links,
+			sourceClient: node.sourceClient,
+		},
+		baseline,
+		key,
+		() => true,
+	);
+	if (result.status !== "saved") return;
+	const meta = readTaskMeta(key, task);
+	task.meta = sealPayload(
+		key,
+		metaContext(task),
+		JSON.stringify({ ...meta, title: node.title, pendingOperationId: node.pendingOperationId }),
+	);
+	// The local closure rotates. Only the reviewed external operation follows the task.
+	if (node.result || node.pendingOperationId) markFinished(task);
+	if (node.result?.stage || node.pendingOperationId) catalog.version = Math.max(4, catalog.version);
+	if (node.result) {
+		if (node.result.stage === "live_verified") task.liveVerifiedAt = task.finishedAt;
+		task.result = sealPayload(
+			key,
+			resultContext(task),
+			JSON.stringify({
+				...node.result,
+				reference: node.result.reference ?? undefined,
+			}),
+		);
+	}
+	return task.id;
+}
+
+function receiveProject(ctx, { action, message, baseline, expiresAt }) {
+	const { catalog, paths } = ctx;
+	if (message.kind !== "project" || !sameMoveScope(ctx, message))
+		return { status: "wrong-destination" };
+	const digest = moveDigest(message);
+	if (action === "accept" && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()))
+		return { status: "expired" };
+	const previous = ctx.received.find((row) => row.destination === message.destination);
+	if (previous) {
+		if (previous.scope !== ctx.id || previous.digest !== digest)
+			return { status: "wrong-destination" };
+		syncMoves(paths);
+		return currentProject(ctx, previous);
+	}
+	const returning = message.direction === "return";
+	const family = projectFamily(ctx, message.signer, message.nodes[0].id);
+	const prior = ctx.received.find((row) => row.family === family);
+	if (prior?.previous?.digest === digest)
+		return { status: "accepted", ref: message.assignment, state: "parked" };
+	// Reconstruct the exact signed request from this checkout's key. It remains
+	// verifiable after any number of failed or abandoned publications.
+	const holder = projectRequest(
+		ctx,
+		message.assignment,
+		returning ? { digest: message.predecessor } : undefined,
+	);
+	if (
+		moveDigest(holder.message) !== message.destination ||
+		publicKey(createPublicKey(privateKey(holder.key))) !== message.recipient
+	)
+		return { status: "wrong-destination" };
+	const tasks = scopedTasks(catalog, paths);
+	let send, old;
+	if (returning) {
+		send = ctx.sends.find(
+			(row) =>
+				row.scope === ctx.id && row.digest === message.predecessor && row.seal && !row.returning,
+		);
+		const blocked = parkedProjectStatus(ctx, send);
+		if (blocked) return { status: blocked };
+		const { message: source } = readMove(ctx, "send", send.digest, send.seal);
+		if (
+			source.recipient !== message.signer ||
+			source.assignment !== message.assignment ||
+			source.generation + 1 !== message.generation ||
+			source.nodes.length !== message.nodes.length
+		)
+			return { status: "stale" };
+		old = send.ids.map((id) => tasks.find((task) => task.id === id));
+		for (const [index, node] of message.nodes.entries()) {
+			const prior = source.nodes[index];
+			if (
+				prior.id !== node.id ||
+				prior.parentId !== node.parentId ||
+				(prior.pendingOperationId &&
+					prior.pendingOperationId !== (node.pendingOperationId ?? node.result?.operationId)) ||
+				(prior.result &&
+					JSON.stringify(prior.result) !== JSON.stringify(node.result) &&
+					!advancesResult(prior.result, node.result, prior.pendingOperationId))
+			)
+				return { status: "stale" };
+		}
+	} else {
+		// Only the original sender can acknowledge our last return. The next
+		// export carries that signed digest, closing the old retry window.
+		if (prior) {
+			send = ctx.sends.find(
+				(row) => row.scope === ctx.id && row.returning && row.predecessor === prior.digest,
+			);
+			if (!prior.parked || !send || message.acknowledged !== send.digest)
+				return { status: "stale" };
+			const blocked = parkedProjectStatus(ctx, send);
+			if (blocked) return { status: blocked };
+		} else if (message.acknowledged !== undefined) return { status: "stale" };
+		if (ctx.received.some((row) => row.scope === ctx.id && row.ref === message.assignment))
+			return { status: "stale" };
+	}
+	const identities = new Set(
+		message.nodes.map((node) => authTag(ctx.key, "task-link", ctx.id, node.id)),
+	);
+	if (
+		tasks.some(
+			(task) => !task.parkedAt && !task.retiredAt && identities.has(task.protection?.identity),
+		)
+	)
+		return { status: "stale" };
+	if (action === "lookup") return { status: "waiting" };
+	if (
+		baseline?.version !== 1 ||
+		baseline.worktreeId !== ctx.scope.checkout ||
+		baseline.branch !== message.branch ||
+		baseline.head !== message.head ||
+		!Array.isArray(baseline.dirty) ||
+		!Array.isArray(baseline.gaps) ||
+		baseline.gaps.includes("worktree-changed")
+	)
+		return { status: "invalidated" };
+	const encoded = JSON.stringify({ baseline });
+	if (Buffer.byteLength(encoded) > MAX_CHECKPOINT) return { status: "limit" };
+	const activeCount = projected(catalog, paths).filter(active).length;
+	if (
+		activeCount + message.nodes.filter((node) => !node.result && !node.pendingOperationId).length >
+		MAX_ACTIVE_TASKS
+	)
+		return { status: "limit" };
+	if (!returning && send) {
+		// These exact parked revisions were acknowledged. Keep a bounded receipt
+		// for replay, never a second live tree or its encrypted retry payload.
+		catalog.tasks = catalog.tasks.filter(
+			(task) => task.scope !== ctx.id || !send.ids.includes(task.id),
+		);
+	}
+	const ids = [];
+	for (const [i, node] of message.nodes.entries()) {
+		const id = installProjectNode(ctx, message, node, old?.[i], encoded);
+		if (!id) return { status: "limit" };
+		ids.push(id);
+	}
+	const row = {
+		scope: ctx.id,
+		destination: message.destination,
+		digest,
+		ref: message.assignment,
+		generation: message.generation,
+		signer: message.signer,
+		ids,
+	};
+	row.family = family;
+	if (send) ctx.sends.splice(ctx.sends.indexOf(send), 1);
+	if (!returning) row.seal = sealMove(ctx, "holder", message, holder);
+	if (prior) {
+		row.previous = { digest: prior.digest };
+		ctx.received.splice(ctx.received.indexOf(prior), 1);
+	}
+	ctx.received.push(row);
+	if (Date.now() >= expiresAt) return { status: "expired" };
+	const status = commitMove(ctx, true);
+	return status === "ok" ? currentProject(ctx, row) : { status };
+}
+
+/** Execute exactly one reviewed move transition under the installation lock. */
+export function projectHandoff(scope, input, { home = homedir(), current } = {}) {
+	return updateStore(scope, home, (paths, catalog) => {
+		if (!current?.()) return { status: "invalidated" };
+		catalog.moves ??= { sends: [], received: [] };
+		const { sends, received } = catalog.moves;
+		const ctx = {
+			paths,
+			catalog,
+			scope,
+			id: paths.scopeDigest,
+			current,
+			key: readKey(paths, !catalog.sequence),
+			sends,
+			received,
+		};
+		switch (input.action) {
+			case "challenge":
+				return issueProject(ctx, input.pin, input.from);
+			case "pending":
+				return saveChallenge(ctx, input);
+			case "prepare":
+			case "park":
+				return sendProject(ctx, input);
+			case "retry":
+				return retryProject(ctx, input.pin);
+			case "lookup":
+			case "accept":
+				return receiveProject(ctx, input);
+			default:
+				return { status: "invalidated" };
+		}
 	});
 }

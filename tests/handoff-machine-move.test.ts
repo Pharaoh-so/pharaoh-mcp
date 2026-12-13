@@ -3,12 +3,14 @@ import { createHash } from "node:crypto";
 import {
 	copyFileSync,
 	existsSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -123,9 +125,9 @@ function chat(machine: Machine, client: Client, session_id: string, authorityDel
 	return {
 		event,
 		prompt,
-		editCounter(from: number, to: number) {
-			const file = join(machine.cwd, "target.ts");
-			const command = `*** Begin Patch\n*** Update File: target.ts\n@@\n-${counter(from)}+${counter(to)}*** End Patch`;
+		editCounter(from: number, to: number, path = "target.ts") {
+			const file = join(machine.cwd, path);
+			const command = `*** Begin Patch\n*** Update File: ${path}\n@@\n-${counter(from)}+${counter(to)}*** End Patch`;
 			const codex = client === "codex";
 			const edit = {
 				tool_name: codex ? "apply_patch" : "Edit",
@@ -137,7 +139,7 @@ function chat(machine: Machine, client: Client, session_id: string, authorityDel
 			event("PreToolUse", edit);
 			writeFileSync(file, counter(to));
 			const tool_response = codex
-				? "Success. Updated the following files:\nM target.ts"
+				? `Success. Updated the following files:\nM ${path}`
 				: { filePath: file };
 			return JSON.parse(event("PostToolUse", { ...edit, tool_response }));
 		},
@@ -405,3 +407,157 @@ if (process.platform === "win32") {
 			rmSync(root, { recursive: true, force: true });
 		}
 	}, 60_000);
+
+if (process.platform !== "win32")
+	it.each([
+		{ receiverClient: "codex" as const, linked: false, rename: true },
+		{ receiverClient: "claude-code" as const, linked: false, rename: false },
+		{ receiverClient: "claude-code" as const, linked: true, rename: false },
+	])("reviews a project into $receiverClient and returns the next edit without recapping (linked $linked, committed rename $rename)", ({
+		receiverClient,
+		linked,
+		rename,
+	}) => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-project-roundtrip-")));
+		try {
+			const { proxyRoot } = handoffFixtureAnalyzer();
+			const source = install(root, "source", proxyRoot);
+			const destination = install(root, "destination", proxyRoot);
+			const senderClient = receiverClient === "codex" ? "claude-code" : "codex";
+			git(root, "init", "-b", "main", source.cwd);
+			git(source.cwd, "remote", "add", "origin", `https://github.com/${repo}.git`);
+			git(source.cwd, "config", "user.name", "Made-up Fixture");
+			git(source.cwd, "config", "user.email", "made-up@example.invalid");
+			writeFileSync(join(source.cwd, "target.ts"), counter(1));
+			writeFileSync(join(source.cwd, "package.json"), cleanConfig);
+			if (linked) writeFileSync(join(source.cwd, ".gitignore"), "fixture.cache\nnode_modules/\n");
+			git(source.cwd, "add", ".");
+			git(source.cwd, "commit", "-m", "Made-up parcel counter");
+			git(root, "clone", "--no-local", source.cwd, destination.cwd);
+			git(destination.cwd, "remote", "set-url", "origin", `https://github.com/${repo}.git`);
+			const author = chat(source, senderClient, "made-up-interrupted");
+			const initial = linked
+				? { task: "Fix the made-up postage table.", nextAction: b.nextAction }
+				: a;
+			author.prompt(`${initial.task}\nNext action: ${initial.nextAction}`);
+			const saved = author.editCounter(1, linked ? 0 : 2);
+			expect(saved.status).toBe("saved");
+			if (linked) {
+				const child = chat(source, senderClient, "made-up-interrupted-child");
+				expect(
+					child.command(`child ${saved.pin}\n${a.task}\nNext action: ${a.nextAction}`),
+				).toMatchObject({ status: "pending" });
+				expect(child.editCounter(0, 2).status).toBe("saved");
+			}
+			const request = join(root, "out.request");
+			const path = join(root, "out.move");
+			const back = join(root, "back.move");
+			const send = (machine: Machine, project: string, file: string, other = {}) =>
+				invoke(machine, "handoff-machine-runner.mjs", {
+					operation: "project",
+					project,
+					path: file,
+					client: machine === source ? senderClient : receiverClient,
+					...other,
+				});
+			expect(send(destination, "challenge", request, { from: saved.pin }).result.status).toBe(
+				"challenge",
+			);
+			for (const denied of [{ canOpen: false }, { actor: 57 }, { epoch: 2 }]) {
+				const value = send(source, "export", path, { pin: saved.pin, request, ...denied });
+				expect(value.reviews).toEqual([]);
+				expect(value.result.status).toBe("unavailable");
+				expect(existsSync(path)).toBe(false);
+			}
+			const exported = send(source, "export", path, { pin: saved.pin, request });
+			expect(exported.result).toEqual({ status: "exported" });
+			const capsule = JSON.parse(exported.reviews[0].text);
+			expect(capsule.nodes).toHaveLength(linked ? 2 : 1);
+			expect(capsule.nodes[0].nextAction).toBe(initial.nextAction);
+			if (linked)
+				expect(capsule.nodes[1]).toMatchObject({
+					parentId: capsule.nodes[0].id,
+					nextAction: a.nextAction,
+				});
+			expect(capsule.edits.changes.map((item: { path: string }) => item.path)).toEqual([
+				"target.ts",
+			]);
+			for (const denied of [{ canOpen: false }, { actor: 57 }, { epoch: 2 }]) {
+				const value = send(destination, "import", path, denied);
+				expect(value.reviews).toEqual([]);
+				expect(value.result.status).toBe("unavailable");
+			}
+			expect(send(destination, "import", path).result.status).toBe("edits-mismatch");
+			expect(readFileSync(join(destination.cwd, "target.ts"), "utf8")).toBe(counter(1));
+			copyFileSync(join(source.cwd, "target.ts"), join(destination.cwd, "target.ts"));
+			if (linked) {
+				const cache = join(source.cwd, "fixture.cache");
+				const shared = join(destination.cwd, "fixture.cache");
+				writeFileSync(cache, "made-up cache");
+				linkSync(cache, shared);
+				const refused = send(destination, "import", path);
+				expect(refused.result.status).toBe("proof-unavailable");
+				expect(refused.reviews).toEqual([]);
+				rmSync(shared);
+				const dependency = join(destination.cwd, "node_modules", "made-up");
+				mkdirSync(dependency, { recursive: true });
+				const alias = join(dependency, "alias");
+				symlinkSync(cache, alias);
+				const escaped = send(destination, "import", path);
+				expect(escaped.result.status).toBe("proof-unavailable");
+				expect(escaped.reviews).toEqual([]);
+				rmSync(alias);
+			}
+			const accepted = send(destination, "import", path);
+			expect(accepted.result).toMatchObject({ status: "imported", state: "ready" });
+			expect(accepted.reviews[0].text).toBe(exported.reviews[0].text);
+			const receiver = chat(destination, receiverClient, "made-up-project-fresh");
+			const opened = receiver.command(
+				`resume ${accepted.result.pin}`,
+				receiverClient === "codex" ? "trial" : "premium",
+			);
+			expect(opened).toMatchObject({ status: "opened", imported: { nextAction: a.nextAction } });
+			const progressed = receiver.editCounter(2, 3);
+			expect(progressed.status).toBe("saved");
+			expect(send(destination, "import", path).result).toMatchObject({
+				status: "imported",
+				pin: progressed.pin,
+			});
+			const reply = join(root, "back.request");
+			expect(send(source, "challenge", reply, { pin: saved.pin }).result.status).toBe("challenge");
+			if (rename) {
+				git(destination.cwd, "config", "user.name", "Made-up Fixture");
+				git(destination.cwd, "config", "user.email", "made-up@example.invalid");
+				git(destination.cwd, "commit", "-am", "Advance the made-up counter");
+				git(destination.cwd, "mv", "target.ts", "renamed.ts");
+				git(destination.cwd, "commit", "-m", "Rename the made-up counter");
+			}
+			const sending = send(destination, "return", back, {
+				pin: accepted.result.ref,
+				request: reply,
+			});
+			expect(sending.result.status).toBe("exported");
+			if (rename) {
+				const reviewed = JSON.parse(sending.reviews[0].text);
+				expect(reviewed.nodes[0].refs).toContain("target.ts");
+				expect(reviewed.edits.changes).toEqual([]);
+				expect(send(source, "import", back).result.status).toBe("different-head");
+				git(source.cwd, "stash", "push", "--", "target.ts");
+				git(source.cwd, "fetch", destination.cwd, "main");
+				git(source.cwd, "merge", "--ff-only", "FETCH_HEAD");
+				expect(existsSync(join(source.cwd, "target.ts"))).toBe(false);
+			} else {
+				expect(send(source, "import", back).result.status).toBe("edits-mismatch");
+				copyFileSync(join(destination.cwd, "target.ts"), join(source.cwd, "target.ts"));
+			}
+			const returned = send(source, "import", back);
+			expect(returned.result).toMatchObject({ status: "imported", state: "ready" });
+			expect(send(source, "import", back).result).toEqual(returned.result);
+			const landed = chat(source, senderClient, "made-up-after-return");
+			const task = landed.command(`resume ${returned.result.pin}`);
+			expect(task).toMatchObject({ status: "opened", imported: { nextAction: a.nextAction } });
+			expect(landed.editCounter(3, 4, rename ? "renamed.ts" : "target.ts").status).toBe("saved");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 150_000);

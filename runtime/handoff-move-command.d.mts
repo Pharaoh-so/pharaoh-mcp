@@ -1,4 +1,10 @@
-import type { HandoffScope } from "../project-memory/handoff-store.mjs";
+import type { ProjectEditProof } from "../project-memory/handoff-portable.mjs";
+import type { readProjectEditProof } from "../src/handoff-project-edits.js";
+import type {
+	HandoffScope,
+	ProjectAction,
+	ProjectResult,
+} from "../project-memory/handoff-store.mjs";
 import type { HandoffReceipt } from "../project-memory/memory-api.mjs";
 import type { HandoffEvidence } from "../src/local/handoff-evidence.js";
 import type { LocalWorktreeAnalysis } from "./local-worktree-hook.mjs";
@@ -20,12 +26,18 @@ export interface MoveSession {
 				gaps: readonly string[];
 		  }
 		| undefined;
+	project?(input: ProjectAction): ProjectResult;
+	editProof?(
+		identity: { repo: string; branch: string; head: string },
+		required: string[],
+	): ProjectEditProof | undefined | false;
 	sourceTreeVerified(head: string): boolean;
 	capture(): Promise<HandoffEvidence>;
 	receipt(digest: string, proof: HandoffReceipt | null): Promise<HandoffReceipt>;
 }
 interface MoveDependencies {
 	analysis: LocalWorktreeAnalysis;
+	readProjectEditProof?: typeof readProjectEditProof;
 	entry: string;
 	version?: string;
 	viaLauncher?: boolean;

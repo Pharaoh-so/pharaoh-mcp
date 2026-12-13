@@ -1,5 +1,10 @@
 import type { HandoffEvidence } from "../src/local/handoff-evidence.js";
-import type { PortableBrief } from "./handoff-portable.mjs";
+import type {
+	PortableBrief,
+	ProjectChallenge,
+	ProjectCapsule,
+	ProjectEditProof,
+} from "./handoff-portable.mjs";
 
 /** Stable locally verified installation and current server-authorized repository identity. */
 export interface HandoffScope {
@@ -324,6 +329,7 @@ export interface HandoffManagerStore {
 	authority: string;
 	task(id: string): { id: string } | undefined;
 	verifiedResult(task: { id: string } | undefined): unknown;
+	dependencyResult(id: string): boolean;
 	pendingExternal(task: { id: string } | undefined): { stage: string; operationId: string } | null;
 	reserveWriter(
 		run: Pick<HandoffManagerRun, "authority">,
@@ -365,3 +371,39 @@ export function withHandoffManagerState<T>(
 	write: boolean,
 	operation: HandoffManagerTransaction<T>,
 ): T;
+
+export type ProjectAction =
+	| { action: "challenge"; pin?: string; from?: string }
+	| { action: "pending"; message: ProjectChallenge; seal?: string }
+	| {
+			action: "prepare";
+			pin: string;
+			challenge: ProjectChallenge;
+			head: string;
+			edits: ProjectEditProof;
+	  }
+	| {
+			action: "park";
+			pin: string;
+			challenge: ProjectChallenge;
+			message: ProjectCapsule;
+			seal: string;
+			expiresAt: number;
+	  }
+	| { action: "retry"; pin: string }
+	| { action: "lookup"; message: ProjectCapsule }
+	| { action: "accept"; message: ProjectCapsule; baseline: HandoffEvidence; expiresAt: number };
+
+export interface ProjectResult {
+	status: string;
+	message?: ProjectChallenge | ProjectCapsule;
+	seal?: string;
+	pin?: string;
+	ref?: string;
+	state?: string;
+}
+export function projectHandoff(
+	scope: HandoffScope,
+	input: ProjectAction,
+	options: StoreOptions & { current: () => boolean },
+): ProjectResult;
