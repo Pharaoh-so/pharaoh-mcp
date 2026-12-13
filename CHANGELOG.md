@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.125] - 2026-12-13 (prepared)
+
+### Changed
+- Updated `project-memory/install-scope.d.mts`, `project-memory/install-scope.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/proxy-server.ts`.
+
 ## [0.3.124] - 2026-12-13
 
 ### Fixed
