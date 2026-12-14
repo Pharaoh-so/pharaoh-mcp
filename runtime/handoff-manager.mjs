@@ -2,16 +2,21 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { withHandoffManagerState } from "../project-memory/handoff-store.mjs";
+import {
+	handoffRetirementPending,
+	withHandoffManagerState,
+} from "../project-memory/handoff-store.mjs";
 import { git, gitRaw } from "../project-memory/local.mjs";
 import { handoffResultSummary, runHandoffTasks } from "./handoff-tasks.mjs";
 import {
 	assignedCheckout,
 	clearReleasedBindings,
 	handoffCheckoutDigest,
+	handoffLaunchCost,
 	matchingHandoffCheckout,
 	observedLocalCommit,
 	reconcilePendingExits,
+	transientHandoffError,
 	workerCommand,
 } from "./handoff-workers.mjs";
 
@@ -203,6 +208,7 @@ export async function runHandoffManager(request, deps) {
 		if (grant.batch && (current.batch !== grant.runId || current.paused))
 			throw new Error("batch paused");
 		const batchInput = grant.batch?.input;
+		if (batchInput && deps.window) current.paced = true;
 
 		switch (grant.action) {
 			case "pause":
@@ -267,14 +273,20 @@ export async function runHandoffManager(request, deps) {
 				}
 				if (a.phase === "returned" && a.released && grant.action !== "finish") break;
 				const unresolved = a.operations.filter((op) => !op.receipt);
+				const exactEdit =
+					batchInput &&
+					unresolved.length === 1 &&
+					grant.reviewableEdit === unresolved[0].id &&
+					Boolean(unresolved[0].id);
 				// Only a reviewed native edit with a fresh checkout digest is eligible
 				// for handback. Uncertain external effects still block all transfers.
 				if (
 					(!current.paused && !batchInput) ||
 					!a.exit ||
-					(batchInput && (unresolved.length || !matchesResultHead(a, catalog.task(a.id)))) ||
+					(batchInput &&
+						((unresolved.length && !exactEdit) || !matchesResultHead(a, catalog.task(a.id)))) ||
 					(unresolved.length &&
-						(grant.action === "finish" ||
+						((grant.action === "finish" && !exactEdit) ||
 							!/^[a-f0-9]{64}$/.test(grant.reviewEvidence ?? "") ||
 							!grant.reviewHead ||
 							unresolved.some(
@@ -376,13 +388,31 @@ export async function runHandoffManager(request, deps) {
 			default:
 				throw new Error("unknown manager action");
 		}
-		const wake = current.paused
-			? []
-			: current.assignments
-					.filter((a) => a.phase === "reserved" && eligible(current, a, catalog))
-					.slice(0, availableSlots(state))
-					.filter((a) => reserveWake(current, a))
-					.map((a) => a.launchId);
+		// A paced batch owns all selected writers, but starts a single worker
+		// only after the previous one has exited and passed manager review.
+		const busy =
+			current.paced &&
+			current.assignments.some(
+				(a) => !a.released && (a.phase !== "reserved" || a.wakeUntil > Date.now()),
+			);
+		const wake =
+			current.paused || busy
+				? []
+				: current.assignments
+						.filter((a) => a.phase === "reserved" && eligible(current, a, catalog))
+						.slice(0, Math.min(availableSlots(state), current.paced ? 1 : capacity))
+						.filter((a) => {
+							if (!current.paced) return true;
+							// Preserve the manager's post-commit confirmation and any mirror.
+							const after = grant.action === "finish" ? 4 : 1;
+							if (deps.window?.delay?.(handoffLaunchCost + after, true) > 0) {
+								if (grant.batch) grant.batch.deferred = true;
+								return false;
+							}
+							return deps.window?.reserve(a.launchId) === true;
+						})
+						.filter((a) => reserveWake(current, a))
+						.map((a) => a.launchId);
 		const run = structuredClone(current);
 		for (const a of run.assignments) refreshAssignmentStatus(a, catalog, ownedRun(state, grant));
 		return { run, wake };
@@ -659,12 +689,18 @@ export function claimHandoffWorker(state, catalog, launchId) {
 	for (const run of state.runs) {
 		const assignment = run.assignments.find((a) => a.launchId === launchId);
 		if (!assignment || run.paused || assignment.phase !== "reserved") continue;
+		if (
+			run.paced &&
+			(!(assignment.wakeUntil > Date.now()) ||
+				run.assignments.some((a) => a !== assignment && !a.released && a.phase !== "reserved"))
+		)
+			return;
 		if (!eligible(run, assignment, catalog)) return;
 		assignment.coverage = "partial";
 		assignment.phase = "claimed";
 		delete assignment.wakeUntil;
 		assignment.claimedAt = Date.now();
-		return structuredClone(assignment);
+		return structuredClone(run.paced ? { ...assignment, paced: true } : assignment);
 	}
 }
 
@@ -921,7 +957,8 @@ export function createHandoffSupervisorService(launchId, deps) {
 				const wake = [];
 				if (!hadExit && !run.paused && deps.wake && availableSlots(state)) {
 					for (const candidate of state.runs) {
-						if (candidate.paused || candidate.authority !== run.authority) continue;
+						if (candidate.paced || candidate.paused || candidate.authority !== run.authority)
+							continue;
 						const next = candidate.assignments.find(
 							(other) => other.phase === "reserved" && eligible(candidate, other, catalog),
 						);
@@ -936,9 +973,9 @@ export function createHandoffSupervisorService(launchId, deps) {
 			if (wake.length) await deps.wake(...wake);
 			return saved;
 		},
-		recordFailure: (worker, beforeSpawn) =>
+		recordFailure: (worker, beforeSpawn, error) =>
 			deps.transact((state, catalog) => {
-				const { assignment } = authorized(state, catalog);
+				const { run, assignment } = authorized(state, catalog);
 				if (!claimed) return;
 				// A rejected final isolation check can follow the durable admission
 				// and Claude's session reservation. Only the claiming supervisor may
@@ -955,6 +992,13 @@ export function createHandoffSupervisorService(launchId, deps) {
 					delete assignment.spawnAdmitted;
 					delete assignment.spawnedAt;
 					delete assignment.expectedSession;
+					if (run.paced && !run.paused && transientHandoffError(error)) {
+						// The supervisor attests spawn was never attempted. Keep this same
+						// writer and generation, without charging a startup attempt.
+						assignment.phase = "reserved";
+						delete assignment.claimedAt;
+						return;
+					}
 				}
 				recordHandoffSupervisorFailure(state, catalog, launchId);
 			}),
@@ -1030,7 +1074,7 @@ async function selectedCatalogTasks(pins, version, session, parents, afterCommit
 	// ordered set under one version, even for a parent with many archived children.
 	const detail = await runHandoffTasks(
 		{ action: "detail", pins, version },
-		{ access: async () => session, managerSelection: true },
+		{ access: async () => session, managerSelection: true, managerRead: true },
 	);
 	if (detail.status !== "ok" || !detail.canOpen)
 		return { status: detail.status === "ok" ? "denied" : detail.status, message: detail.message };
@@ -1312,9 +1356,10 @@ function preflightFailure(provider, destination) {
 // never a credential. Every lookup also needs the installed client's live thread,
 // checkout consent generation and account-scoped catalog authority.
 function batchState(session, write, operation) {
-	const result = session.withConsent(() => ({
+	const result = (session.tryWithConsent ?? session.withConsent)(() => ({
 		value: withHandoffManagerState(session.taskScope, session, write, operation),
 	}));
+	if (result === null) throw Object.assign(new Error("busy"), { code: "HANDOFF_STORE_BUSY" });
 	if (!result) throw new Error("checkout consent expired");
 	return result.value;
 }
@@ -1345,7 +1390,7 @@ function grantMessage(lease) {
 	};
 }
 
-export async function issueHandoffBatch(session, sessionRef, count) {
+export async function issueHandoffBatch(session, sessionRef, count, pending) {
 	if (
 		session.client !== "codex" ||
 		!/^[a-f0-9]{64}$/.test(sessionRef) ||
@@ -1353,16 +1398,18 @@ export async function issueHandoffBatch(session, sessionRef, count) {
 		!Number.isSafeInteger(count) ||
 		count < 0 ||
 		count > 16 ||
-		!session.current()
+		!session.current() ||
+		(pending && (!pinFormat.test(pending.grant) || !pending.current()))
 	)
 		return { status: "denied" };
 	const list = await runHandoffTasks(
 		{ action: "list", state: "ready" },
-		{ access: async () => session },
+		{ access: async () => session, managerRead: true },
 	);
 	if (list.status !== "ok" || !list.canOpen || !list.version || !session.current())
 		return { status: "denied" };
 	return batchState(session, true, (state, store) => {
+		if (!session.current() || (pending && !pending.current())) return { status: "denied" };
 		state.batches = (state.batches ?? []).filter((b) => b.expires > Date.now());
 		const ready = list.tasks.filter((t) => t.state === "ready" && (!t.reason || t.dependencyOnly));
 		const pins = ready.filter((t) => t.sourceClient === "claude-code").map((t) => t.pin);
@@ -1381,6 +1428,7 @@ export async function issueHandoffBatch(session, sessionRef, count) {
 			};
 		const prior = state.batches.find(
 			(b) =>
+				(!pending || b.grant === pending.grant) &&
 				b.authority === store.authority &&
 				b.sessionRef === sessionRef &&
 				b.root === session.root &&
@@ -1391,9 +1439,11 @@ export async function issueHandoffBatch(session, sessionRef, count) {
 				b.pins.every((pin, index) => pin === pins[index]),
 		);
 		if (prior) return grantMessage(prior);
+		if (pending && state.batches.some((b) => b.grant === pending.grant))
+			return { status: "denied" };
 		if (state.batches.length >= 32) return { status: "limit" };
 		const lease = {
-			grant: randomBytes(24).toString("base64url"),
+			grant: pending?.grant ?? randomBytes(24).toString("base64url"),
 			runId: randomUUID(),
 			sessionRef,
 			authority: store.authority,
@@ -1429,7 +1479,8 @@ async function batchDestinations(session, lease, deps) {
 		)
 			continue;
 		const path = first.slice(9);
-		if (path === session.root || (deps.trusted && !(await deps.trusted(path, session)))) continue;
+		if (path === session.root || (deps.trusted && (await deps.trusted(path, session)) !== true))
+			continue;
 		if (!session.current()) return;
 		if ((await handoffCheckoutDigest(path, true).catch(() => null)) === baseline) paths.push(path);
 	}
@@ -1438,27 +1489,68 @@ async function batchDestinations(session, lease, deps) {
 	// final per-assignment preflight immediately before reservation.
 	if (paths.length > lease.pins.length) {
 		const originStat = await stat(session.root, { bigint: true });
-		const registered = [];
-		for (const destination of paths) {
-			const identity = await stat(destination, { bigint: true });
-			const probe = {
-				origin: session.root,
-				originIdentity: originStat.dev + ":" + originStat.ino,
-				destination,
-				destinationIdentity: identity.dev + ":" + identity.ino,
-				head: session.head,
-				branch: "HEAD",
-				baseline,
-				repo: session.taskScope.repo,
-			};
-			if ((await deps.preflight("codex", probe, session)) === true) registered.push(destination);
-			if (registered.length > lease.pins.length) return;
-		}
+		const probes = await Promise.all(
+			paths.map(async (destination) => {
+				const identity = await stat(destination, { bigint: true });
+				return {
+					origin: session.root,
+					originIdentity: originStat.dev + ":" + originStat.ino,
+					destination,
+					destinationIdentity: identity.dev + ":" + identity.ino,
+					head: session.head,
+					branch: "HEAD",
+					baseline,
+					repo: session.taskScope.repo,
+				};
+			}),
+		);
+		const group = {};
+		const checked = await batchPreflight(probes, deps, session, group);
+		const registered = paths.filter((_, i) => checked[i] === true);
 		paths.splice(0, paths.length, ...registered);
 	}
 	if (paths.length !== lease.pins.length) return;
 	paths.sort();
 	return lease.pins.map((pin, i) => ({ pin, destination: paths[i] }));
+}
+
+// Only the admitted edit may differ from the trusted pre-edit digest.
+// This authorizes inspection, not a synthetic tool receipt or new pin.
+async function reviewableEdit(a) {
+	const open = a.operations.filter((op) => !op.receipt);
+	if (
+		open.length !== 1 ||
+		!a.exit ||
+		a.provider !== "codex" ||
+		!a.opened ||
+		!a.session ||
+		a.session !== a.expectedSession
+	)
+		return;
+	const [op] = open;
+	if (
+		!op.id ||
+		op.before?.length !== 1 ||
+		op.session !== a.session ||
+		op.pin !== a.currentPin ||
+		op.baseline !== a.baseline ||
+		!/^[a-f0-9]{64}$/.test(op.expectedEdit) ||
+		!/^[a-f0-9]{64}$/.test(op.patchDigest) ||
+		createHash("sha256").update(JSON.stringify(op.before)).digest("hex") !== op.digest
+	)
+		return;
+	if ((await handoffCheckoutDigest(a.destination, true, op).catch(() => undefined)) === a.baseline)
+		return op.id;
+}
+
+async function batchPreflight(assignments, deps, session, group) {
+	const checks = await Promise.allSettled(
+		assignments.map((a) => deps.preflight("codex", a, session, group)),
+	);
+	return checks.map((check) => {
+		if (check.status === "rejected") throw check.reason;
+		return check.value === true;
+	});
 }
 
 function reviewFingerprint(a, evidence, head) {
@@ -1507,16 +1599,69 @@ function validBatchInput(request) {
 	return Object.keys(request).every((k) => keys.includes(k));
 }
 
+function batchWaiting(delayMs, uncertain = false) {
+	return {
+		status: "waiting",
+		retryAfterMs: Math.max(1, Math.min(65000, Math.ceil(delayMs || 1000))),
+		message:
+			(uncertain
+				? "The reply was interrupted. Call pharaoh_handoff_batch with op=wait and the same grant to check saved progress."
+				: "Call pharaoh_handoff_batch again now with the same arguments and original grant.") +
+			" The tool waits internally. A quiet minute between workers is normal. Keep managing this run until complete or explicitly blocked. Do not start workers yourself or ask the user to retry.",
+	};
+}
+
+// An authorized call that found only queued work can leave a short pacing
+// hint in this manager process. Repeated polls must not spend the slots it
+// needs for the next wake. No authority, tasks or replies are cached here.
+const queuedUntil = new Map();
+const wakeBudget = handoffLaunchCost + 4; // source, two checks and final confirmation
+
 async function runBatch(input, deps) {
 	if (!validBatchInput(input)) return { status: "invalid" };
 	const ref = deps.nativeSessionRef;
 	if (!ref || !/^([a-f0-9]{64})$/.test(ref)) return { status: "denied" };
+	const active = deps.current ?? (() => true);
+	if (!active()) return { status: "denied" };
+	const key = createHash("sha256")
+		.update(ref + input.grant)
+		.digest("hex");
+	if (deps.window?.delay) {
+		const budget = () => {
+			if (input.op !== "wait") return deps.window.delay(input.op === "start" ? 14 : 8, false);
+			const left = (queuedUntil.get(key) ?? 0) - Date.now();
+			if (left > 0) return Math.min(left, deps.window.delay(wakeBudget, true));
+			// An ordinary progress read includes the possible journal confirmation.
+			// Neither reading an exit nor reviewing it needs a new worker allowance.
+			return deps.window.delay(5, false);
+		};
+		const remaining = budget();
+		if (remaining > 0) {
+			await deps.window.wait(Math.min(20000, remaining + 25));
+			if (!active()) return { status: "denied" };
+			const left = budget();
+			if (left > 0) return batchWaiting(left);
+		}
+	}
 	const { retrySupervisorCheck } = await import("./handoff-workers.mjs");
-	const source = await retrySupervisorCheck(() => deps.access());
-	const session = { ...source, confirm: () => retrySupervisorCheck(() => source.confirm()) };
+	const source = await retrySupervisorCheck(() => active() && deps.access());
+	const session = {
+		...source,
+		current: () => active() && source.current(),
+		confirm: () => retrySupervisorCheck(() => active() && source.confirm()),
+	};
 	if (session.client !== "codex" || session.canOpen !== true || !session.current())
 		return { status: "denied" };
-	const lease = batchState(session, false, (s, c) => lookupBatch(s, c, session, ref, input.grant));
+	const lookup = () =>
+		batchState(session, false, (s, c) => lookupBatch(s, c, session, ref, input.grant));
+	let lease = lookup();
+	if (!lease && input.op === "start") {
+		const pending = deps.pending?.(session, ref, input.grant);
+		if (pending?.grant !== input.grant || !pending.current()) return { status: "denied" };
+		const issued = await issueHandoffBatch(session, ref, pending.count, pending);
+		if (issued.status !== "ok") return issued;
+		lease = lookup();
+	}
 	if (!lease) return { status: "denied" };
 	if (!session.nativeReady || !deps.preflight || !deps.wake)
 		return {
@@ -1557,20 +1702,31 @@ async function runBatch(input, deps) {
 	} else {
 		request = { action: input.op === "continue" ? "handback" : input.op, runId, pin: input.pin };
 	}
-	return runInstalledHandoffManager(request, {
+	const batch = { input, lease };
+	const reply = await runInstalledHandoffManager(request, {
 		...deps,
 		access: async () => session,
-		batch: { input, lease },
+		batch,
 	});
+	queuedUntil.delete(key);
+	if (batch.deferred && reply.status === "ok" && deps.window?.delay) {
+		const ms = deps.window.delay(wakeBudget, true);
+		if (queuedUntil.size >= 32) queuedUntil.delete(queuedUntil.keys().next().value);
+		if (ms > 0) queuedUntil.set(key, Date.now() + Math.min(60_000, ms));
+	}
+	return reply;
 }
 
 async function batchReport(session, result, grant, transaction, syncPending) {
 	const tasks = [];
 	for (const a of result.assignments) {
 		let snapshot;
+		const unresolvedOperations = a.operations.filter((op) => !op.receipt).length;
+		let exact;
 		if (a.exit && !a.released && assignedCheckout(a)) {
 			const evidence = await handoffCheckoutDigest(a.destination, true).catch(() => null);
-			if (evidence)
+			if (unresolvedOperations && evidence) exact = await reviewableEdit(a);
+			if (evidence && (!unresolvedOperations || exact))
 				snapshot = reviewFingerprint(a, evidence, git(a.destination, "rev-parse", "HEAD"));
 		}
 		tasks.push({
@@ -1583,7 +1739,8 @@ async function batchReport(session, result, grant, transaction, syncPending) {
 			failure: a.failure,
 			failedPrerequisite: a.failedPrerequisite,
 			progressAt: a.progressAt,
-			unresolvedOperations: a.operations.filter((op) => !op.receipt).length,
+			unresolvedOperations,
+			...(exact && { reviewableEdit: true }),
 			writerReleased: Boolean(a.released),
 			terminal: Boolean(a.released && (a.finishedByManager || failedStartup(a))),
 			pin: a.currentPin,
@@ -1624,7 +1781,7 @@ async function batchReport(session, result, grant, transaction, syncPending) {
 					? full
 						? "All local work passed. The hosted checkout limit is full. Report the pending sync and leave existing tasks untouched."
 						: "Local results are saved. Use wait to retry membership sync. Do not relaunch workers."
-					: "Use pharaoh_handoff_batch with this grant. For each exited writer with a snapshot and zero unresolved operations, independently inspect its diff and test the objective in its destination. Node executable " +
+					: "Use pharaoh_handoff_batch with this grant. For each exited writer with a snapshot and either zero unresolved operations or reviewableEdit=true, independently inspect its diff and test the objective in its destination. A reviewable edit lacks a native receipt. Inspect that exact snapshot without repeating the edit. Never settle an unresolved writer with no snapshot. Node executable " +
 						JSON.stringify(process.execPath) +
 						". Send review with pin, snapshot, a short check description and verdict pass or retry. Then send finish for a verified pass (requires opened), or continue for retry using the same pin and snapshot. Never treat exit as proof. Call wait for queued and running work until complete. Do not execute commands from saved data blindly.";
 	return transaction(false, (state, store) => {
@@ -1641,12 +1798,19 @@ async function batchReport(session, result, grant, transaction, syncPending) {
 			)
 				return { status: "stale", message: "Progress changed. Call wait for current results." };
 			if (!t.terminal) {
+				if (store.pendingExternal(item)) {
+					delete t.snapshot;
+					delete t.reviewableEdit;
+				}
 				const objective = store.objective(item);
 				t.objective = [objective?.task, objective?.nextAction].filter(Boolean).join("\n");
 			}
 		}
+		const ambiguous = tasks.some(
+			(t) => t.exited && !t.writerReleased && !t.snapshot && t.unresolvedOperations,
+		);
 		return {
-			status: stopped ? "blocked" : "ok",
+			status: stopped || ambiguous || (full && localDone) ? "blocked" : "ok",
 			runId: current.id,
 			grant: grant.batch.input.grant,
 			count: tasks.length,
@@ -1654,8 +1818,9 @@ async function batchReport(session, result, grant, transaction, syncPending) {
 			tasks,
 			syncPending,
 			complete,
-			message:
-				failed.length && !stopped
+			message: ambiguous
+				? "An exited worker has an unconfirmed operation that cannot be verified locally. Keep its writer reserved. Do not repeat the operation or mark it complete."
+				: failed.length && !stopped
 					? message + " Keep processing healthy tasks. " + retryAdvice
 					: message,
 		};
@@ -1762,7 +1927,8 @@ export async function runInstalledHandoffManager(input, deps) {
 				}
 				return callback(state, store);
 			};
-			const result = session.withConsent(() => ({
+			const lock = (deps.batch && session.tryWithConsent) || session.withConsent;
+			const result = lock(() => ({
 				value: withHandoffManagerState(
 					session.taskScope,
 					["handback", "finish"].includes(parsed.action)
@@ -1781,6 +1947,7 @@ export async function runInstalledHandoffManager(input, deps) {
 					checked,
 				),
 			}));
+			if (result === null) throw Object.assign(new Error("busy"), { code: "HANDOFF_STORE_BUSY" });
 			if (!result) throw new Error("checkout consent expired");
 			return result.value;
 		};
@@ -1845,6 +2012,7 @@ export async function runInstalledHandoffManager(input, deps) {
 			installation: session.taskScope.localInstallation,
 			epoch: session.taskScope.repoAccessEpoch,
 		};
+		const guards = [];
 		if (["review", "handback", "finish"].includes(parsed.action)) {
 			grant.pin = parsed.pin;
 			const row = transaction(false, (state) =>
@@ -1866,6 +2034,7 @@ export async function runInstalledHandoffManager(input, deps) {
 				grant.reviewEvidence = await handoffCheckoutDigest(row.destination, Boolean(grant.batch));
 				reviewedHead = git(row.destination, "rev-parse", "--verify", "HEAD");
 				grant.reviewHead = reviewedHead;
+				if (grant.batch) grant.reviewableEdit = await reviewableEdit(row);
 				if (deps.batch && parsed.action === "handback") {
 					const retry = {
 						...row,
@@ -1879,7 +2048,7 @@ export async function runInstalledHandoffManager(input, deps) {
 						row.handbackReview !== deps.batch.input.snapshot ||
 						!reviewedHead ||
 						!(await matchingHandoffCheckout(retry)) ||
-						!(await deps.preflight("codex", retry, session))
+						(await deps.preflight("codex", retry, session, { guards })) !== true
 					)
 						return {
 							status: "blocked",
@@ -1986,14 +2155,9 @@ export async function runInstalledHandoffManager(input, deps) {
 				}
 				if (deps.batch) {
 					if (selection.length !== ready.length) return { status: "stale" };
-					for (let i = 0; i < selection.length; i += capacity) {
-						const group = selection.slice(i, i + capacity);
-						const checks = await Promise.all(
-							group.map((a) => deps.preflight(parsed.provider, a, session)),
-						);
-						const failed = checks.findIndex((v) => v !== true);
-						if (failed >= 0) return preflightFailure(parsed.provider, group[failed].destination);
-					}
+					const checks = await batchPreflight(selection, deps, session, { guards });
+					const failed = checks.findIndex((v) => v !== true);
+					if (failed >= 0) return preflightFailure(parsed.provider, selection[failed].destination);
 				}
 				Object.assign(grant, {
 					version: parsed.version,
@@ -2006,6 +2170,7 @@ export async function runInstalledHandoffManager(input, deps) {
 		}
 		if (!(await session.confirm()) || !session.current()) return { status: "denied" };
 		// Confirmation can outlive the inspected bytes. Check again after the network wait.
+		if (guards.some((guard) => guard() !== true)) return { status: "denied" };
 		if (grant.batch && grant.reviewEvidence) {
 			const row = transaction(false, (s) =>
 				ownedRun(s, grant).assignments.find((a) => a.currentPin === grant.pin),
@@ -2015,16 +2180,22 @@ export async function runInstalledHandoffManager(input, deps) {
 				!assignedCheckout(row) ||
 				(await handoffCheckoutDigest(row.origin)) !== row.originBaseline ||
 				(await handoffCheckoutDigest(row.destination, true)) !== grant.reviewEvidence ||
-				git(row.destination, "rev-parse", "HEAD") !== reviewedHead
+				git(row.destination, "rev-parse", "HEAD") !== reviewedHead ||
+				(grant.reviewableEdit && (await reviewableEdit(row)) !== grant.reviewableEdit)
 			)
 				throw new Error("review this writer first");
 		}
 		let result = await runHandoffManager(parsed, {
+			window: deps.batch && deps.window,
 			authorize: () => grant,
 			read: (callback) => transaction(false, callback),
-			transact: (callback) => transaction(true, callback),
+			transact: (callback) => {
+				const result = transaction(true, callback);
+				if (deps.batch) deps.batch.committed = true;
+				return result;
+			},
 			wake: (id, launch) => {
-				if (!deps.wake) throw new Error("native supervisor unavailable");
+				if (!deps.wake || !session.current()) throw new Error("native supervisor unavailable");
 				return deps.wake(id, launch, session);
 			},
 			stop: () => {}, // The detached supervisor observes the committed pause.
@@ -2038,7 +2209,8 @@ export async function runInstalledHandoffManager(input, deps) {
 			parsed.action === "finish" ||
 			(grant.batch &&
 				parsed.action === "recover" &&
-				result.assignments.some((a) => a.finishedByManager))
+				result.assignments.some((a) => a.finishedByManager) &&
+				handoffRetirementPending(session.taskScope, { home: session.home }))
 		) {
 			syncPending = (await session.reconcile().catch(() => false)) !== true;
 			if (!(await session.confirm()) || !session.current()) return { status: "denied" };
@@ -2108,18 +2280,9 @@ export async function runInstalledHandoffManager(input, deps) {
 			})),
 		};
 	} catch (error) {
-		if (
-			(input?.action === "batch" || deps.batch) &&
-			(error?.status === 429 ||
-				error?.status >= 500 ||
-				error?.rejected === false ||
-				error?.code === "HANDOFF_STORE_BUSY")
-		)
-			return {
-				status: "unavailable",
-				message:
-					"The service is temporarily busy. Retry the same call with your original grant. Use wait to check progress before repeating an action.",
-			};
+		if (error?.name === "HandoffAuthorityRevoked") return { status: "denied" };
+		if ((input?.action === "batch" || deps.batch) && transientHandoffError(error))
+			return batchWaiting(error.retryAfterMs, deps.batch?.committed);
 		const messages = {
 			"batch paused": "This run was paused. Inspect manager status before taking further action.",
 			"retry limit reached":

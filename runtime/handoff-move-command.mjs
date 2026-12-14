@@ -2,7 +2,7 @@ import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { projectHandoff } from "../project-memory/handoff-store.mjs";
 import * as api from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
@@ -115,6 +115,28 @@ export function createHandoffCatalogAccess(deps) {
 	return verifiedAccess(deps, true);
 }
 
+// One preflight group may overlap the exact same repository reads. A fresh
+// group is used for dispatch after discovery. No response survives a read,
+// and confirmation cannot join the initial read.
+async function readAuthority(group, phase, repo, credentials, request) {
+	const read = () => api.requestHandoffAuthority(repo, credentials, request);
+	if (!group) return read();
+	const { home, server, background, fetcher } = request;
+	const identity = { repo, credentials, home, server, background, fetcher };
+	const active = group[phase];
+	if (active) {
+		if (!isDeepStrictEqual(active.identity, identity) || !request.canSend()) unavailable();
+		return active.pending;
+	}
+	const pending = read();
+	group[phase] = { identity, pending };
+	try {
+		return await pending;
+	} finally {
+		delete group[phase];
+	}
+}
+
 function verifiedAccess(
 	{
 		analysis,
@@ -130,6 +152,8 @@ function verifiedAccess(
 		server,
 		fetcher,
 		rateClock,
+		launchId,
+		preflight,
 		background = false,
 	},
 	catalog,
@@ -171,10 +195,17 @@ function verifiedAccess(
 			fetcher,
 			home,
 			rateClock,
+			launchId,
 			background,
 			canSend: localCurrent,
 		};
-		const authority = await api.requestHandoffAuthority(checkout.repoSlug, credentials, request);
+		const authority = await readAuthority(
+			preflight,
+			"initial",
+			checkout.repoSlug,
+			credentials,
+			request,
+		);
 		const live = () => analysis.readHandoffCheckout(checkout, analyzer, AbortSignal.timeout(4000));
 		const first = live();
 		if (
@@ -211,7 +242,13 @@ function verifiedAccess(
 			const { taskScope, generation } = consent;
 			const confirm = async () => {
 				if (!valid()) return false;
-				const latest = await api.requestHandoffAuthority(checkout.repoSlug, credentials, request);
+				const latest = await readAuthority(
+					preflight,
+					"confirmation",
+					checkout.repoSlug,
+					credentials,
+					request,
+				);
 				return JSON.stringify(latest) === JSON.stringify(authority) && valid();
 			};
 			let mirrorFailure;
@@ -255,6 +292,7 @@ function verifiedAccess(
 				taskScope,
 				generation,
 				head: first.head,
+				pendingSignIn: () => credentials.runtime_session ?? credentials.project_memory_session,
 				canOpen: authority.canOpen,
 				current: valid,
 				confirm,

@@ -1,5 +1,5 @@
 /** Installed, on-device checkpoint commands. Only the verified repo slug goes to authority. */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -24,6 +24,7 @@ import {
 	initializeHandoffDraft,
 	legacyHandoffManifest,
 	localHandoffTaskIds,
+	nativeManagerLaunch,
 	nativeManagerRoute,
 	openHandoff,
 	reconcileLegacyHandoff,
@@ -33,11 +34,13 @@ import {
 	settleHandoffEdit,
 	withHandoffManagerState,
 } from "../project-memory/handoff-store.mjs";
-import { sessionLocalSensitivity } from "../project-memory/local.mjs";
+import { conversationMemoryBinding, sessionLocalSensitivity } from "../project-memory/local.mjs";
 import {
 	HandoffAuthorityRevoked,
+	handoffWindowDelay,
 	PilotError,
 	PROJECT_MEMORY_ORIGIN,
+	reserveHandoffLaunch,
 } from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
 import {
@@ -342,6 +345,21 @@ function installationFor(entry, origin, scope) {
 	return digest(["handoff-v1", entry, origin, scope]);
 }
 
+// A local turn can expire before its supervised worker exits. This lookup
+// can only require admission. It cannot grant access or authorize an edit.
+export async function assignedHandoffEditor(entry, origin, scope, options) {
+	if (!options.destination || !options.sessionRef) return false;
+	let installation = installationFor(entry, origin, scope);
+	if (scope.kind === "local") {
+		const { managerRouteHint } = await import("./handoff-workers.mjs");
+		const locator = await managerRouteHint(options.home, options.destination).catch(
+			() => undefined,
+		);
+		if (locator) installation = locator.installation;
+	}
+	return hasNativeManagerSession(installation, options);
+}
+
 function memoryAllowed(home, client) {
 	if (!["codex", "claude-code"].includes(client)) return false;
 	try {
@@ -360,6 +378,79 @@ function consentOwner(authority) {
 		authority.githubRepoId,
 		authority.repoAccessEpoch,
 	]);
+}
+
+// A pending request identifies an explicit native prompt. It cannot stand in
+// for a catalog grant. Its digest binds the caller, checkout and existing
+// consent to this sign-in without saving the prompt, reference or credential.
+const REQUEST_TTL = 5 * 60_000;
+function requestDigest(signIn, grant, ref, { count, expires }, { owner, generation }, source) {
+	if (!runtimeUuid(signIn)) return;
+	const { root, branch, head, repo, checkout, localInstallation } = source;
+	return createHmac("sha256", signIn)
+		.update(
+			JSON.stringify([
+				"handoff-request-v1",
+				grant,
+				ref,
+				count,
+				expires,
+				owner,
+				generation,
+				root,
+				branch,
+				head,
+				repo,
+				checkout,
+				localInstallation,
+			]),
+		)
+		.digest("hex");
+}
+
+// Two independent prompts fit the existing 512-byte consent record. Keep
+// the original slot readable and never evict a live request for a new one.
+function pendingRequests(record) {
+	const now = Date.now();
+	return [record.pending, record.pendingNext].filter(
+		(entry) =>
+			Number.isSafeInteger(entry?.expires) &&
+			entry.expires > now &&
+			entry.expires <= now + REQUEST_TTL &&
+			Number.isSafeInteger(entry.count) &&
+			entry.count >= 0 &&
+			entry.count <= 16 &&
+			typeof entry.digest === "string" &&
+			/^[a-f0-9]{64}$/.test(entry.digest),
+	);
+}
+
+function pendingBatch(session, ref, grant) {
+	const scope = session.taskScope;
+	const choice = choiceAt(session.home, scope.localInstallation, scope.checkout);
+	const authorized = () => {
+		const record = choice.read();
+		if (
+			session.client !== "codex" ||
+			!session.current() ||
+			!session.nativeReady ||
+			!session.canOpen ||
+			!activeChoice(record) ||
+			record.generation !== session.generation ||
+			record.owner !== consentOwner({ ...scope, actor: scope.actorId })
+		)
+			return;
+		const signIn = session.pendingSignIn?.();
+		const source = { ...scope, root: session.root, head: session.head };
+		return pendingRequests(record).find(
+			(entry) =>
+				entry.digest === requestDigest(signIn, grant, ref, entry, record, source) &&
+				entry.expires > Date.now(),
+		);
+	};
+	const pending = authorized();
+	if (pending)
+		return { grant, count: pending.count, current: () => authorized()?.digest === pending.digest };
 }
 
 function activeChoice(record) {
@@ -382,12 +473,12 @@ function enabled(choice, owner, generation) {
 }
 
 // Only null means lock contention. Refusals, invalidation and storage errors are final.
-async function retryBusyLock(deadline, attempt, budgetMs = 500) {
+async function retryBusyLock(deadline, attempt, budgetMs = 500, intervalMs = 15) {
 	const until = Math.min(deadline, performance.now() + budgetMs);
 	while (performance.now() < until) {
 		const result = attempt();
 		if (result !== null) return result;
-		await delay(15);
+		await delay(intervalMs);
 	}
 }
 
@@ -652,7 +743,9 @@ export async function runHandoff(input, options) {
 					status: "unavailable",
 					message: failure !== RETRY && current() ? failure : RETRY,
 				});
-	if (!checkout || !binding || !current() || !analysis?.handoffAuthority) return unavailable();
+	if (!checkout || !binding || !analysis?.handoffAuthority) return unavailable();
+	const beforeEdit = automaticEdit && input.hook_event_name === "PreToolUse";
+	if (!beforeEdit && !current()) return unavailable();
 	try {
 		const origin = new URL(configuredServer ?? PROJECT_MEMORY_ORIGIN).origin;
 		if (new URL(credentials?.sse_url).origin !== origin) return unavailable();
@@ -666,6 +759,12 @@ export async function runHandoff(input, options) {
 			client,
 			sessionRef: binding.sessionRef,
 		};
+		// Fail closed only for an exact supervised session. No early return,
+		// throttled check or lost write below can allow an untracked edit.
+		if (beforeEdit) {
+			if (hasNativeManagerSession(lookup, routeOptions)) options.managedEdit?.(false);
+			if (!current()) return unavailable();
+		}
 		if (interruption && !hasNativeManagerSession(lookup, routeOptions)) return;
 		const choice = choiceAt(home, localInstallation, checkout.worktreeId);
 		const saved = choice.read();
@@ -717,8 +816,114 @@ export async function runHandoff(input, options) {
 			return respond({ status: "consent_required", message: SETUP });
 		const signal = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
 		const background = request === undefined;
+		// A private locator can point to another installation. Only a matching
+		// assignment in its encrypted ledger can use reserved request capacity.
+		const lookupLaunch = () =>
+			nativeManagerLaunch(lookup, routeOptions, operation === "resume" ? request.pin : undefined);
+		let assigned =
+			(operation === "resume" && request.pin) || automaticEdit || interruption
+				? lookupLaunch()
+				: undefined;
+		if (assigned === null) {
+			assigned = await retryBusyLock(deadline, () => current() && lookupLaunch(), 12_000, 80);
+			if (!assigned || !current()) return unavailable();
+		}
+		const launchId = locator && assigned !== locator.launchId ? undefined : assigned;
+		if (launchId && automaticEdit) {
+			// The edit and receipt run as separate processes, possibly a
+			// window apart. Leave room for the confirmed supervisor exit.
+			const slots = beforeEdit ? 8 : 6;
+			while (!reserveHandoffLaunch({ home }, launchId, slots)) {
+				const wait = Math.max(15, handoffWindowDelay({ home, launchId }, slots, true));
+				if (performance.now() + wait >= deadline) return unavailable();
+				await delay(wait);
+				if (!current() || signal.aborted || !allowed() || lookupLaunch() !== launchId)
+					return unavailable();
+			}
+		}
+		// A branch switch during the very first access check must not move
+		// the native request to a different set of saved tasks.
+		const original =
+			intent?.kind === "manage"
+				? await analysis.readHandoffCheckout(checkout, analyzer, signal)
+				: undefined;
+		if (
+			intent?.kind === "manage" &&
+			(!runtimeUuid(input.session_id) ||
+				binding.client !== client ||
+				conversationMemoryBinding(client, input.session_id)?.sessionRef !== binding.sessionRef ||
+				!original?.branch ||
+				!FULL_HEAD.test(original.head) ||
+				original.worktreeId !== checkout.worktreeId)
+		)
+			return unavailable();
+		const sameOrigin = (at) =>
+			at?.worktreeId === checkout.worktreeId &&
+			at.branch === original?.branch &&
+			at.head === original?.head;
+		const deferRequest = async (error, prior = saved) => {
+			// A busy first read cannot enroll a checkout or switch owners.
+			if (
+				intent?.kind !== "manage" ||
+				!activeChoice(prior) ||
+				!(error instanceof PilotError) ||
+				![429, 503].includes(error.status) ||
+				!mayEdit ||
+				!current() ||
+				!allowed() ||
+				!protect()
+			)
+				return unavailable();
+			const expires = Math.min(expiresAt, Date.now() + REQUEST_TTL);
+			const signIn = credentials.runtime_session ?? credentials.project_memory_session;
+			if (!runtimeUuid(signIn) || !Number.isSafeInteger(expires) || expires <= Date.now())
+				return unavailable();
+			const at = await analysis.readHandoffCheckout(checkout, analyzer, signal);
+			if (!sameOrigin(at)) return unavailable();
+			const grant = randomBytes(24).toString("base64url");
+			const requested = { count: intent.count, expires };
+			const reply = await retryBusyLock(deadline, () =>
+				choice.update((write) => {
+					const record = choice.read();
+					if (
+						!activeChoice(record) ||
+						!current() ||
+						signal.aborted ||
+						!allowed() ||
+						record.generation !== prior.generation ||
+						record.owner !== prior.owner ||
+						expires <= Date.now()
+					)
+						return;
+					const retained = pendingRequests(record);
+					if (retained.length >= 2) return;
+					const digest = requestDigest(signIn, grant, binding.sessionRef, requested, record, {
+						localInstallation,
+						checkout: checkout.worktreeId,
+						root: checkout.root,
+						repo: checkout.repoSlug,
+						branch: at.branch,
+						head: at.head,
+					});
+					const [pending, pendingNext] = [...retained, { ...requested, digest }];
+					write({ ...record, pending, pendingNext });
+					return respond({
+						status: "waiting",
+						grant,
+						message: `Access checks are busy. Call pharaoh_handoff_batch now with ${JSON.stringify({ op: "start", grant })}. Repeat that call while waiting. No workers have started.`,
+					});
+				}),
+			);
+			return reply ?? unavailable();
+		};
+		const canRequest = () =>
+			!authorityRevoked &&
+			!signal.aborted &&
+			allowed() &&
+			current() &&
+			(!launchId || lookupLaunch() === launchId);
 		const authorize = async () => {
-			if (authorityRevoked || !allowed() || !current() || signal.aborted) return;
+			if (!canRequest()) return;
 			// The memory client normalizes transport failures and unusable replies to
 			// the same error. Only a failed fetch warrants connection advice.
 			let sent = false;
@@ -736,9 +941,10 @@ export async function runHandoff(input, options) {
 				return await analysis.handoffAuthority(checkout.repoSlug, credentials, {
 					fetcher,
 					home,
-					canSend: () => !signal.aborted && allowed() && current(),
+					canSend: canRequest,
 					server: configuredServer,
 					background,
+					launchId,
 					timeoutMs: Math.max(1, Math.floor(deadline - performance.now())),
 				});
 			} catch (error) {
@@ -755,17 +961,23 @@ export async function runHandoff(input, options) {
 		// A pinned prompt can race the supervisor's first session binding.
 		const retryAccess =
 			((operation === "resume" && request.pin) || automaticEdit) &&
-			(locator || hasNativeManagerSession(lookup, routeOptions));
-		const authority = retryAccess
-			? await (routes ?? (await import("./handoff-workers.mjs"))).retrySupervisorCheck(
-					authorize,
-					deadline,
-				)
-			: await authorize();
+			(launchId || hasNativeManagerSession(lookup, routeOptions));
+		let authority;
+		try {
+			authority = retryAccess
+				? await (routes ?? (await import("./handoff-workers.mjs"))).retrySupervisorCheck(
+						authorize,
+						deadline,
+					)
+				: await authorize();
+		} catch (error) {
+			return await deferRequest(error);
+		}
 		if (!authority || !current() || signal.aborted) return unavailable();
 		const live = await analysis.readHandoffCheckout(checkout, analyzer, signal);
 		if (
 			!live ||
+			(original && !sameOrigin(live)) ||
 			(!live.branch && !FULL_HEAD.test(live.head)) ||
 			live.worktreeId !== checkout.worktreeId ||
 			!current() ||
@@ -851,13 +1063,17 @@ export async function runHandoff(input, options) {
 				? routes.verifiedManagerRoute(taskScope, routeOptions, locator, record?.generation)
 				: nativeManagerRoute(taskScope, routeOptions);
 		let route = routeForHook();
+		if (launchId && route?.launchId !== launchId) return unavailable();
 		if (route) {
 			const starting = route.status === "starting" && operation === "resume" && request.pin;
 			if ((!starting && route.status !== "bound") || authority.canOpen !== true || !mayEdit)
 				return unavailable();
-			const { retrySupervisorCheck, handoffCheckoutDigest, matchingHandoffCheckout } = await import(
-				"./handoff-workers.mjs"
-			);
+			const {
+				retrySupervisorCheck,
+				handoffCheckoutDigest,
+				matchingHandoffCheckout,
+				expectedManagedEdit,
+			} = await import("./handoff-workers.mjs");
 			// The supervisor authenticates thread.started while the prompt hook
 			// starts. Overlap the second live check with waiting for that exact
 			// session. Neither alone can authorize delivery or an edit.
@@ -869,7 +1085,7 @@ export async function runHandoff(input, options) {
 								const next = routeForHook();
 								return next?.status === "starting" ? null : next;
 							},
-							8000,
+							12_000,
 						)
 					: route,
 				retrySupervisorCheck(() => confirm(true, live.head), deadline),
@@ -1030,14 +1246,27 @@ export async function runHandoff(input, options) {
 				handoffCheckoutDigest(checkout.root),
 			]);
 			if (originBaseline !== route.originBaseline) return unavailable();
-			await mutate(({ a, apply }) => {
+			const expectedEdit =
+				!isPost && patchDigest && input.tool_name === "apply_patch"
+					? await expectedManagedEdit(
+							checkout.root,
+							input.cwd,
+							input.tool_input.command,
+							fingerprints,
+						).catch(() => undefined)
+					: undefined;
+			const admitted = await mutate(({ a, apply }) => {
 				const op = a.operations.find((row) => row.id === operationId);
 				if (!isPost) {
 					if (op) return;
 					if (baseline !== a.baseline) throw new Error("managed checkout changed");
 					apply("admit", { operationId, digest: digest(fingerprints) });
-					Object.assign(a.operations.at(-1), { before: fingerprints, patchDigest });
-					return;
+					Object.assign(a.operations.at(-1), {
+						before: fingerprints,
+						patchDigest,
+						...(expectedEdit && { expectedEdit }),
+					});
+					return true;
 				}
 				if (
 					!op ||
@@ -1089,6 +1318,7 @@ export async function runHandoff(input, options) {
 				);
 				delete op.before;
 			});
+			if (beforeEdit && admitted === true && currentManaged()) options.managedEdit?.(true);
 			return;
 		}
 		if (interruption) return;
@@ -1166,12 +1396,15 @@ export async function runHandoff(input, options) {
 				reconcile: () => mirror({ afterConfirmedWrite: true }),
 			});
 			if (intent?.kind === "manage") {
-				if (!runtimeUuid(input.session_id)) return unavailable();
 				if (!authority.canOpen)
 					return respond({ status: "denied", message: "Trial and Pro can manage saved tasks." });
 				const { issueHandoffBatch } = await import("./handoff-manager.mjs");
-				const grant = await issueHandoffBatch(await access(), binding.sessionRef, intent.count);
-				return valid() ? respond(grant) : unavailable();
+				try {
+					const grant = await issueHandoffBatch(await access(), binding.sessionRef, intent.count);
+					return valid() ? respond(grant) : unavailable();
+				} catch (error) {
+					return await deferRequest(error, record);
+				}
 			}
 			return respond(
 				operation === "manager"
@@ -2161,7 +2394,10 @@ export async function runHandoff(input, options) {
 }
 
 /** All installed surfaces use the same fresh account and checkout authority. */
-export async function runAuthorizedHandoffManager(input, { access, rootIntent, nativeSessionRef }) {
+export async function runAuthorizedHandoffManager(
+	input,
+	{ access, rootIntent, nativeSessionRef, current, home },
+) {
 	const request = structuredClone(input);
 	const { isDeepStrictEqual } = await import("node:util");
 	if (request?.action === "batch") {
@@ -2182,7 +2418,9 @@ export async function runAuthorizedHandoffManager(input, { access, rootIntent, n
 	const { productionManagerServices } = await import("./handoff-workers.mjs");
 	return runInstalledHandoffManager(request, {
 		access,
-		...productionManagerServices(),
+		...productionManagerServices(home),
+		pending: pendingBatch,
+		current,
 		nativeSessionRef,
 	});
 }

@@ -50,19 +50,12 @@ it("verifies the project and registered hooks independently for a release host",
 	expect(trustedHandoffProject("codex", dest + "-other", home)).toBe(false);
 	expect(trustedHandoffDestination("codex", dest, home)).toBe(false);
 });
-async function workerCheckout() {
-	const { temporaryHome } = await import("./fixtures/handoff-install.js");
-	const root = temporaryHome(),
-		origin = join(root, "origin"),
-		destination = join(root, "isolated");
-	const git = (...args: string[]) =>
-		execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
-	git("init", "-q", "-b", "main", origin);
-	writeFileSync(join(origin, "file"), "original");
-	git("-C", origin, "add", "file");
+const git = (...args: string[]) =>
+	execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
+function commit(root: string, ...args: string[]) {
 	git(
 		"-C",
-		origin,
+		root,
 		"-c",
 		"user.name=Fixture",
 		"-c",
@@ -70,10 +63,27 @@ async function workerCheckout() {
 		"-c",
 		"commit.gpgsign=false",
 		"commit",
-		"-qm",
-		"fixture",
+		...args,
 	);
+}
+
+function linkedCheckout(origin: string, destination: string, file?: [string, string]) {
+	git("init", "-q", "-b", "main", origin);
+	if (file) {
+		writeFileSync(join(origin, file[0]), file[1]);
+		git("-C", origin, "add", file[0]);
+	}
+	commit(origin, "--allow-empty", "-qm", "fixture");
 	git("-C", origin, "worktree", "add", "--quiet", "--detach", destination);
+	return git("-C", origin, "rev-parse", "HEAD");
+}
+
+async function workerCheckout() {
+	const { temporaryHome } = await import("./fixtures/handoff-install.js");
+	const root = temporaryHome(),
+		origin = join(root, "origin"),
+		destination = join(root, "isolated");
+	const head = linkedCheckout(origin, destination, ["file", "original"]);
 	const identity = statSync(destination, { bigint: true });
 	const assignment = {
 		pin,
@@ -81,11 +91,11 @@ async function workerCheckout() {
 		destination,
 		origin,
 		branch: "HEAD",
-		head: git("-C", origin, "rev-parse", "HEAD"),
+		head,
 		baseline: await handoffCheckoutDigest(origin),
 		destinationIdentity: identity.dev + ":" + identity.ino,
 	};
-	return { root, origin, destination, git, assignment };
+	return { root, origin, destination, assignment };
 }
 
 it("checks the reviewed destination and the unchanged origin independently on continuation", async () => {
@@ -105,21 +115,8 @@ it("checks the reviewed destination and the unchanged origin independently on co
 });
 
 it("only accepts a continued worker on the exact reviewed commit", async () => {
-	const { git, assignment, origin, destination } = await workerCheckout();
-	git(
-		"-C",
-		destination,
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=fixture@example.invalid",
-		"-c",
-		"commit.gpgsign=false",
-		"commit",
-		"--allow-empty",
-		"-qm",
-		"Fictional first attempt",
-	);
+	const { assignment, origin, destination } = await workerCheckout();
+	commit(destination, "--allow-empty", "-qm", "Fictional first attempt");
 	const continued = {
 		...assignment,
 		originBaseline: assignment.baseline,
@@ -137,23 +134,10 @@ it("only accepts a continued worker on the exact reviewed commit", async () => {
 });
 
 it("treats an amended root as no local commit evidence but reports a real Git failure", async () => {
-	const { git, assignment, destination } = await workerCheckout();
+	const { assignment, destination } = await workerCheckout();
 	expect(observedLocalCommit(assignment, assignment.head)).toBeUndefined();
 	writeFileSync(join(destination, "file"), "amended");
-	git(
-		"-C",
-		destination,
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=fixture@example.invalid",
-		"-c",
-		"commit.gpgsign=false",
-		"commit",
-		"--amend",
-		"-qam",
-		"amended",
-	);
+	commit(destination, "--amend", "-qam", "amended");
 	const tip = git("-C", destination, "rev-parse", "HEAD");
 	expect(tip).not.toBe(assignment.head);
 	const observed = {
@@ -466,28 +450,8 @@ it.each([
 	try {
 		const destination = join(root, "willow");
 		const origin = join(root, "origin");
-		execFileSync("git", ["init", "--quiet", origin]);
-		writeFileSync(join(origin, "fixture.txt"), "made-up data");
-		execFileSync("git", ["-C", origin, "add", "fixture.txt"]);
-		execFileSync("git", [
-			"-C",
-			origin,
-			"-c",
-			"user.name=Fixture",
-			"-c",
-			"user.email=fixture@example.invalid",
-			"-c",
-			"commit.gpgsign=false",
-			"commit",
-			"--allow-empty",
-			"-qm",
-			"fixture",
-		]);
-		execFileSync("git", ["-C", origin, "worktree", "add", "--quiet", "--detach", destination]);
+		const head = linkedCheckout(origin, destination, ["fixture.txt", "made-up data"]);
 		const baseline = await handoffCheckoutDigest(origin);
-		const head = execFileSync("git", ["-C", origin, "rev-parse", "HEAD"], {
-			encoding: "utf8",
-		}).trim();
 		const binDirectory = join(root, "clients");
 		mkdirSync(binDirectory);
 		const verifiedExecutable = join(binDirectory, provider);
@@ -562,25 +526,7 @@ it("a detached supervisor completes after coordinator death and ignores a repeat
 	try {
 		const origin = join(root, "source");
 		const destination = join(root, "willow");
-		execFileSync("git", ["init", "--quiet", origin]);
-		execFileSync("git", [
-			"-C",
-			origin,
-			"-c",
-			"user.name=Fixture",
-			"-c",
-			"user.email=fixture@example.invalid",
-			"-c",
-			"commit.gpgsign=false",
-			"commit",
-			"--allow-empty",
-			"-qm",
-			"fixture",
-		]);
-		execFileSync("git", ["-C", origin, "worktree", "add", "--quiet", "--detach", destination]);
-		const head = execFileSync("git", ["-C", origin, "rev-parse", "HEAD"], {
-			encoding: "utf8",
-		}).trim();
+		const head = linkedCheckout(origin, destination);
 		const assignment = {
 			origin,
 			destination,
@@ -683,6 +629,7 @@ async function installedWorker(
 ) {
 	const local = scenario === "local";
 	const delayed = scenario === "delayed binding";
+	const checkRefusal = client === "codex" && scenario === "global";
 	const refresh = scenario === "refresh" || scenario === "outage";
 	const { buildHookHost, handoffFixtureAnalyzer } = await import("./fixtures/memory-runtime.js");
 	const { temporaryHome } = await import("./fixtures/handoff-install.js");
@@ -713,25 +660,8 @@ async function installedWorker(
 	}
 	const root = join(home, "fictional-root"),
 		dest = join(home, "fictional-destination");
-	const git = (...args: string[]) =>
-		execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" });
-	git("init", "-q", "-b", "main", root);
+	linkedCheckout(root, dest);
 	git("-C", root, "remote", "add", "origin", "https://github.com/example/handoff-fixture.git");
-	git(
-		"-C",
-		root,
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=fixture@example.invalid",
-		"-c",
-		"commit.gpgsign=false",
-		"commit",
-		"--allow-empty",
-		"-qm",
-		"fictional baseline",
-	);
-	git("-C", root, "worktree", "add", "--quiet", "--detach", dest);
 	if (local) {
 		writeFileSync(join(root, ".git/info/exclude"), ".claude/\n");
 		for (const folder of [root, dest]) {
@@ -776,8 +706,36 @@ async function installedWorker(
 			const {handoffReleaseHost}=await import(${JSON.stringify(pathToFileURL(join(dist, "local-host.js")).href)});
 			const release=handoffReleaseHost();
 			const input=editing?JSON.parse(args[1]):{cwd:process.cwd(),session_id,turn_id:"made-up-turn",prompt_id:"made-up-turn",hook_event_name:"UserPromptSubmit",prompt:args.at(-1)};
-			const open=()=>runHook(client,async()=>release.analysis,{handoffFetch:release.fetcher,home:process.env.HOME,env:{},argv:${JSON.stringify(local ? ["--install-scope", "local", "--install-root", dest] : [])},readInput:async()=>input});
-			if(editing){await open();return;}
+			const open=(handoffFetch=release.fetcher)=>runHook(client,async()=>release.analysis,{handoffFetch,home:process.env.HOME,env:{},argv:${JSON.stringify(local ? ["--install-scope", "local", "--install-root", dest] : [])},readInput:async()=>input});
+			if(editing){
+				if(${checkRefusal}){
+					const decision=async(fetcher)=> (await open(fetcher))?.hookSpecificOutput?.permissionDecision;
+					const refused=await decision(async()=>new Response(null,{status:404}));
+					// The assigned session is still running when its five-minute turn grant expires.
+					const now=Date.now;
+					Date.now=()=>now()+6*60000;
+					const expired=await decision();
+					const root=input.cwd;
+					input.cwd=require("node:path").join(root,"d/".repeat(36));
+					fs.mkdirSync(input.cwd,{recursive:true});
+					const {resolveFeedCheckout}=await import(${JSON.stringify(pathToFileURL(join(installed, "runtime/feed-identity.mjs")).href)});
+					const walked=resolveFeedCheckout(input.cwd);
+					const resolved=release.analysis.resolveLocalCheckout(input.cwd,release.analysis.installedLocalAnalyzer().reader).checkout?.root===root;
+					const deep=await decision();
+					delete input.turn_id;
+					const missing=await decision();
+					const tool=input.tool_input;
+					delete input.tool_input;
+					const malformed=await decision();
+					input.tool_input=tool;
+					input.session_id=require("node:crypto").randomUUID();
+					const unrelated=await decision();
+					fs.writeFileSync(${JSON.stringify(marker + "-refusal")},JSON.stringify({refused,expired,walked,resolved,deep,missing,malformed,unrelated}));
+					return;
+				}
+				if((await open())?.hookSpecificOutput?.permissionDecision==="deny") throw Error("edit not admitted");
+				return;
+			}
 			if (${local}) {
 				const dir=${JSON.stringify(join(home, ".pharaoh/project-memory-client/handoff-v1"))};
 				const file=require("node:path").join(dir,fs.readdirSync(dir).find(n=>n.startsWith("route-")));
@@ -790,12 +748,18 @@ async function installedWorker(
 			const result=await open();
 			const outcome=JSON.parse(result?.hookSpecificOutput?.additionalContext || "null");
 			fs.writeFileSync(${JSON.stringify(marker + "-opened")},outcome?.status==="available"?"opened":outcome?.status==="unavailable"?"unavailable":"missing");
-			if(${delayed}&&outcome?.status==="available"){
+			if(${delayed || checkRefusal}&&outcome?.status==="available"){
 				// Native hooks run in separate processes. Give each its actual process deadline.
 				const edit=()=>require("node:child_process").execFileSync(process.execPath,[__filename,"--fixture-hook",JSON.stringify(input)],{timeout:9000});
+				if(${delayed}){
+					input.cwd=require("node:path").join(input.cwd,"d/".repeat(36));
+					fs.mkdirSync(input.cwd,{recursive:true});
+					process.chdir(input.cwd);
+				}
 				delete input.prompt;
 				Object.assign(input,{hook_event_name:"PreToolUse", tool_name:"apply_patch", tool_use_id:"fictional-patch",tool_input:{command:"*** Begin Patch\\n*** Add File: target.ts\\n+export const example = 1;\\n*** End Patch"}});
 				edit();
+				if(${checkRefusal}) return;
 				fs.writeFileSync("target.ts","export const example = 1;\\n");
 				Object.assign(input,{hook_event_name:"PostToolUse",tool_response:"Success. Updated the following files:\\nA target.ts"});
 				edit();
@@ -814,7 +778,7 @@ async function installedWorker(
 		JSON.stringify({
 			access_token: "fixture-access",
 			refresh_token: "fixture-refresh",
-			expires_at: new Date(Date.now() + 300000).toISOString(),
+			expires_at: new Date(Date.now() + (checkRefusal ? 600000 : 300000)).toISOString(),
 			sse_url: "https://mcp.pharaoh.so/sse",
 		}),
 		{ mode: 0o600 },
@@ -828,7 +792,7 @@ async function installedWorker(
 		`
 		import {handoffReleaseHost as actual} from "./fixture-release.js";
         import {existsSync,writeFileSync} from "node:fs";
-        if (process.argv[2] === "handoff" && process.argv[3] === "--supervise" && ${scenario === "outage"}) {
+        if (process.argv[2] === "handoff" && process.argv[3] === "--supervise") {
             process.once("exit", () => writeFileSync(${JSON.stringify(marker + "-supervisor-exited")}, "exited"));
         }
 		export * from "./fixture-release.js";
@@ -860,7 +824,7 @@ async function installedWorker(
 		import {saveHandoff} from ${moduleUrl("project-memory/handoff-store.mjs")};
 		import {readFileSync,writeFileSync} from "node:fs";
 		const client=${JSON.stringify(client)}, home=${JSON.stringify(home)};
-		const access=createHandoffCatalogAccess({...handoffReleaseHost(),client});
+		const access=createHandoffCatalogAccess({...handoffReleaseHost(),client,rateClock:()=>Date.now()+Number(process.argv[2])});
 		let request;
 		const path=${JSON.stringify(join(home, "fixture-selection.json"))};
 		if(process.argv[1]==="prepare"){
@@ -875,18 +839,26 @@ async function installedWorker(
 		const result=await runAuthorizedHandoffManager(request,{access,rootIntent:()=>request});
 		console.log(JSON.stringify(result));
 	`;
+	// Trust review, live dispatch, and the later operator checks occur in
+	// distinct windows. The complete supervisor and all installed hook
+	// processes share the real dispatch window, including injected retries.
+	let inspection = -1;
 	const invoke = (action: string) =>
 		JSON.parse(
-			execFileSync(process.execPath, ["--input-type=module", "-e", runner, action], {
-				cwd: root,
-				env: {
-					HOME: home,
-					PATH: dirname(process.execPath) + ":/usr/bin:/bin",
-					...(delayed && { CODEX_HOME: join(home, ".codex") }),
+			execFileSync(
+				process.execPath,
+				["--input-type=module", "-e", runner, action, String(61000 * inspection++)],
+				{
+					cwd: root,
+					env: {
+						HOME: home,
+						PATH: dirname(process.execPath) + ":/usr/bin:/bin",
+						...(delayed && { CODEX_HOME: join(home, ".codex") }),
+					},
+					encoding: "utf8",
+					timeout: 10000,
 				},
-				encoding: "utf8",
-				timeout: 10000,
-			}),
+			),
 		);
 	expect(invoke("prepare").status).toBe("unavailable");
 	expect(existsSync(marker)).toBe(false);
@@ -968,6 +940,12 @@ async function installedWorker(
 		interval: 100,
 	});
 	expect(readFileSync(marker + "-opened", "utf8")).toBe("opened");
+	if (scenario !== "outage") {
+		await vi.waitFor(() => expect(existsSync(marker + "-supervisor-exited")).toBe(true), {
+			timeout: 16000,
+			interval: 100,
+		});
+	}
 	if (scenario === "outage") {
 		const pending = () =>
 			readdirSync(join(home, ".pharaoh", "project-memory-client", "handoff-v1")).find((n) =>
@@ -996,6 +974,16 @@ async function installedWorker(
 		expect(readFileSync(file, "utf8")).toBe(JSON.stringify("invalid"));
 		writeFileSync(file, sealed);
 	}
+	if (checkRefusal)
+		expect(JSON.parse(readFileSync(marker + "-refusal", "utf8"))).toEqual({
+			refused: "deny",
+			expired: "deny",
+			walked: null,
+			resolved: true,
+			deep: "deny",
+			missing: "deny",
+			malformed: "deny",
+		});
 	await vi.waitFor(
 		() =>
 			expect(invoke("status")).toMatchObject({
