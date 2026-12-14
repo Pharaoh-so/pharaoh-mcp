@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.128] - 2026-12-14 (prepared)
+## [0.3.129] - 2026-12-14 (prepared)
+
+### Changed
+- Updated `project-memory/handoff-store.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `runtime/handoff-manager.mjs`, `runtime/handoff-move-command.d.mts`, `runtime/handoff-move-command.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `runtime/handoff.d.mts`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`, `src/local-host.ts`, `src/handoff-tools.ts`.
+
+## [0.3.128] - 2026-12-14
 
 ### Changed
 - Updated `project-memory/handoff-store.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`.
