@@ -113,6 +113,13 @@ const unavailable = () => ({
 	message: "Check your Pharaoh sign-in and the current checkout, then try again.",
 });
 
+export function readOnlyTask(request) {
+	return (
+		["list", "detail", "select"].includes(request.action) ||
+		(request.action === "delete" && !request.confirmation)
+	);
+}
+
 /** Fresh authority per request. No network calls while the consent or catalog lock is held. */
 export async function runHandoffTasks(
 	input,
@@ -129,9 +136,7 @@ export async function runHandoffTasks(
 		if (!current()) return unavailable();
 		const session = await access();
 		const enabled = () => current() && session.current();
-		const readOnly =
-			["list", "detail", "select"].includes(request.action) ||
-			(request.action === "delete" && !request.confirmation);
+		const readOnly = readOnlyTask(request);
 		if (!enabled() || (!readOnly && !(await session.confirm()))) return unavailable();
 		const evaluate = (query) =>
 			session.withConsent(

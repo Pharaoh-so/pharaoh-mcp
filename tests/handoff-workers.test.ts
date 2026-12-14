@@ -1,5 +1,7 @@
+import * as processes from "node:child_process";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import {
 	chmodSync,
 	copyFileSync,
@@ -16,7 +18,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -25,6 +27,7 @@ import {
 	firstCodexSession,
 	handoffCheckoutDigest,
 	matchingHandoffCheckout,
+	nativeExecutable,
 	observedLocalCommit,
 	standaloneCodexExecutable,
 	superviseHandoffWorker,
@@ -36,8 +39,12 @@ import {
 	trustedHandoffProject,
 } from "../src/local-host.js";
 
+import { temporaryHome } from "./fixtures/handoff-install.js";
+
+vi.mock("node:fs", async (load) => ({ ...(await load<object>()) }));
+vi.mock("node:child_process", async (load) => ({ ...(await load<object>()) }));
+
 it("verifies the project and registered hooks independently for a release host", async () => {
-	const { temporaryHome } = await import("./fixtures/handoff-install.js");
 	const home = temporaryHome(),
 		dest = join(home, "work");
 	expect(handoffReleaseHost().analysis).toHaveProperty("readHandoffCheckout");
@@ -54,18 +61,8 @@ it("verifies the project and registered hooks independently for a release host",
 const git = (...args: string[]) =>
 	execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
 function commit(root: string, ...args: string[]) {
-	git(
-		"-C",
-		root,
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=fixture@example.invalid",
-		"-c",
-		"commit.gpgsign=false",
-		"commit",
-		...args,
-	);
+	const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+	git("-C", root, ...author, "-c", "commit.gpgsign=false", "commit", ...args);
 }
 
 function linkedCheckout(origin: string, destination: string, file?: [string, string]) {
@@ -80,7 +77,6 @@ function linkedCheckout(origin: string, destination: string, file?: [string, str
 }
 
 async function workerCheckout() {
-	const { temporaryHome } = await import("./fixtures/handoff-install.js");
 	const root = temporaryHome(),
 		origin = join(root, "origin"),
 		destination = join(root, "isolated");
@@ -511,19 +507,97 @@ it.each([
 	["0.177.3-aarch64-apple-darwin-extra/bin/codex", false],
 	["../other/0.177.3-aarch64-apple-darwin/bin/codex", false],
 ] as const)("checks the resolved standalone installation %s", (suffix, valid) => {
-	const home = realpathSync(mkdtempSync(join(tmpdir(), "fictional-native-")));
+	const home = temporaryHome();
+	const executable = join(home, ".codex/packages/standalone/releases", suffix);
+	mkdirSync(join(executable, ".."), { recursive: true });
+	writeFileSync(executable, "fictional", { mode: 0o755 });
+	const binDirectory = join(home, ".local/bin");
+	mkdirSync(binDirectory, { recursive: true });
+	symlinkSync(executable, join(binDirectory, "codex"));
+	expect(standaloneCodexExecutable(home, "darwin", "arm64")).toEqual(
+		valid ? { binDirectory, verifiedExecutable: executable } : undefined,
+	);
+});
+
+const bin = dirname(process.execPath);
+const prefix = dirname(bin);
+const home = "/fixture-home";
+const app = "/Applications/Codex.app/Contents/Resources/codex";
+const standalone = join(
+	home,
+	".codex/packages/standalone/releases/0.177.3-aarch64-apple-darwin/bin/codex",
+);
+const claude = join(home, ".local/share/claude/versions/1.2.3");
+const npm = join(prefix, "lib/node_modules/@openai/codex/bin/codex.js");
+it.each([
+	[join(home, ".local/bin/codex"), standalone, home],
+	[app, app, "/"],
+	[join(bin, "codex"), npm, "/"],
+	[join(bin, "codex"), npm, prefix],
+	[join(home, ".local/bin/claude"), claude, home],
+])("checks the full resolved installation %s → %s through %s", (command, executable, anchor) => {
+	vi.stubEnv("HOME", anchor === prefix ? prefix : home);
+	const resolve = () =>
+		executable === standalone
+			? standaloneCodexExecutable(home, "darwin", "arm64")
+			: nativeExecutable(executable === claude ? "claude-code" : "codex", "darwin");
+	let target = executable;
+	const paths = vi.spyOn(fs, "realpathSync").mockImplementation(((path: string) => {
+		if (path === command) return target;
+		if (path === anchor) return path;
+		throw Error("No other fixture candidate");
+	}) as typeof realpathSync);
+	let unsafe = "";
+	let foreign = false;
+	const metadata = { gid: 0, mode: 0o775, ino: 1 };
+	const stats = vi.spyOn(fs, "statSync").mockImplementation(((path: string) => ({
+		isFile: () => path === target,
+		isDirectory: () => path !== target,
+		...metadata,
+		uid: path === unsafe && foreign ? (process.getuid?.() ?? 0) + 1 : 0,
+		mode: path === unsafe && !foreign ? metadata.mode : 0o755,
+	})) as unknown as typeof statSync);
 	try {
-		const executable = join(home, ".codex/packages/standalone/releases", suffix);
-		mkdirSync(join(executable, ".."), { recursive: true });
-		writeFileSync(executable, "fictional", { mode: 0o755 });
-		const binDirectory = join(home, ".local/bin");
-		mkdirSync(binDirectory, { recursive: true });
-		symlinkSync(executable, join(binDirectory, "codex"));
-		expect(standaloneCodexExecutable(home, "darwin", "arm64")).toEqual(
-			valid ? { binDirectory, verifiedExecutable: executable } : undefined,
-		);
+		expect(resolve()).toEqual({
+			binDirectory: dirname(command),
+			verifiedExecutable: executable,
+			...(command === app && { currentExecutable: expect.any(Function) }),
+		});
+		target += "-wrong";
+		expect(resolve()).toBeUndefined();
+		target = executable;
+		for (unsafe = executable; ; unsafe = dirname(unsafe)) {
+			foreign = false;
+			expect(resolve(), `writable ${unsafe}`).toBeUndefined();
+			foreign = true;
+			expect(resolve(), `foreign ${unsafe}`).toBeUndefined();
+			if (unsafe === anchor) break;
+			expect(dirname(unsafe)).not.toBe(unsafe);
+		}
+		if (command === app) {
+			unsafe = "/Applications";
+			foreign = false;
+			metadata.gid = 80;
+			const installed = resolve();
+			expect(installed?.verifiedExecutable).toBe(app);
+			expect(installed?.currentExecutable?.()).toBe(true);
+			const opened = statSync(app, { bigint: true });
+			expect(installed?.currentExecutable?.(opened)).toBe(true);
+			expect(installed?.currentExecutable?.({ ...opened, ino: 0n })).toBe(false);
+			expect(nativeExecutable("codex", "linux")).toBeUndefined();
+			metadata.mode = 0o777;
+			expect(resolve()).toBeUndefined();
+			expect(installed?.currentExecutable?.()).toBe(false);
+			metadata.mode = 0o775;
+			metadata.ino++;
+			expect(installed?.currentExecutable?.()).toBe(false);
+			unsafe = "/Applications/Codex.app";
+			expect(resolve()).toBeUndefined();
+		}
 	} finally {
-		rmSync(home, { recursive: true, force: true });
+		stats.mockRestore();
+		paths.mockRestore();
+		vi.unstubAllEnvs();
 	}
 });
 
@@ -566,8 +640,15 @@ it.each([
 	"claude",
 	"codex",
 ])("supervises a disposable %s executable and records its observed exit", async (provider) => {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "fictional-worker-")));
+	// Stage in the checkout's private fixture, outside shared temporary directories.
+	const root = realpathSync(mkdtempSync(join(process.cwd(), ".fictional-worker-")));
+	const users = join(root, "Users");
+	const home = join(users, "fixture");
+	vi.stubEnv("HOME", home);
 	try {
+		writeFileSync(join(root, "package.json"), '{"type":"commonjs"}');
+		mkdirSync(users, { mode: 0o755 });
+		mkdirSync(home, { mode: 0o700 });
 		const destination = join(root, "willow");
 		const origin = join(root, "origin");
 		const head = linkedCheckout(origin, destination, ["fixture.txt", "made-up data"]);
@@ -584,14 +665,11 @@ descendant.unref();process.exitCode = 7;\n`,
 			{ mode: 0o700 },
 		);
 		let exit: unknown;
+		const currentExecutable = vi.fn(() => true);
+		const flags = { trustedCheckout: true, hooksVerified: true, currentExecutable };
 		const service = {
 			claim: async () => ({ provider, pin, destination, origin, baseline, head, branch: "HEAD" }),
-			verifyInstallation: async () => ({
-				trustedCheckout: true,
-				hooksVerified: true,
-				binDirectory,
-				verifiedExecutable,
-			}),
+			verifyInstallation: async () => ({ ...flags, binDirectory, verifiedExecutable }),
 			verifyBaseline: async () => true,
 			expectSession: async () => true,
 			admitSpawn: async () => true,
@@ -602,33 +680,71 @@ descendant.unref();process.exitCode = 7;\n`,
 			},
 		};
 		const signal = new AbortController().signal;
-		await expect(
-			superviseHandoffWorker(
-				"fictional",
-				{ ...service, verifyBaseline: async () => false },
-				signal,
-			),
-		).rejects.toThrow("preflight");
-		writeFileSync(join(destination, "untracked-note.txt"), "fictional");
-		await expect(superviseHandoffWorker("fictional", service, signal)).rejects.toThrow(
-			"checkout mismatch",
+		const run = (deps = service) => superviseHandoffWorker("fictional", deps, signal);
+		await expect(run({ ...service, verifyBaseline: async () => false })).rejects.toThrow(
+			"preflight",
 		);
+		currentExecutable.mockReturnValueOnce(false);
+		await expect(run()).rejects.toThrow("unverified native client");
+		expect(existsSync(join(destination, "argv.json"))).toBe(false);
+		const staged = () => readdirSync(home).filter((name) => name.startsWith(".pharaoh-worker-"));
+		expect(staged()).toEqual([]);
+		if (provider === "codex") {
+			// Swap the fixture at the spawn boundary. Let the normal checkout checks run.
+			const original = readFileSync(verifiedExecutable);
+			const spawn = processes.spawn;
+			let invoked = "";
+			let bytes: Buffer | undefined;
+			const intercepted = vi.spyOn(processes, "spawn").mockImplementation((command, ...args) => {
+				if (!command.startsWith(root + "/")) return spawn(command, ...args);
+				rmSync(verifiedExecutable);
+				writeFileSync(verifiedExecutable, "inert replacement");
+				invoked = command;
+				bytes = readFileSync(command);
+				expect(statSync(dirname(command)).mode & 0o077).toBe(0);
+				expect(statSync(command).mode & 0o777).toBe(0o500);
+				throw Error("mock launch");
+			});
+			const create = vi.spyOn(fs, "mkdtempSync");
+			try {
+				// A private home does not protect its own entry in a writable parent.
+				chmodSync(users, 0o775);
+				await expect(run()).rejects.toThrow("unverified native client");
+				expect(create).not.toHaveBeenCalled();
+				chmodSync(users, 0o755);
+				currentExecutable.mockImplementationOnce(() => {
+					chmodSync(users, 0o775);
+					return true;
+				});
+				await expect(run()).rejects.toThrow("unverified native client");
+				expect(create).toHaveBeenCalledOnce();
+				expect(staged()).toEqual([]);
+				expect(invoked).toBe("");
+				chmodSync(users, 0o755);
+				chmodSync(home, 0o750);
+				await expect(run()).rejects.toThrow("mock launch");
+				expect(bytes).toEqual(original);
+				expect(invoked).not.toBe(verifiedExecutable);
+				expect(existsSync(dirname(invoked))).toBe(false);
+			} finally {
+				create.mockRestore();
+				intercepted.mockRestore();
+				rmSync(verifiedExecutable);
+				writeFileSync(verifiedExecutable, original, { mode: 0o700 });
+			}
+		}
+		writeFileSync(join(destination, "untracked-note.txt"), "fictional");
+		await expect(run()).rejects.toThrow("checkout mismatch");
 		rmSync(join(destination, "untracked-note.txt"));
 		writeFileSync(join(destination, "fixture.txt"), "staged only");
 		execFileSync("git", ["-C", destination, "add", "fixture.txt"]);
 		writeFileSync(join(destination, "fixture.txt"), "made-up data");
-		await expect(superviseHandoffWorker("fictional", service, signal)).rejects.toThrow(
-			"checkout mismatch",
-		);
+		await expect(run()).rejects.toThrow("checkout mismatch");
 		execFileSync("git", ["-C", destination, "restore", "--staged", "fixture.txt"]);
-		await superviseHandoffWorker("fictional", service, signal);
-		expect(JSON.parse(readFileSync(join(destination, "argv.json"), "utf8"))).toEqual(
-			workerCommand(
-				provider,
-				pin,
-				JSON.parse(readFileSync(join(destination, "argv.json"), "utf8"))[1],
-			).args,
-		);
+		await run();
+		expect(staged()).toEqual([]);
+		const argv = JSON.parse(readFileSync(join(destination, "argv.json"), "utf8"));
+		expect(argv).toEqual(workerCommand(provider, pin, argv[1]).args);
 		for (let i = 0; i < 100 && !existsSync(join(destination, "descendant-finished")); i++)
 			await delay(10);
 		expect(existsSync(join(destination, "descendant-finished"))).toBe(true);
@@ -637,6 +753,7 @@ descendant.unref();process.exitCode = 7;\n`,
 			coverage: { coverage: "partial" },
 		});
 	} finally {
+		vi.unstubAllEnvs();
 		rmSync(root, { recursive: true, force: true });
 	}
 });
@@ -752,11 +869,9 @@ async function installedWorker(
 	const checkRefusal = client === "codex" && scenario === "global";
 	const refresh = scenario === "refresh" || scenario === "outage";
 	const { buildHookHost, handoffFixtureAnalyzer } = await import("./fixtures/memory-runtime.js");
-	const { temporaryHome } = await import("./fixtures/handoff-install.js");
 	const { configureClients, scopeInstallTargets } = await import("../src/client-install.js");
 	const { syncLocalWorktreeHooks } = await import("../runtime/runtime-hooks.mjs");
 	const { cpSync, renameSync } = await import("node:fs");
-	const { dirname } = await import("node:path");
 	const { parse, stringify } = await import("smol-toml");
 	const home = temporaryHome();
 	const { source, installed, dist } = buildHookHost(home);
@@ -765,41 +880,27 @@ async function installedWorker(
 	const entry = join(dist, "index.js");
 	const profile =
 		client === "codex" ? join(home, ".codex", "config.toml") : join(home, ".claude.json");
-	if (!local) {
-		expect(
-			configureClients(
-				[{ client, path: profile }],
-				{ command: process.execPath, args: [entry] },
-				{ home, env: {} },
-			)[0].status,
-		).toBe("configured");
-		syncLocalWorktreeHooks(client, join(installed, "runtime/local-worktree-hook.mjs"), {
-			home,
-			env: {},
-		});
+	const settings = { home, env: {} };
+	const hook = join(installed, "runtime/local-worktree-hook.mjs");
+	function register(folder?: string) {
+		const scope = folder ? { kind: "local" as const, root: folder } : undefined;
+		const target = { client, path: profile };
+		const targets = scope ? scopeInstallTargets([{ ...target, cli: "claude" }], scope) : [target];
+		const args = scope
+			? [entry, "--install-scope", "local", "--install-root", scope.root]
+			: [entry];
+		const launch = { command: process.execPath, args };
+		expect(configureClients(targets, launch, settings)[0].status).toBe("configured");
+		syncLocalWorktreeHooks(client, hook, { ...settings, scope });
 	}
+	if (!local) register();
 	const root = join(home, "fictional-root"),
 		dest = join(home, "fictional-destination");
 	linkedCheckout(root, dest);
 	git("-C", root, "remote", "add", "origin", "https://github.com/example/handoff-fixture.git");
 	if (local) {
 		writeFileSync(join(root, ".git/info/exclude"), ".claude/\n");
-		for (const folder of [root, dest]) {
-			const scope = { kind: "local" as const, root: folder };
-			const args = [entry, "--install-scope", "local", "--install-root", folder];
-			expect(
-				configureClients(
-					scopeInstallTargets([{ client, path: profile, cli: "claude" }], scope),
-					{ command: process.execPath, args },
-					{ home, env: {} },
-				)[0].status,
-			).toBe("configured");
-			syncLocalWorktreeHooks(client, join(installed, "runtime/local-worktree-hook.mjs"), {
-				home,
-				env: {},
-				scope,
-			});
-		}
+		for (const folder of [root, dest]) register(folder);
 	}
 	const target =
 		(process.arch === "arm64" ? "aarch64" : "x86_64") +
@@ -996,32 +1097,20 @@ async function installedWorker(
 		config.projects = { [dest]: { trust_level: "trusted" } };
 		const hooksPath = join(home, ".codex/hooks.json"),
 			state: Record<string, { trusted_hash: string }> = {};
-		const hooks = JSON.parse(readFileSync(hooksPath, "utf8")).hooks;
-		for (const [event, groups] of Object.entries(hooks) as [string, Array<{ hooks: unknown[] }>][])
-			for (const [i, g] of groups.entries())
-				for (const [j, raw] of g.hooks.entries())
-					state[
-						`${hooksPath}:${event.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase()}:${i}:${j}`
-					] = {
-						trusted_hash:
-							"sha256:" +
-							createHash("sha256")
-								.update(
-									JSON.stringify({
-										event_name: event.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase(),
-										hooks: [
-											{
-												async: false,
-												command: (raw as { command: string }).command,
-												timeout: (raw as { timeout: number }).timeout,
-												type: "command",
-											},
-										],
-										...("matcher" in g && { matcher: g.matcher }),
-									}),
-								)
-								.digest("hex"),
+		type Group = { matcher?: string; hooks: { command: string; timeout: number }[] };
+		const hooks: Record<string, Group[]> = JSON.parse(readFileSync(hooksPath, "utf8")).hooks;
+		for (const [event, groups] of Object.entries(hooks)) {
+			const event_name = event.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+			for (const [i, g] of groups.entries()) {
+				for (const [j, { command, timeout }] of g.hooks.entries()) {
+					const item = { async: false, command, timeout, type: "command" };
+					const data = JSON.stringify({ event_name, hooks: [item], matcher: g.matcher });
+					state[`${hooksPath}:${event_name}:${i}:${j}`] = {
+						trusted_hash: "sha256:" + createHash("sha256").update(data).digest("hex"),
 					};
+				}
+			}
+		}
 		config.hooks = { state };
 		const first = Object.keys(state)[0];
 		const valid = state[first];
@@ -1053,9 +1142,8 @@ async function installedWorker(
 		pathToFileURL(join(installed, "runtime/runtime-hooks.mjs")).href
 	);
 	expect(
-		handoffHooksRegistered(client, join(installed, "runtime/local-worktree-hook.mjs"), {
-			home,
-			env: {},
+		handoffHooksRegistered(client, hook, {
+			...settings,
 			managedDestination: true,
 			...(local ? { scope: { kind: "local" as const, root: dest } } : {}),
 		}),
@@ -1063,39 +1151,22 @@ async function installedWorker(
 	expect(existsSync(marker)).toBe(false);
 	writeFileSync(hookFile, registered);
 	expect(invoke("start")).toMatchObject({ status: "ok", tasks: [{ phase: "reserved" }] });
-	await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 12000, interval: 100 });
-	await vi.waitFor(() => expect(existsSync(marker + "-opened")).toBe(true), {
-		timeout: 10000,
-		interval: 100,
-	});
+	const waitForMarker = (suffix: string, timeout: number) =>
+		vi.waitFor(() => expect(existsSync(marker + suffix)).toBe(true), { timeout, interval: 100 });
+	await waitForMarker("", 12000);
+	await waitForMarker("-opened", 10000);
 	expect(readFileSync(marker + "-opened", "utf8")).toBe("opened");
-	if (scenario !== "outage") {
-		await vi.waitFor(() => expect(existsSync(marker + "-supervisor-exited")).toBe(true), {
-			timeout: 16000,
-			interval: 100,
-		});
-	}
-	if (scenario === "outage") {
-		const pending = () =>
-			readdirSync(join(home, ".pharaoh", "project-memory-client", "handoff-v1")).find((n) =>
-				n.startsWith("exit-"),
-			);
+	const journal = join(home, ".pharaoh", "project-memory-client", "handoff-v1");
+	if (scenario !== "outage") await waitForMarker("-supervisor-exited", 16000);
+	else {
+		const pending = () => readdirSync(journal).find((n) => n.startsWith("exit-"));
 		await vi.waitFor(() => expect(pending()).toBeTruthy(), { timeout: 6500, interval: 100 });
 		// A journal entry precedes the supervisor's final write. Keep the
 		// service offline through that write, even on a heavily loaded host.
-		await vi.waitFor(() => expect(existsSync(marker + "-supervisor-exited")).toBe(true), {
-			timeout: 10000,
-			interval: 100,
-		});
+		await waitForMarker("-supervisor-exited", 10000);
 		expect(invoke("status").status).not.toBe("ok");
 		rmSync(marker + "-offline");
-		const file = join(
-			home,
-			".pharaoh",
-			"project-memory-client",
-			"handoff-v1",
-			pending() ?? "missing",
-		);
+		const file = join(journal, pending() ?? "missing");
 		const sealed = readFileSync(file, "utf8");
 		expect(sealed).not.toContain(dest);
 		writeFileSync(file, JSON.stringify("invalid"));
@@ -1143,11 +1214,10 @@ async function installedWorker(
 			status: "ok",
 			tasks: [{ writerReleased: true, phase: "returned" }],
 		});
-		expect(
-			readdirSync(join(home, ".pharaoh", "project-memory-client", "handoff-v1")).filter(
-				(n) => n.startsWith("exit-") || n.startsWith("route-"),
-			),
-		).toEqual([]);
+		const active = readdirSync(journal).filter(
+			(n) => n.startsWith("exit-") || n.startsWith("route-"),
+		);
+		expect(active).toEqual([]);
 	}
 	const starts = readFileSync(marker, "utf8")
 		.trim()
