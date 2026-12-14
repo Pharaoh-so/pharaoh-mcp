@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "0c509f78a470aff3e6d922f88068e5842573da90",
-  "payloadSha256": "f7587d96f1380355241f29661dcb8e3486fede5dce8e3deabd6baa2e038ee682",
+  "commit": "f778e8e401f4b05a9eab0b9820d67e581c4440d2",
+  "payloadSha256": "71a81b8acdc929e8815f9c7c61b5b812e2dbd7b81d325b39209892be63b9f3ff",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -1096,7 +1096,7 @@
     },
     {
       "path": "tests/handoff-move-command.test.ts",
-      "sha256": "eeebe4e96df973aaae0d065a519030172a51c79226cbd10d02716625c2b4b320",
+      "sha256": "dfb011d9e3614bcf5a80e3f5a1c08a115c8bd6b9bf47fd43da007bfe384a9f0e",
       "mode": "100644"
     },
     {
