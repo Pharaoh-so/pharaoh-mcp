@@ -55,6 +55,7 @@ function saved(
 	n: number,
 	links?: { logicalId?: string; parentId?: string; blockedBy?: string[] },
 	baseline?: { worktreeId: string; branch: string; head: string },
+	sourceClient: "claude-code" | "codex" = "claude-code",
 ) {
 	const task = saveHandoff(
 		scope,
@@ -62,7 +63,7 @@ function saved(
 			sessionRef: ref(n),
 			cursor: 0,
 			eventId: ref(n),
-			sourceClient: "claude-code",
+			sourceClient,
 			links,
 			checkpoint: {
 				objective: "PRIVATE_SENTINEL",
@@ -338,6 +339,23 @@ it("paginates by snapshot, finds a descendant on the second page and refuses sta
 	await archive([child.pin]);
 	for (let i = 0; i < 4; i++)
 		await archive(Array.from({ length: 12 }, (_, j) => saved(3 + i * 12 + j).pin));
+	const other = saved(99, undefined, undefined, "codex");
+	const scoped = { action: "list", sourceClient: "claude-code" } as const;
+	const claude = await run(scoped);
+	expect(claude.counts).toMatchObject({ ready: 1, archived: 49 });
+	expect(claude.tasks).toHaveLength(48);
+	expect(claude.tasks?.every((t) => t.sourceClient === "claude-code")).toBe(true);
+	expect(claude.nextCursor).toBeDefined();
+	const next = { action: "list" as const, cursor: claude.nextCursor, version: claude.version };
+	const last = await run({ ...next, sourceClient: "claude-code" });
+	expect(last.tasks).toHaveLength(2);
+	expect(last.tasks?.some((t) => t.pin === child.pin)).toBe(true);
+	expect(last.nextCursor).toBeUndefined();
+	expect((await run(next)).status).toBe("stale");
+	const codex = await run({ action: "list", sourceClient: "codex" });
+	expect(codex.tasks).toMatchObject([{ pin: other.pin }]);
+	expect(codex.counts).toMatchObject({ ready: 1, archived: 0 });
+	expect(codex.nextCursor).toBeUndefined();
 	const page = await run({ action: "list" });
 	expect(page.tasks).toHaveLength(48);
 	expect(page.tasks?.some((t) => t.pin === child.pin)).toBe(false);

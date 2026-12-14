@@ -137,7 +137,14 @@ export function recordHandoffResultReceipt(
 export function catalogHandoff(
 	scope: HandoffScope,
 	request: import("../runtime/handoff-tasks.mjs").HandoffTaskRequest,
-	options: { home: string; generation: string; head: string; canOpen: boolean; current(): boolean },
+	options: {
+		home: string;
+		generation: string;
+		head: string;
+		canOpen: boolean;
+		current(): boolean;
+		managerSelection?: boolean;
+	},
 ): import("../runtime/handoff-tasks.mjs").HandoffTaskResult;
 
 export function localHandoffTaskIds(scope: HandoffScope, options?: StoreOptions): string[];
@@ -146,6 +153,14 @@ export function handoffManifest(
 	scope: HandoffScope,
 	options?: StoreOptions,
 ): HandoffManifest | undefined;
+
+export function handoffRetirementPending(scope: HandoffScope, options?: StoreOptions): boolean;
+
+export function advanceConflictingHandoffManifest(
+	scope: HandoffScope,
+	manifest: HandoffManifest,
+	options?: StoreOptions,
+): boolean;
 
 export function openHandoff<Checkpoint = Record<string, unknown>>(
 	scope: HandoffScope,
@@ -337,6 +352,7 @@ export function nativeManagerRoute(
 			origin: string;
 			originScope: HandoffScope;
 			originBaseline: string;
+			baseline: string;
 			destinationBranch: string;
 			launchId: string;
 			generation: number;
@@ -354,11 +370,15 @@ export interface HandoffManagerAssignment {
 export interface HandoffManagerRun {
 	id: string;
 	authority: string;
+	memberCount?: number;
+	batch?: string;
 	assignments: HandoffManagerAssignment[];
 }
 export interface HandoffManagerStore {
 	authority: string;
+	unfinishedPin(pin: string): boolean;
 	task(id: string): { id: string } | undefined;
+	objective(task: { id: string } | undefined): { task?: string; nextAction?: string } | undefined;
 	verifiedResult(task: { id: string } | undefined): unknown;
 	dependencyResult(id: string): boolean;
 	pendingExternal(task: { id: string } | undefined): { stage: string; operationId: string } | null;
@@ -384,7 +404,11 @@ export interface HandoffManagerStore {
 	): { pin: string; taskId: string; checkpoint: unknown };
 }
 export type HandoffManagerTransaction<T> = (
-	ledger: { runs: HandoffManagerRun[] },
+	ledger: {
+		runs: HandoffManagerRun[];
+		batches?: { runId: string; pins: string[]; taskIds?: string[] }[];
+		prepared?: { runId: string; taskIds?: string[]; dispatch: { selection: { pin: string }[] } }[];
+	},
 	store: HandoffManagerStore,
 ) => T;
 export function withHandoffManagerState<T>(

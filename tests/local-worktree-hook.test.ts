@@ -47,9 +47,11 @@ import {
 	verifiedSessionRuntime,
 	verifyRuntimeSession,
 } from "../runtime/local-worktree-hook.mjs";
+import { handoffDeadline } from "../runtime/runtime-hooks.mjs";
 import { runtimeLock } from "../runtime/runtime-storage.mjs";
 import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
+import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 import { activate, claudeHookFixture, memoryRuntime } from "./fixtures/memory-runtime.js";
 import { fixtureCredentials } from "./native-feed-test-support.js";
 
@@ -253,6 +255,82 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		releaseRuntimeGeneration(generation);
 		rmSync(home, { recursive: true, force: true });
 	});
+
+	it("gives only the requesting Codex root a usable batch grant through a registered hook", () => {
+		const fixture = checkoutFixture(temporaryHome(), "caller");
+		const root = "12345678-1234-4234-8234-123456789abc";
+		let n = 0;
+		const ask = (prompt: string, plan = "trial", extra = {}, client = "codex") => {
+			const id = `turn-${++n}`;
+			return fixture.send(
+				{
+					hook_event_name: "UserPromptSubmit",
+					prompt,
+					session_id: root,
+					turn_id: id,
+					prompt_id: id,
+					...extra,
+				},
+				{ plan, client },
+			).context;
+		};
+		const seed = (client: string, task: string) => {
+			const brief = {
+				task,
+				nextAction: "Inspect the saved caller before editing",
+				selector: "target.ts:target",
+			};
+			const command = `Pharaoh handoff checkpoint\n${JSON.stringify(brief)}`;
+			const saved = JSON.parse(ask(command, "free", { session_id: "made-up-" + client }, client));
+			expect(saved.status).toBe("saved");
+			return saved;
+		};
+		const saved = seed("claude-code", "Made-up task about a handler");
+		const codex = seed("codex", "Made-up Codex-only objective");
+		expect(codex.pin).not.toBe(saved.pin);
+		const request = "Pick up all my Claude sessions and manage them through to completion.";
+		const discovery = JSON.parse(ask("Show my saved work from Claude"));
+		expect(discovery).toMatchObject({
+			status: "ok",
+			counts: { ready: 1 },
+			tasks: [{ pin: saved.pin }],
+		});
+		expect(JSON.stringify(discovery)).not.toContain(codex.pin);
+		expect(JSON.stringify(discovery)).not.toContain("Codex-only");
+		expect(JSON.parse(ask("Show my saved work from Codex"))).toMatchObject({
+			counts: { ready: 1 },
+			tasks: [{ pin: codex.pin }],
+		});
+		const free = JSON.parse(ask("Show my saved work from Claude", "free"));
+		expect(free.counts.ready).toBe(1);
+		expect(free).not.toHaveProperty("tasks");
+		expect(JSON.parse(ask("Pharaoh handoff tasks")).counts.ready).toBe(2);
+		expect(discovery).not.toHaveProperty("grant");
+		for (const extra of [
+			{ permission_mode: "plan" },
+			{ permission_mode: "read-only" },
+			{ agent_id: "child" },
+		]) {
+			expect(ask(request, "trial", extra)).not.toMatch(/grant|pharaoh_handoff_batch/);
+		}
+		expect(JSON.parse(ask(request, "free"))).toMatchObject({ status: "denied" });
+		expect(JSON.parse(ask(request.replace("all my", "all 10")))).toMatchObject({
+			status: "blocked",
+		});
+		const issued = JSON.parse(ask(request));
+		expect(issued).toMatchObject({
+			status: "ok",
+			count: 1,
+			grant: expect.stringMatching(/^[a-zA-Z0-9_-]{32}$/),
+		});
+		expect(issued.message).toContain("pharaoh_handoff_batch");
+		expect(issued.message).toContain(issued.grant);
+		expect(JSON.parse(ask(request, "premium")).grant).toBe(issued.grant);
+		const direct = { action: "batch", op: "start", grant: issued.grant };
+		expect(JSON.parse(ask(`Pharaoh handoff manager\n${JSON.stringify(direct)}`))).toMatchObject({
+			status: "denied",
+		});
+	}, 30_000);
 
 	it.each(clients)("cues once after a real relevant save in %s", (client) => {
 		const fixture = recheckFixture(client);
@@ -1057,5 +1135,71 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		const result = await run("Make the pricing cards' padding roomier", "damaged");
 		expect(designReads).toHaveLength(1);
 		expect(result?.hookSpecificOutput?.additionalContext ?? "").not.toContain("ui/Pricing.tsx");
+	});
+});
+
+describe("direct requests for a Claude handoff", () => {
+	const input = {
+		hook_event_name: "UserPromptSubmit",
+		prompt:
+			"Pick up all 10 Claude sessions and manage them through to completion without me babysitting it.",
+	};
+	it.each([
+		[input.prompt, 10],
+		["Please resume all ten saved Claude Code chats and see them through to completion.", 10],
+		["Take over all my Claude sessions and finish them.", 0],
+		["Please pick up all of my saved Claude sessions and manage them through to completion.", 0],
+		["Please pick up all 10 of my Claude Code sessions and see them through.", 10],
+		[
+			"Claude froze. I want you to use Pharaoh Handoff to pick up all 10 saved Claude sessions in this checkout and manage them through completion in Codex.",
+			10,
+		],
+		["Continue all 3 sessions from Claude and manage them until they're done.", 3],
+	] as const)("selects the exact scope of %s", async (prompt, count) => {
+		const { handoffPromptIntent } = await import("../runtime/handoff.mjs");
+		const direct = { ...input, prompt };
+		const intent = handoffPromptIntent(direct);
+		expect(intent).toEqual({ kind: "manage", count });
+		expect(handoffDeadline(direct, intent?.kind === "manage")).toBe(19_000);
+		expect(handoffDeadline({ ...direct, hook_event_name: "Stop" }, true)).toBe(8_400);
+	});
+	it("distinguishes browsing, exact commands and unsafe instructions from a new batch", async () => {
+		const { handoffPromptIntent } = await import("../runtime/handoff.mjs");
+		expect(handoffPromptIntent({ ...input, prompt: "Show my saved work from Claude" })).toEqual({
+			kind: "discover",
+			sourceClient: "claude-code",
+		});
+		expect(
+			handoffPromptIntent({ ...input, prompt: "What sessions did I leave in Claude Code?" }),
+		).toEqual({ kind: "discover", sourceClient: "claude-code" });
+		expect(
+			handoffPromptIntent({ ...input, prompt: "Continue where I left off in another agent" }),
+		).toEqual({ kind: "discover" });
+		for (const prompt of [
+			"Pharaoh handoff tasks",
+			"Pharaoh handoff resume",
+			`Don't ${input.prompt}`,
+			`I read: ${input.prompt}`,
+			`Can I ${input.prompt}`,
+			"Pick up all 10 Claude and Codex sessions and manage them through to completion.",
+			"Pick up all 10 Claude sessions except one and finish them.",
+			"Pick up all 10 Claude sessions and manage them through to completion. Wait for my approval.",
+			"Pick up all 17 Claude sessions and finish them.",
+			"Pick up all 0 Claude sessions and finish them.",
+			"Pick up all sessions and finish them.",
+			"Pick up all 10 interrupted Claude sessions and finish them.",
+			"Pick up all 10 Claude sessions and see them.",
+			`"${input.prompt}"`,
+			`<task-notification>${input.prompt}</task-notification>`,
+		])
+			expect(handoffPromptIntent({ ...input, prompt })?.kind, prompt).not.toBe("manage");
+		for (const fields of [
+			{ permission_mode: "read-only" },
+			{ permission_mode: "plan" },
+			{ agent_id: "child" },
+			{ agent_type: "worker" },
+			{ hook_event_name: "Stop" },
+		])
+			expect(handoffPromptIntent({ ...input, ...fields })?.kind).not.toBe("manage");
 	});
 });

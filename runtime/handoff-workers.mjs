@@ -4,6 +4,7 @@ import { constants, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
@@ -26,7 +27,7 @@ const releaseHost = () => import(localHostUrl().href);
 const nativeId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Consume exactly the first record, then discard all remaining provider output.
-export function firstCodexSession(stdout, timeout = 5000) {
+export function firstCodexSession(stdout, timeout = 15000) {
 	return new Promise((resolve, reject) => {
 		const prefix = Buffer.alloc(4096);
 		let done = false;
@@ -146,10 +147,11 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 			)) !== true
 		)
 			return;
-		// Opening the native channel and confirming the launch can both await I/O.
-		// Recheck the destination bytes and link counts at the actual spawn boundary.
-		if ((await handoffCheckoutDigest(cwd, true)) !== assignment.baseline)
-			throw new Error("isolated checkout mismatch");
+		// An obsolete preflight must never replace a later launch's locator.
+		// Only the winner of the durable admission may publish the binding.
+		await installation.bind?.();
+		// Recheck both independently pinned trees after the last asynchronous gate.
+		if (!(await matchingHandoffCheckout(assignment))) throw new Error("isolated checkout mismatch");
 		signal.throwIfAborted();
 		if (assignment.destinationIdentity && directoryIdentity(cwd) !== assignment.destinationIdentity)
 			throw new Error("assigned checkout replaced");
@@ -359,9 +361,12 @@ export function observedLocalCommit(a, reviewedHead) {
 			!/^commit(?: \(.*?\))?: /.test(reflog[2])
 		)
 			return;
-		if (tip === a.head) return;
+		// An earlier attempt's reviewed commit is the next worker's starting
+		// point, never proof of new work by the next worker.
+		const start = a.destinationHead ?? a.head;
+		if (tip === start) return;
 		try {
-			git(a.destination, "merge-base", "--is-ancestor", a.head, tip);
+			git(a.destination, "merge-base", "--is-ancestor", start, tip);
 		} catch (error) {
 			// --is-ancestor exits 1 for a valid negative, including a rewritten root.
 			if (error.status === 1 && !error.signal && !error.code) return;
@@ -382,7 +387,7 @@ export function observedLocalCommit(a, reviewedHead) {
 					"--no-ext-diff",
 					"--no-textconv",
 					"--name-only",
-					a.head,
+					start,
 					tip,
 					"--",
 					":(literal)" + path,
@@ -410,8 +415,10 @@ export async function matchingHandoffCheckout({
 	destination,
 	destinationIdentity,
 	baseline,
+	originBaseline,
 	branch,
 	head,
+	destinationHead,
 }) {
 	if (destinationIdentity && directoryIdentity(destination) !== destinationIdentity) return false;
 	if (
@@ -425,7 +432,8 @@ export async function matchingHandoffCheckout({
 		return false;
 	if (
 		!head ||
-		git(destination, "rev-parse", "--verify", "HEAD") !== head ||
+		git(origin, "rev-parse", "--verify", "HEAD") !== head ||
+		git(destination, "rev-parse", "--verify", "HEAD") !== (destinationHead ?? head) ||
 		git(destination, "rev-parse", "--abbrev-ref", "HEAD") !== branch
 	)
 		return false;
@@ -436,7 +444,7 @@ export async function matchingHandoffCheckout({
 			handoffCheckoutDigest(origin),
 			handoffCheckoutDigest(destination, true),
 		]);
-		return source === baseline && target === baseline;
+		return source === (originBaseline ?? baseline) && target === baseline;
 	} catch (error) {
 		if (error.message === "shared checkout file") return false;
 		throw error;
@@ -648,11 +656,34 @@ function samePrincipal(left, right) {
 	);
 }
 
+// Retry only the authority read itself. A negative answer, changed
+// identity or rejected registration is final. Never replay a ledger write.
+export async function retrySupervisorCheck(probe, deadline = performance.now() + 7500) {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await probe();
+		} catch (error) {
+			const transient =
+				error?.status === 429 ||
+				(error?.status >= 500 && error?.status < 600) ||
+				(error?.status == null && error?.rejected === false);
+			if (!transient || attempt >= 2) throw error;
+			const delayMs = Math.max(
+				Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 0,
+				(error.status === 429 ? 1000 : 120) * (attempt + 1) + Math.floor(Math.random() * 80),
+			);
+			if (performance.now() + delayMs >= deadline) throw error;
+			await delay(delayMs);
+			if (performance.now() >= deadline) throw error;
+		}
+	}
+}
+
 function recoverableAccess(obtain, original) {
 	let active = original;
 	return async () => {
 		if (active.current()) return active;
-		const fresh = await obtain();
+		const fresh = await retrySupervisorCheck(obtain);
 		if (
 			fresh.home !== original.home ||
 			fresh.root !== original.root ||
@@ -752,7 +783,7 @@ export async function clearReleasedBindings(session, run) {
 	}
 }
 
-async function bindRegistration(source, destination, assignment) {
+export async function prepareRegistration(source, destination, assignment) {
 	const home = source.home;
 	const scope = destination.taskScope;
 	const name = registrationFile(destination.root);
@@ -768,40 +799,64 @@ async function bindRegistration(source, destination, assignment) {
 		client: destination.client,
 		destination: destination.root,
 	});
-	const bound = withLocalStateLock(directory, name, () => {
-		const path = join(directory, name);
-		if (pendingFile(path)) {
-			const previous = readRuntimeJSON(path, receiptLimit);
-			// Authenticate the old locator under this exact destination and
-			// account before considering it stale. Installation paths can be
-			// shared across sign-ins, while the catalog keys are never shared.
-			const link =
-				previous &&
-				cipher.open(scopedRecord(destination, "destination", previous.launchId), previous.sealed);
-			if (
-				!link ||
-				link.installation !== previous.installation ||
-				link.destination !== destination.root ||
-				(previous.installation === installation && link.consent !== source.generation) ||
-				(previous.installation !== installation &&
-					originRoute(
-						scope,
-						{ home, destination: destination.root, client: destination.client, sessionRef: "" },
-						previous,
-					))
-			)
-				throw new Error("destination already assigned");
-		}
-		if (!source.current() || !destination.current()) return false;
-		writeRuntimeJSON(
-			directory,
-			name,
-			{ installation, launchId: assignment.launchId, sealed },
-			receiptLimit,
-		);
-		return true;
-	});
-	if (!bound) throw new Error("destination binding unavailable");
+	const bind = (publish) => {
+		const bound = withLocalStateLock(directory, name, () => {
+			const path = join(directory, name);
+			if (pendingFile(path)) {
+				const previous = readRuntimeJSON(path, receiptLimit);
+				// Authenticate the old locator under this exact destination and
+				// account before considering it stale. Installation paths can be
+				// shared across sign-ins, while the catalog keys are never shared.
+				// A reviewed writer may have committed in a detached checkout.
+				// Only its exact, durably released launch may use the prior branch
+				// scope. Keep the live account, checkout and consent unchanged.
+				const retired = assignment.retiredRoute;
+				if (
+					retired &&
+					(previous?.launchId !== retired.launchId || previous.installation !== installation)
+				)
+					throw new Error("destination already assigned");
+				const previousCipher = retired
+					? handoffDraftCipher({ ...scope, branch: retired.branch }, { home })
+					: cipher;
+				const link =
+					previous &&
+					previousCipher?.open(
+						scopedRecord(destination, "destination", previous.launchId),
+						previous.sealed,
+					);
+				if (
+					!link ||
+					(retired &&
+						(link.assignment !== retired.generation || link.client !== destination.client)) ||
+					link.installation !== previous.installation ||
+					link.destination !== destination.root ||
+					(previous.installation === installation && link.consent !== source.generation) ||
+					(previous.installation !== installation &&
+						originRoute(
+							scope,
+							{ home, destination: destination.root, client: destination.client, sessionRef: "" },
+							previous,
+						))
+				)
+					throw new Error("destination already assigned");
+			}
+			if (!source.current() || !destination.current()) return false;
+			if (publish)
+				writeRuntimeJSON(
+					directory,
+					name,
+					{ installation, launchId: assignment.launchId, sealed },
+					receiptLimit,
+				);
+			return true;
+		});
+		if (!bound) throw new Error("destination binding unavailable");
+	};
+	// Reject conflicts before admission and check the same binding again
+	// under the locator lock at publication.
+	bind(false);
+	return () => bind(true);
 }
 
 function projectRegistration(session) {
@@ -843,14 +898,19 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 		return;
 	const host = handoffReleaseHost();
 	const { createHandoffCatalogAccess } = await host.loadCatalog();
-	const destination = await createHandoffCatalogAccess({
+	const obtainDestination = createHandoffCatalogAccess({
 		...host,
 		cwd: assignment.destination,
 		managedDestination: true,
+		background: bind,
 		env: nativeEnvironment(),
 		client,
 		server: source.server,
-	})();
+	});
+	// The supervisor can wait through one shared rate window before spawn.
+	// Share the deadline across both checks and leave room for admission.
+	const deadline = bind ? performance.now() + 65_000 : undefined;
+	const destination = await retrySupervisorCheck(obtainDestination, deadline);
 	const routed = destination.taskScope.localInstallation !== source.taskScope.localInstallation;
 	if (
 		!samePrincipal(source.taskScope, destination.taskScope) ||
@@ -862,11 +922,11 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 		!destination.nativeReady ||
 		(client === "codex" && typeof destination.hookSettingsPath !== "string") ||
 		!destination.canOpen ||
-		destination.head !== assignment.head ||
+		destination.head !== (assignment.destinationHead ?? assignment.head) ||
 		destination.root !== assignment.destination ||
 		destination.taskScope.checkout === source.taskScope.checkout ||
 		!destination.current() ||
-		!(await destination.confirm()) ||
+		!(await retrySupervisorCheck(() => destination.confirm(), deadline)) ||
 		!trustedHandoffDestination(
 			client,
 			assignment.destination,
@@ -876,12 +936,20 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 		!source.current()
 	)
 		return;
-	if (routed && bind) await bindRegistration(source, destination, assignment);
-	return { ...executable, trustedCheckout: true, hooksVerified: true };
+	return {
+		...executable,
+		trustedCheckout: true,
+		hooksVerified: true,
+		...(routed && bind && { bind: await prepareRegistration(source, destination, assignment) }),
+	};
 }
 
 export function productionManagerServices() {
 	return {
+		trusted: async (path, session, provider = "codex") => {
+			const { trustedHandoffProject } = await releaseHost();
+			return session.home === homedir() && trustedHandoffProject(provider, path, session.home);
+		},
 		preflight: async (provider, assignment, session) => {
 			try {
 				return Boolean(await verifiedNativeInstallation({ ...assignment, provider }, session));
@@ -905,11 +973,12 @@ export async function supervisorInstallation(launchId, client, server) {
 		...host,
 		client,
 		server,
+		background: true,
 		env: nativeEnvironment(),
 	});
 	// Reuse the verified checkout identity within this one launch. Each store
 	// transaction still confirms the current account and locks the live consent.
-	const session = await obtain();
+	const session = await retrySupervisorCheck(obtain, performance.now() + 65_000);
 	const access = recoverableAccess(obtain, session);
 	const adapter = {
 		wake: wakeHandoffSupervisor,

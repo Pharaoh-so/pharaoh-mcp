@@ -88,6 +88,54 @@ async function workerCheckout() {
 	return { root, origin, destination, git, assignment };
 }
 
+it("checks the reviewed destination and the unchanged origin independently on continuation", async () => {
+	const { origin, destination, assignment } = await workerCheckout();
+	writeFileSync(join(destination, "file"), "reviewed first edit");
+	const continuing = {
+		...assignment,
+		originBaseline: assignment.baseline,
+		baseline: await handoffCheckoutDigest(destination),
+	};
+	expect(await matchingHandoffCheckout(continuing)).toBe(true);
+	writeFileSync(join(origin, "file"), "reviewed first edit");
+	expect(await matchingHandoffCheckout(continuing)).toBe(false);
+	writeFileSync(join(origin, "file"), "original");
+	writeFileSync(join(destination, "file"), "unreviewed second edit");
+	expect(await matchingHandoffCheckout(continuing)).toBe(false);
+});
+
+it("only accepts a continued worker on the exact reviewed commit", async () => {
+	const { git, assignment, origin, destination } = await workerCheckout();
+	git(
+		"-C",
+		destination,
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"-c",
+		"commit.gpgsign=false",
+		"commit",
+		"--allow-empty",
+		"-qm",
+		"Fictional first attempt",
+	);
+	const continued = {
+		...assignment,
+		originBaseline: assignment.baseline,
+		destinationHead: git("-C", destination, "rev-parse", "HEAD"),
+		baseline: await handoffCheckoutDigest(destination),
+	};
+	expect(continued.destinationHead).not.toBe(assignment.head);
+	expect(await matchingHandoffCheckout(continued)).toBe(true);
+	expect(await matchingHandoffCheckout({ ...continued, head: continued.destinationHead })).toBe(
+		false,
+	);
+	const wrongCommit = { ...continued, destinationHead: assignment.head };
+	expect(await matchingHandoffCheckout(wrongCommit)).toBe(false);
+	expect(git("-C", origin, "rev-parse", "HEAD")).toBe(assignment.head);
+});
+
 it("treats an amended root as no local commit evidence but reports a real Git failure", async () => {
 	const { git, assignment, destination } = await workerCheckout();
 	expect(observedLocalCommit(assignment, assignment.head)).toBeUndefined();
@@ -146,7 +194,8 @@ it.each([
 		branch: "main",
 		checkout: "made-up",
 	};
-	const access = async () => ({
+	const confirm = vi.fn(async () => true);
+	const session = {
 		home: root,
 		root: origin,
 		client: "claude-code" as const,
@@ -155,10 +204,11 @@ it.each([
 		head: assignment.head,
 		canOpen: true,
 		current: () => true,
-		confirm: async () => true,
+		confirm,
 		reconcile: async () => true,
 		withConsent: <T>(f: () => T) => f(),
-	});
+	};
+	const access = async () => session;
 	const task = saveHandoff(
 		taskScope,
 		{
@@ -258,7 +308,37 @@ it.each([
 				...rejected,
 				async admitSpawn(...args) {
 					const admitted = await rejected.admitSpawn(...args);
-					if (admitted) share();
+					if (admitted) {
+						const watcher = rejected as typeof rejected & {
+							continueSupervision(): Promise<boolean>;
+						};
+						const count = confirm.mock.calls.length;
+						const now = performance.now();
+						const clock = vi.spyOn(performance, "now");
+						try {
+							// Four processes at 1.5 s per tick must leave room for management
+							// and edit traffic within the tenant's 100 units per minute.
+							for (let i = 1; i <= 40; i++) {
+								clock.mockReturnValue(now + i * 1500);
+								expect(await watcher.continueSupervision()).toBe(true);
+							}
+							expect(confirm.mock.calls.length - count).toBeLessThanOrEqual(4);
+							expect(confirm.mock.calls.length).toBeGreaterThan(count);
+							clock.mockReturnValue(now + 90000);
+							const overQuota = Object.assign(new Error("busy"), {
+								status: 429,
+								retryAfterMs: 90_000,
+							});
+							confirm.mockRejectedValueOnce(overQuota);
+							await expect(watcher.continueSupervision()).rejects.toBe(overQuota);
+							// A refused check invalidates the last confirmation immediately.
+							confirm.mockResolvedValueOnce(false);
+							await expect(watcher.continueSupervision()).rejects.toThrow("authority");
+						} finally {
+							clock.mockRestore();
+						}
+						share();
+					}
 					return admitted;
 				},
 			},
@@ -538,10 +618,16 @@ it("a detached supervisor completes after coordinator death and ignores a repeat
 		writeFileSync(
 			join(root, "dist", "index.js"),
 			`
-			import {writeFileSync} from "node:fs";
+			import {writeFileSync,renameSync} from "node:fs";
 			import {monitorHandoffWorker} from "../runtime/handoff-workers.mjs";
 			const [, , command, mode, id] = process.argv;
 			if(command!=="handoff" || mode!=="--supervise") throw Error("wrong command");
+			function publish(exit) {
+				const file = ${JSON.stringify(marker)};
+				const temp = file + "." + process.pid;
+				writeFileSync(temp,JSON.stringify(exit),{flag:"wx"});
+				renameSync(temp,file);
+			}
 			await monitorHandoffWorker(id, fixtureService(id));
 			function fixtureService(id){
 				if(id!==${JSON.stringify(handle)})throw new Error("wrong launch");
@@ -551,8 +637,8 @@ it("a detached supervisor completes after coordinator death and ignores a repeat
 						catch(e){if(e.code==="EEXIST")return; throw e;}return ${JSON.stringify(assignment)};},
 					verifyInstallation:()=>({trustedCheckout:true,hooksVerified:true,binDirectory:${JSON.stringify(root)},verifiedExecutable:${JSON.stringify(executable)}}),
 					verifyBaseline:()=>true,expectSession:()=>true,admitSpawn:()=>true,openLaunchChannel:()=>({environment:{},close:()=>{}}),
-					recordExit:(_,exit)=>writeFileSync(${JSON.stringify(marker)},JSON.stringify(exit)),
-					recordFailure:()=>writeFileSync(${JSON.stringify(marker)},'{"failed":true}')
+					recordExit:(_,exit)=>publish(exit),
+					recordFailure:()=>publish({failed:true})
 				};
 			}
 		`,
@@ -583,6 +669,7 @@ it.each(["codex", "claude-code"] as const)(
 it.each([
 	["claude-code", "local"],
 	["codex", "refresh"],
+	["codex", "delayed binding"],
 	["claude-code", "outage"],
 ] as const)(
 	"recovers an installed %s worker across %s",
@@ -592,9 +679,10 @@ it.each([
 
 async function installedWorker(
 	client: "codex" | "claude-code",
-	scenario: "global" | "local" | "refresh" | "outage",
+	scenario: "global" | "local" | "refresh" | "outage" | "delayed binding",
 ) {
 	const local = scenario === "local";
+	const delayed = scenario === "delayed binding";
 	const refresh = scenario === "refresh" || scenario === "outage";
 	const { buildHookHost, handoffFixtureAnalyzer } = await import("./fixtures/memory-runtime.js");
 	const { temporaryHome } = await import("./fixtures/handoff-install.js");
@@ -680,14 +768,16 @@ async function installedWorker(
 		(async()=>{
 			const fs=require("node:fs"), args=process.argv.slice(2);
 			const client=${JSON.stringify(client)};
+			const editing=args[0]==="--fixture-hook";
 			const session_id=client==="codex"?require("node:crypto").randomUUID():args[1];
-			fs.appendFileSync(${JSON.stringify(marker)},JSON.stringify(args)+"\\n");
-			if(client==="codex") console.log(JSON.stringify({type:"thread.started",thread_id:session_id}));
+			if(!editing) fs.appendFileSync(${JSON.stringify(marker)},JSON.stringify(args)+"\\n");
+			if(!editing && client==="codex") console.log(JSON.stringify({type:"thread.started",thread_id:session_id}));
 			const {runHook}=await import(${JSON.stringify(pathToFileURL(join(installed, "runtime/local-worktree-hook.mjs")).href)});
 			const {handoffReleaseHost}=await import(${JSON.stringify(pathToFileURL(join(dist, "local-host.js")).href)});
 			const release=handoffReleaseHost();
-			const input={cwd:process.cwd(),session_id,turn_id:"made-up-turn",prompt_id:"made-up-turn",hook_event_name:"UserPromptSubmit",prompt:args.at(-1)};
+			const input=editing?JSON.parse(args[1]):{cwd:process.cwd(),session_id,turn_id:"made-up-turn",prompt_id:"made-up-turn",hook_event_name:"UserPromptSubmit",prompt:args.at(-1)};
 			const open=()=>runHook(client,async()=>release.analysis,{handoffFetch:release.fetcher,home:process.env.HOME,env:{},argv:${JSON.stringify(local ? ["--install-scope", "local", "--install-root", dest] : [])},readInput:async()=>input});
+			if(editing){await open();return;}
 			if (${local}) {
 				const dir=${JSON.stringify(join(home, ".pharaoh/project-memory-client/handoff-v1"))};
 				const file=require("node:path").join(dir,fs.readdirSync(dir).find(n=>n.startsWith("route-")));
@@ -700,6 +790,16 @@ async function installedWorker(
 			const result=await open();
 			const outcome=JSON.parse(result?.hookSpecificOutput?.additionalContext || "null");
 			fs.writeFileSync(${JSON.stringify(marker + "-opened")},outcome?.status==="available"?"opened":outcome?.status==="unavailable"?"unavailable":"missing");
+			if(${delayed}&&outcome?.status==="available"){
+				// Native hooks run in separate processes. Give each its actual process deadline.
+				const edit=()=>require("node:child_process").execFileSync(process.execPath,[__filename,"--fixture-hook",JSON.stringify(input)],{timeout:9000});
+				delete input.prompt;
+				Object.assign(input,{hook_event_name:"PreToolUse", tool_name:"apply_patch", tool_use_id:"fictional-patch",tool_input:{command:"*** Begin Patch\\n*** Add File: target.ts\\n+export const example = 1;\\n*** End Patch"}});
+				edit();
+				fs.writeFileSync("target.ts","export const example = 1;\\n");
+				Object.assign(input,{hook_event_name:"PostToolUse",tool_response:"Success. Updated the following files:\\nA target.ts"});
+				edit();
+			}
 			if(${refresh}&&outcome?.status==="available"){
 				const file=${JSON.stringify(join(home, ".pharaoh/credentials.json"))};
 				fs.writeFileSync(file,JSON.stringify({...JSON.parse(fs.readFileSync(file)),access_token:"made-up-new"}));
@@ -732,11 +832,20 @@ async function installedWorker(
             process.once("exit", () => writeFileSync(${JSON.stringify(marker + "-supervisor-exited")}, "exited"));
         }
 		export * from "./fixture-release.js";
+		let delayedBinding=false, backgroundRequests=0;
 		export function handoffReleaseHost(){
 			const host=actual();
 			return {...host,analysis:{...host.analysis,installedLocalAnalyzer:()=>host.analysis.installedLocalAnalyzer(${JSON.stringify(proxyRoot)})},fetcher:async(url,request)=>{
 				if(String(url)!=="https://mcp.pharaoh.so/api/project-memory/handoff/authority" || JSON.parse(request.body).repo!=="example/handoff-fixture") throw Error("unexpected fixture request");
 				if(existsSync(${JSON.stringify(marker + "-offline")})) throw Error("fixture offline");
+				if(${delayed} && process.argv[3]==="--supervise" && !delayedBinding && existsSync(${JSON.stringify(marker)})){
+					delayedBinding=true;
+					await new Promise(resolve=>setTimeout(resolve,3400));
+				}
+				if(${delayed} && request.headers["X-Pharaoh-Handoff-Priority"]==="background" && ++backgroundRequests===(process.argv[3].includes("PreToolUse")?1:2)){
+					writeFileSync(${JSON.stringify(marker + "-transient")},String(backgroundRequests));
+					return new Response(null,{status:503});
+				}
 				return Response.json({actor:42,tenantId:"fixture",installationId:3,githubRepoId:7,repoAccessEpoch:1,canOpen:true});
 			}};
 		}
@@ -770,7 +879,11 @@ async function installedWorker(
 		JSON.parse(
 			execFileSync(process.execPath, ["--input-type=module", "-e", runner, action], {
 				cwd: root,
-				env: { HOME: home, PATH: dirname(process.execPath) + ":/usr/bin:/bin" },
+				env: {
+					HOME: home,
+					PATH: dirname(process.execPath) + ":/usr/bin:/bin",
+					...(delayed && { CODEX_HOME: join(home, ".codex") }),
+				},
 				encoding: "utf8",
 				timeout: 10000,
 			}),
@@ -890,6 +1003,12 @@ async function installedWorker(
 			}),
 		{ timeout: 12000, interval: 300 },
 	);
+	if (delayed) {
+		expect(readFileSync(marker + "-transient", "utf8")).toBe("2");
+		expect(invoke("status").tasks).toMatchObject([
+			{ progressAt: expect.any(Number), unresolvedOperations: 0 },
+		]);
+	}
 	expect(invoke("start").status).toBe("ok");
 	if (refresh || local) {
 		expect(invoke("pause").status).toBe("ok");

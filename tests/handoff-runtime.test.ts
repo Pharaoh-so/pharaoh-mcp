@@ -1731,6 +1731,28 @@ it("makes archived withdrawal irreversible through the native prompt", async () 
 	expect(catalog().tasks[0].revisions).toEqual([{ pin }, { pin: prior }]);
 });
 
+it("follows a provider-bound cursor through the native task prompt", async () => {
+	const { ask, baseline, options, pin, turn } = await savedCatalogFixture();
+	options.analysis.captureHandoffEvidence = async () => baseline;
+	for (let i = 1; i <= 48; i++) {
+		const ref = i.toString(16).padStart(64, "0");
+		const saved = await turn(ref, "Pharaoh handoff " + checkpoint);
+		expect(JSON.parse(saved ?? "null").status).toBe("saved");
+		if (i % 12 !== 0) continue;
+		const { version, tasks } = await ask("tasks list --state ready");
+		const pins = tasks.map((task: { pin: string }) => task.pin).join(" ");
+		expect((await ask(`tasks archive --version ${version} -- ${pins}`)).status).toBe("ok");
+	}
+	const list = "tasks list --sourceClient codex --state archived";
+	const { version, nextCursor, tasks } = await ask(list);
+	expect(tasks).toHaveLength(48);
+	const page = `--version ${version} --cursor ${nextCursor}`;
+	expect((await ask(`tasks list --state archived ${page}`)).status).toBe("stale");
+	const next = await ask(`${list} ${page}`);
+	expect(next.tasks).toMatchObject([{ pin, sourceClient: "codex" }]);
+	expect(next.nextCursor).toBeUndefined();
+});
+
 it("counts other checkouts when the only local task is snoozed", async () => {
 	const { ask, options, move, pin } = await savedCatalogFixture();
 	const access = await handoffMoveConsent(move);
@@ -1787,6 +1809,10 @@ it.each([
 	"finish",
 	"unverified edit",
 	"ambiguous",
+	"batch pass",
+	"batch retry",
+	"batch retry commit",
+	"batch retry commit local",
 ] as const)("routes a supervised first native prompt and next edit to one of ten origin tasks through %s", async (scenario) => {
 	const action = scenario === "handback" || scenario === "ambiguous" ? "handback" : "finish";
 	const { execFileSync } = await import("node:child_process");
@@ -1794,10 +1820,11 @@ it.each([
 	const { saveHandoff } = await import("../project-memory/handoff-store.mjs");
 	const { conversationMemoryBinding } = await import("../project-memory/local.mjs");
 	const { runHandoffTasks } = await import("../runtime/handoff-tasks.mjs");
-	const { installedHandoffSupervisor, runInstalledHandoffManager } = await import(
-		"../runtime/handoff-manager.mjs"
+	const { installedHandoffSupervisor, runInstalledHandoffManager, issueHandoffBatch } =
+		await import("../runtime/handoff-manager.mjs");
+	const { superviseHandoffWorker, prepareRegistration } = await import(
+		"../runtime/handoff-workers.mjs"
 	);
-	const { superviseHandoffWorker } = await import("../runtime/handoff-workers.mjs");
 	const { options, move } = guardFixture();
 	const home = realpathSync(move.home);
 	const root = join(home, "fictional-origin");
@@ -1806,25 +1833,30 @@ it.each([
 		execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...argv], { encoding: "utf8" });
 	git("init", "--quiet", "-b", "main", root);
 	writeFileSync(join(root, "widget.ts"), "export const widget = 1;\n");
-	git("-C", root, "add", "widget.ts");
-	git(
-		"-C",
-		root,
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=fixture@example.invalid",
-		"-c",
-		"commit.gpgsign=false",
-		"commit",
-		"-qm",
-		"fictional baseline",
-	);
+	const commitWidget = (cwd: string, message: string) => {
+		git("-C", cwd, "add", "widget.ts");
+		git(
+			"-C",
+			cwd,
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-qm",
+			message,
+		);
+	};
+	commitWidget(root, "fictional baseline");
 	git("-C", root, "worktree", "add", "--quiet", "--detach", destination);
 	const head = git("-C", root, "rev-parse", "HEAD").trim();
 	const source = { ...move.checkout, root };
 	const target = { ...source, root: destination, worktreeId: "fictional-receiver" };
-	const consent = await handoffMoveConsent({ ...move, checkout: source });
+	const routed = scenario === "batch retry commit local";
+	const scope = (root: string) => (routed ? { kind: "local" as const, root } : move.scope);
+	const consent = await handoffMoveConsent({ ...move, scope: scope(root), checkout: source });
 	assert.isDefined(consent);
 	const session = {
 		...consent,
@@ -1837,25 +1869,34 @@ it.each([
 		reconcile: async () => true,
 	};
 	const access = async () => session;
-	const tasks = Array.from({ length: 10 }, (_, i) => {
-		const ref = createHash("sha256")
-			.update("fictional " + i)
-			.digest("hex");
+	const saveWidget = (
+		scope: typeof session.taskScope,
+		objective: string,
+		sessionRef: string,
+		sourceClient?: "codex" | "claude-code",
+		eventId?: string,
+	) => {
+		const baseline = { worktreeId: source.worktreeId, branch: "main", head };
 		const task = saveHandoff(
-			consent.taskScope,
+			scope,
 			{
-				sessionRef: ref,
-				eventId: ref,
+				sessionRef,
 				cursor: 0,
-				checkpoint: {
-					objective: "Fictional widget " + i,
-					baseline: { worktreeId: source.worktreeId, branch: "main", head },
-				},
+				checkpoint: { objective, baseline },
+				...(sourceClient && { sourceClient }),
+				...(eventId && { eventId }),
 			},
 			{ home },
 		);
 		if (task.status !== "saved") throw new Error("fixture save failed");
 		return task;
+	};
+	const tasks = Array.from({ length: 10 }, (_, i) => {
+		const ref = createHash("sha256")
+			.update("fictional " + i)
+			.digest("hex");
+		const client = i === 3 ? "claude-code" : "codex";
+		return saveWidget(consent.taskScope, "Fictional widget " + i, ref, client, ref);
 	});
 	const { version } = await runHandoffTasks({ action: "list" }, { access });
 	assert.isDefined(version);
@@ -1886,19 +1927,7 @@ it.each([
 		const grant = await handoffMoveConsent(local);
 		assert.isDefined(grant);
 		const localDeps = { ...noLaunch, access: async () => ({ ...session, ...grant }) };
-		const saved = saveHandoff(
-			grant.taskScope,
-			{
-				sessionRef: "d".repeat(64),
-				cursor: 0,
-				checkpoint: {
-					objective: "Fictional project-local change",
-					baseline: { worktreeId: source.worktreeId, branch: "main", head },
-				},
-			},
-			{ home },
-		);
-		if (saved.status !== "saved") throw new Error("fixture save failed");
+		const saved = saveWidget(grant.taskScope, "Fictional project-local change", "d".repeat(64));
 		const list = await runHandoffTasks({ action: "list" }, localDeps);
 		assert.isDefined(list.version);
 		const plan = await runInstalledHandoffManager(
@@ -1958,7 +1987,7 @@ it.each([
 	rmSync(join(root, "unknown.txt"));
 	const request = {
 		action: "dispatch" as const,
-		runId: randomUUID(),
+		runId: String(randomUUID()),
 		provider: "codex" as const,
 		version,
 		selection: [{ pin: selected.pin, destination }],
@@ -1980,27 +2009,92 @@ it.each([
 			launches.push(id);
 		},
 	};
-	expect((await runInstalledHandoffManager(request, deps)).status).toBe("ok");
+	const isBatch = scenario.startsWith("batch");
+	const nativeSessionRef = "9".repeat(64);
+	const unregistered = planned.planned[0].destination;
+	assert.isDefined(unregistered);
+	let allowExtra = false;
+	const manager = {
+		...deps,
+		nativeSessionRef,
+		preflight: async (_provider: string, a: { destination: string }) =>
+			a.destination !== unregistered || allowExtra,
+	};
+	let token = "";
+	const batchCall = (
+		op: "start" | "wait" | "review" | "finish" | "continue",
+		fields: { pin?: string; snapshot?: string; check?: string; verdict?: "pass" | "retry" } = {},
+	) => runInstalledHandoffManager({ action: "batch", op, grant: token, ...fields }, manager);
+	if (isBatch) {
+		for (const dir of [root, destination])
+			writeFileSync(join(dir, "marker.txt"), "prepared source");
+		Object.assign(session, { nativeReady: true });
+		expect(
+			(await issueHandoffBatch({ ...session, canOpen: false }, nativeSessionRef, 1)).status,
+		).toBe("denied");
+		expect((await issueHandoffBatch(session, nativeSessionRef, 10)).grant).toBeUndefined();
+		const lease = await issueHandoffBatch(session, nativeSessionRef, 1);
+		assert.isDefined(lease.grant);
+		token = lease.grant;
+		expect(lease.message).toContain("pharaoh_handoff_batch");
+		expect((await issueHandoffBatch(session, nativeSessionRef, 1)).grant).toBe(token);
+		manager.nativeSessionRef = "8".repeat(64);
+		expect((await batchCall("start")).status).toBe("denied");
+		manager.nativeSessionRef = nativeSessionRef;
+		Object.assign(session, { nativeReady: false });
+		expect((await batchCall("start")).status).toBe("terminal_required");
+		expect(launches).toHaveLength(0);
+		Object.assign(session, { nativeReady: true });
+		if (scenario === "batch pass")
+			writeFileSync(join(unregistered, "marker.txt"), "prepared source");
+		const started = await batchCall("start");
+		expect(started).toMatchObject({ status: "ok", tasks: [{ pin: selected.pin, destination }] });
+		assert.isDefined(started.runId);
+		request.runId = started.runId;
+	} else expect((await runInstalledHandoffManager(request, deps)).status).toBe("ok");
 	expect(launches).toHaveLength(1);
-	const thread = randomUUID();
 	const executable = join(home, "codex");
-	writeFileSync(
-		executable,
-		`#!${process.execPath}\nprocess.stdout.write(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(thread)}})+"\\n");setTimeout(()=>{},15000);`,
-		{ mode: 0o700 },
-	);
-	const supervisor = installedHandoffSupervisor(launch, access, {
-		authorized: () => true,
-		verifyEvent: (_: unknown, e: { kind: string }) => e.kind === "exit",
-		verifyInstallation: () => ({
-			trustedCheckout: true,
-			hooksVerified: true,
-			binDirectory: home,
-			verifiedExecutable: executable,
-		}),
-		verifyBaseline: () => true,
-		openLaunchChannel: () => ({ environment: {}, close() {} }),
-	});
+	const registrationFor = async (worker: import("../runtime/handoff-workers.mjs").Worker) => {
+		if (!routed) return;
+		const branch = "detached@" + git("-C", destination, "rev-parse", "HEAD").trim();
+		const grant = await handoffMoveConsent({
+			...move,
+			scope: scope(destination),
+			checkout: target,
+			branch,
+		});
+		assert.isDefined(grant);
+		expect(grant.taskScope.localInstallation).not.toBe(session.taskScope.localInstallation);
+		return prepareRegistration(
+			session,
+			{ ...grant, root: destination, client: options.client },
+			worker,
+		);
+	};
+	const supervisorFor = (id: string, close: () => void | Promise<void> = () => {}) =>
+		installedHandoffSupervisor(id, access, {
+			authorized: () => true,
+			verifyEvent: (_: unknown, e: { kind: string }) => e.kind === "exit",
+			verifyInstallation: async (worker) => ({
+				bind: await registrationFor(worker),
+				trustedCheckout: true,
+				hooksVerified: true,
+				binDirectory: home,
+				verifiedExecutable: executable,
+			}),
+			verifyBaseline: () => true,
+			openLaunchChannel: () => ({ environment: {}, close }),
+		});
+	const nativeWorker = () => {
+		const thread = randomUUID();
+		writeFileSync(
+			executable,
+			`#!${process.execPath}\nprocess.stdout.write(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(thread)}})+"\\n");setTimeout(()=>{},15000);`,
+			{ mode: 0o700 },
+		);
+		return { thread, supervisor: supervisorFor(launch) };
+	};
+	const { thread, supervisor } = nativeWorker();
 	const controller = new AbortController();
 	const child = superviseHandoffWorker(launch, supervisor, controller.signal);
 	const binding = conversationMemoryBinding("codex", thread);
@@ -2010,6 +2104,7 @@ it.each([
 		home,
 		binding,
 		checkout: target,
+		scope: scope(destination),
 		analyzer: { root: home, entry: join(home, "fixture-analyzer"), reader: "fixture" },
 		deadline: performance.now() + 15000,
 		analysis: {
@@ -2053,9 +2148,9 @@ it.each([
 		).toBe("unavailable");
 		const edit = { ...hook, automaticEdit: true, eligibleCheckpoint: true };
 		const tool = { tool_name: "apply_patch", tool_use_id: "fictional-edit" };
-		const inspect = async () =>
-			(await runInstalledHandoffManager({ action: "status", runId: request.runId }, deps))
-				.tasks?.[0];
+		const status = () =>
+			runInstalledHandoffManager({ action: "status", runId: request.runId }, deps);
+		const inspect = async () => (await status()).tasks?.[0];
 		if (scenario === "handback") {
 			for (const [i, outcome] of [
 				{ hook_event_name: "PostToolUse", tool_response: { success: true } },
@@ -2074,10 +2169,7 @@ it.each([
 		writeFileSync(join(destination, "widget.ts"), "export const widget = 2;\n");
 		const post = { ...tool, hook_event_name: "PostToolUse", tool_response: { success: true } };
 		await runHandoff(post, edit);
-		const result = await runInstalledHandoffManager(
-			{ action: "status", runId: request.runId },
-			deps,
-		);
+		const result = await status();
 		assert.isDefined(result.tasks);
 		let pin = result.tasks[0].pin;
 		expect(pin).not.toBe(selected.pin);
@@ -2087,18 +2179,13 @@ it.each([
 			checkpoint: { observedChanges: [{ path: "widget.ts", change: "modified" }] },
 		});
 		await runHandoff(post, edit);
-		expect(
-			(await runInstalledHandoffManager({ action: "status", runId: request.runId }, deps))
-				.tasks?.[0].pin,
-		).toBe(pin);
+		expect((await inspect())?.pin).toBe(pin);
 		// A distinct verified edit advances the same original writer again.
 		const nextCall = { ...tool, tool_use_id: "another-fictional-edit" };
 		await runHandoff({ ...nextCall, hook_event_name: "PreToolUse" }, edit);
 		writeFileSync(join(destination, "widget.ts"), "export const widget = 3;\n");
 		await runHandoff({ ...post, ...nextCall }, edit);
-		const advanced = (
-			await runInstalledHandoffManager({ action: "status", runId: request.runId }, deps)
-		).tasks?.[0].pin;
+		const advanced = (await inspect())?.pin;
 		assert.isDefined(advanced);
 		expect(advanced).not.toBe(pin);
 		expect(openHandoff(consent.taskScope, { home, pin: advanced })).toMatchObject({
@@ -2107,14 +2194,16 @@ it.each([
 		});
 		pin = advanced;
 		expect(
-			JSON.parse((await runHandoff(prompt, { ...hook, checkout: source })) ?? "null")?.status,
+			JSON.parse(
+				(await runHandoff(prompt, { ...hook, scope: scope(root), checkout: source })) ?? "null",
+			)?.status,
 		).toBe("unavailable");
 		for (const task of tasks.filter((t) => t !== selected))
 			expect(openHandoff(consent.taskScope, { home, pin: task.pin })).toMatchObject({
 				taskId: task.taskId,
 				currentPin: task.pin,
 			});
-		expect(git("-C", root, "status", "--porcelain")).toBe("");
+		expect(git("-C", root, "status", "--porcelain").trim()).toBe(isBatch ? "?? marker.txt" : "");
 		expect(git("-C", destination, "status", "--porcelain")).toContain("widget.ts");
 		if (scenario === "ambiguous") {
 			const last = { ...tool, tool_use_id: "partial-write" };
@@ -2128,9 +2217,160 @@ it.each([
 			});
 		}
 		await runHandoff({ hook_event_name: "Interrupt" }, hook);
-		expect(
-			await runInstalledHandoffManager({ action: "status", runId: request.runId }, deps),
-		).toMatchObject({
+		if (isBatch) {
+			controller.abort();
+			await child;
+			if (scenario.startsWith("batch retry commit"))
+				commitWidget(destination, "Fictional first attempt");
+			const reviewedHead = git("-C", destination, "rev-parse", "HEAD").trim();
+			const reconnect = await batchCall("start");
+			expect(reconnect).toMatchObject({
+				paused: false,
+				tasks: [{ pin, opened: true, exited: true, writerReleased: false }],
+			});
+			expect(launches).toHaveLength(1);
+			const snapshot = reconnect.tasks?.[0].snapshot;
+			assert.isDefined(snapshot);
+			const fields = { pin, snapshot };
+			const review = {
+				...fields,
+				check: "Inspected widget and ran the fictional widget tests",
+				verdict: scenario.startsWith("batch retry") ? ("retry" as const) : ("pass" as const),
+			};
+			expect((await batchCall("finish", fields)).status).not.toBe("ok");
+			const widget = join(destination, "widget.ts");
+			const bytes = readFileSync(widget);
+			writeFileSync(widget, "stale");
+			expect((await batchCall("review", review)).status).not.toBe("ok");
+			writeFileSync(widget, bytes);
+			expect((await batchCall("review", review)).status).toBe("ok");
+			if (scenario.startsWith("batch retry")) {
+				expect((await batchCall("finish", fields)).status).not.toBe("ok");
+				expect(await batchCall("continue", fields)).toMatchObject({
+					status: "ok",
+					tasks: [{ pin, phase: "reserved", destination, opened: false }],
+				});
+				expect(launches).toHaveLength(2);
+				expect(new Set(launches).size).toBe(2);
+				expect(readFileSync(widget)).toEqual(bytes);
+				if (scenario.startsWith("batch retry commit")) expect(reviewedHead).not.toBe(head);
+				const second = nativeWorker();
+				const nextBinding = conversationMemoryBinding("codex", second.thread);
+				assert.isDefined(nextBinding);
+				const retryController = new AbortController();
+				const retryChild = superviseHandoffWorker(
+					launch,
+					second.supervisor,
+					retryController.signal,
+				);
+				const resumed = {
+					...hook,
+					binding: nextBinding,
+					deadline: performance.now() + 15000,
+					analysis: {
+						...hook.analysis,
+						readHandoffCheckout: (checkout: typeof target) => ({
+							...hook.analysis.readHandoffCheckout(checkout),
+							head: git("-C", checkout.root, "rev-parse", "HEAD").trim(),
+						}),
+					},
+				};
+				try {
+					await vi.waitFor(
+						async () => {
+							const packet = await runHandoff(
+								{ ...prompt, prompt: "Pharaoh handoff resume " + pin },
+								resumed,
+							);
+							expect(JSON.parse(packet ?? "null")).toMatchObject({
+								status: "available",
+								taskId: selected.taskId,
+								pin,
+								checkpoint: { observedChanges: [{ path: "widget.ts", change: "modified" }] },
+							});
+						},
+						{ timeout: 5000, interval: 30 },
+					);
+					expect(await inspect()).toMatchObject({ pin, opened: true, exited: false });
+					expect(git("-C", root, "rev-parse", "HEAD").trim()).toBe(head);
+					expect(git("-C", destination, "rev-parse", "HEAD").trim()).toBe(reviewedHead);
+					expect(readFileSync(widget)).toEqual(bytes);
+				} finally {
+					retryController.abort();
+					await retryChild;
+				}
+				return;
+			}
+			writeFileSync(widget, "second mutation");
+			expect((await batchCall("finish", fields)).status).not.toBe("ok");
+			writeFileSync(widget, bytes);
+			expect((await batchCall("review", review)).status).toBe("ok");
+			session.reconcile = async () => {
+				throw new Error("acknowledgment lost");
+			};
+			expect(await batchCall("finish", fields)).toMatchObject({
+				status: "ok",
+				complete: false,
+				syncPending: true,
+				tasks: [{ writerReleased: true }],
+			});
+			session.reconcile = async () => false;
+			expect(await batchCall("wait")).toMatchObject({ complete: false, syncPending: true });
+			session.reconcile = async () => true;
+			expect(await batchCall("wait")).toMatchObject({ complete: true, syncPending: false });
+			expect(await batchCall("finish", fields)).toMatchObject({ complete: true });
+			expect(launches).toHaveLength(1);
+			const another = saveWidget(
+				consent.taskScope,
+				"Second fictional change",
+				"e".repeat(64),
+				"claude-code",
+				"7".repeat(64),
+			);
+			const fresh = await issueHandoffBatch(session, nativeSessionRef, 1);
+			assert.isDefined(fresh.grant);
+			expect(fresh.grant).not.toBe(token);
+			expect(await batchCall("start")).toMatchObject({ complete: true, runId: request.runId });
+			token = fresh.grant;
+			allowExtra = true;
+			const next = await batchCall("start");
+			expect(next).toMatchObject({
+				status: "ok",
+				complete: false,
+				tasks: [{ pin: another.pin, destination: unregistered }],
+			});
+			expect(next.runId).not.toBe(request.runId);
+			const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
+			const { claimHandoffWorker, recordHandoffSupervisorFailure } = await import(
+				"../runtime/handoff-manager.mjs"
+			);
+			for (let attempt = 0; attempt < 3; attempt++) {
+				withHandoffManagerState(consent.taskScope, session, true, (state, catalog) => {
+					expect(claimHandoffWorker(state, catalog, launch)).toBeDefined();
+					recordHandoffSupervisorFailure(state, catalog, launch);
+				});
+				const observed = await batchCall("wait");
+				if (attempt === 2)
+					expect(observed).toMatchObject({
+						status: "blocked",
+						complete: false,
+						message: expect.stringMatching(/registration/i),
+						tasks: [
+							{
+								terminal: true,
+								writerReleased: true,
+								phase: "cancelled",
+								failure: "startup_retries_exhausted",
+							},
+						],
+					});
+				else expect(observed.tasks?.[0].phase).toBe("reserved");
+			}
+			expect(await batchCall("wait")).toMatchObject({ status: "blocked", complete: false });
+			expect(launches).toHaveLength(4);
+			return;
+		}
+		expect(await status()).toMatchObject({
 			paused: true,
 			tasks: [
 				{ failure: "native_interruption" },
@@ -2146,20 +2386,7 @@ it.each([
 		if (action === "finish") {
 			if (scenario === "unverified edit")
 				writeFileSync(join(destination, "widget.ts"), "export const widget = 99;\n");
-			git("-C", destination, "add", "widget.ts");
-			git(
-				"-C",
-				destination,
-				"-c",
-				"user.name=Fixture",
-				"-c",
-				"user.email=fixture@example.invalid",
-				"-c",
-				"commit.gpgsign=false",
-				"commit",
-				"-qm",
-				"fictional observed edit",
-			);
+			commitWidget(destination, "fictional observed edit");
 		}
 		expect(
 			(await runInstalledHandoffManager({ action: "review", runId: request.runId, pin }, deps))
@@ -2270,18 +2497,7 @@ it.each([
 				`#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)));console.log(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(randomUUID())}}));setTimeout(()=>{},750);`,
 				{ mode: 0o700 },
 			);
-			const successor = installedHandoffSupervisor(launches[1], access, {
-				authorized: () => true,
-				verifyEvent: (_: unknown, e: { kind: string }) => e.kind === "exit",
-				verifyInstallation: () => ({
-					trustedCheckout: true,
-					hooksVerified: true,
-					binDirectory: home,
-					verifiedExecutable: executable,
-				}),
-				verifyBaseline: () => true,
-				openLaunchChannel: () => ({ environment: {}, close: async () => {} }),
-			});
+			const successor = supervisorFor(launches[1], async () => {});
 			await superviseHandoffWorker(launches[1], successor, new AbortController().signal);
 			expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual([
 				"exec",

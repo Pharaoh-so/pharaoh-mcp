@@ -47,11 +47,17 @@ interface MoveDependencies {
 	client?: string;
 	server?: string;
 	fetcher?: typeof fetch;
+	rateClock?(): number;
+	background?: boolean;
 }
 export function createHandoffMoveAccess(deps: MoveDependencies): () => Promise<MoveSession>;
-export function createHandoffCatalogAccess(
-	deps: MoveDependencies,
-): () => Promise<import("./handoff.mjs").HandoffManagerSession>;
+export function createHandoffCatalogAccess(deps: MoveDependencies): () => Promise<
+	import("./handoff.mjs").HandoffManagerSession & {
+		projectLocal: boolean;
+		nativeReady: boolean;
+		mirrorFailure(): "full" | "conflict" | "stale" | "unavailable" | undefined;
+	}
+>;
 export function runHandoffTaskCommand(args: string[], deps: MoveDependencies): Promise<number>;
 export function runHandoffMoveCommand(args: string[], deps: MoveDependencies): Promise<number>;
 export function runHandoffManagerCommand(args: string[], deps: MoveDependencies): Promise<number>;

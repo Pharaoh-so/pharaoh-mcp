@@ -24,7 +24,10 @@ interface LocalWorktreeHookOptions {
 }
 
 /** Absolute deadline in milliseconds on the hook process's performance clock. */
-export function handoffDeadline(input: { hook_event_name: string; prompt?: string }): number;
+export function handoffDeadline(
+	input: { hook_event_name: string; prompt?: string },
+	batch?: boolean,
+): number;
 
 /** Install or remove the managed local-worktree hooks without changing client trust. */
 export function syncLocalWorktreeHooks(

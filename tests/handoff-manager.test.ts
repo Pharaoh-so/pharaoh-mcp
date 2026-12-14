@@ -5,12 +5,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
 	admitHandoffSpawn,
 	claimHandoffWorker,
 	createHandoffSupervisorService,
 	recordHandoffEvent,
+	recordHandoffSupervisorFailure,
 	runHandoffManager,
 	selectHandoffTasks,
 } from "../runtime/handoff-manager.mjs";
@@ -133,13 +134,18 @@ it("keeps uncertain ownership across pause, exit and recovery", async () => {
 	expect(starts).toHaveLength(1);
 });
 
+function leaves(grant: ReturnType<typeof fixture>["grant"], length: number) {
+	const first = grant.selection[0];
+	return Array.from({ length }, (_, i) => ({
+		...first,
+		id: "leaf-" + i,
+		destination: join(first.destination, String(i)),
+	}));
+}
+
 it("recovers after four starts and leaves a fifth queued", async () => {
 	const { grant, deps, starts } = fixture();
-	const selection = Array.from({ length: 5 }, (_, i) => ({
-		...grant.selection[0],
-		id: `leaf-${i}`,
-		destination: join(grant.selection[0].destination, String(i)),
-	}));
+	const selection = leaves(grant, 5);
 	await expect(
 		runHandoffManager(
 			{ ...grant, selection },
@@ -158,11 +164,7 @@ it("recovers after four starts and leaves a fifth queued", async () => {
 });
 it("wakes the fifth worker after a confirmed exit while retaining all writer fences", async () => {
 	const { grant, state, catalog, deps } = fixture();
-	const selection = Array.from({ length: 5 }, (_, i) => ({
-		...grant.selection[0],
-		id: "leaf-" + i,
-		destination: join(grant.selection[0].destination, String(i)),
-	}));
+	const selection = leaves(grant, 5);
 	const observed = { ...catalog, supervisorAuthorized: () => true };
 	const owners = new Map<string, ReturnType<typeof createHandoffSupervisorService>>();
 	const runtime = {
@@ -482,4 +484,105 @@ it("retries a reviewed preflight failure once and retains an admitted launch acr
 	recordHandoffSupervisorFailure(state, catalog, starts[0]);
 	await expect(runHandoffManager(retry, deps)).rejects.toThrow("uncertain writer cannot retry");
 	expect(starts).toHaveLength(1);
+});
+
+it("fences one failed batch worker, advances the queue and respects a deliberate pause", async () => {
+	const { deps, state, catalog, starts, grant } = fixture();
+	const selection = leaves(grant, 6);
+	const batch = { ...grant, selection, batch: "fictional" };
+	await runHandoffManager(batch, deps);
+	expect(starts).toHaveLength(4);
+	const event = (kind: string) =>
+		recordHandoffEvent(state, catalog, {
+			kind,
+			launchId: starts[0],
+			taskId: selection[0].id,
+			generation: 1,
+			destination: selection[0].destination,
+			reason: "provider_limit",
+			code: 1,
+		});
+	event("provider_failure");
+	recordHandoffSupervisorFailure(state, catalog, starts[1]);
+	await runHandoffManager({ ...batch, action: "recover" }, deps);
+	expect(starts).toHaveLength(4);
+	event("exit");
+	const run = await runHandoffManager({ ...batch, action: "recover" }, deps);
+	expect(starts).toHaveLength(5);
+	expect(run.assignments.slice(0, 4).every((a) => !a.released)).toBe(true);
+	expect(run.assignments[5].phase).toBe("reserved");
+	const paused = await runHandoffManager({ ...batch, action: "pause" }, deps);
+	expect(paused.assignments[5].phase).toBe("cancelled");
+	expect(paused.assignments[1].released).toBe(false);
+});
+
+it("releases dependent reservations when a prerequisite exhausts retries without stopping its sibling", async () => {
+	const { deps, state, catalog, grant, starts } = fixture();
+	const [child, parent, sibling, grandchild] = leaves(grant, 4);
+	const selection = [
+		{ ...child, dependencies: ["upstream"] },
+		{ ...parent, logicalId: "upstream" },
+		sibling,
+		{ ...grandchild, dependencies: [child.id] },
+	];
+	const batch = { ...grant, selection, batch: { input: { op: "start" } } };
+	const queue = { ...deps, wake: async () => {} };
+	let run = await runHandoffManager(batch, queue);
+	await deps.wake(batch.runId, run.assignments[2].launchId);
+	const wait = { ...batch, action: "recover" };
+	for (let i = 0; i < 3; i++) {
+		const launch = run.assignments[1].launchId;
+		expect(claimHandoffWorker(state, catalog, launch)).toBeDefined();
+		recordHandoffSupervisorFailure(state, catalog, launch);
+		run = await runHandoffManager(wait, queue);
+	}
+	const blocked = { phase: "cancelled", failure: "prerequisite_failed", released: true };
+	expect((await runHandoffManager(wait, deps)).assignments).toMatchObject([
+		blocked,
+		{ failure: "startup_retries_exhausted", released: true },
+		{ phase: "claimed", released: false },
+		blocked,
+	]);
+	expect(starts).toEqual([run.assignments[2].launchId]);
+});
+
+it("recovers a lost wake and fences the old preflight while a sibling is admitted", async () => {
+	const { deps, state, catalog, starts, grant } = fixture();
+	const selection = [
+		grant.selection[0],
+		{ ...grant.selection[0], id: "elm", destination: join(grant.selection[0].destination, "two") },
+	];
+	const batch = { ...grant, selection, batch: { input: { op: "start" } } };
+	const reserved = await runHandoffManager(batch, { ...deps, wake: async () => {} });
+	expect(starts).toHaveLength(0);
+	const old = claimHandoffWorker(state, catalog, reserved.assignments[0].launchId);
+	if (!old) throw new Error("missing claim");
+	recordHandoffSupervisorFailure(state, catalog, old.launchId);
+	await deps.wake(batch.runId, reserved.assignments[1].launchId);
+	const retry = await runHandoffManager({ ...batch, action: "recover" }, deps);
+	expect(starts).toHaveLength(2);
+	expect(starts[0]).toBe(reserved.assignments[1].launchId);
+	expect(starts[1]).toBe(retry.assignments[0].launchId);
+	expect(admitHandoffSpawn(state, catalog, old)).toBe(false);
+	expect(starts).not.toContain(old.launchId);
+	await runHandoffManager({ ...batch, action: "recover" }, deps);
+	expect(starts).toHaveLength(2);
+});
+
+it("waits out a pending supervisor before replaying a lost wake", async () => {
+	const { grant, starts, deps } = fixture();
+	const batch = { ...grant, batch: { input: { op: "start" } } };
+	const clock = vi.spyOn(Date, "now").mockReturnValue(100);
+	try {
+		await runHandoffManager(batch, { ...deps, wake: async () => {} });
+		const wait = { ...batch, action: "recover" };
+		await runHandoffManager(wait, deps);
+		expect(starts).toHaveLength(0);
+		clock.mockReturnValue(66_000);
+		await runHandoffManager(wait, deps);
+		await runHandoffManager(wait, deps);
+		expect(starts).toHaveLength(1);
+	} finally {
+		clock.mockRestore();
+	}
 });
