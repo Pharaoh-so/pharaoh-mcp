@@ -1,10 +1,12 @@
 /** Permission-neutral native handoff. Scope records and dispatch proof stay on-device. */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, watch } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { guardedMemoryMatches } from "../project-memory/bundle.mjs";
 import {
+	memoryActivePath,
 	memoryClientRoot,
 	readActiveMemoryClients,
 	readMemoryActivations,
@@ -12,7 +14,7 @@ import {
 import { safeRecap } from "../project-memory/execute-turn.mjs";
 import { nativeEditPaths } from "../project-memory/graph-cues.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
-import { memoryInstallScope } from "../project-memory/install-scope.mjs";
+import { installCheckout, memoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
 	markSessionLocal,
@@ -32,6 +34,8 @@ import { resolveFeedCheckout } from "./feed-identity.mjs";
 import { pharaohFetch } from "./pharaoh-tls.mjs";
 import { nativeIdentifier } from "./runtime-native.mjs";
 import {
+	localEntryUrl,
+	localHostUrl,
 	runtimeScopeArguments,
 	runtimeScopeFromArguments,
 	runtimeScopeMatches,
@@ -45,6 +49,7 @@ import {
 } from "./runtime-storage.mjs";
 
 const MARKER = "--pharaoh-local-worktree-v1";
+const LINKED = "--pharaoh-claude-linked-v1";
 const CLIENTS = ["claude-code", "codex"];
 const BLAST = "mcp__pharaoh__get_blast_radius";
 const STATUS = "mcp__pharaoh__pharaoh_local_worktree_status";
@@ -114,6 +119,10 @@ const deny = (reason = RETRY_CUE) => ({
 		permissionDecisionReason: reason,
 	},
 });
+const denyManagedEdit = () =>
+	deny(
+		"Pharaoh could not reserve this managed edit. Leave the files unchanged. Wait one minute and retry the same tool after checking the worktree.",
+	);
 
 function privateDirectory(home, create) {
 	if (!isAbsolute(home)) throw new Error("Private worktree state requires an absolute home.");
@@ -169,18 +178,19 @@ function validMarker(marker) {
 	);
 }
 
-function validAttachment(attachment) {
+function validAttachment(attachment, generation = TOKEN) {
 	return (
 		attachment &&
-		TOKEN.test(attachment.generation ?? "") &&
+		typeof attachment.generation === "string" &&
+		generation.test(attachment.generation) &&
 		Number.isSafeInteger(attachment.pid) &&
 		attachment.pid > 0 &&
 		attachment.pid <= 0x7fffffff
 	);
 }
 
-function attachmentAlive(attachment) {
-	if (!validAttachment(attachment)) return false;
+function attachmentAlive(attachment, generation = TOKEN) {
+	if (!validAttachment(attachment, generation)) return false;
 	try {
 		process.kill(attachment.pid, 0);
 		return true;
@@ -386,9 +396,114 @@ export function recordDeliveredLocalWorktreeAnswer(
 	}
 }
 
+// A patch result may be plain text or a list of text blocks, including a
+// JSON-encoded list. Only the file rows under one success heading are evidence.
+function patchReceipt(response) {
+	if (typeof response === "string" && /^\s*[[{]/.test(response)) {
+		try {
+			response = JSON.parse(response);
+		} catch {
+			return;
+		}
+	}
+	if (response?.success === false || response?.isError || response?.is_error) return;
+	const blocks = Array.isArray(response) ? response : response?.content;
+	const texts = typeof response === "string" ? [response] : [];
+	if (Array.isArray(blocks)) {
+		for (const block of blocks) {
+			if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+		}
+	}
+	let files;
+	for (const text of texts) {
+		let reading = false;
+		for (const line of text.split(/\r?\n/)) {
+			if (line === "Success. Updated the following files:") {
+				if (files) return;
+				files = [];
+				reading = true;
+				continue;
+			}
+			const row = /^([AMD]) (.+)$/.exec(line);
+			if (row && !reading) return;
+			if (!row) {
+				reading = false;
+				continue;
+			}
+			files.push({ operation: row[1], path: row[2] });
+		}
+	}
+	return files;
+}
+
+// nativeEditPaths supplies both endpoints for fingerprinting. Codex reports
+// a move once, as a modification of the destination, even if it was absent.
+function patchOperations(input, edits, post) {
+	const command = input.tool_input.command;
+	const headers = [
+		...command.matchAll(/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/gm),
+	];
+	if (headers.length !== edits.length) return;
+	// Admission needs every distinct source path, even when repeated paths
+	// make it impossible to prove completion from the eventual receipt.
+	if (!post) {
+		for (const [index, header] of headers.entries())
+			if (header[1] === "Move to") edits[index].mayAdd = true;
+		return;
+	}
+	const expected = new Map();
+	const submitted = new Set();
+	for (const [index, header] of headers.entries()) {
+		const [, kind, path] = header;
+		const absolute = resolve(input.cwd, path);
+		if (path !== edits[index].path || submitted.has(absolute)) return;
+		submitted.add(absolute);
+		if (kind === "Move to") {
+			const previous = headers[index - 1];
+			if (
+				previous?.[1] !== "Update File" ||
+				!/^\r?\n$/.test(command.slice(previous.index + previous[0].length, header.index))
+			)
+				return;
+			expected.delete(resolve(input.cwd, previous[2]));
+		}
+		expected.set(absolute, kind === "Add File" ? "A" : kind === "Delete File" ? "D" : "M");
+	}
+	return expected;
+}
+
+// Compare the whole receipt before filtering down to local source files.
+function confirmedEdit(input, client, edits) {
+	if (!edits.length) return false;
+	if (client !== "codex") {
+		const path = input.tool_response?.filePath;
+		return (
+			edits.length === 1 &&
+			typeof path === "string" &&
+			path.length > 0 &&
+			!/[\0\r\n]/.test(path) &&
+			typeof edits[0].path === "string" &&
+			resolve(input.cwd, path) === resolve(input.cwd, edits[0].path)
+		);
+	}
+	const completed = patchReceipt(input.tool_response);
+	const expected = patchOperations(input, edits, true);
+	if (!expected || completed?.length !== expected.size) return false;
+	for (const { operation, path } of completed) {
+		if (/[\0\r\n]/.test(path)) return false;
+		const absolute = resolve(input.cwd, path);
+		if (expected.get(absolute) !== operation) return false;
+		expected.delete(absolute);
+	}
+	return !expected.size;
+}
+
 function savePaths(input, options, checkout, grant, known, post) {
 	const paths = new Map();
-	for (const { path, mayAdd } of nativeEditPaths(input, options.client, post)) {
+	const edits = nativeEditPaths(input, options.client, post);
+	if (post && options.requireReceipt && !confirmedEdit(input, options.client, edits)) return paths;
+	if (!post && options.client === "codex" && edits.length) patchOperations(input, edits, false);
+	for (const { path, mayAdd } of edits) {
 		if (typeof path !== "string" || Buffer.byteLength(path) > 4096 || /[\0\r\n]/.test(path))
 			continue;
 		const source = relative(checkout.root, resolve(input.cwd, path)).split(sep).join("/");
@@ -884,9 +999,14 @@ export function handleLocalWorktreeHook(input, options) {
 			const prior = currentEpoch(directory, session);
 			const epoch = resetEpoch(directory, session, turn);
 			if (prior) options.onReset?.(nativeSession, prior.epoch);
-			options.onPrompt?.(() => currentEpoch(directory, session)?.epoch === epoch);
+			// Recovery may issue the ordinary challenge, never reserve a second turn.
+			const grant = (binding, resolveCheckout = options.resolveCheckout) => {
+				const proof = { client, binding, resolveCheckout, now };
+				return newGrant(directory, input, proof, session, turn, epoch);
+			};
+			options.onPrompt?.(() => currentEpoch(directory, session)?.epoch === epoch, turn && grant);
 			if (binding && turn) {
-				const cue = newGrant(directory, input, { ...options, binding, now }, session, turn, epoch);
+				const cue = grant(binding);
 				if (cue) return cue;
 			}
 			return context(event, "");
@@ -1183,16 +1303,6 @@ async function readHookInput() {
 	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-/** The memory runtime files that must match the hook's own version before local context is shared. */
-const GUARDED_MEMORY_FILES = [
-	"local.mjs",
-	"diagnostics-collector.mjs",
-	"memory-api.mjs",
-	"hook-events.mjs",
-	"execute-turn.mjs",
-	"pharaoh-memory-hook.mjs",
-];
-
 /**
  * Each client's active memory runtime, checked against `source`'s project-memory files.
  * Only "current" and "absent" allow local context: an older memory hook could read shared state.
@@ -1231,15 +1341,11 @@ export function memoryRuntimeStates(
 			const directory = join(memory, runtime);
 			privatePath(memory, true);
 			privatePath(directory, true);
-			for (const name of GUARDED_MEMORY_FILES) {
+			const current = guardedMemoryMatches(source, (name) => {
 				const path = join(directory, name);
-				if (
-					privatePath(path).size > 262_144 ||
-					!readFileSync(path).equals(readFileSync(new URL(name, source)))
-				)
-					return { client, state: "stale" };
-			}
-			return { client, state: "current" };
+				if (privatePath(path).size <= 262_144) return readFileSync(path);
+			});
+			return { client, state: current ? "current" : "stale" };
 		} catch {
 			return { client, state: "unreadable" };
 		}
@@ -1251,6 +1357,155 @@ export function memoryRuntimeStates(
 function checkoutMemoryReady(home, scope, root) {
 	if (!root || (scope?.kind === "local" && scope.root !== root)) return false;
 	return localWorktreeDiagnosticsReady(home, { kind: "local", root });
+}
+
+/** A repair signal only justifies waiting. The receipt still has to pass the ordinary checks. */
+function waitForActivation(home, local, prefix, deadline, current) {
+	const root = memoryClientRoot(home);
+	const signal = `${prefix}.json`;
+	let watchedOwner;
+	const remaining = () => {
+		privatePath(dirname(root), true);
+		privatePath(root, true);
+		const entries = readRuntimeJSON(join(root, signal), 4096);
+		if (!Array.isArray(entries) || entries.length > 32) return 0;
+		const now = Date.now();
+		for (const id of entries) {
+			if (typeof id !== "string" || !SHA.test(id)) continue;
+			const name = `${prefix}.${id}.json`;
+			const entry = readRuntimeJSON(join(root, name), 256);
+			if (
+				entry?.generation === id &&
+				Number.isSafeInteger(entry.expiresAt) &&
+				entry.expiresAt > now &&
+				entry.expiresAt <= now + 3000 &&
+				attachmentAlive(entry, SHA)
+			) {
+				watchedOwner = name;
+				return entry.expiresAt - now;
+			}
+		}
+		return 0;
+	};
+	if (!remaining()) return;
+	const names = [memoryActivePath(root), memoryActivePath(root, local)].map((path) =>
+		basename(path),
+	);
+	return new Promise((resolve) => {
+		const watcher = watch(root);
+		let settled = false;
+		let timer;
+		const close = () => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			watcher.removeAllListeners("change");
+			watcher.close();
+			resolve();
+		};
+		const check = (receipt = false) => {
+			try {
+				clearTimeout(timer);
+				const left = Math.min(remaining(), deadline - performance.now());
+				if (left <= 0 || !current()) return close();
+				if (receipt && localWorktreeDiagnosticsReady(home, local)) return close();
+				// A crashed owner cannot send a final change event.
+				timer = setTimeout(check, Math.min(100, left));
+			} catch {
+				close();
+			}
+		};
+		watcher.once("error", close);
+		watcher.on("change", (_, name) => {
+			if (!name || name === signal || name === watchedOwner || names.includes(name)) check(true);
+		});
+		check(true);
+	});
+}
+
+/** A signed upgrade can publish while the first Codex prompt is already running. */
+async function recoverPrompt(input, options, current, grant, deadline) {
+	const { client, home, scope, entry, server, analyzer, analysis, managed } = options;
+	if (typeof process.getuid !== "function" || (server && server !== PROJECT_MEMORY_ORIGIN)) return;
+	if (typeof input.cwd !== "string" || !isAbsolute(input.cwd) || performance.now() >= deadline)
+		return;
+	try {
+		const resolve = () => analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+		const initial = resolve();
+		const { checkout } = initial;
+		if (
+			initial.kind !== "checkout" ||
+			!validCheckout(checkout) ||
+			resolveFeedCheckout(checkout.root) !== checkout.root ||
+			(scope.kind === "local" && scope.root !== checkout.root)
+		)
+			return;
+		const local = { kind: "local", root: checkout.root };
+		const stale = memoryRuntimeStates(home, local).filter(
+			({ state }) => state !== "current" && state !== "absent",
+		);
+		if (stale.some(({ state }) => state !== "stale" && state !== "split")) return;
+		const eligible = () => {
+			const preferences = readHookPreferences(home);
+			if (
+				preferences[client]?.memory === false ||
+				stale.some(({ client }) => preferences[client]?.memory === false)
+			)
+				return;
+			const credentials = readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536);
+			const binding = localWorktreeBinding(client, entry, credentials, scope);
+			if (
+				binding &&
+				typeof credentials.access_token === "string" &&
+				credentials.access_token &&
+				Date.parse(credentials.expires_at) > Date.now() &&
+				matchingMemoryHint({ repo: checkout.repoSlug }, projectMemoryHint(credentials))
+			)
+				return { credentials, binding };
+		};
+		const before = eligible();
+		if (
+			!before ||
+			!managed(true) ||
+			legacyMemoryHooksMayRun(client, checkout.root, conversationStorage)
+		)
+			return;
+		if (stale.length) {
+			const version = globalThis[Symbol.for("pharaoh.launcher")]?.version;
+			const { access_token, project_memory } = before.credentials;
+			const key = [checkout.root, checkout.repoSlug, version, access_token, project_memory];
+			const prefix = `repair-${hash(JSON.stringify(key))}`;
+			if (version) await waitForActivation(home, local, prefix, deadline, current);
+			// A writer can finish between the stale read and checking its signal, even before watch().
+			if (!localWorktreeDiagnosticsReady(home, local)) return;
+		}
+		if (
+			performance.now() >= deadline ||
+			!current() ||
+			!runtimeScopeMatches(scope, { inputCwd: input.cwd })
+		)
+			return;
+		const evidence = resolve();
+		if (
+			evidence.kind !== "checkout" ||
+			!sameCheckout(checkout, evidence.checkout) ||
+			resolveFeedCheckout(checkout.root) !== checkout.root ||
+			!managed(true) ||
+			!localWorktreeDiagnosticsReady(home, local)
+		)
+			return;
+		const after = eligible();
+		if (
+			after?.binding !== before.binding ||
+			after.credentials.access_token !== before.credentials.access_token ||
+			performance.now() >= deadline
+		)
+			return;
+		const cue = grant(after.binding, () => evidence);
+		if (cue) return { ...after, cue };
+	} catch {
+		// An unavailable watcher or changed checkout leaves the original silent prompt intact.
+	}
 }
 
 /** Check the diagnostic privacy prerequisites without changing user state. */
@@ -1701,7 +1956,7 @@ export function renderFirstPromptCue(result, cue, managed) {
  * place in this package's build. runtime/ imports nothing from src/: the hook
  * names only this file, and the LocalWorktreeAnalysis it exports is declared here.
  */
-const ANALYSIS = new URL("../dist/local-host.js", import.meta.url);
+const ANALYSIS = localHostUrl();
 
 async function handoffTurn(input, options) {
 	const {
@@ -1738,7 +1993,9 @@ async function handoffTurn(input, options) {
 	}
 	try {
 		const { handoffHooksRegistered, handoffDeadline } = await import("./runtime-hooks.mjs");
-		const deadline = quotaCurrent ? quotaDeadline : handoffDeadline(input);
+		const deadline = quotaCurrent
+			? quotaDeadline
+			: handoffDeadline(input, options.handoffIntent?.kind === "manage");
 		const evidence = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
 		if (evidence.kind !== "checkout") return;
 		const { checkout } = evidence;
@@ -1819,6 +2076,7 @@ async function handoffTurn(input, options) {
 					input,
 					{
 						client,
+						requireReceipt: true,
 						isSourcePath: analysis.isLocalSourcePath,
 					},
 					checkout,
@@ -1830,6 +2088,7 @@ async function handoffTurn(input, options) {
 			return pendingFingerprints(paths);
 		};
 		const message = await runHandoff(input, {
+			deferResume: true,
 			client,
 			home,
 			scope,
@@ -1851,17 +2110,32 @@ async function handoffTurn(input, options) {
 			deadline,
 			eligibleCheckpoint,
 			automaticPrompt,
+			directPrompt:
+				options.handoffPrompt && firstPromptRequest(input.prompt).prompt === input.prompt.trim(),
+			promptReady: options.promptReady,
 			automaticEdit,
+			managedEdit: options.managedEdit,
 			eligibleTaskCard,
 			editFingerprints,
 			pendingFingerprints,
 			quota: Boolean(quotaCurrent),
 			env,
 		});
-		if (message && current()) return message;
+		// Bind the writer only after the final native grant check, in the same synchronous turn.
+		if (message && current()) return typeof message === "function" ? message() : message;
 	} catch {
 		// An unavailable Handoff command leaves the rest of the native hook usable.
 	}
+}
+
+// The feed only walks 32 parents. Verify the analyzer's root directly when
+// the hook runs deeper, both for edit ownership and for memory readiness.
+function analyzerCheckoutRoot(cwd, analysis, analyzer, deadline) {
+	if (!analyzer || typeof cwd !== "string" || !isAbsolute(cwd)) return null;
+	const evidence = analysis.resolveLocalCheckout(cwd, analyzer.reader, deadline);
+	if (evidence.kind !== "checkout") return null;
+	const root = evidence.checkout.root;
+	return resolveFeedCheckout(root) === root ? root : null;
 }
 
 /**
@@ -1877,6 +2151,7 @@ export async function runHook(
 	loadAnalysis,
 	{
 		readInput = readHookInput,
+		repairClaudeDiscovery,
 		handoffFetch,
 		argv = process.argv.slice(2),
 		home = homedir(),
@@ -1887,14 +2162,107 @@ export async function runHook(
 	} = {},
 ) {
 	if (!CLIENTS.includes(client)) return;
+	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
+	const entry = typeof launcher === "string" ? launcher : fileURLToPath(localEntryUrl());
+	let scope = runtimeScopeFromArguments(argv);
+	if (!scope) return;
+	const serverIndex = argv.indexOf("--server");
+	let server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
+	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
+	let route;
+	let preflight;
+	let windowsAnalyzer;
+	const launch = env.CLAUDE_PROJECT_DIR;
+	if (argv[1] === LINKED) {
+		if (client !== "claude-code" || !launch || quotaCurrent) return;
+		try {
+			const root = resolveFeedCheckout(launch);
+			if (
+				!root ||
+				realpathSync(launch) === root ||
+				resolveFeedCheckout(process.cwd()) !== root ||
+				!lstatSync(join(root, ".git")).isFile()
+			)
+				return;
+			// The pinned Windows analyzer installs the private-path ACL reader.
+			if (process.platform === "win32") {
+				preflight = await loadAnalysis();
+				windowsAnalyzer = preflight.installedLocalAnalyzer();
+				if (!windowsAnalyzer) return;
+			}
+			const { linkedClaudeRoute } = await import("./runtime-hooks.mjs");
+			route = linkedClaudeRoute(root, launcher ?? fileURLToPath(import.meta.url), argv, {
+				home,
+				env,
+				viaLauncher: !!launcher,
+			});
+			if (!route) return;
+			({ scope, server } = route);
+			preflight ??= await loadAnalysis();
+			if (
+				!preflight
+					.verifiedCodingClients({
+						scope,
+						projectRoot: root,
+						runningLaunch: running(),
+						rejectProjectOverrides: true,
+						requireWorktreeHooks: true,
+						requireCurrentFeed: true,
+					})
+					.includes(client)
+			)
+				return;
+		} catch {
+			return;
+		}
+	}
+	function running() {
+		return {
+			command: process.execPath,
+			args: [entry, ...(server ? ["--server", server] : []), ...runtimeScopeArguments(scope)],
+		};
+	}
+	const localClaude = client === "claude-code" && scope.kind === "local" && !quotaCurrent;
+	if (
+		localClaude &&
+		((!launch && argv[1] === MARKER) || !runtimeScopeMatches(scope, { inputCwd: launch }))
+	)
+		return;
+	// A working profile handler owns its event. Keep enabled native handlers
+	// available for the other events when Claude also loads checkout settings.
+	let fallback;
+	if (
+		localClaude &&
+		launch &&
+		!route &&
+		realpathSync(launch) !== scope.root &&
+		lstatSync(join(scope.root, ".git")).isFile()
+	) {
+		const checkout = installCheckout(launch);
+		if (checkout.main !== scope.root) {
+			const { nativeClaudeEvents } = await import("./runtime-hooks.mjs");
+			fallback = nativeClaudeEvents(checkout, launcher ?? fileURLToPath(import.meta.url), {
+				scope,
+				server,
+				home,
+				env,
+				viaLauncher: !!launcher,
+			});
+			if (!fallback.length) return;
+		}
+	}
 	const input = await readInput();
-	if (!input) return;
+	if (!input || (localClaude && typeof input.cwd !== "string")) return;
+	const accepts = ({ event, matcher }) =>
+		event === input.hook_event_name &&
+		(!matcher ||
+			(typeof input.tool_name === "string" && new RegExp(matcher).test(input.tool_name)));
+	if ((route && !accepts(route)) || (fallback && !fallback.some(accepts))) return;
 	if (quotaCurrent) {
 		const { freshClaudeQuota } = await import("./handoff-quota.mjs");
 		if (client !== "claude-code" || !quotaCurrent() || !freshClaudeQuota(input)) return;
 	}
-	const scope = runtimeScopeFromArguments(argv);
-	if (!scope || !runtimeScopeMatches(scope, { inputCwd: input.cwd })) return;
+	if (!runtimeScopeMatches(scope, { inputCwd: input.cwd })) return;
 	const eligibleTaskCard =
 		client === "claude-code" &&
 		input.hook_event_name === "PostToolUse" &&
@@ -1904,8 +2272,53 @@ export async function runHook(
 		!eligibleTaskCard &&
 		(input.hook_event_name === "PreToolUse" || input.hook_event_name === "PostToolUse") &&
 		!claimedTool(input);
-	if (save && !nativeEditPaths(input, client, false).length) return;
-	const analysis = await loadAnalysis();
+	const editFailure = input.hook_event_name === "PostToolUseFailure";
+	if (editFailure && (client !== "claude-code" || !nativeIdentifier(input.tool_use_id))) return;
+	let analysis = preflight;
+	let editRoot;
+	let managedEdit;
+	// Check ownership independently of the short-lived grant. Expired turns,
+	// missing bindings and early hook exits cannot authorize a managed edit.
+	if (
+		save &&
+		input.hook_event_name === "PreToolUse" &&
+		(client === "codex"
+			? input.tool_name === "apply_patch"
+			: ["Edit", "Write", "MultiEdit"].includes(input.tool_name))
+	) {
+		const session = conversationMemoryBinding(client, nativeIdentifier(input.session_id));
+		editRoot = resolveFeedCheckout(input.cwd);
+		if (!editRoot && session) {
+			analysis ??= await loadAnalysis();
+			editRoot = analyzerCheckoutRoot(
+				input.cwd,
+				analysis,
+				windowsAnalyzer ?? analysis?.installedLocalAnalyzer?.(),
+				performance.now() + 1_500,
+			);
+		}
+		if (editRoot && session && URL.canParse(server ?? PROJECT_MEMORY_ORIGIN)) {
+			const { assignedHandoffEditor } = await import("./handoff.mjs");
+			const origin = new URL(server ?? PROJECT_MEMORY_ORIGIN).origin;
+			if (
+				await assignedHandoffEditor(entry, origin, scope, {
+					home,
+					destination: editRoot,
+					...session,
+				})
+			)
+				managedEdit = false;
+		}
+	}
+	if ((save || editFailure) && !nativeEditPaths(input, client, false).length)
+		return managedEdit === false ? denyManagedEdit() : undefined;
+	try {
+		analysis ??= await loadAnalysis();
+	} catch (error) {
+		if (managedEdit === false) return denyManagedEdit();
+		throw error;
+	}
+	if (managedEdit === false && !analysis?.handoffAuthority) return denyManagedEdit();
 	const {
 		visualRequest,
 		readFirstPromptDesign,
@@ -1916,45 +2329,32 @@ export async function runHook(
 		verifiedCodingClients,
 		installedLocalAnalyzer,
 	} = analysis;
-	// What registrations name: the stable launcher when it started this hook, as for the proxy.
-	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
-	const entry =
-		typeof launcher === "string"
-			? launcher
-			: fileURLToPath(new URL("../dist/index.js", import.meta.url));
-	const serverIndex = argv.indexOf("--server");
-	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
-	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
-	const managed = () =>
+	if (launcher && localClaude && !route && input.hook_event_name === "SessionStart")
+		await repairClaudeDiscovery?.(fileURLToPath(localEntryUrl()), scope, running());
+	const managed = (requireWorktreeHooks = false) =>
 		verifiedCodingClients({
-			runningLaunch: {
-				command: process.execPath,
-				args: [entry, ...(server ? ["--server", server] : []), ...runtimeScopeArguments(scope)],
-			},
+			runningLaunch: running(),
 			rejectProjectOverrides: true,
+			requireWorktreeHooks,
 			projectRoot: input.cwd,
 			scope,
+			...(route && { requireCurrentFeed: true }),
 		}).includes(client);
 	const registered = managed();
-	const analyzer = registered ? installedLocalAnalyzer() : undefined;
+	if (route && !registered) return managedEdit === false ? denyManagedEdit() : undefined;
+	const analyzer = registered ? (windowsAnalyzer ?? installedLocalAnalyzer()) : undefined;
 	const deadline = performance.now() + 1_500;
-	const ready = () => {
-		let root = resolveFeedCheckout(input.cwd);
-		if (!root && analyzer && typeof input.cwd === "string" && isAbsolute(input.cwd)) {
-			// The feed's short directory walk can stop below a deep checkout.
-			// Use the local analyzer's own evidence, then verify its root directly.
-			const evidence = resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
-			if (evidence.kind !== "checkout") return false;
-			root = evidence.checkout.root;
-			if (resolveFeedCheckout(root) !== root) return false;
-		}
-		return checkoutMemoryReady(home, scope, root);
-	};
-	const verified = analyzer && ready();
-	const credentials = verified
+	// Reuse the edit's exact root (including a failed lookup). Prompt reads
+	// still resolve afresh each time they check readiness.
+	const ready = (
+		root = resolveFeedCheckout(input.cwd) ??
+			analyzerCheckoutRoot(input.cwd, analysis, analyzer, deadline),
+	) => checkoutMemoryReady(home, scope, root);
+	let verified = analyzer && ready(editRoot);
+	let credentials = verified
 		? readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536)
 		: undefined;
-	const binding = localWorktreeBinding(client, entry, credentials, scope);
+	let binding = localWorktreeBinding(client, entry, credentials, scope);
 	const saveOptions =
 		save && analyzer && binding
 			? {
@@ -1965,10 +2365,15 @@ export async function runHook(
 						listLocalCheckoutPaths(checkout, analyzer.reader, deadline),
 				}
 			: undefined;
+	const direct = input.hook_event_name === "UserPromptSubmit" && typeof input.prompt === "string";
+	const handoffIntent =
+		direct &&
+		client === "codex" &&
+		analysis.handoffAuthority &&
+		firstPromptRequest(input.prompt).prompt === input.prompt.trim() &&
+		(await import("./handoff.mjs")).handoffPromptIntent(input);
 	const handoffPrompt =
-		input.hook_event_name === "UserPromptSubmit" &&
-		typeof input.prompt === "string" &&
-		/^\s*pharaoh handoff\b/i.test(input.prompt);
+		direct && (/^\s*pharaoh handoff\b/i.test(input.prompt) || Boolean(handoffIntent));
 	const handoffEdit =
 		input.hook_event_name === "PostToolUse" && nativeEditPaths(input, client).length > 0;
 	const automaticPrompt =
@@ -1978,7 +2383,7 @@ export async function runHook(
 		input.prompt.replace(MEMORY_OPT_OUT, " ") === input.prompt
 			? firstPromptRequest(input.prompt).prompt
 			: undefined;
-	const automaticEdit = save;
+	const automaticEdit = save || editFailure;
 	const handoffBoundary = ["Stop", "PreCompact", "PostCompact"].includes(input.hook_event_name);
 	const handoffOptions = {
 		client,
@@ -1995,49 +2400,75 @@ export async function runHook(
 		managed,
 		quotaDeadline: designDeadline,
 		handoffPrompt,
+		handoffIntent,
 		handoffFetch,
 		eligibleCheckpoint: handoffEdit || handoffBoundary,
 		eligibleTaskCard,
 		automaticPrompt,
 		automaticEdit,
+		managedEdit: (admitted) => {
+			managedEdit = admitted;
+		},
 		quotaCurrent,
 	};
-	if (quotaCurrent) {
+	// A failed native edit may settle a reservation, never publish a save or a graph cue.
+	if (quotaCurrent || editFailure) {
 		if (analysis.handoffAuthority) await handoffTurn(input, handoffOptions);
 		return;
 	}
 	// Save while the closing turn is still bound. Its ordinary reset runs even after a refusal.
-	if (analysis.handoffAuthority && input.hook_event_name === "Stop")
+	if (
+		analysis.handoffAuthority &&
+		["Stop", "StopFailure", "Interrupt"].includes(input.hook_event_name)
+	)
 		await handoffTurn(input, handoffOptions);
 	let currentTurn;
-	let invalidated;
-	const result = handleLocalWorktreeHook(input, {
-		onPrompt: (check) => {
+	let promptGrant;
+	let result = handleLocalWorktreeHook(input, {
+		onPrompt: (check, grant) => {
 			currentTurn = check;
-		},
-		onReset: (nativeSession, epoch) => {
-			if (analysis.handoffAuthority && registered) invalidated = { nativeSession, epoch };
+			promptGrant = grant;
 		},
 		client,
 		scope,
 		binding,
 		memoryRuntime: registered ? nativeMemoryRuntimeBinding(client, entry, scope) : undefined,
-		resolveCheckout: resolveLocalCheckout,
+		resolveCheckout: (cwd) => resolveLocalCheckout(cwd, analyzer?.reader),
 		home,
 		...saveOptions,
 	});
-	if (invalidated) {
-		const binding = conversationMemoryBinding(client, invalidated.nativeSession);
-		if (binding) {
-			const { discardHandoffDraft } = await import("./handoff-pending.mjs");
-			discardHandoffDraft(home, binding.sessionRef, invalidated.epoch);
+	if (promptGrant && !verified && analyzer && client === "codex" && typeof launcher === "string") {
+		const recovered = await recoverPrompt(
+			input,
+			{ ...handoffOptions, analyzer },
+			currentTurn,
+			promptGrant,
+			designDeadline,
+		);
+		if (recovered) {
+			verified = true;
+			({ credentials, binding, cue: result } = recovered);
+			Object.assign(handoffOptions, { credentials, binding, analyzer });
 		}
 	}
-	// Automatic prompts produce no command response. Start authorization after the
-	// turn reset so its longer budget cannot consume the first-prompt read window.
+	// The grant reset fences late callbacks. Sealed receipts survive until settlement or expiry.
+	// Start authorization after the reset without consuming the first-prompt read window.
+	// A blocked edit may have a fixed notice to append after the independent reads.
 	let automaticHandoff;
 	if (analysis.handoffAuthority && automaticPrompt) {
-		automaticHandoff = handoffTurn(input, handoffOptions);
+		const ready = Promise.withResolvers();
+		const pending = handoffTurn(input, { ...handoffOptions, promptReady: ready.promise });
+		automaticHandoff = async () => {
+			ready.resolve();
+			const message = await pending;
+			if (message && result?.hookSpecificOutput && currentTurn?.() && managed())
+				result.hookSpecificOutput.additionalContext = [
+					result.hookSpecificOutput.additionalContext,
+					message,
+				]
+					.filter(Boolean)
+					.join("\n");
+		};
 	} else if (
 		analysis.handoffAuthority &&
 		input.hook_event_name !== "Stop" &&
@@ -2052,6 +2483,7 @@ export async function runHook(
 				});
 		}
 		const message = await handoffTurn(input, handoffOptions);
+		if (managedEdit === false) return denyManagedEdit();
 		// A lost grant or stale turn must never deliver the earlier reply, even its status.
 		if (handoffPrompt)
 			return context(
@@ -2191,7 +2623,7 @@ export async function runHook(
 		}
 		// Only the reads have the shorter deadline. Check the turn and settings
 		// again before marking the session. Hosted renderers also recheck sign-in.
-		if (automaticHandoff) await automaticHandoff;
+		if (automaticHandoff) await automaticHandoff();
 		try {
 			if (!enabled() || (automaticHandoff && (!managed() || (currentTurn && !currentTurn()))))
 				return result;
@@ -2224,7 +2656,7 @@ export async function runHook(
 		} finally {
 			abort.abort();
 		}
-	} else if (automaticHandoff) await automaticHandoff;
+	} else if (automaticHandoff) await automaticHandoff();
 	return result;
 }
 
@@ -2289,11 +2721,17 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
 			}
 			process.kill(process.pid, exit.signal);
 		} else process.exitCode = exit.code;
-	} else if (marker === MARKER) {
+	} else if (marker === MARKER || marker === LINKED) {
 		try {
 			const result = await runHook(
 				client,
 				async () => (await import(ANALYSIS.href)).worktreeHookAnalysis,
+				{
+					repairClaudeDiscovery: async (...args) => {
+						const host = await import(ANALYSIS.href);
+						await host.repairClaudeSession(...args);
+					},
+				},
 			);
 			if (result) process.stdout.write(JSON.stringify(result));
 		} catch {

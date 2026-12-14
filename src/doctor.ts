@@ -17,7 +17,7 @@ import { runtimeStatus } from "../runtime/runtime-client.mjs";
 import { deadPharaohHooks } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { listClients } from "./client-install.js";
-import { INSTALL_COMMAND } from "./helpers.js";
+import { handoffGuidance, INSTALL_COMMAND } from "./helpers.js";
 import { describeHookNode, type HookNodeStart, probeHookNode } from "./hook-node.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
 import { type ParallelAgentsStatus, parallelAgentsStatus } from "./native-feed-status.js";
@@ -225,6 +225,7 @@ export function renderLocalSetupDiagnosis(diagnosis: LocalSetupDiagnosis): strin
 		describeParallelAgents(diagnosis.parallelAgents),
 		...(diagnosis.feedHookNode ? [describeHookNode(diagnosis.feedHookNode)] : []),
 		describeFirstPrompt(diagnosis.firstPrompt),
+		...handoffGuidance(),
 		"File presence does not establish instruction loading or compliance.",
 		"The configured package pin is not inspected. For a general instruction audit, use Claude Code's /doctor prompt-audit.",
 		...(diagnosis.client === "claude-code"

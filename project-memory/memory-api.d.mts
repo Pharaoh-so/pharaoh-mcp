@@ -6,6 +6,8 @@ export class PilotError extends Error {
 	constructor(message: string, rejected?: boolean, status?: number);
 	readonly rejected: boolean;
 	readonly status: number | undefined;
+	readonly retryAfterMs?: number;
+	readonly mirrorFailure?: "conflict" | "full";
 }
 
 type RequestCredentials = { access_token: string; expires_at?: string; sse_url?: string };
@@ -96,13 +98,38 @@ export class HandoffAuthorityRevoked extends PilotError {
 	readonly status: 404;
 }
 
+type HandoffPacing = { home: string; rateClock?(): number; launchId?: string };
+export function handoffWindowDelay(
+	pacing: HandoffPacing,
+	count?: number,
+	background?: boolean,
+): number;
+export function reserveHandoffLaunch(
+	pacing: HandoffPacing,
+	launchId: string,
+	count: number,
+): boolean;
+export function releaseHandoffLaunch(pacing: HandoffPacing, launchId: string): void;
+
 export function requestHandoffAuthority(
 	repo: string,
 	credentials: MemoryCredentials,
-	options?: { server?: string; fetcher?: Fetcher; timeoutMs?: number; background?: boolean },
+	options?: {
+		server?: string;
+		fetcher?: Fetcher;
+		timeoutMs?: number;
+		background?: boolean;
+		home?: string;
+		rateClock?(): number;
+		launchId?: string;
+		canSend?(): boolean;
+	},
 ): Promise<HandoffAuthority>;
 
 type HandoffMetadataOptions = {
+	home?: string;
+	rateClock?(): number;
+	launchId?: string;
 	server?: string;
 	fetcher?: Fetcher;
 	timeoutMs?: number;

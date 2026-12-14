@@ -1,6 +1,14 @@
+import { createHash } from "node:crypto";
 import { basename, dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { diagnosticEventForEgress, memoryEgressDecision, REPO } from "./local.mjs";
+import { memoryClientRoot } from "./client-settings.mjs";
+import {
+	diagnosticEventForEgress,
+	memoryEgressDecision,
+	REPO,
+	updateLocalState,
+} from "./local.mjs";
 
 export const PROJECT_MEMORY_ORIGIN = "https://mcp.pharaoh.so";
 const READY_TIMEOUT_MS = 1_200;
@@ -147,6 +155,10 @@ export async function requestHandoffAuthority(
 		fetcher = pharaohFetch,
 		timeoutMs = REQUEST_TIMEOUT_MS,
 		background,
+		home,
+		canSend,
+		rateClock,
+		launchId,
 	} = {},
 ) {
 	const origin = authenticatedHandoffOrigin(repo, credentials, server);
@@ -159,6 +171,7 @@ export async function requestHandoffAuthority(
 		timeoutMs,
 		origin,
 		background,
+		{ home, canSend, rateClock, launchId },
 	);
 	if (!response.ok) throw await refusal(response, operation);
 	const result = await responseJson(response).catch(() => null);
@@ -219,6 +232,9 @@ async function requestHandoffMetadata(
 		timeoutMs = READY_TIMEOUT_MS,
 		canSend,
 		background,
+		home,
+		rateClock,
+		launchId,
 	} = {},
 ) {
 	const scope = handoffScope(authority);
@@ -236,6 +252,7 @@ async function requestHandoffMetadata(
 		timeoutMs,
 		origin,
 		background,
+		{ home, canSend, rateClock, launchId },
 	);
 	if (!response.ok) throw await refusal(response, operation);
 	return responseJson(response);
@@ -454,6 +471,156 @@ function diagnosticsForEgress(payload, privacy) {
 	return events.length ? { ...payload, events } : null;
 }
 
+// GitHub authorization (src/github/app.ts) counts both priorities against
+// the same tenant and installation window. The last four checks are explicit.
+const WINDOW_MS = 60_000;
+const BACKGROUND = 24;
+const EXPLICIT = 28;
+const BUSY_MS = 15;
+
+// The scheduling reference is derived locally by the verified supervisor or
+// bound hook. A reservation controls timing only. It never grants access.
+function consumer(launchId) {
+	if (typeof launchId === "string" && launchId)
+		return createHash("sha256").update(launchId).digest("hex");
+}
+
+function windowState({ home, rateClock }, change, readOnly = false) {
+	let snapshot;
+	const saved = updateLocalState(memoryClientRoot(home), "request-window.json", (before) => {
+		const now = rateClock?.() ?? Date.now();
+		const recent = (values = []) => values.filter((at) => at > now - WINDOW_MS);
+		// Keep earlier releases' timestamps, including explicit traffic.
+		const state = {
+			all: recent(before?.all),
+			automatic: recent(before?.automatic),
+			hold: before?.hold?.until > now ? before.hold : undefined,
+			cooldown: before?.cooldown,
+		};
+		const context = change(state, now);
+		if (!readOnly) return { state, context };
+		snapshot = context;
+	});
+	return readOnly ? snapshot : saved;
+}
+
+function slotDelay(state, now, owner, count, background) {
+	const { hold, cooldown } = state;
+	const calls = state.all.toSorted((a, b) => a - b);
+	const availableAt = (limit) => {
+		if (count > limit) return Infinity;
+		const excess = calls.length + count - limit;
+		return excess > 0 ? calls[excess - 1] + WINDOW_MS : 0;
+	};
+	let capacity = availableAt(background ? BACKGROUND : EXPLICIT);
+	if (hold && hold.owner !== owner) {
+		// Even an explicit request could push a protected background receipt
+		// over its limit. Use spare slots now or the ordinary limit after expiry.
+		capacity = Math.min(availableAt(BACKGROUND - hold.remaining), Math.max(hold.until, capacity));
+	}
+	return Math.max(0, Math.max(capacity, cooldown?.until ?? 0, cooldown?.probeUntil ?? 0) - now);
+}
+
+/** Inspect remaining capacity without consuming a request or a probe. */
+export function handoffWindowDelay(pacing, count = 1, background = true) {
+	const owner = consumer(pacing.launchId);
+	return (
+		windowState(pacing, (state, now) => slotDelay(state, now, owner, count, background), true) ??
+		BUSY_MS
+	);
+}
+
+/** One batch launch at a time. Top up the same holder without double counting. */
+export function reserveHandoffLaunch(pacing, launchId, count) {
+	const owner = consumer(launchId);
+	if (!owner || !Number.isSafeInteger(count) || count < 1 || count > BACKGROUND) return false;
+	return (
+		windowState(pacing, (state, now) => {
+			if (state.hold && state.hold.owner !== owner) return false;
+			if (slotDelay(state, now, owner, count, true)) return false;
+			state.hold = {
+				owner,
+				remaining: Math.max(count, state.hold?.remaining ?? 0),
+				until: now + 65_000,
+			};
+			return true;
+		}) === true
+	);
+}
+
+export function releaseHandoffLaunch(pacing, launchId) {
+	const owner = consumer(launchId);
+	windowState(pacing, (state) => {
+		if (owner && state.hold?.owner === owner) delete state.hold;
+	});
+}
+
+function handoffDelay(pacing, background) {
+	const owner = consumer(pacing.launchId);
+	return windowState(pacing, (state, now) => {
+		const wait = slotDelay(state, now, owner, 1, background);
+		if (wait) return wait;
+		// First request after a refusal is the only probe. A dead sender's
+		// lease expires even if no response is ever received.
+		if (state.cooldown) {
+			pacing.probe = { until: state.cooldown.until, lease: now + REQUEST_TIMEOUT_MS };
+			state.cooldown.probeUntil = pacing.probe.lease;
+		}
+		if (owner && state.hold?.owner === owner && --state.hold.remaining === 0) delete state.hold;
+		state.all.push(now);
+		if (background) state.automatic.push(now);
+		return 0;
+	});
+}
+
+function retryDelay(response) {
+	const value = response?.headers.get("retry-after");
+	if (!value) return;
+	const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+	if (Number.isSafeInteger(ms) && ms >= 0) return ms;
+}
+
+async function recordHandoffResponse(pacing, response) {
+	const busy = response?.status === 429 || response?.status === 503;
+	if (!pacing?.home || (!pacing.probe && !busy)) return;
+	const hint = retryDelay(response) ?? 0;
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const saved = windowState(pacing, (state, now) => {
+			const prior = state.cooldown;
+			const ownsProbe = pacing.probe && pacing.probe.lease === prior?.probeUntil;
+			if (busy || !response) {
+				// Concurrent refusals belong to one round. Only a failed probe
+				// increases the backoff, even when several requests were in flight.
+				const backoff =
+					prior && !ownsProbe ? prior.backoff : Math.min(WINDOW_MS, 2 * (prior?.backoff ?? 500));
+				state.cooldown = {
+					until: Math.max(prior?.until ?? 0, now + Math.max(hint, backoff)),
+					backoff,
+					probeUntil: ownsProbe ? undefined : prior?.probeUntil,
+				};
+			} else if (ownsProbe) {
+				// A late refusal extends the deadline beyond the one we probed.
+				// Release our lease but keep that new cooldown in force.
+				if (pacing.probe.until === prior.until) delete state.cooldown;
+				else delete prior.probeUntil;
+			}
+			return true;
+		});
+		if (saved) return;
+		await delay(BUSY_MS);
+	}
+}
+
+async function paceHandoff(pacing, background, deadline, wait) {
+	for (let attempt = 0; wait; attempt++) {
+		if (attempt >= 4 || performance.now() + wait >= deadline)
+			throw Object.assign(new PilotError(REFUSALS.get(429)[0], true, 429), { retryAfterMs: wait });
+		await delay(wait);
+		if (performance.now() >= deadline) throw new PilotError(UNAVAILABLE);
+		wait = handoffDelay(pacing, background) ?? BUSY_MS;
+	}
+}
+
 async function send(
 	fetcher,
 	operation,
@@ -462,9 +629,23 @@ async function send(
 	timeoutMs,
 	origin = PROJECT_MEMORY_ORIGIN,
 	background = false,
+	pacing,
 ) {
+	let remaining = Math.min(REQUEST_TIMEOUT_MS, Math.max(1, timeoutMs));
+	if (pacing?.home) {
+		const deadline = performance.now() + remaining;
+		const wait = handoffDelay(pacing, background) ?? BUSY_MS;
+		if (wait) {
+			await paceHandoff(pacing, background, deadline, wait);
+			if (pacing.canSend && !pacing.canSend())
+				throw new PilotError("Handoff no longer has a current scope.", true);
+		}
+		remaining = Math.floor(deadline - performance.now());
+		if (remaining < 1) throw new PilotError(UNAVAILABLE);
+	}
+	let response;
 	try {
-		return await fetcher(`${origin}/api/project-memory/${operation}`, {
+		response = await fetcher(`${origin}/api/project-memory/${operation}`, {
 			method: "POST",
 			redirect: "error",
 			headers: {
@@ -473,7 +654,7 @@ async function send(
 				...(background === true && { "X-Pharaoh-Handoff-Priority": "background" }),
 			},
 			body: JSON.stringify(payload),
-			signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, Math.max(1, timeoutMs))),
+			signal: AbortSignal.timeout(remaining),
 		});
 	} catch {
 		throw new PilotError(
@@ -481,10 +662,31 @@ async function send(
 				? UNCONFIRMED_CAPTURE
 				: "Pharaoh project memory could not respond before the request ended.",
 		);
+	} finally {
+		await recordHandoffResponse(pacing, response);
 	}
+	return response;
 }
 
 async function refusal(response, operation) {
+	if (operation === "handoff/mirror" && response.status === 409) {
+		const body = await responseJson(response).catch(() => null);
+		const error = new PilotError(UNAVAILABLE, true, 409);
+		// No server text crosses into task results. Only a confirmed sequence
+		// conflict authorizes a client to advance the exact current manifest.
+		if (body?.error === "full" || body?.error === "conflict") error.mirrorFailure = body.error;
+		return error;
+	}
+	if (operation.startsWith("handoff/") && (response.status === 429 || response.status >= 500)) {
+		await response.body?.cancel();
+		const error = new PilotError(
+			REFUSALS.get(response.status)?.[0] ?? UNAVAILABLE,
+			response.status === 429,
+			response.status,
+		);
+		error.retryAfterMs = retryDelay(response);
+		return error;
+	}
 	if (response.status === 403) {
 		// The repo's plan keeps memories without giving them back: show Pharaoh's one line.
 		const body = await responseJson(response).catch(() => null);

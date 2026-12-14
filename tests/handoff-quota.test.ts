@@ -193,20 +193,27 @@ it.skipIf(process.platform === "win32")(
 			syncLocalWorktreeHooks("claude-code", null, options);
 			const taskCards = () =>
 				handoffHooksRegistered("claude-code", hook, { ...options, taskCard: true });
+			const failure = () =>
+				handoffHooksRegistered("claude-code", hook, { ...options, event: "PostToolUseFailure" });
 			const hooks = structuredClone(installed.hooks);
+			expect(hooks.PostToolUseFailure).toEqual([hooks.PostToolUse[0]]);
 			hooks.PostToolUse.pop();
+			delete hooks.PostToolUseFailure;
 			delete hooks.PreCompact;
 			delete hooks.PostCompact;
 			save({ hooks, statusLine });
 			expect(taskCards()).toBe(false);
+			expect(failure()).toBe(false);
 			repairLocalWorktreeHooks("claude-code", hook, options);
 			const restored = read();
 			expect(restored.hooks.PostCompact[0].hooks[0]).toMatchObject({ command, timeout: 9 });
 			expect(restored).toEqual(installed);
 			expect(taskCards()).toBe(true);
+			expect(failure()).toBe(true);
 			repairLocalWorktreeHooks("claude-code", hook, options);
 			expect(read()).toEqual(restored);
 			const removed = { ...restored, hooks: { ...restored.hooks, PostToolUse: hooks.PostToolUse } };
+			delete removed.hooks.PostToolUseFailure;
 			save(removed);
 			repairLocalWorktreeHooks("claude-code", hook, options);
 			expect(read()).toEqual(removed);
@@ -524,6 +531,15 @@ it("retries one failed capture with the same event ID only while the first obser
 		const hourReset = (NOW + 3_600_000) / 1000;
 		await expect(advanceClaudeQuota(usage(93, hourReset), options)).resolves.toBeUndefined();
 		clock += 30_000;
+		const unrelated = vi.fn(async () => true);
+		await expect(
+			advanceClaudeQuota(usage(94, hourReset), {
+				...options,
+				receiptId: "c".repeat(64),
+				checkpoint: unrelated,
+			}),
+		).resolves.toBeUndefined();
+		expect(unrelated).not.toHaveBeenCalled();
 		await expect(advanceClaudeQuota(usage(94, hourReset), options)).resolves.toMatchObject({
 			window: "five_hour",
 			observedAt: NOW,

@@ -1,17 +1,26 @@
 /** Native scope needs a harmless attachment proof and an exact, later local call. */
+import * as child from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
 import {
 	chmodSync,
+	existsSync,
+	type FSWatcher,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
+	watch,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { basename, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	assertMemoryActivationCompatible,
 	memoryActivePath,
@@ -23,6 +32,7 @@ import {
 	markSessionLocal,
 	sessionLocalSensitivity,
 } from "../project-memory/local.mjs";
+import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import {
 	consumeLocalWorktreeContext,
 	consumeNativeMemoryCall,
@@ -43,10 +53,23 @@ import {
 	verifiedSessionRuntime,
 	verifyRuntimeSession,
 } from "../runtime/local-worktree-hook.mjs";
+import { handoffDeadline, syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
 import { runtimeLock } from "../runtime/runtime-storage.mjs";
+import { configureClients } from "../src/client-install.js";
 import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
-import { activate, claudeHookFixture, memoryRuntime } from "./fixtures/memory-runtime.js";
+import * as local from "../src/local/scope.js";
+import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
+import {
+	activate,
+	claudeHookFixture,
+	handoffFixtureAnalyzer,
+	memoryRuntime,
+} from "./fixtures/memory-runtime.js";
+import { fixtureCredentials } from "./native-feed-test-support.js";
+
+vi.mock("node:child_process", async (load) => ({ ...(await load<object>()) }));
+vi.mock("node:fs", async (load) => ({ ...(await load<object>()), watch: vi.fn() }));
 
 const START = Date.now();
 const APPROVAL_MS = 30 * 60_000;
@@ -81,6 +104,7 @@ const memoryTool = {
 	tool_name: "mcp__pharaoh__pharaoh_memory_recall",
 	tool_use_id: "native-memory-call",
 };
+const clients = ["claude-code", "codex"] as const;
 const claudeSources = ["local", "user"] as const;
 const otherServers = (source: string) => [
 	...[source === "local" ? "user" : "local", "project", undefined, "unknown"].map((source) => ({
@@ -90,6 +114,529 @@ const otherServers = (source: string) => [
 	{ name: "other", source },
 ];
 type HookOptions = Parameters<typeof handleLocalWorktreeHook>[1];
+
+describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
+	const client = "claude-code";
+	let home: string;
+	beforeEach(() => {
+		home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-links-")));
+		vi.stubGlobal(Symbol.for("pharaoh.launcher"), { path: launch });
+	});
+	afterEach(() => {
+		setMemoryInstallScope();
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+		rmSync(home, { recursive: true, force: true });
+	});
+	const variants = [false, true];
+	const git = (root: string, ...args: string[]) =>
+		execFileSync("git", ["-C", root, ...args], {
+			encoding: "utf8",
+			stdio: "pipe",
+			env: { HOME: home, PATH: process.env.PATH },
+		}).trim();
+	function commit(root: string, contents: string) {
+		writeFileSync(join(root, "sample.ts"), contents);
+		git(root, "add", "sample.ts");
+		const identity = ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"];
+		git(root, ...identity, "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
+		return git(root, "rev-parse", "HEAD");
+	}
+	function worktrees(main: string, bare: boolean, ...roots: string[]) {
+		git(main, "symbolic-ref", "HEAD", "refs/heads/main");
+		const base = commit(main, "main");
+		const parent = bare ? join(main, "parent.git") : main;
+		if (bare) {
+			git(main, "clone", "--bare", "-q", main, parent);
+			git(parent, "remote", "set-url", "origin", "https://github.com/example/work.git");
+		}
+		for (const root of roots) {
+			git(parent, "worktree", "add", "-q", "--detach", root);
+			mkdirSync(join(root, "src/lib"), { recursive: true });
+		}
+		return { parent, base };
+	}
+	function family(bare = false) {
+		const [a, b, other] = ["one", "two", "other"].map((name) => join(home, name));
+		const primary = join(home, "main");
+		git(home, "init", "-q", primary);
+		const { parent: main } = worktrees(primary, bare, a, b, other);
+		const dir = join(home, "custom");
+		mkdirSync(dir);
+		const env = { CLAUDE_CONFIG_DIR: dir };
+		const profile = join(dir, "settings.json");
+		const local = (root: string) => join(root, ".claude/settings.local.json");
+		const sync = (root: string, remove = false, node = process.execPath) =>
+			syncLocalWorktreeHooks(client, remove ? null : launch, {
+				home,
+				env,
+				scope: { kind: "local", root },
+				viaLauncher: true,
+				node,
+			});
+		const cwd = vi.spyOn(process, "cwd");
+		const handle = vi.fn();
+		const verify = vi.fn(() => [client]);
+		const repaired = vi.fn();
+		const repairClaudeDiscovery = async () => {
+			await Promise.resolve();
+			repaired();
+		};
+		async function invoke(argv: string[], start: string, current = start, payload: object = {}) {
+			cwd.mockReturnValue(current);
+			handle.mockClear();
+			const readInput = vi.fn(async () => ({
+				...turn,
+				cwd: current,
+				hook_event_name: "SessionStart",
+				...payload,
+			}));
+			const output = await runHook(
+				client,
+				async () => ({
+					verifiedCodingClients: verify,
+					installedLocalAnalyzer: handle,
+					resolveLocalCheckout: () => ({ kind: "unavailable" }),
+				}),
+				{
+					argv,
+					home,
+					repairClaudeDiscovery,
+					env: { ...env, CLAUDE_PROJECT_DIR: start },
+					readInput,
+				},
+			);
+			return [
+				readInput.mock.calls.length,
+				handle.mock.calls.length,
+				handle.mock.calls.length ? undefined : output,
+			];
+		}
+		const native = (root: string) => [
+			client,
+			"--pharaoh-local-worktree-v1",
+			"--install-scope",
+			"local",
+			"--install-root",
+			root,
+		];
+		return { main, a, b, other, profile, local, sync, invoke, native, verify, repaired, dir, env };
+	}
+	const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+	const write = (path: string, data: object) => writeFileSync(path, JSON.stringify(data));
+	function args(group: { hooks: { command: string }[] }) {
+		return Array.from(
+			group.hooks[0].command.matchAll(/'([^']*)'|([^ ]+)/g),
+			(match) => match[1] ?? match[2],
+		).slice(4);
+	}
+	const silent = [0, 0, undefined];
+	const once = [1, 1, undefined];
+
+	it.each(
+		variants,
+	)("shares one profile command across equivalent Node paths (alias first %s)", async (aliasFirst) => {
+		const { a, b, sync, profile, invoke } = family();
+		const alias = join(home, "alternate node");
+		symlinkSync(process.execPath, alias);
+		sync(a, false, aliasFirst ? alias : process.execPath);
+		sync(b, false, aliasFirst ? process.execPath : alias);
+		const groups = read(profile).hooks.SessionStart;
+		expect(groups).toHaveLength(1);
+		expect(groups[0].hooks[0].command).toContain(`'${alias}'`);
+		const command = args(groups[0]);
+		for (const root of [a, b]) expect(await invoke(command, join(root, "src/lib"))).toEqual(once);
+		sync(a, true);
+		expect(await invoke(command, join(b, "src/lib"))).toEqual(once);
+	});
+
+	it("keeps the profile alias when the previous Node binary disappears", async () => {
+		const { a, profile, sync, invoke } = family();
+		const node = process.execPath,
+			old = join(home, "node-v1"),
+			alias = join(home, "node");
+		writeFileSync(old, "");
+		symlinkSync(old, alias);
+		try {
+			process.execPath = old;
+			sync(a, false, alias);
+		} finally {
+			process.execPath = node;
+		}
+		rmSync(old);
+		rmSync(alias);
+		symlinkSync(node, alias);
+		sync(a, false, alias);
+		const [slot] = read(profile).hooks.SessionStart;
+		expect(slot.hooks[0].command).toContain(`'${alias}'`);
+		expect(await invoke(args(slot), join(a, "src"))).toEqual(once);
+	});
+	it("binds inherited native hooks to launch even after cd and awaits native repair", async () => {
+		const { main, a, invoke, native, verify, repaired } = family();
+		expect(await invoke(native(main), join(a, "src"), main)).toEqual(silent);
+		expect(await invoke(native(a), a)).toEqual(once);
+		expect(verify).toHaveBeenCalledOnce();
+		expect(repaired).toHaveBeenCalledBefore(verify);
+	});
+	it.each(variants)("dispatches one selected subfolder event with bare parent %s", async (bare) => {
+		const { main, a, b, other, profile, sync, invoke, native, verify } = family(bare);
+		if (!bare) {
+			sync(main);
+			expect(existsSync(profile)).toBe(false);
+		}
+		sync(a);
+		sync(b);
+		const groups = read(profile).hooks.SessionStart;
+		expect(groups).toHaveLength(1);
+		const command = args(groups[0]);
+		const start = join(a, "src/lib");
+		for (const path of [main, a, join(other, "src")])
+			expect(await invoke(command, path)).toEqual(silent);
+		if (!bare) {
+			expect(await invoke(command, start, main)).toEqual(silent);
+			expect(await invoke(native(main), start, main)).toEqual(silent);
+			expect(await invoke(native(main), start)).toEqual(silent);
+		}
+		expect(await invoke(command, start)).toEqual(once);
+		expect(await invoke(native(a), start)).toEqual(silent);
+		expect(await invoke(command, join(b, "src"))).toEqual(once);
+		verify.mockReturnValueOnce([]);
+		expect(await invoke(command, start)).toEqual(silent);
+		for (const payload of [{ cwd: b }, { hook_event_name: "Stop" }])
+			expect(await invoke(command, start, start, payload)).toEqual([1, 0, undefined]);
+		git(home, "init", "-q", start);
+		expect(await invoke(command, start)).toEqual(silent);
+		sync(a, true);
+		expect(read(profile).hooks.SessionStart).toHaveLength(1);
+		renameSync(b, `${b}-old`);
+		git(main, "worktree", "add", "--force", "-q", "--detach", b);
+		mkdirSync(join(b, "src"));
+		expect(await invoke(command, join(b, "src"))).toEqual(silent);
+		sync(b, true);
+		expect(read(profile).hooks.SessionStart).toBeUndefined();
+	});
+	it("revokes loaded commands before stdin independently for both live groups", async () => {
+		const { a, profile, sync, local, invoke } = family();
+		sync(a);
+		const start = join(a, "src/lib");
+		const hooks = read(profile).hooks;
+		const graph = args(hooks.PreToolUse[0]);
+		const edit = args(hooks.PreToolUse[1]);
+		const event = { ...status, tool_input: {} };
+		expect(await invoke(graph, start, start, event)).toEqual(once);
+		expect(await invoke(edit, start, start, event)).toEqual([1, 0, undefined]);
+		const change = { ...event, tool_name: "Edit", tool_input: { file_path: join(a, "x.ts") } };
+		const prompt = { hook_event_name: "UserPromptSubmit", prompt: "test" };
+		expect(await invoke(edit, start, start, change)).toEqual(once);
+		expect(await invoke(args(hooks.UserPromptSubmit[0]), start, start, prompt)).toEqual(once);
+		for (const path of [profile, local(a)]) {
+			const original = read(path);
+			for (const change of ["remove", "edit", "duplicate", "disabled", "all"]) {
+				const next = structuredClone(original);
+				const groups = next.hooks.PreToolUse;
+				if (change === "remove") groups.pop();
+				if (change === "edit") groups[1].hooks[0].timeout++;
+				if (change === "duplicate") groups.push(groups[1]);
+				if (change === "disabled") groups[1].enabled = false;
+				if (change === "all") next.disableAllHooks = true;
+				write(path, next);
+				expect(await invoke(edit, start, start, event)).toEqual(silent);
+				if (change !== "all") expect(await invoke(graph, start, start, event)).toEqual(once);
+				write(path, original);
+			}
+		}
+		delete hooks.UserPromptSubmit;
+		write(profile, { hooks, statusLine: { type: "command", command: "custom" } });
+		sync(a);
+		expect(read(profile).hooks.UserPromptSubmit).toBeUndefined();
+		sync(a, true);
+		expect(read(profile).statusLine.command).toBe("custom");
+	});
+	function linkedFixture(bare: boolean) {
+		vi.unstubAllGlobals();
+		const fixture = claudeHookFixture(home, true, credentials);
+		const main = fixture.root;
+		const a = join(home, "linked checkout");
+		const cwd = join(a, "src/lib");
+		const { parent, base } = worktrees(main, bare, a);
+		const admin = git(a, "rev-parse", "--absolute-git-dir");
+		return { ...fixture, main, parent, a, cwd, admin, base };
+	}
+	it("stops at bare storage inside a verified ordinary checkout", () => {
+		const { main, parent, admin, connect } = linkedFixture(true);
+		const { resolveCheckout } = connect(main);
+		for (const path of [parent, join(parent, "objects"), admin]) {
+			expect.soft(resolveCheckout(path).kind, path).not.toBe("checkout");
+		}
+	});
+	it("ascends through ordinary files named HEAD, objects and refs", () => {
+		const { main, connect } = linkedFixture(true);
+		const { resolveCheckout } = connect(main);
+		const nested = join(main, "documents");
+		mkdirSync(nested);
+		writeFileSync(join(nested, "HEAD"), "contents");
+		const expected = resolveCheckout(main);
+		expect(resolveCheckout(nested)).toEqual(expected);
+		for (const name of ["objects", "refs"]) writeFileSync(join(nested, name), "contents");
+		expect(resolveCheckout(nested)).toEqual(expected);
+	});
+	it("reads the linked index, detached commit and separate main history from bare storage", () => {
+		const { a, cwd, base } = linkedFixture(true);
+		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const head = commit(a, "linked");
+		const blob = git(a, "rev-parse", "HEAD:sample.ts");
+		const path = "src/lib/pending.ts";
+		writeFileSync(join(a, path), "staged");
+		git(a, "add", path);
+		const staged = git(a, "rev-parse", ":" + path);
+		writeFileSync(join(a, path), "saved");
+		const evidence = local.resolveLocalCheckout(cwd, reader);
+		expect(evidence).toMatchObject({
+			kind: "checkout",
+			checkout: { root: a, repoSlug: "example/work" },
+		});
+		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
+		const { checkout } = evidence;
+		const deadline = performance.now() + 8000;
+		expect(local.readHandoffGitHead(checkout, reader, deadline)).toEqual({
+			branch: null,
+			head,
+			shallow: false,
+		});
+		expect(local.readHandoffCommitTree(checkout, reader, head, deadline)?.get("sample.ts")).toBe(
+			"100644 " + blob,
+		);
+		expect(
+			local
+				.readHandoffBlobs(checkout, reader, new Set([blob]), 100, deadline)
+				?.get(blob)
+				?.toString(),
+		).toBe("linked");
+		expect(local.readLocalHistory(checkout, reader, "sample.ts", deadline)).toMatchObject({
+			ref: "main",
+			head: base,
+			commits: [{ sha: base }],
+		});
+		const inventory = local.listSavedCheckoutPaths(checkout, reader, deadline);
+		expect(inventory?.indexEntries.get(path)).toBe("100644 " + staged);
+		expect(inventory?.paths).toContain(path);
+		expect(readFileSync(join(checkout.root, path), "utf8")).toBe("saved");
+	});
+	it("rechecks bare config, origin, overrides and both reciprocal links before reading", () => {
+		const { a, parent, admin } = linkedFixture(true);
+		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const head = git(a, "rev-parse", "HEAD");
+		const blob = git(a, "rev-parse", "HEAD:sample.ts");
+		const current = () => local.resolveLocalCheckout(a, reader);
+		const evidence = current();
+		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
+		const { checkout } = evidence;
+		const config = join(parent, "config");
+		const valid = readFileSync(config, "utf8");
+		const withoutBare = valid.replace(/^\s*bare\s*=\s*true\s*$/im, "");
+		expect(withoutBare).not.toBe(valid);
+		function rejects(path: string, text: string, originChanged = false) {
+			const original = readFileSync(path);
+			writeFileSync(path, text);
+			try {
+				if (!originChanged) expect(current().kind).not.toBe("checkout");
+				expect(local.sameLocalCheckout(checkout, reader)).toBe(false);
+				const deadline = performance.now() + 5000;
+				expect(local.listSavedCheckoutPaths(checkout, reader, deadline)).toBeUndefined();
+				expect(local.readHandoffGitHead(checkout, reader, deadline)).toBeUndefined();
+				expect(local.readHandoffCommitTree(checkout, reader, head, deadline)).toBeUndefined();
+				expect(
+					local.readHandoffBlobs(checkout, reader, new Set([blob]), 100, deadline),
+				).toBeUndefined();
+				expect(local.readLocalHistory(checkout, reader, "sample.ts", deadline)).toBeUndefined();
+			} finally {
+				writeFileSync(path, original);
+			}
+			expect(current()).toEqual(evidence);
+		}
+		rejects(join(admin, "gitdir"), join(home, "checkout/.git"));
+		rejects(join(admin, "commondir"), "../../objects");
+		rejects(config, withoutBare);
+		for (const value of ["false", "maybe", "false\n bare = true"])
+			rejects(config, withoutBare + "\n[core]\n bare = " + value + "\n");
+		rejects(config, valid + "\n[include]\n path = extra\n");
+		rejects(config, valid.replace("example/work", "example/other"), true);
+		writeFileSync(join(admin, "config.worktree"), "[core]\n ignorecase = true\n");
+		rejects(config, valid + "\n[extensions]\n worktreeConfig = true\n");
+	});
+	it.each(
+		variants,
+	)("runs a compiled profile command once in a real linked subfolder with the local registration (bare %s)", (bare) => {
+		const { a, cwd, profile, connect } = linkedFixture(bare);
+		const scope = { kind: "local" as const, root: a };
+		const settings = {
+			home,
+			scope,
+			env: { HOME: home, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: cwd },
+		};
+		const installed = join(home, "hook-fixture");
+		const launch = {
+			command: process.execPath,
+			args: [join(installed, "dist/index.js"), "--install-scope", "local", "--install-root", a],
+		};
+		expect(
+			configureClients([{ client, path: profile, cli: "claude" }], launch, settings)[0].status,
+		).toBe("configured");
+		syncLocalWorktreeHooks(client, join(installed, "runtime/local-worktree-hook.mjs"), settings);
+		const { generation } = connect(a);
+		const hooks = read(join(home, ".claude/settings.json")).hooks;
+		const run = (event: object, group: { hooks: { command: string }[] }) =>
+			execFileSync("/bin/sh", ["-c", group.hooks[0].command], {
+				env: settings.env,
+				cwd,
+				encoding: "utf8",
+				timeout: 5000,
+				input: JSON.stringify({ ...turn, ...event, cwd }),
+			});
+		const output = run({ hook_event_name: "UserPromptSubmit" }, hooks.UserPromptSubmit[0]);
+		const challenge = /challenge: "([A-Za-z0-9_-]{43})"/.exec(
+			JSON.parse(output).hookSpecificOutput.additionalContext,
+		)?.[1];
+		expect(challenge).toBeTruthy();
+		expect(
+			run(
+				{ ...status, mcp_server: { name: "pharaoh", source: "local" }, tool_input: { challenge } },
+				hooks.PreToolUse[0],
+			),
+		).toBe("");
+		expect(verifyRuntimeSession(generation, challenge)?.checkout.root).toBe(a);
+	});
+	it("preserves a user disable and a removed profile slot across retries", () => {
+		const { a, b, sync, profile } = family();
+		write(profile, { disableAllHooks: true });
+		sync(a);
+		expect(read(profile)).toEqual({ disableAllHooks: true });
+		write(profile, {});
+		sync(a);
+		const next = read(profile);
+		delete next.hooks.SessionStart;
+		next.hooks.PreToolUse[1].hooks[0].enabled = false;
+		write(profile, next);
+		sync(b);
+		sync(a, true);
+		sync(b, true);
+		sync(b);
+		expect(read(profile).hooks.SessionStart).toBeUndefined();
+		expect(
+			read(profile).hooks.PreToolUse.find((g: { matcher: string }) => g.matcher.includes("Edit"))
+				.hooks[0].enabled,
+		).toBe(false);
+	});
+	function interruptWrite(profile: string, after: boolean, action: () => void) {
+		const original = fs.renameSync;
+		const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (to !== profile) return original(from, to);
+			if (after) original(from, to);
+			throw new Error("interrupted");
+		});
+		action();
+		rename.mockRestore();
+	}
+	it.each(variants)("settles a profile write interrupted after replacement %s", async (after) => {
+		const { a, sync, profile, invoke } = family();
+		interruptWrite(profile, after, () => sync(a));
+		expect(existsSync(profile)).toBe(after);
+		sync(a);
+		const groups = read(profile).hooks.SessionStart;
+		expect(groups).toHaveLength(1);
+		expect(await invoke(args(groups[0]), join(a, "src"))).toEqual(once);
+	});
+	it("settles pending additions after an unrelated concurrent profile edit", async () => {
+		const { a, profile, sync, invoke } = family();
+		const original = fs.writeFileSync;
+		const edit = vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+			original(file, data, options);
+			if (String(file).endsWith(".runtime.tmp") && String(file).startsWith(join(home, "custom/")))
+				original(profile, '{"theme":"dark"}');
+		});
+		sync(a);
+		edit.mockRestore();
+		expect(read(profile)).toEqual({ theme: "dark" });
+		sync(a);
+		const { theme, hooks } = read(profile);
+		expect(theme).toBe("dark");
+		expect(hooks.SessionStart).toHaveLength(1);
+		expect(await invoke(args(hooks.SessionStart[0]), join(a, "src"))).toEqual(once);
+	});
+	it("settles interrupted final cleanup and permits a new install", () => {
+		const { a, sync, profile } = family();
+		sync(a);
+		interruptWrite(profile, true, () => sync(a, true));
+		expect(read(profile).hooks.SessionStart).toBeUndefined();
+		sync(a, true);
+		sync(a);
+		expect(read(profile).hooks.SessionStart).toHaveLength(1);
+	});
+	it("leaves a deleted profile absent on final cleanup", () => {
+		const { a, sync, profile } = family();
+		sync(a);
+		rmSync(profile);
+		sync(a, true);
+		expect(existsSync(profile)).toBe(false);
+	});
+	it.each(variants)("keeps tracked profiles unchanged with symlinked ancestor %s", (alias) => {
+		const { a, dir, env, sync } = family();
+		if (alias) {
+			mkdirSync(join(dir, "profiles/custom"), { recursive: true });
+			symlinkSync(join(dir, "profiles"), join(home, "alias"));
+			env.CLAUDE_CONFIG_DIR = join(home, "alias/custom");
+		}
+		const profile = join(env.CLAUDE_CONFIG_DIR, "settings.json");
+		writeFileSync(profile, "{}");
+		git(home, "init", "-q", dir);
+		git(dir, "add", realpathSync(profile));
+		sync(a);
+		expect(readFileSync(profile, "utf8")).toBe("{}");
+		expect(
+			fs.readdirSync(memoryClientRoot(home)).filter((name) => name.startsWith("claude-linked-")),
+		).toEqual([]);
+		sync(a, true);
+		expect(readFileSync(profile, "utf8")).toBe("{}");
+	});
+	it("respects disabled profile slots after replacement with a pending receipt", async () => {
+		const { a, profile, invoke, native, sync } = family();
+		const cwd = join(a, "src/lib");
+		const start = () => invoke(native(a), cwd);
+		interruptWrite(profile, false, () => sync(a));
+		expect(await start()).toEqual(once);
+		interruptWrite(profile, true, () => sync(a));
+		const settings = read(profile);
+		settings.hooks.SessionStart[0].hooks[0].enabled = false;
+		write(profile, settings);
+		expect(await start()).toEqual([1, 0, undefined]);
+		const prompt = { hook_event_name: "UserPromptSubmit", prompt: "test" };
+		expect(await invoke(native(a), cwd, cwd, prompt)).toEqual(once);
+		delete settings.hooks.SessionStart;
+		write(profile, settings);
+		expect(await start()).toEqual([1, 0, undefined]);
+	});
+	it("falls back once to a live native handler when linked delivery cannot run", async () => {
+		const { a, profile, local, invoke, native, sync } = family();
+		const cwd = join(a, "src/lib");
+		interruptWrite(profile, false, () => sync(a));
+		expect(existsSync(profile)).toBe(false);
+		const fromCheckout = () => invoke(native(a), cwd);
+		expect(await fromCheckout()).toEqual(once);
+		sync(a);
+		const command = args(read(profile).hooks.SessionStart[0]);
+		expect(await invoke(command, cwd)).toEqual(once);
+		expect(await fromCheckout()).toEqual(silent);
+		const settings = read(local(a));
+		const handler = settings.hooks.SessionStart[0].hooks[0];
+		handler.timeout = 45;
+		write(local(a), settings);
+		expect(await invoke(command, cwd)).toEqual(silent);
+		expect(await fromCheckout()).toEqual(once);
+		handler.enabled = false;
+		write(local(a), settings);
+		expect(await fromCheckout()).toEqual(silent);
+	});
+});
 
 describe.skipIf(process.platform === "win32")("native local-worktree proof", () => {
 	let home: string;
@@ -111,8 +658,16 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		if (!token) throw new Error("Native prompt did not produce a readiness challenge.");
 		return token;
 	};
-	const preTool = (args: Record<string, unknown>, now = START, identity = turn) =>
-		handleLocalWorktreeHook({ ...identity, ...tool, tool_input: args }, options(now));
+	const preTool = (
+		args: Record<string, unknown>,
+		now = START,
+		overrides: Partial<typeof turn & typeof tool> = {},
+	) => handleLocalWorktreeHook({ ...turn, ...tool, ...overrides, tool_input: args }, options(now));
+	const runtime = (now = START) => ({ ...options(now), generation });
+	const consume = (
+		args: Record<string, unknown> & { local_context: string },
+		connection: Parameters<typeof consumeLocalWorktreeContext>[2] = runtime(),
+	) => consumeLocalWorktreeContext(args.local_context, args, connection);
 	function approveProbe(
 		challenge: string,
 		identity: { session_id: string; cwd: string },
@@ -238,10 +793,83 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		rmSync(home, { recursive: true, force: true });
 	});
 
-	it.each([
-		"claude-code",
-		"codex",
-	] as const)("cues once after a real relevant save in %s", (client) => {
+	it("gives only the requesting Codex root a usable batch grant through a registered hook", () => {
+		const fixture = checkoutFixture(temporaryHome(), "caller");
+		const root = "12345678-1234-4234-8234-123456789abc";
+		let n = 0;
+		const ask = (prompt: string, plan = "trial", extra = {}, client = "codex") => {
+			const id = `turn-${++n}`;
+			return fixture.send(
+				{
+					hook_event_name: "UserPromptSubmit",
+					prompt,
+					session_id: root,
+					turn_id: id,
+					prompt_id: id,
+					...extra,
+				},
+				{ plan, client },
+			).context;
+		};
+		const seed = (client: string, task: string) => {
+			const brief = {
+				task,
+				nextAction: "Inspect the saved caller before editing",
+				selector: "target.ts:target",
+			};
+			const command = `Pharaoh handoff checkpoint\n${JSON.stringify(brief)}`;
+			const saved = JSON.parse(ask(command, "free", { session_id: "made-up-" + client }, client));
+			expect(saved.status).toBe("saved");
+			return saved;
+		};
+		const saved = seed("claude-code", "Made-up task about a handler");
+		const codex = seed("codex", "Made-up Codex-only objective");
+		expect(codex.pin).not.toBe(saved.pin);
+		const request = "Pick up all my Claude sessions and manage them through to completion.";
+		const discovery = JSON.parse(ask("Show my saved work from Claude"));
+		expect(discovery).toMatchObject({
+			status: "ok",
+			counts: { ready: 1 },
+			tasks: [{ pin: saved.pin }],
+		});
+		expect(JSON.stringify(discovery)).not.toContain(codex.pin);
+		expect(JSON.stringify(discovery)).not.toContain("Codex-only");
+		expect(JSON.parse(ask("Show my saved work from Codex"))).toMatchObject({
+			counts: { ready: 1 },
+			tasks: [{ pin: codex.pin }],
+		});
+		const free = JSON.parse(ask("Show my saved work from Claude", "free"));
+		expect(free.counts.ready).toBe(1);
+		expect(free).not.toHaveProperty("tasks");
+		expect(JSON.parse(ask("Pharaoh handoff tasks")).counts.ready).toBe(2);
+		expect(discovery).not.toHaveProperty("grant");
+		for (const extra of [
+			{ permission_mode: "plan" },
+			{ permission_mode: "read-only" },
+			{ agent_id: "child" },
+		]) {
+			expect(ask(request, "trial", extra)).not.toMatch(/grant|pharaoh_handoff_batch/);
+		}
+		expect(JSON.parse(ask(request, "free"))).toMatchObject({ status: "denied" });
+		expect(JSON.parse(ask(request.replace("all my", "all 10")))).toMatchObject({
+			status: "blocked",
+		});
+		const issued = JSON.parse(ask(request));
+		expect(issued).toMatchObject({
+			status: "ok",
+			count: 1,
+			grant: expect.stringMatching(/^[a-zA-Z0-9_-]{32}$/),
+		});
+		expect(issued.message).toContain("pharaoh_handoff_batch");
+		expect(issued.message).toContain(issued.grant);
+		expect(JSON.parse(ask(request, "premium")).grant).toBe(issued.grant);
+		const direct = { action: "batch", op: "start", grant: issued.grant };
+		expect(JSON.parse(ask(`Pharaoh handoff manager\n${JSON.stringify(direct)}`))).toMatchObject({
+			status: "denied",
+		});
+	}, 30_000);
+
+	it.each(clients)("cues once after a real relevant save in %s", (client) => {
 		const fixture = recheckFixture(client);
 		const { after, before, path, fingerprints, deliver, edit } = fixture;
 		edit("undelivered");
@@ -271,10 +899,7 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(edit("changed-again", path, { post: true })).toBeUndefined();
 	});
 
-	it.each([
-		"claude-code",
-		"codex",
-	] as const)("requires a proven visible addition for an unknown file in %s", (client) => {
+	it.each(clients)("requires a proven visible addition for an unknown file in %s", (client) => {
 		const { after, before, fingerprints, reads, visible, deliver, edit } = recheckFixture(client);
 		deliver();
 		const unrelated = "src/unrelated.ts";
@@ -299,10 +924,9 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		).toContain("Saved source changed");
 	});
 
-	it.each([
-		"claude-code",
-		"codex",
-	] as const)("cues after an existing visible file gains a call to a valid-empty target in %s", (client) => {
+	it.each(
+		clients,
+	)("cues after an existing visible file gains a call to a valid-empty target in %s", (client) => {
 		const { after, before, fingerprints, sourceTexts, visible, deliver, edit } =
 			recheckFixture(client);
 		expect(deliver()).toBe("recorded");
@@ -490,10 +1114,9 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(localWorktreeDiagnosticsReady(home)).toBe(false);
 	});
 
-	it.each([
-		"claude-code",
-		"codex",
-	] as const)("accepts ordinary %s checkout settings and refuses a linked legacy file", (client) => {
+	it.each(
+		clients,
+	)("accepts ordinary %s checkout settings and refuses a linked legacy file", (client) => {
 		const root = join(home, "repo");
 		const codex = client === "codex";
 		const directory = join(root, codex ? ".codex" : ".claude");
@@ -520,6 +1143,18 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 	it.each(claudeSources)("honors Claude's installed %s server on both saved calls", (source) => {
 		const local = source === "local";
 		const { root, sibling, profile, run, connect } = claudeHookFixture(home, local, credentials);
+		// Claude retains the original launch folder even when the shell changes directory.
+		const execute = child.execFileSync;
+		const shell = vi.spyOn(child, "execFileSync").mockImplementation(((
+			file: string,
+			args: string[],
+			options: import("node:child_process").ExecFileSyncOptions,
+		) => {
+			if (file === "/bin/sh")
+				options = { ...options, env: { ...options.env, CLAUDE_PROJECT_DIR: root } };
+			return execute(file, args, options);
+		}) as typeof execute);
+		onTestFinished(() => shell.mockRestore());
 		const other = connect(sibling);
 		const connection = connect();
 		const mcp_server = { name: "pharaoh", source };
@@ -654,47 +1289,36 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 				handleLocalWorktreeHook({ ...identity, ...memoryTool, tool_input: args }, options()),
 			).toBeUndefined();
 		}
-		expect(
-			consumeNativeMemoryCall(generation, "pharaoh_memory_recall", args, { now: START }),
-		).toBeUndefined();
+		const recall = () =>
+			consumeNativeMemoryCall(generation, "pharaoh_memory_recall", args, { now: START });
+		expect(recall()).toBeUndefined();
 		handleLocalWorktreeHook({ ...sibling, hook_event_name: "SessionEnd" }, options());
-		const proof = consumeNativeMemoryCall(generation, "pharaoh_memory_recall", args, {
-			now: START,
-		});
+		const proof = recall();
 		expect(nativeMemoryCallCurrent(proof, { now: START })).toBe(true);
 		const binding = conversationMemoryBinding("claude-code", turn.session_id);
 		expect(markSessionLocal(binding, { home })).toBe(true);
 		expect(nativeMemoryCallCurrent(proof, { now: START })).toBe(false);
 		const older = { ...options(), binding: undefined, memoryRuntime: undefined };
-		expect(
-			handleLocalWorktreeHook({ ...turn, ...memoryTool, tool_input: args }, older)
-				?.hookSpecificOutput.permissionDecision,
-		).toBe("deny");
-		expect(
-			handleLocalWorktreeHook(
-				{ ...turn, ...memoryTool, session_id: undefined, tool_input: args },
-				older,
-			)?.hookSpecificOutput.permissionDecision,
-		).toBe("deny");
+		for (const session_id of [turn.session_id, undefined]) {
+			const request = { ...turn, ...memoryTool, session_id, tool_input: args };
+			const result = handleLocalWorktreeHook(request, older);
+			expect(result?.hookSpecificOutput.permissionDecision).toBe("deny");
+		}
 	});
 
 	it("accepts one exact call after an ordinary delayed native approval", () => {
 		const { token, memoryBinding } = attach();
 		const args = { ...query, local_context: token, format: "rows" };
-		expect(consumeLocalWorktreeContext(token, args, { ...options(), generation })).toBeUndefined();
+		expect(consume(args)).toBeUndefined();
 		expect(preTool(args, START + 500)).toBeUndefined();
 		expect(sessionLocalSensitivity(memoryBinding, { home })).toBe("local");
-		const delayed = { ...options(START + APPROVAL_MS), generation };
-		expect(
-			consumeLocalWorktreeContext(token, { ...args, format: "text" }, delayed),
-		).toBeUndefined();
-		expect(consumeLocalWorktreeContext(token, { ...args, depth: 1 }, delayed)).toBeUndefined();
-		expect(
-			consumeLocalWorktreeContext(token, args, { ...delayed, binding: "a".repeat(64) }),
-		).toBeUndefined();
-		const claimed = consumeLocalWorktreeContext(token, args, delayed);
+		const delayed = runtime(START + APPROVAL_MS);
+		expect(consume({ ...args, format: "text" }, delayed)).toBeUndefined();
+		expect(consume({ ...args, depth: 1 }, delayed)).toBeUndefined();
+		expect(consume(args, { ...delayed, binding: "a".repeat(64) })).toBeUndefined();
+		const claimed = consume(args, delayed);
 		expect(claimed).toEqual(checkout);
-		expect(consumeLocalWorktreeContext(token, args, delayed)).toBeUndefined();
+		expect(consume(args, delayed)).toBeUndefined();
 		if (!claimed) throw new Error("Native claim was unavailable.");
 		expect(localWorktreeClaimCurrent(claimed, delayed.now)).toBe(true);
 		const memory = join(home, ".pharaoh", "project-memory-client");
@@ -716,26 +1340,20 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		const { token } = attach();
 		const args = { ...query, local_context: token, format: "rows", depth: 1, calls_only: true };
 		expect(preTool(args, START + 500)).toBeUndefined();
-		const delayed = { ...options(START + 501), generation };
-		expect(
-			consumeLocalWorktreeContext(token, { ...args, calls_only: false }, delayed),
-		).toBeUndefined();
-		expect(consumeLocalWorktreeContext(token, { ...args, depth: 2 }, delayed)).toBeUndefined();
-		expect(consumeLocalWorktreeContext(token, args, delayed)).toEqual(checkout);
+		const delayed = runtime(START + 501);
+		expect(consume({ ...args, calls_only: false }, delayed)).toBeUndefined();
+		expect(consume({ ...args, depth: 2 }, delayed)).toBeUndefined();
+		expect(consume(args, delayed)).toEqual(checkout);
 	});
 
 	it("denies a copied proof in another session and revokes pending approval on a new prompt", () => {
 		const { token } = attach();
 		const args = { ...query, local_context: token };
-		expect(
-			preTool(args, START + 1, { ...turn, session_id: "session-two" })?.hookSpecificOutput
-				.permissionDecision,
-		).toBe("deny");
+		const copied = preTool(args, START + 1, { session_id: "session-two" });
+		expect(copied?.hookSpecificOutput.permissionDecision).toBe("deny");
 		expect(preTool(args, START + 2)).toBeUndefined();
 		prompt({ ...turn, prompt_id: "prompt-two" }, START + 3);
-		expect(
-			consumeLocalWorktreeContext(token, args, { ...options(START + 4), generation }),
-		).toBeUndefined();
+		expect(consume(args, runtime(START + 4))).toBeUndefined();
 	});
 
 	it("preserves hosted blast and recon, and denies an unproved or shadowed local tool", () => {
@@ -743,31 +1361,13 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(preTool({ ...query, scope: "hosted" })).toBeUndefined();
 		expect(preTool(query)).toBeUndefined();
 		expect(preTool({ ...query, repo: "other/work" })).toBeUndefined();
-		expect(preTool({ ...query, scope: "local" })?.hookSpecificOutput.permissionDecision).toBe(
-			"deny",
-		);
-		expect(
-			handleLocalWorktreeHook(
-				{
-					...turn,
-					...tool,
-					tool_name: "mcp__pharaoh__pharaoh_recon",
-					tool_input: { repo: checkout.repoSlug, blast_radius: [{ entity: "stable" }] },
-				},
-				options(),
-			),
-		).toBeUndefined();
-		expect(
-			handleLocalWorktreeHook(
-				{
-					...turn,
-					...tool,
-					mcp_server: { name: "pharaoh", source: "project" },
-					tool_input: { ...query, local_context: token },
-				},
-				options(),
-			)?.hookSpecificOutput.permissionDecision,
-		).toBe("deny");
+		const local = preTool({ ...query, scope: "local" });
+		expect(local?.hookSpecificOutput.permissionDecision).toBe("deny");
+		const recon = { repo: checkout.repoSlug, blast_radius: [{ entity: "stable" }] };
+		expect(preTool(recon, START, { tool_name: "mcp__pharaoh__pharaoh_recon" })).toBeUndefined();
+		const mcp_server = { name: "pharaoh", source: "project" };
+		const shadowed = preTool({ ...query, local_context: token }, START, { mcp_server });
+		expect(shadowed?.hookSpecificOutput.permissionDecision).toBe("deny");
 	});
 
 	it("keeps Codex transport proofs in simultaneous sibling worktrees separate", () => {
@@ -806,19 +1406,10 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 			).toBeUndefined();
 			return args;
 		});
-		expect(
-			consumeLocalWorktreeContext(args[1].local_context, args[1], {
-				...codex,
-				generation: connections[0],
-			}),
-		).toBeUndefined();
+		const connection = (index: number) => ({ ...codex, generation: connections[index] });
+		expect(consume(args[1], connection(0))).toBeUndefined();
 		for (const [index, root] of [checkout, sibling].entries()) {
-			expect(
-				consumeLocalWorktreeContext(args[index].local_context, args[index], {
-					...codex,
-					generation: connections[index],
-				}),
-			).toEqual(root);
+			expect(consume(args[index], connection(index))).toEqual(root);
 			releaseRuntimeGeneration(connections[index]);
 		}
 	});
@@ -830,7 +1421,7 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		releaseRuntimeGeneration(generation);
 		expect(verifiedSessionRuntime(generation, START)).toBe(false);
 		expect(runtimeConversationBinding(generation)).toEqual(memoryBinding);
-		expect(consumeLocalWorktreeContext(token, args, { ...options(), generation })).toBeUndefined();
+		expect(consume(args)).toBeUndefined();
 	});
 
 	it("refreshes a connection's sign-in binding only through a new native proof", () => {
@@ -856,13 +1447,9 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		const { token } = attach();
 		const args = { ...query, local_context: token };
 		expect(preTool(args)).toBeUndefined();
-		expect(
-			consumeLocalWorktreeContext(token, args, { ...options(START + APPROVAL_MS + 1), generation }),
-		).toBeUndefined();
+		expect(consume(args, runtime(START + APPROVAL_MS + 1))).toBeUndefined();
 		evidence = { kind: "checkout", checkout: { ...checkout, worktreeId: "c".repeat(64) } };
-		expect(
-			consumeLocalWorktreeContext(token, args, { ...options(START + 1000), generation }),
-		).toBeUndefined();
+		expect(consume(args, runtime(START + 1000))).toBeUndefined();
 	});
 });
 
@@ -911,6 +1498,116 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		);
 	const marked = (session: string) =>
 		sessionLocalSensitivity(conversationMemoryBinding("claude-code", session), { home });
+
+	const publishes = ["global", "local", "subscribe", "already finished"];
+	const skipped = [
+		"declined",
+		"no hint",
+		"no repair",
+		"other checkout",
+		"old release",
+		"expired",
+		"missing owner",
+		"wrong owner",
+		"linked owner",
+		"invalid key",
+	];
+	const boundaries = ["UserPromptSubmit", "SessionStart"];
+	const cases = [
+		...publishes,
+		...skipped,
+		...boundaries,
+		"expiry",
+		"withdrawn",
+		"failed",
+		"owner removed",
+	];
+	it.each(cases)("reserves one Codex prompt across activation (%s)", async (mode) => {
+		const older = "a".repeat(64),
+			current = "b".repeat(64);
+		const local = mode === "local" ? { kind: "local" as const, root: home } : undefined;
+		memoryRuntime(home, older, undefined, "local.mjs");
+		memoryRuntime(home, current);
+		const publish = () => activate(home, { codex: current }, local);
+		const decline = () => writeHookPreferences({ codex: { memory: false } }, home);
+		const hint = [{ repo: checkout.repoSlug, revision: null }];
+		const signIn = { ...fixtureCredentials(), project_memory: mode === "no hint" ? [] : hint };
+		writeFileSync(join(home, ".pharaoh/credentials.json"), JSON.stringify(signIn));
+		const input = { ...turn, cwd: home, hook_event_name: "UserPromptSubmit", turn_id: "one" };
+		const evidence = { kind: "checkout" as const, checkout: { ...checkout, root: home } };
+		const binding = localWorktreeBinding("codex", launch, signIn);
+		const opts = { home, client: "codex" as const, binding, resolveCheckout: () => evidence };
+		const prior = handleLocalWorktreeHook(input, opts)?.hookSpecificOutput.additionalContext;
+		const challenge = prior?.split('"')[1];
+		expect(challenge).toHaveLength(43);
+		activate(home, { codex: older }, local);
+		if (mode === "declined") decline();
+		const version = "0.3.118";
+		const root = mode === "other checkout" ? checkout.root : home;
+		const release = mode === "old release" ? "0.3.117" : version;
+		const key = [root, checkout.repoSlug, release, signIn.access_token, signIn.project_memory];
+		const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
+		const prefix = join(memoryClientRoot(home), `repair-${digest}`);
+		const signal = `${prefix}.json`;
+		const generation = mode === "invalid key" ? "z".repeat(64) : "a".repeat(64);
+		const marker = `${prefix}.${generation}.json`;
+		const expiresAt = Date.now() + (mode === "expired" ? -1 : 3000);
+		const owner = { pid: process.pid, generation, expiresAt };
+		if (mode === "wrong owner") owner.generation = "b".repeat(64);
+		if (mode !== "no repair") {
+			writeFileSync(signal, JSON.stringify([generation]), { mode: 0o600 });
+			if (mode === "linked owner") {
+				writeFileSync(`${marker}.target`, JSON.stringify(owner), { mode: 0o600 });
+				symlinkSync(`${marker}.target`, marker);
+			} else if (mode !== "missing owner")
+				writeFileSync(marker, JSON.stringify(owner), { mode: 0o600 });
+		}
+		const watcher = Object.assign(new EventEmitter(), { close: vi.fn() });
+		vi.mocked(watch)
+			.mockReset()
+			.mockImplementation(() => {
+				if (mode === "subscribe" || mode === "already finished") publish();
+				if (mode === "already finished") rmSync(signal);
+				return watcher as unknown as FSWatcher;
+			});
+		vi.stubGlobal(Symbol.for("pharaoh.launcher"), { path: launch, version });
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const load = async () => ({
+				resolveLocalCheckout: opts.resolveCheckout,
+				verifiedCodingClients: () => ["codex"],
+				installedLocalAnalyzer: () => ({ reader: launch }),
+			});
+			const readInput = async () => ({ ...input, turn_id: "two" });
+			const pending = runHook("codex", load, { home, argv: [], readInput });
+			await vi.advanceTimersByTimeAsync(0);
+			const probe = { ...input, ...status, tool_input: { challenge } };
+			expect(handleLocalWorktreeHook(probe, opts)?.hookSpecificOutput.permissionDecision).toBe(
+				"deny",
+			);
+			expect(watch).toHaveBeenCalledTimes(skipped.includes(mode) ? 0 : 1);
+			if (mode === "withdrawn") decline();
+			if (boundaries.includes(mode))
+				handleLocalWorktreeHook({ ...input, hook_event_name: mode, turn_id: "three" }, opts);
+			if (mode === "expiry") await vi.advanceTimersByTimeAsync(2400);
+			else if (mode === "failed" || mode === "owner removed") {
+				const removed = mode === "failed" ? signal : marker;
+				rmSync(removed);
+				watcher.emit("change", "rename", basename(removed));
+			} else if (mode !== "subscribe" && mode !== "already finished") {
+				publish();
+				const path = memoryActivePath(memoryClientRoot(home), local);
+				watcher.emit("change", "rename", basename(path));
+			}
+			expect(watcher.close).toHaveBeenCalledTimes(skipped.includes(mode) ? 0 : 1);
+			const cue = (await pending)?.hookSpecificOutput?.additionalContext;
+			if (publishes.includes(mode)) expect(cue).toContain("challenge:");
+			else expect(cue).toBe("");
+		} finally {
+			vi.useRealTimers();
+			vi.unstubAllGlobals();
+		}
+	});
 
 	it("leaves a non-visual prompt's conversation clear", async () => {
 		await run("Fix the first-prompt latency.", "plain");
@@ -987,5 +1684,71 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		const result = await run("Make the pricing cards' padding roomier", "damaged");
 		expect(designReads).toHaveLength(1);
 		expect(result?.hookSpecificOutput?.additionalContext ?? "").not.toContain("ui/Pricing.tsx");
+	});
+});
+
+describe("direct requests for a Claude handoff", () => {
+	const input = {
+		hook_event_name: "UserPromptSubmit",
+		prompt:
+			"Pick up all 10 Claude sessions and manage them through to completion without me babysitting it.",
+	};
+	it.each([
+		[input.prompt, 10],
+		["Please resume all ten saved Claude Code chats and see them through to completion.", 10],
+		["Take over all my Claude sessions and finish them.", 0],
+		["Please pick up all of my saved Claude sessions and manage them through to completion.", 0],
+		["Please pick up all 10 of my Claude Code sessions and see them through.", 10],
+		[
+			"Claude froze. I want you to use Pharaoh Handoff to pick up all 10 saved Claude sessions in this checkout and manage them through completion in Codex.",
+			10,
+		],
+		["Continue all 3 sessions from Claude and manage them until they're done.", 3],
+	] as const)("selects the exact scope of %s", async (prompt, count) => {
+		const { handoffPromptIntent } = await import("../runtime/handoff.mjs");
+		const direct = { ...input, prompt };
+		const intent = handoffPromptIntent(direct);
+		expect(intent).toEqual({ kind: "manage", count });
+		expect(handoffDeadline(direct, intent?.kind === "manage")).toBe(19_000);
+		expect(handoffDeadline({ ...direct, hook_event_name: "Stop" }, true)).toBe(8_400);
+	});
+	it("distinguishes browsing, exact commands and unsafe instructions from a new batch", async () => {
+		const { handoffPromptIntent } = await import("../runtime/handoff.mjs");
+		expect(handoffPromptIntent({ ...input, prompt: "Show my saved work from Claude" })).toEqual({
+			kind: "discover",
+			sourceClient: "claude-code",
+		});
+		expect(
+			handoffPromptIntent({ ...input, prompt: "What sessions did I leave in Claude Code?" }),
+		).toEqual({ kind: "discover", sourceClient: "claude-code" });
+		expect(
+			handoffPromptIntent({ ...input, prompt: "Continue where I left off in another agent" }),
+		).toEqual({ kind: "discover" });
+		for (const prompt of [
+			"Pharaoh handoff tasks",
+			"Pharaoh handoff resume",
+			`Don't ${input.prompt}`,
+			`I read: ${input.prompt}`,
+			`Can I ${input.prompt}`,
+			"Pick up all 10 Claude and Codex sessions and manage them through to completion.",
+			"Pick up all 10 Claude sessions except one and finish them.",
+			"Pick up all 10 Claude sessions and manage them through to completion. Wait for my approval.",
+			"Pick up all 17 Claude sessions and finish them.",
+			"Pick up all 0 Claude sessions and finish them.",
+			"Pick up all sessions and finish them.",
+			"Pick up all 10 interrupted Claude sessions and finish them.",
+			"Pick up all 10 Claude sessions and see them.",
+			`"${input.prompt}"`,
+			`<task-notification>${input.prompt}</task-notification>`,
+		])
+			expect(handoffPromptIntent({ ...input, prompt })?.kind, prompt).not.toBe("manage");
+		for (const fields of [
+			{ permission_mode: "read-only" },
+			{ permission_mode: "plan" },
+			{ agent_id: "child" },
+			{ agent_type: "worker" },
+			{ hook_event_name: "Stop" },
+		])
+			expect(handoffPromptIntent({ ...input, ...fields })?.kind).not.toBe("manage");
 	});
 });

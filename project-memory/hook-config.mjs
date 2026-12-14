@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { memoryInstallScope, memoryScopeKey } from "./install-scope.mjs";
 import { shellWord } from "./local.mjs";
 
@@ -11,6 +12,7 @@ const EVENTS = {
 	codex: ["UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"],
 };
 const GLOBAL_MARKER = "# pharaoh-project-memory:user-v1";
+const CODEX_DISPATCH = "'hook' 'memory' 'codex'";
 const LEGACY_MARKER = / # pharaoh-project-memory:[a-f0-9]{64}$/;
 const TOOL_EVENTS = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
 
@@ -139,7 +141,8 @@ function matchesUserHook(value, scope = memoryInstallScope()) {
 	return (
 		(value.includes("pharaoh-memory-hook.mjs") &&
 			(value.endsWith(` ${GLOBAL_MARKER}`) || LEGACY_MARKER.test(value))) ||
-		(value.startsWith(`${PORTABLE_PREFIX}'memory' `) && value.endsWith(` ${GLOBAL_MARKER}`))
+		((value.startsWith(`${PORTABLE_PREFIX}'memory' `) || value.includes(` ${CODEX_DISPATCH} `)) &&
+			value.endsWith(` ${GLOBAL_MARKER}`))
 	);
 }
 
@@ -263,10 +266,12 @@ export function updateUserHooks(
 			scope?.kind === "local"
 				? `# pharaoh-project-memory:local-v1:${memoryScopeKey(scope)}`
 				: GLOBAL_MARKER;
-		const command = (mode) =>
-			home
-				? portableUserHook(client, mode)
-				: `${[node, hookPath, client, mode, ...(scope?.kind === "local" ? ["--install-root", scope.root] : [])].map(shellWord).join(" ")} ${marker}`;
+		const command = (mode) => {
+			if (home) return portableUserHook(client, mode);
+			if (client === "codex" && scope?.kind !== "local" && options?.launcher)
+				return `${shellWord(node)} ${shellWord(options.launcher)} ${CODEX_DISPATCH} ${shellWord(mode)} ${marker}`;
+			return `${[node, hookPath, client, mode, ...(scope?.kind === "local" ? ["--install-root", scope.root] : [])].map(shellWord).join(" ")} ${marker}`;
+		};
 		additions.UserPromptSubmit = group(command("--user"));
 		if (diagnostics) {
 			const diagnostic = command("--diagnostics");
@@ -338,6 +343,65 @@ function hasHooks(config, events, matches) {
 	});
 }
 
+// Check marked entries even if an edit changed their type, client, scope or
+// event. Such an entry cannot be treated as an empty slot on the next start.
+function codexMemoryEntry(entry) {
+	const marked = (word) =>
+		typeof word === "string" &&
+		(word.includes("pharaoh-project-memory:") ||
+			word.includes("pharaoh-memory-hook.mjs") ||
+			word.includes(CODEX_DISPATCH));
+	return marked(entry?.command) || (Array.isArray(entry?.args) && entry.args.some(marked));
+}
+
+/** Even a misplaced or disabled entry prevents a second automatic enrollment. */
+export function hasCodexMemoryEntries(config) {
+	return Object.values(config?.hooks ?? {}).some((groups) =>
+		groups.some((group) => group.hooks.some(codexMemoryEntry)),
+	);
+}
+
+/** Even one surviving launcher command can dispatch a new Global receipt. */
+export function hasCodexLauncherHooks(config) {
+	return hasHooks(config, Object.keys(config?.hooks ?? {}), (command) =>
+		command.includes(CODEX_DISPATCH),
+	);
+}
+
+function codexDefinitions(config, expected, defaults) {
+	const owned = [];
+	// Keep the factory event order used by existing journal fingerprints.
+	for (const event of new Set([...Object.keys(expected), ...Object.keys(config.hooks)])) {
+		const seen = new Set();
+		for (const { hooks, ...options } of config.hooks[event] ?? []) {
+			for (const entry of hooks) {
+				if (!codexMemoryEntry(entry)) continue;
+				const command = hookCommand(entry);
+				const factory = [...(expected[event] ?? []), ...(defaults[event] ?? [])].find(
+					(group) => group.matcher === options.matcher && group.hooks[0].command === command,
+				);
+				// The recorder and completion used the ordinary 3s ceiling through
+				// 0.3.105. They keep it even after moving to a newer script.
+				const timeout = factory?.hooks[0].timeout;
+				if (
+					!factory ||
+					seen.has(command) ||
+					!isDeepStrictEqual(options, factory.matcher ? { matcher: factory.matcher } : {}) ||
+					!(
+						isDeepStrictEqual(entry, factory.hooks[0]) ||
+						(timeout === CAPTURE_HOOK_TIMEOUT &&
+							isDeepStrictEqual(entry, { ...factory.hooks[0], timeout: HOOK_TIMEOUT }))
+					)
+				)
+					throw new Error("The Codex memory hook was customized.");
+				seen.add(command);
+				owned.push([event, options, entry]);
+			}
+		}
+	}
+	return owned;
+}
+
 /** Check the private journal against the installation root before using either
  * its original settings fingerprint or the commands it says were written. */
 export function validHookTransition(item, root, hookName) {
@@ -357,7 +421,17 @@ export function validHookTransition(item, root, hookName) {
 export function repairUserHooks(
 	config,
 	client,
-	{ home, scope, node = stableNode(), from, to, pending = [], enrollmentPath },
+	{
+		home,
+		scope,
+		node = stableNode(),
+		from,
+		to,
+		pending = [],
+		enrollmentPath,
+		destination,
+		maintain,
+	},
 ) {
 	const validTransition = (item) => validHookTransition(item, dirname(dirname(to)), basename(to));
 	if (!Array.isArray(pending) || pending.length > 2 || !pending.every(validTransition))
@@ -375,6 +449,7 @@ export function repairUserHooks(
 	const portable = portableHook(reminder);
 	let script = from ?? to;
 	let executable = node;
+	let launcher;
 	if (portable) {
 		if (!portableHookHome(client, scope, { portable, home }) || !portableHookReady(home))
 			throw new Error("The portable project memory hook is unavailable.");
@@ -389,32 +464,46 @@ export function repairUserHooks(
 			!script
 		)
 			throw new Error("The project memory reminder is not pinned to this installation.");
-	}
-	const expected = updateUserHooks(
-		{},
-		client,
-		script,
-		executable,
-		true,
-		true,
-		true,
-		scope,
-		true,
-		undefined,
-		{ portable, home },
-	);
-	const owned = [];
-	for (const [event, groups] of Object.entries(expected.hooks)) {
-		const commands = new Set(groups.map((group) => group.hooks[0].command));
-		for (const { hooks, ...options } of next.hooks[event] ?? []) {
-			for (const entry of hooks) {
-				if (!owns(hookCommand(entry))) continue;
-				if ("args" in entry || !commands.has(entry.command))
-					throw new Error("The project memory hook command was customized.");
-				owned.push([event, options, entry]);
-			}
+		if (
+			client === "codex" &&
+			scope?.kind !== "local" &&
+			script === join(realpathSync(home), ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs")
+		) {
+			if (realpathSync(script) !== script || !lstatSync(script).isFile())
+				throw new Error("The memory launcher is unavailable.");
+			launcher = script;
+			script = from ?? to;
 		}
 	}
+	const profile = (optional) =>
+		updateUserHooks(
+			{},
+			client,
+			script,
+			executable,
+			optional,
+			optional,
+			true,
+			scope,
+			optional,
+			undefined,
+			{ portable, home, launcher },
+		).hooks;
+	const expected = profile(true);
+	const defaults = client === "codex" && profile(false);
+	let owned = defaults ? codexDefinitions(next, expected, defaults) : [];
+	if (!defaults)
+		for (const [event, groups] of Object.entries(expected)) {
+			const commands = new Set(groups.map((group) => group.hooks[0].command));
+			for (const { hooks, ...options } of next.hooks[event] ?? []) {
+				for (const entry of hooks) {
+					if (!owns(hookCommand(entry))) continue;
+					if ("args" in entry || !commands.has(entry.command))
+						throw new Error("The project memory hook command was customized.");
+					owned.push([event, options, entry]);
+				}
+			}
+		}
 	const definitions = () =>
 		createHash("sha256")
 			.update(JSON.stringify([client, memoryScopeKey(scope), owned]))
@@ -427,16 +516,58 @@ export function repairUserHooks(
 		const current = definitions();
 		previous = pending.find(
 			(item) =>
-				(portable || item.to === script) &&
+				(portable || launcher || item.to === script) &&
 				item.definitions === current &&
 				(!enrollmentPath || item.enrollment),
 		);
 		if (!previous) throw new Error("The interrupted project memory update was edited.");
 	}
-	if (!portable)
+	if (destination) to = destination(launcher, previous);
+	let addsCue = false;
+	let addsCapture = false;
+	if (defaults && maintain && !previous) {
+		// Only ordinary startup supplies missing default slots. Managed repair
+		// and journal recovery leave removals in place.
+		const diagnostics = expected.Stop[0].hooks[0].command;
+		if (maintain.removeDiagnostics) {
+			// Codex records both indices. An empty group runs nothing and keeps
+			// the following graph and capture groups in their approved slots.
+			for (const groups of Object.values(next.hooks)) {
+				for (const { hooks } of groups) {
+					const index = hooks.findIndex((entry) => hookCommand(entry) === diagnostics);
+					if (index < 0) continue;
+					if (index === hooks.length - 1) hooks.pop();
+					// A following user handler cannot move. The approved diagnostic
+					// exits before collection when its preference is cleared. When
+					// another scope still needs consent, disable only this slot.
+					else if (!maintain.clearDiagnostics)
+						hooks[index] = { type: "command", command: ":", enabled: false };
+				}
+			}
+		}
+	}
+	if (defaults && maintain && !previous && !launcher) {
+		for (const event of ["PostToolUse", "Stop"]) {
+			for (const group of defaults[event]) {
+				const command = group.hooks[0].command;
+				const capture = command.includes(shellWord("--capture"));
+				if (
+					(capture && !maintain.capture) ||
+					owned.some(([name, , entry]) => name === event && entry.command === command)
+				)
+					continue;
+				next.hooks[event] ??= [];
+				next.hooks[event].push(group);
+				if (capture) addsCapture = true;
+				else addsCue = true;
+			}
+		}
+		owned = codexDefinitions(next, expected, defaults);
+	}
+	if (!portable && !launcher && script !== to)
 		for (const [, , entry] of owned)
 			entry.command = entry.command.replace(shellWord(script), () => shellWord(to));
-	return { config: next, definitions: definitions(), previous };
+	return { config: next, definitions: definitions(), previous, to, addsCue, addsCapture };
 }
 
 export function hasLegacyHooks(config, client, root) {

@@ -330,7 +330,47 @@ export function fingerprintLocalSources(
 	return fingerprints;
 }
 
+/** Read a bounded project batch under the same native identity and file checks as snapshots.
+ * Keep both the Git blob name (detect local edits) and SHA-256 (compare actual saved bytes).
+ */
+export function fingerprintProjectBatch(
+	checkout: VerifiedCheckout,
+	reader: string,
+	paths: readonly string[],
+	algorithm: "sha1" | "sha256",
+	deadline: number,
+): Map<string, { digest: string; blob: string } | null> | undefined {
+	if (performance.now() >= deadline) return;
+	const entries = confinedMetadata(
+		reader,
+		checkout.root,
+		`${checkout.device} ${checkout.inode}`,
+		paths,
+		deadline,
+		MAX_CONFINED_METADATA,
+		1,
+	);
+	if (!entries) return;
+	const result = new Map<string, { digest: string; blob: string } | null>();
+	for (const [path, { status, bytes }] of entries) {
+		result.set(
+			path,
+			status === 1
+				? null
+				: {
+						digest: createHash("sha256").update(bytes).digest("hex"),
+						blob: createHash(algorithm)
+							.update(`blob ${bytes.length}\0`)
+							.update(bytes)
+							.digest("hex"),
+					},
+		);
+	}
+	return result;
+}
+
 interface RepoSettings {
+	bare: boolean;
 	worktreeConfig: boolean;
 	repoSlug: string | null;
 	ignoreCase: boolean;
@@ -356,6 +396,7 @@ function windowsRepoSettings(
 function parseRepoSettings(output: string): RepoSettings | undefined {
 	if (output && !output.endsWith("\0")) return;
 	const urls: string[] = [];
+	let bare: boolean | undefined;
 	let worktreeConfig = false;
 	let ignoreCase = false;
 	let objectFormat: RepoSettings["objectFormat"] = "sha1";
@@ -371,6 +412,10 @@ function parseRepoSettings(output: string): RepoSettings | undefined {
 			key === "core.attributesfile"
 		)
 			return;
+		if (key === "core.bare") {
+			// Conflicting or malformed declarations cannot establish bare storage.
+			bare = bare !== false && (separator < 0 || /^(?:true|yes|on|1)$/i.test(value));
+		}
 		if (key === "extensions.worktreeconfig") {
 			if (separator < 0 || /^(?:true|yes|on|1)$/i.test(value)) worktreeConfig = true;
 			else if (/^(?:false|no|off|0)?$/i.test(value)) worktreeConfig = false;
@@ -391,7 +436,7 @@ function parseRepoSettings(output: string): RepoSettings | undefined {
 		urls.length === 0 ? null : urls.length === 1 ? classifyOrigin(urls[0]) : undefined;
 	return repoSlug === undefined
 		? undefined
-		: { repoSlug, ignoreCase, objectFormat, worktreeConfig };
+		: { repoSlug, ignoreCase, objectFormat, worktreeConfig, bare: bare === true };
 }
 
 /** Codex stores an inert launch preference alongside the Git worktree. Git overrides stay unsupported. */
@@ -469,6 +514,30 @@ function gitMarker(metadata: CapturedMetadata | undefined, prefix = ""): string 
 	if (path && path.trim() === path) return path;
 }
 
+/** Git storage nested inside a checkout must never inherit the enclosing registration. */
+function storageBoundary(root: string, reader: string, deadline: number) {
+	const head = lstatSync(join(root, "HEAD"), { throwIfNoEntry: false });
+	if (!head || !(head.isFile() || head.isSymbolicLink())) return false;
+	const objects = lstatSync(join(root, "objects"), { throwIfNoEntry: false });
+	if (!objects || !(objects.isDirectory() || objects.isSymbolicLink())) return false;
+	const refs = lstatSync(join(root, "refs"), { throwIfNoEntry: false });
+	if (!refs || !(refs.isDirectory() || refs.isSymbolicLink())) return false;
+	if (head.isSymbolicLink() || objects.isSymbolicLink() || refs.isSymbolicLink()) return;
+	const identity = posixDirectoryIdentity(root);
+	const executable = GIT_LOCATIONS.find(existsSync);
+	if (!identity || !executable) return;
+	const metadata = confinedMetadata(
+		reader,
+		root,
+		identity,
+		["HEAD", "config"],
+		deadline,
+		MAX_GIT_CONFIG + 4106,
+	);
+	if (!gitMarker(metadata?.get("HEAD"))) return;
+	if (posixRepoSettings(executable, metadata?.get("config"), deadline)?.bare) return true;
+}
+
 /** Resolve only standard Git layouts, with marker bytes confined by the openat reader. */
 function posixLayout(cwd: string, reader: string, deadline: number): GitLayout | null | undefined {
 	let root = realpathSync(cwd);
@@ -476,6 +545,8 @@ function posixLayout(cwd: string, reader: string, deadline: number): GitLayout |
 		const markerPath = join(root, ".git");
 		const marker = lstatSync(markerPath, { throwIfNoEntry: false });
 		if (!marker) {
+			const storage = storageBoundary(root, reader, deadline);
+			if (storage !== false) return storage ? null : undefined;
 			const parent = dirname(root);
 			if (parent === root) return null;
 			root = parent;
@@ -504,7 +575,7 @@ function posixLayout(cwd: string, reader: string, deadline: number): GitLayout |
 		const gitDir = realpathSync(resolve(root, target));
 		const worktrees = dirname(gitDir);
 		const commonDir = dirname(worktrees);
-		if (basename(worktrees) !== "worktrees" || basename(commonDir) !== ".git") return;
+		if (basename(worktrees) !== "worktrees") return;
 		const gitIdentity = posixDirectoryIdentity(gitDir);
 		const commonIdentity = posixDirectoryIdentity(commonDir);
 		if (!gitIdentity || !commonIdentity) return;
@@ -546,6 +617,46 @@ function posixRepoSettings(
 	return result.error || result.status !== 0 ? undefined : parseRepoSettings(result.stdout);
 }
 
+/** Origin and bare status must come from the same bounded config read. */
+function posixCheckoutSettings(layout: GitLayout, reader: string, deadline: number) {
+	const executable = GIT_LOCATIONS.find(existsSync);
+	if (!executable) return;
+	const config = confinedMetadata(
+		reader,
+		layout.commonDir,
+		layout.commonIdentity,
+		["config"],
+		deadline,
+		MAX_GIT_CONFIG + 5,
+	);
+	const settings = posixRepoSettings(executable, config?.get("config"), deadline);
+	if (settings && supportedPosixSettings(settings, layout, reader, deadline)) return settings;
+}
+
+function supportedPosixSettings(
+	settings: RepoSettings,
+	layout: GitLayout,
+	reader: string,
+	deadline: number,
+) {
+	return (
+		(basename(layout.commonDir) === ".git" || settings.bare) &&
+		supportedWorktreeConfig(settings, layout, reader, deadline)
+	);
+}
+
+/** Direct object and history reads have no inventory pass to recheck the bare parent. */
+function verifiedObjectLayout(checkout: VerifiedCheckout, reader: string, deadline: number) {
+	const layout = posixLayout(checkout.root, reader, deadline);
+	if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+	if (
+		basename(layout.commonDir) !== ".git" &&
+		posixCheckoutSettings(layout, reader, deadline)?.repoSlug !== checkout.repoSlug
+	)
+		return;
+	return layout;
+}
+
 /**
  * Identify the worktree and its single GitHub origin without invoking repository commands.
  * @param cwd - The directory provided by the native host, or the CLI's own process cwd
@@ -563,23 +674,12 @@ export function resolveLocalCheckout(
 	if (!packaged) return unavailable;
 	const deadline = Math.min(until, performance.now() + SCOPE_TIMEOUT_MS);
 	if (process.platform === "win32") return resolveWindowsCheckout(cwd, packaged, deadline);
-	const executable = GIT_LOCATIONS.find(existsSync);
-	if (!executable) return unavailable;
 	try {
 		const layout = posixLayout(cwd, packaged, deadline);
 		if (layout === null) return hostedOnly;
 		if (!layout) return unavailable;
-		const config = confinedMetadata(
-			packaged,
-			layout.commonDir,
-			layout.commonIdentity,
-			["config"],
-			deadline,
-			MAX_GIT_CONFIG + 5,
-		);
-		const settings = posixRepoSettings(executable, config?.get("config"), deadline);
-		if (!settings || !supportedWorktreeConfig(settings, layout, packaged, deadline))
-			return unavailable;
+		const settings = posixCheckoutSettings(layout, packaged, deadline);
+		if (!settings) return unavailable;
 		if (settings.repoSlug === null) return hostedOnly;
 		const [device, inode] = layout.rootIdentity.split(" ");
 		return {
@@ -778,6 +878,11 @@ interface CheckoutInventory {
 	indexEntries: ReadonlyMap<string, string>;
 }
 
+interface ProjectWalk {
+	deferDependencies: boolean;
+	verifyIgnored: string[];
+}
+
 function underSkippedDirectory(path: string, skipped: ReadonlySet<string>): boolean {
 	for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
 		if (skipped.has(path.slice(0, end))) return true;
@@ -795,6 +900,7 @@ function projectedInventory(
 	deadline: number,
 	runGit: (args: readonly string[], input?: Buffer) => ReturnType<typeof windowsGit>,
 	savedNames: boolean,
+	project?: ProjectWalk,
 ): CheckoutInventory | undefined {
 	const gitDir = join(scratch, "git");
 	const worktree = join(scratch, "worktree");
@@ -838,6 +944,26 @@ function projectedInventory(
 	if (listing.error || listing.status !== 0) return;
 	const tracked = trackedPaths(listing.stdout, true);
 	if (!tracked) return;
+	if (project) {
+		// The projection has an unborn HEAD. All index entries must appear in
+		// its staged diff except intent-to-add, which ls-files reports as empty blobs.
+		const staged = runGit([
+			...flags,
+			"diff",
+			"--cached",
+			"--ita-invisible-in-index",
+			"--name-only",
+			"--no-renames",
+			"--no-ext-diff",
+			"--no-textconv",
+			"-z",
+		]);
+		if (staged.error || staged.status !== 0) return;
+		const names = staged.stdout.split("\0");
+		if (names.pop() !== "" || names.length !== tracked.entries.size) return;
+		for (const name of names) if (!tracked.entries.has(name)) return;
+	}
+	const deferred = project?.verifyIgnored ?? [];
 	const key = (path: string) => (settings.ignoreCase ? path.toLowerCase() : path);
 	const skipped = new Set(
 		paths.filter((path) => path.endsWith("/")).map((path) => key(path.slice(0, -1))),
@@ -859,9 +985,12 @@ function projectedInventory(
 		? trackedFiles.filter((path) => underSkippedDirectory(key(path), skipped)).sort()
 		: [];
 	const untracked = untrackedPaths(observed, tracked, settings.ignoreCase);
-	if (!untracked.length)
+	if (!untracked.length && !deferred.length)
 		return { paths: presentTracked.sort(), omitted, indexEntries: tracked.entries };
 	const directories = new Set(untracked.map((path) => dirname(join(worktree, ...path.split("/")))));
+	// Probe the directory itself in the projection. A trailing slash also
+	// matches "node_modules/*", which can explicitly include an individual file.
+	for (const directory of deferred) directories.add(join(worktree, directory));
 	for (const path of directories) {
 		if (performance.now() >= deadline) return;
 		mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -872,7 +1001,7 @@ function projectedInventory(
 		mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
 		write(target, metadata.bytes);
 	}
-	const input = Buffer.from(`${untracked.join("\0")}\0`);
+	const input = Buffer.from(`${[...untracked, ...deferred].join("\0")}\0`);
 	const ignored = runGit([...flags, "check-ignore", "--no-index", "-z", "--stdin"], input);
 	if (
 		ignored.error ||
@@ -881,6 +1010,7 @@ function projectedInventory(
 	)
 		return;
 	const excluded = new Set(ignored.stdout.split("\0"));
+	if (deferred.some((path) => !excluded.has(path))) return;
 	return {
 		paths: [...presentTracked, ...untracked.filter((path) => !excluded.has(path))].sort(),
 		omitted,
@@ -893,6 +1023,7 @@ function posixInventoryNames(
 	layout: GitLayout,
 	deadline: number,
 	savedNames: boolean,
+	project?: ProjectWalk,
 ): string[] | undefined {
 	const paths: string[] = [];
 	let entries = 0;
@@ -915,6 +1046,7 @@ function posixInventoryNames(
 		if (!prefix && identity !== layout.rootIdentity) return;
 		if (prefix && lstatSync(join(path, ".git"), { throwIfNoEntry: false })) {
 			if (savedNames && !remember(`${prefix}/`)) return;
+			project?.verifyIgnored.push(prefix);
 			continue;
 		}
 		const directory = opendirSync(path);
@@ -931,6 +1063,11 @@ function posixInventoryNames(
 				)
 					return;
 				if (entry.isDirectory()) {
+					if (project?.deferDependencies && name === "node_modules") {
+						if (!remember(`${relative}/`)) return;
+						project.verifyIgnored.push(relative);
+						continue;
+					}
 					if (
 						savedNames ||
 						(!name.startsWith(".") &&
@@ -938,6 +1075,9 @@ function posixInventoryNames(
 							!/[-_]dist$/.test(name))
 					)
 						directories.push(relative);
+				} else if (project && name === ".gitignore" && !entry.isFile()) {
+					// Git does not read a symlink as ignore rules, but can list it as untracked.
+					return;
 				} else if (
 					entry.isFile() ||
 					(name !== ".gitignore" && (savedNames || entry.isSymbolicLink()))
@@ -958,6 +1098,7 @@ function posixInventory(
 	reader: string,
 	deadline: number,
 	savedNames: boolean,
+	project?: ProjectWalk,
 ): CheckoutInventory | undefined {
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable) return;
@@ -983,7 +1124,7 @@ function posixInventory(
 		const settings = posixRepoSettings(executable, common?.get("config"), deadline);
 		if (
 			!settings ||
-			!supportedWorktreeConfig(settings, layout, reader, deadline) ||
+			!supportedPosixSettings(settings, layout, reader, deadline) ||
 			settings.repoSlug !== checkout.repoSlug ||
 			!index ||
 			index.status > 1 ||
@@ -991,7 +1132,7 @@ function posixInventory(
 			exclude.status > 1
 		)
 			return;
-		const paths = posixInventoryNames(layout, deadline, savedNames);
+		const paths = posixInventoryNames(layout, deadline, savedNames, project);
 		if (!paths) return;
 		const ignoreNames = paths.filter((path) => basename(path) === ".gitignore");
 		const ignores = confinedMetadata(
@@ -1014,6 +1155,7 @@ function posixInventory(
 			deadline,
 			(args, input) => posixGit(executable, privateRoot, args, MAX_GIT_INVENTORY, deadline, input),
 			savedNames,
+			project,
 		);
 	} catch {
 		// Never recover from an unverified metadata projection by pointing Git at the checkout.
@@ -1131,8 +1273,8 @@ export function readHandoffCommitTree(
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable || !OBJECT_NAME.test(head) || performance.now() >= deadline) return;
 	try {
-		const layout = posixLayout(checkout.root, reader, deadline);
-		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+		const layout = verifiedObjectLayout(checkout, reader, deadline);
+		if (!layout) return;
 		return withLocalObjects(join(layout.commonDir, "objects"), head, (scratch, gitDir) => {
 			const result = posixGit(
 				executable,
@@ -1179,8 +1321,8 @@ export function readHandoffBlobs(
 	)
 		return;
 	try {
-		const layout = posixLayout(checkout.root, reader, deadline);
-		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+		const layout = verifiedObjectLayout(checkout, reader, deadline);
+		if (!layout) return;
 		return withLocalObjects(join(layout.commonDir, "objects"), first, (scratch, gitDir) => {
 			const read = (mode: string, names: readonly string[], encoding: BufferEncoding) =>
 				posixGit(
@@ -1264,8 +1406,8 @@ function defaultBranch(
 ) {
 	// POSIX only, like the first-prompt hook that reads it.
 	if (process.platform === "win32") return;
-	const layout = posixLayout(checkout.root, reader, deadline);
-	if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+	const layout = verifiedObjectLayout(checkout, reader, deadline);
+	if (!layout) return;
 	const read = (paths: string[]) =>
 		confinedMetadata(
 			reader,
@@ -1416,4 +1558,22 @@ export function listSavedCheckoutPaths(
 	return process.platform === "win32"
 		? windowsInventory(checkout, reader, deadline, true)
 		: posixInventory(checkout, reader, deadline, true);
+}
+
+/** Project proofs cover every tracked path even in an ignored directory.
+ * Fall back to the full walk if a dependency directory could hide an untracked file.
+ */
+export function listProjectCheckoutPaths(
+	checkout: VerifiedCheckout,
+	reader: string,
+	deadline: number,
+) {
+	if (process.platform === "win32" || performance.now() >= deadline) return;
+	const walk: ProjectWalk = { deferDependencies: true, verifyIgnored: [] };
+	const inventory = posixInventory(checkout, reader, deadline, true, walk);
+	if (!walk.verifyIgnored.length || (inventory && !inventory.omitted.length)) return inventory;
+	return posixInventory(checkout, reader, deadline, true, {
+		deferDependencies: false,
+		verifyIgnored: [],
+	});
 }

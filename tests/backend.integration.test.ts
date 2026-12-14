@@ -11,11 +11,14 @@
  * Here we substitute a stub Backend so the test stays fast and deterministic.
  */
 
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import nodeProcess from "node:process";
+import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
 	type CallToolResult,
 	type ClientCapabilities,
@@ -23,6 +26,12 @@ import {
 	ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	handleLocalWorktreeHook,
+	localWorktreeBinding,
+	localWorktreeClaimCurrent,
+} from "../runtime/local-worktree-hook.mjs";
+import * as tls from "../runtime/pharaoh-tls.mjs";
 import { AuthRequiredBackend, type Backend, type DownstreamClient } from "../src/backend.js";
 import { loadBundledCatalog } from "../src/catalog.js";
 
@@ -51,9 +60,19 @@ vi.mock("../src/design-evaluate.js", async (importOriginal) => ({
 
 import type { DeviceFlowGateway, ToolAuthResponse } from "../src/gateway.js";
 import type { LocalBlastRuntime } from "../src/local/contracts.js";
+import { createLocalBlastRuntime } from "../src/local/runtime.js";
+import * as scope from "../src/local/scope.js";
+import * as workers from "../src/local/worker-host.js";
+import { savedSignIn } from "../src/local-host.js";
 import { NATIVE_SHARE_TOOL, NativeFeedRuntime } from "../src/native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "../src/proxy.js";
-import { ProxyServer } from "../src/proxy-server.js";
+import { managedMemoryRepair, ProxyServer } from "../src/proxy-server.js";
+import {
+	fixtureCredentials,
+	nativeInstallation,
+	registration,
+	server,
+} from "./native-feed-test-support.js";
 
 /**
  * Gateway stub that returns a canned ToolAuthResponse on the first call and
@@ -105,11 +124,7 @@ class StubBackend implements Backend {
 async function wireClientAndServer(
 	initial: Backend | ProxyServer,
 	capabilities: ClientCapabilities = {},
-): Promise<{
-	client: Client;
-	proxy: ProxyServer;
-	closeAll: () => Promise<void>;
-}> {
+) {
 	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 	const proxy = initial instanceof ProxyServer ? initial : new ProxyServer(initial);
 	// biome-ignore lint/suspicious/noExplicitAny: InMemoryTransport doesn't match StdioServerTransport nominally but implements Transport
@@ -155,22 +170,24 @@ it("does not forward caller runtime identity or expose an unbound runtime receip
 	}
 });
 
+const rejectWith = (error: Error) => vi.fn<() => Promise<never>>().mockRejectedValue(error);
+
+async function wireAuth(failure?: Error) {
+	const stub = stubGateway({ authOnSecondCall: !!failure });
+	const onAuthorized = failure ? rejectWith(failure) : undefined;
+	const initial = new AuthRequiredBackend(stub.gateway, onAuthorized);
+	const harness = await wireClientAndServer(initial);
+	return { ...harness, initial, calls: stub.calls, authResponse: stub.authResponse };
+}
+
 describe("ProxyServer with AuthRequiredBackend", () => {
-	let harness: Awaited<ReturnType<typeof wireClientAndServer>>;
-	let gatewayCalls: () => number;
-	let canonicalAuth: ToolAuthResponse;
+	let harness: Awaited<ReturnType<typeof wireAuth>>;
 
 	beforeEach(async () => {
-		const stub = stubGateway();
-		gatewayCalls = stub.calls;
-		canonicalAuth = stub.authResponse;
-		const backend = new AuthRequiredBackend(stub.gateway);
-		harness = await wireClientAndServer(backend);
+		harness = await wireAuth();
 	});
 
-	afterEach(async () => {
-		await harness.closeAll();
-	});
+	afterEach(() => harness.closeAll());
 
 	// Before sign-in the agent must already see the real tools (and Claude Code
 	// must load the always-load ones). Breaks when the pre-auth catalog differs
@@ -202,12 +219,13 @@ describe("ProxyServer with AuthRequiredBackend", () => {
 		for (const rejected of ["file:///etc/passwd", "https://example.com/", `${uri}?repo=private`]) {
 			await expect(harness.client.readResource({ uri: rejected })).rejects.toThrow(/resource/i);
 		}
-		expect(gatewayCalls()).toBe(0);
+		expect(harness.calls()).toBe(0);
 		await harness.proxy.setBackend(new StubBackend([], { content: [] }));
 		expect(await harness.client.readResource({ uri })).toEqual(shell);
 	});
 
 	it("propagates the gateway auth response with _meta intact", async () => {
+		const canonicalAuth = harness.authResponse;
 		const res = await harness.client.callTool({
 			name: "get_codebase_map",
 			arguments: { repo: "acme/example" },
@@ -221,7 +239,7 @@ describe("ProxyServer with AuthRequiredBackend", () => {
 		expect(meta?.auth_url).toBe(canonicalAuth._meta.auth_url);
 		expect(meta?.user_code).toBe(canonicalAuth._meta.user_code);
 		expect(meta?.expires_in_seconds).toBe(canonicalAuth._meta.expires_in_seconds);
-		expect(gatewayCalls()).toBe(1);
+		expect(harness.calls()).toBe(1);
 	});
 
 	it("routes unknown tool names through the same gateway call", async () => {
@@ -230,9 +248,20 @@ describe("ProxyServer with AuthRequiredBackend", () => {
 		// "tool not found".
 		const res = await harness.client.callTool({ name: "search_functions", arguments: {} });
 		expect(res.isError).toBe(true);
-		expect(gatewayCalls()).toBe(1);
+		expect(harness.calls()).toBe(1);
 	});
 });
+
+function catalogChanges(client: Client) {
+	const changed = vi.fn();
+	client.setNotificationHandler(ToolListChangedNotificationSchema, changed);
+	return changed;
+}
+
+const credentialFailures = () => [
+	new TokenExpiredError(),
+	new TenantSuspendedError("Tenant suspended"),
+];
 
 describe("hosted tool discovery over MCP", () => {
 	type DiscoveryOptions = Parameters<Backend["listTools"]>[0];
@@ -247,16 +276,53 @@ describe("hosted tool discovery over MCP", () => {
 	const answer: CallToolResult = { content: [{ type: "text", text: "Hosted answer" }] };
 	let harness: Awaited<ReturnType<typeof wireClientAndServer>> | undefined;
 
-	function gate() {
-		let open!: () => void;
-		const waits = new Promise<void>((resolve) => {
-			open = resolve;
+	async function watchCatalog(initial: Backend | ProxyServer) {
+		harness = await wireClientAndServer(initial);
+		return { ...harness, changed: catalogChanges(harness.client) };
+	}
+
+	function watchRecovery(client: Client, backend: Backend) {
+		const relist = vi.fn(() => client.listTools());
+		client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
+			await relist();
 		});
+		async function expectRecovery() {
+			expect(backend.listTools).toHaveBeenCalledTimes(3);
+			expect((await relist.mock.results[0].value).tools).toEqual(tools);
+			const request = { name: "live_lookup", arguments: { path: "entry.ts" } };
+			expect(await client.callTool(request)).toEqual(answer);
+			expect(backend.callTool).toHaveBeenCalledTimes(1);
+		}
+		return { relist, expectRecovery };
+	}
+
+	function gate() {
+		const { promise: waits, resolve: open } = Promise.withResolvers<void>();
 		return { waits, open };
 	}
 
 	// Protocol messages and the post-reply refresh run normally; only deadlines use fake time.
 	const nextLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+	async function expectFallback(client: Client) {
+		const first = client.listTools();
+		await nextLoop();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect((await first).tools).toEqual(loadBundledCatalog().tools);
+		await nextLoop();
+	}
+
+	function waitingBackend(startup: ReturnType<typeof gate>, failure?: Error) {
+		return {
+			name: "sse" as const,
+			start: vi.fn(async () => {
+				await startup.waits;
+				if (failure) throw failure;
+			}),
+			listTools: vi.fn(async () => tools),
+			callTool: async () => answer,
+		};
+	}
+
 	const local: LocalBlastRuntime = {
 		invocation: { kind: "hosted-only" },
 		canDeferHostedStartup: () => true,
@@ -273,6 +339,140 @@ describe("hosted tool discovery over MCP", () => {
 		await harness?.closeAll();
 		harness = undefined;
 		vi.useRealTimers();
+	});
+
+	const startupCases = ["pending", "settled", "peer"];
+	it.each(
+		startupCases,
+	)("serves the first Codex question over stdio with %s repair", async (mode) => {
+		const { home, checkout: root, credentialsPath, store, cohort } = await nativeInstallation();
+		vi.stubEnv("HOME", home);
+		vi.spyOn(process, "cwd").mockReturnValue(root);
+		const credentials = fixtureCredentials();
+		const client = new Client({ name: "codex-mcp-client", version: "0.166.0" });
+		const input = new PassThrough(),
+			output = new PassThrough();
+		const native = { home, credentials, registration, server, cwd: root, serverArgv: [] };
+		const feed = new NativeFeedRuntime({ ...native, client: "codex" });
+		const refresh = vi.spyOn(feed, "refreshHooks");
+		const entry = join(home, "launcher");
+		const identity = { worktreeId: "a".repeat(64), device: "1", inode: "1" };
+		const checkout = { root, repoSlug: "owner/repo", ...identity };
+		vi.spyOn(scope, "resolveLocalCheckout").mockReturnValue({ kind: "checkout", checkout });
+		vi.spyOn(workers, "installedLocalAnalyzer").mockReturnValue({ root, entry, reader: entry });
+		const managedClients = () =>
+			mode === "peer" ? (["claude-code"] as const) : (["codex"] as const);
+		const host = { entry, managedClients, signIn: savedSignIn(credentialsPath) };
+		const runtime = createLocalBlastRuntime(server, host);
+		if (!runtime) throw new Error("Missing local runtime");
+		const launch = { server, entry, args: [], feedRegistration: registration };
+		const repair = managedMemoryRepair({ ...launch, feedClient: "codex" });
+		const access = vi.spyOn(tls, "pharaohFetch").mockRejectedValue(new Error("Unexpected request"));
+		const held = gate(),
+			hosted = gate(),
+			cancel = gate();
+		const run = repair.run;
+		vi.spyOn(repair, "run").mockImplementationOnce(async (creds) => {
+			const current = await run(creds);
+			await held.waits;
+			return current;
+		});
+		const listTools = vi.fn(() => hosted.waits.then(() => tools));
+		const backend = { name: "sse" as const, listTools, callTool: vi.fn() };
+		const startup = { credentials, install: vi.fn(async () => {}) };
+		const localArgs = [backend, undefined, runtime, undefined, managedClients, feed] as const;
+		const proxy = new ProxyServer(...localArgs, server, repair, undefined, credentials, startup);
+		const changed = catalogChanges(client);
+		try {
+			if (mode !== "pending") held.open();
+			if (mode === "peer") hosted.open();
+			const io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = nodeProcess;
+			vi.spyOn(io, "stdin", "get").mockReturnValue(input);
+			vi.spyOn(io, "stdout", "get").mockReturnValue(output);
+			await proxy.start();
+			expect(input.listenerCount("data")).toBe(1);
+			await client.connect(new StdioServerTransport(output, input));
+			const status = "pharaoh_local_worktree_status",
+				blast = "get_blast_radius";
+			const first = (await client.listTools()).tools;
+			expect(access).not.toHaveBeenCalled();
+			const probe = first.find(({ name }) => name === status);
+			if (mode === "peer") return expect(probe).toBeUndefined();
+			const bundled = loadBundledCatalog().tools;
+			expect(probe?.inputSchema.required).toEqual(["challenge"]);
+			expect(first.find(({ name }) => name === blast)?.inputSchema.properties).toHaveProperty(
+				"local_context",
+			);
+			await nextLoop();
+			expect(listTools).toHaveBeenCalledTimes(1);
+			const complete = [...bundled, NATIVE_SHARE_TOOL, probe];
+			if (mode === "settled") return expect(first).toEqual(complete);
+			expect(first).toEqual([...bundled, probe]);
+			expect(store.readCohort(cohort)).toMatchObject({ connections: [{ state: "pending" }] });
+			expect(startup.install).not.toHaveBeenCalled();
+			expect(refresh).not.toHaveBeenCalled();
+			held.open();
+			await nextLoop();
+			expect(refresh).toHaveBeenCalledTimes(1);
+			expect(changed).toHaveBeenCalledTimes(1);
+			expect((await client.listTools()).tools).toEqual(complete);
+			expect(startup.install).toHaveBeenCalledTimes(1);
+
+			const turn = { session_id: "fixture", turn_id: "first", cwd: root };
+			const binding = localWorktreeBinding("codex", entry, credentials);
+			const resolveCheckout = scope.resolveLocalCheckout;
+			const options = { home, client: "codex" as const, binding, resolveCheckout };
+			const hook = (event: object) => handleLocalWorktreeHook({ ...turn, ...event }, options);
+			const call = (name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+				const tool = { tool_name: `mcp__pharaoh__${name}`, tool_use_id: signal ? "cancel" : name };
+				expect(hook({ ...tool, hook_event_name: "PreToolUse", tool_input: args })).toBeUndefined();
+				return client.callTool({ name, arguments: args }, undefined, { signal });
+			};
+			const prompt = hook({ hook_event_name: "UserPromptSubmit" });
+			const challenge = prompt?.hookSpecificOutput.additionalContext?.split('"')[1];
+			const proof = await call(status, { challenge });
+			const local_context = JSON.stringify(proof.content).match(/[\w-]{43}/)?.[0];
+			const query = { repo: checkout.repoSlug, entity: "a.ts:target", entity_type: "function" };
+			const args = { ...query, local_context };
+			const settled = vi.fn(async (_written: boolean) => {});
+			const caller = { content: [{ type: "text" as const, text: "savedCaller in src/b.ts" }] };
+			runtime.answer = async (route, _signal, deliver) => {
+				expect(localWorktreeClaimCurrent(route.checkout)).toBe(true);
+				deliver(settled);
+				if (settled.mock.calls.length) await cancel.waits;
+				return caller;
+			};
+			output.cork();
+			const reply = call(blast, args);
+			await nextLoop();
+			expect(output.writableLength).toBeGreaterThan(0);
+			expect(settled).not.toHaveBeenCalled();
+			output.uncork();
+			expect(await reply).toEqual(caller);
+			await nextLoop();
+			expect(settled.mock.calls).toEqual([[true]]);
+			const controller = new AbortController();
+			const canceled = expect(call(blast, args, controller.signal)).rejects.toThrow();
+			await nextLoop();
+			controller.abort();
+			await canceled;
+			await nextLoop();
+			expect(settled.mock.calls).toEqual([[true], [false]]);
+			expect(backend.callTool).not.toHaveBeenCalled();
+			hosted.open();
+			await nextLoop();
+			expect(changed).toHaveBeenCalledTimes(2);
+			expect((await client.listTools()).tools).toEqual([...tools, NATIVE_SHARE_TOOL, probe]);
+		} finally {
+			cancel.open();
+			held.open();
+			hosted.open();
+			await client.close();
+			await proxy.stop();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(home, { recursive: true, force: true });
+		}
 	});
 
 	it("hands the notified client the fetched live schemas when every upstream list takes eight seconds", async () => {
@@ -302,10 +502,7 @@ describe("hosted tool discovery over MCP", () => {
 		);
 		harness = await wireClientAndServer(proxy);
 		const { client } = harness;
-		const relist = vi.fn(() => client.listTools());
-		client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-			await relist();
-		});
+		const { relist, expectRecovery } = watchRecovery(client, backend);
 
 		const first = client.listTools();
 		const second = client.listTools();
@@ -334,12 +531,7 @@ describe("hosted tool discovery over MCP", () => {
 		await vi.advanceTimersByTimeAsync(1000);
 		await nextLoop();
 		expect(relist).toHaveBeenCalledTimes(1);
-		expect(listTools).toHaveBeenCalledTimes(3);
-		expect((await relist.mock.results[0].value).tools).toEqual(tools);
-		expect(await client.callTool({ name: "live_lookup", arguments: { path: "entry.ts" } })).toEqual(
-			answer,
-		);
-		expect(backend.callTool).toHaveBeenCalledTimes(1);
+		await expectRecovery();
 
 		const later = client.listTools();
 		await nextLoop();
@@ -368,27 +560,15 @@ describe("hosted tool discovery over MCP", () => {
 			mode === "deferred" ? new ProxyServer(backend, undefined, local) : backend,
 		);
 		const { client } = harness;
-		const relist = vi.fn(() => client.listTools());
-		client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-			await relist();
-		});
-		const first = client.listTools();
-		await nextLoop();
-		await vi.advanceTimersByTimeAsync(5000);
-		expect((await first).tools).toEqual(loadBundledCatalog().tools);
-		await nextLoop();
+		const { relist, expectRecovery } = watchRecovery(client, backend);
+		await expectFallback(client);
 		await vi.advanceTimersByTimeAsync(14_999);
 		expect(relist).not.toHaveBeenCalled();
 		// Only the proxy retries. The client sends a single relist when it is notified.
 		await vi.advanceTimersByTimeAsync(2000);
 		// Some Node versions keep the imported timers/promises backoff on the real clock.
 		await vi.waitFor(() => expect(relist).toHaveBeenCalledTimes(1), { timeout: 2500 });
-		expect(listTools).toHaveBeenCalledTimes(3);
-		expect((await relist.mock.results[0].value).tools).toEqual(tools);
-		expect(await client.callTool({ name: "live_lookup", arguments: { path: "entry.ts" } })).toEqual(
-			answer,
-		);
-		expect(backend.callTool).toHaveBeenCalledTimes(1);
+		await expectRecovery();
 	});
 
 	it.each([
@@ -396,16 +576,8 @@ describe("hosted tool discovery over MCP", () => {
 		"deadline",
 	])("waits for shared deferred startup and handles a foreground %s", async (end) => {
 		const startup = gate();
-		const backend = {
-			name: "sse" as const,
-			start: vi.fn(() => startup.waits),
-			listTools: vi.fn(async () => tools),
-			callTool: async () => answer,
-		};
-		harness = await wireClientAndServer(new ProxyServer(backend, undefined, local));
-		const { client } = harness;
-		const noticed = vi.fn();
-		client.setNotificationHandler(ToolListChangedNotificationSchema, noticed);
+		const backend = waitingBackend(startup);
+		const { client, changed } = await watchCatalog(new ProxyServer(backend, undefined, local));
 		const cancel = new AbortController();
 		const first = client.listTools(undefined, { signal: cancel.signal });
 		await nextLoop();
@@ -423,32 +595,20 @@ describe("hosted tool discovery over MCP", () => {
 		await nextLoop();
 		// The expired/canceled foreground request never dispatches. A deadline starts one refresh.
 		expect(backend.listTools).toHaveBeenCalledTimes(end === "deadline" ? 1 : 0);
-		expect(noticed).toHaveBeenCalledTimes(end === "deadline" ? 1 : 0);
+		expect(changed).toHaveBeenCalledTimes(end === "deadline" ? 1 : 0);
 	});
 
 	it("bounds capability negotiation and leaves discovery of its replacement to the swap notification", async () => {
 		const negotiation = gate();
-		const replacement = {
-			name: "sse" as const,
-			start: () => negotiation.waits,
-			listTools: vi.fn(async () => tools),
-			callTool: async () => answer,
-		};
+		const replacement = waitingBackend(negotiation);
 		const original = {
 			name: "sse" as const,
 			withClientCapabilities: () => replacement,
 			listTools: vi.fn(async () => []),
 			callTool: async () => answer,
 		};
-		harness = await wireClientAndServer(original);
-		const { client } = harness;
-		const changed = vi.fn();
-		client.setNotificationHandler(ToolListChangedNotificationSchema, changed);
-		const first = client.listTools();
-		await nextLoop();
-		await vi.advanceTimersByTimeAsync(5000);
-		expect((await first).tools).toEqual(loadBundledCatalog().tools);
-		await nextLoop();
+		const { client, changed } = await watchCatalog(original);
+		await expectFallback(client);
 		negotiation.open();
 		await nextLoop();
 		expect(changed).toHaveBeenCalledTimes(1);
@@ -468,15 +628,9 @@ describe("hosted tool discovery over MCP", () => {
 			await upstream.waits;
 			return tools; // A backend may finish even after its signal was aborted.
 		});
-		harness = await wireClientAndServer({ name: "sse", listTools, callTool: async () => answer });
-		const { client, proxy } = harness;
-		const noticed = vi.fn();
-		client.setNotificationHandler(ToolListChangedNotificationSchema, noticed);
-		const first = client.listTools();
-		await nextLoop();
-		await vi.advanceTimersByTimeAsync(5000);
-		expect((await first).tools).toEqual(loadBundledCatalog().tools);
-		await nextLoop();
+		const backend = { name: "sse" as const, listTools, callTool: async () => answer };
+		const { client, proxy, changed } = await watchCatalog(backend);
+		await expectFallback(client);
 		const refresh = listTools.mock.calls[1][0]?.signal;
 		expect(refresh?.aborted).toBe(false);
 		if (end === "swap") await proxy.setBackend(new StubBackend([], answer));
@@ -486,33 +640,19 @@ describe("hosted tool discovery over MCP", () => {
 		expect(refresh?.aborted).toBe(true);
 		upstream.open();
 		await nextLoop();
-		expect(noticed).toHaveBeenCalledTimes(end === "swap" ? 1 : 0);
+		expect(changed).toHaveBeenCalledTimes(end === "swap" ? 1 : 0);
 	});
 
-	it.each([
-		new TokenExpiredError(),
-		new TenantSuspendedError("Tenant suspended"),
-	])("keeps the deferred catalog fallback and reports %s to the supervisor", async (failure) => {
+	it.each(
+		credentialFailures(),
+	)("keeps the deferred catalog fallback and reports %s to the supervisor", async (failure) => {
 		const startup = gate();
-		const backend = {
-			name: "sse" as const,
-			start: async () => {
-				await startup.waits;
-				throw failure;
-			},
-			listTools: vi.fn(async () => tools),
-			callTool: async () => answer,
-		};
-		harness = await wireClientAndServer(new ProxyServer(backend, undefined, local));
-		const { client, proxy } = harness;
-		const changed = vi.fn();
-		client.setNotificationHandler(ToolListChangedNotificationSchema, changed);
+		const backend = waitingBackend(startup, failure);
+		const { client, proxy, changed } = await watchCatalog(
+			new ProxyServer(backend, undefined, local),
+		);
 		const recovered = expect(proxy.waitForLifetime()).rejects.toBe(failure);
-		const first = client.listTools();
-		await nextLoop();
-		await vi.advanceTimersByTimeAsync(5000);
-		expect((await first).tools).toEqual(loadBundledCatalog().tools);
-		await nextLoop();
+		await expectFallback(client);
 		startup.open();
 		await recovered;
 		await nextLoop();
@@ -522,20 +662,22 @@ describe("hosted tool discovery over MCP", () => {
 });
 
 describe("ProxyServer.setBackend swap", () => {
-	it.each([
-		new TokenExpiredError(),
-		new TenantSuspendedError("Tenant suspended"),
-	])("surfaces a typed warm capability failure %s to recovery", async (failure) => {
-		class NegotiatingBackend extends StubBackend {
-			withClientCapabilities(): Backend {
-				return Object.assign(new StubBackend([], { content: [] }), {
-					start: async () => {
-						throw failure;
-					},
-				});
-			}
-		}
-		const initial = new NegotiatingBackend([], { content: [] });
+	function liveCatalog(names: string[], description = "full") {
+		const tools: Tool[] = names.map((name) => ({
+			name,
+			description,
+			inputSchema: { type: "object" },
+		}));
+		return new StubBackend(tools, { content: [{ type: "text", text: "ok" }], isError: false });
+	}
+
+	it.each(
+		credentialFailures(),
+	)("surfaces a typed warm capability failure %s to recovery", async (failure) => {
+		const initial = Object.assign(new StubBackend([], { content: [] }), {
+			withClientCapabilities: () =>
+				Object.assign(new StubBackend([], { content: [] }), { start: rejectWith(failure) }),
+		});
 		const { client, proxy, closeAll } = await wireClientAndServer(initial, {
 			extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } },
 		});
@@ -553,48 +695,30 @@ describe("ProxyServer.setBackend swap", () => {
 	});
 
 	it("emits exactly one tools/list_changed notification per swap and serves the new catalog", async () => {
-		const authStub = stubGateway();
-		const initial = new AuthRequiredBackend(authStub.gateway);
-		const { client, proxy, closeAll } = await wireClientAndServer(initial);
-
-		let changeCount = 0;
-		client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-			changeCount++;
-		});
+		const { client, proxy, closeAll, calls } = await wireAuth();
+		const changed = catalogChanges(client);
 
 		// Pre-swap: the bundled catalog from AuthRequiredBackend.
 		const before = await client.listTools();
 		expect(before.tools.map((t) => t.name)).toEqual(loadBundledCatalog().tools.map((t) => t.name));
 
-		const newTools: Tool[] = [
-			{ name: "get_codebase_map", description: "full", inputSchema: { type: "object" } },
-			{ name: "search_functions", description: "full", inputSchema: { type: "object" } },
-			{ name: "get_module_context", description: "full", inputSchema: { type: "object" } },
-		];
-		const swapped = new StubBackend(newTools, {
-			content: [{ type: "text", text: "ok" }],
-			isError: false,
-		});
-		await proxy.setBackend(swapped);
+		const names = ["get_codebase_map", "search_functions", "get_module_context"];
+		await proxy.setBackend(liveCatalog(names));
 
 		// Give the SDK a tick to deliver the notification — InMemoryTransport
 		// resolves send() synchronously but notification dispatch queues on a
 		// microtask, so listTools() below also acts as the synchronization point.
 		const after = await client.listTools();
 		expect(after.tools).toHaveLength(3);
-		expect(after.tools.map((t) => t.name)).toEqual([
-			"get_codebase_map",
-			"search_functions",
-			"get_module_context",
-		]);
+		expect(after.tools.map((t) => t.name)).toEqual(names);
 
 		// One swap, one notification — no diff logic, no de-dup.
-		expect(changeCount).toBe(1);
+		expect(changed).toHaveBeenCalledTimes(1);
 
 		// Post-swap callTool hits the new backend, not the gateway.
 		const callRes = await client.callTool({ name: "get_codebase_map", arguments: {} });
 		expect(callRes.isError).toBe(false);
-		expect(authStub.calls()).toBe(0); // gateway never saw this call
+		expect(calls()).toBe(0); // gateway never saw this call
 
 		await closeAll();
 	});
@@ -602,29 +726,14 @@ describe("ProxyServer.setBackend swap", () => {
 	it("second swap fires another notification", async () => {
 		// Guards against "fire-once-then-stop" regressions — the SDK can coalesce
 		// notifications silently if the capability isn't declared correctly.
-		const first = new AuthRequiredBackend(stubGateway().gateway);
-		const { client, proxy, closeAll } = await wireClientAndServer(first);
+		const { client, proxy, closeAll } = await wireAuth();
+		const changed = catalogChanges(client);
 
-		let changeCount = 0;
-		client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
-			changeCount++;
-		});
-
-		const empty = new StubBackend([], {
-			content: [{ type: "text", text: "ok" }],
-			isError: false,
-		});
-		await proxy.setBackend(empty);
-		await client.listTools(); // sync point
-
-		const nonEmpty = new StubBackend(
-			[{ name: "x", description: "", inputSchema: { type: "object" } }],
-			{ content: [{ type: "text", text: "ok" }], isError: false },
-		);
-		await proxy.setBackend(nonEmpty);
-		await client.listTools(); // sync point
-
-		expect(changeCount).toBe(2);
+		for (const names of [[], ["x"]]) {
+			await proxy.setBackend(liveCatalog(names, ""));
+			await client.listTools(); // Synchronize the notification with the client.
+		}
+		expect(changed).toHaveBeenCalledTimes(2);
 
 		await closeAll();
 	});
@@ -672,25 +781,12 @@ describe("ProxyServer.setBackend swap", () => {
 		// failing start left the proxy with a started-false backend while
 		// handlers were already dispatching to it — list/call would throw
 		// "before start()" until someone called setBackend again.
-		const initialGateway = stubGateway();
-		const initial = new AuthRequiredBackend(initialGateway.gateway);
-		const { client, proxy, closeAll } = await wireClientAndServer(initial);
-
-		class FailingStartBackend implements Backend {
-			readonly name = "sse" as const;
-			startCalls = 0;
-			async listTools(): Promise<Tool[]> {
-				throw new Error("should not be reachable — start() should have rejected");
-			}
-			async callTool(): Promise<CallToolResult> {
-				throw new Error("should not be reachable — start() should have rejected");
-			}
-			async start(): Promise<void> {
-				this.startCalls++;
-				throw new Error("simulated SSE connect failure");
-			}
-		}
-		const failing = new FailingStartBackend();
+		const { client, proxy, closeAll, initial } = await wireAuth();
+		const unreachable = async () => {
+			throw new Error("should not be reachable — start() should have rejected");
+		};
+		const start = rejectWith(new Error("simulated SSE connect failure"));
+		const failing = { name: "sse" as const, listTools: unreachable, callTool: unreachable, start };
 
 		await expect(proxy.setBackend(failing)).rejects.toThrow("simulated SSE connect failure");
 
@@ -700,7 +796,7 @@ describe("ProxyServer.setBackend swap", () => {
 		const tools = await client.listTools();
 		expect(tools.tools.map((t) => t.name)).toEqual(loadBundledCatalog().tools.map((t) => t.name));
 		expect(proxy.getBackend()).toBe(initial);
-		expect(failing.startCalls).toBe(1);
+		expect(start).toHaveBeenCalledTimes(1);
 
 		// Stronger assertion: the session must still route end-to-end through
 		// the old backend — not just listTools. Call a tool and verify we get
@@ -735,11 +831,7 @@ describe("AuthRequiredBackend onAuthorized error handling", () => {
 	});
 
 	it("returns isError:true when onAuthorized rejects (generic error)", async () => {
-		const { gateway } = stubGateway({ authOnSecondCall: true });
-		const backend = new AuthRequiredBackend(gateway, async () => {
-			throw new Error("simulated SSE swap failure");
-		});
-		const harness = await wireClientAndServer(backend);
+		const harness = await wireAuth(new Error("simulated SSE swap failure"));
 
 		// First call: gateway returns the auth-required shim.
 		const first = await harness.client.callTool({ name: "get_codebase_map", arguments: {} });
@@ -760,11 +852,7 @@ describe("AuthRequiredBackend onAuthorized error handling", () => {
 	});
 
 	it("propagates TenantSuspendedError out of callTool (non-recoverable)", async () => {
-		const { gateway } = stubGateway({ authOnSecondCall: true });
-		const backend = new AuthRequiredBackend(gateway, async () => {
-			throw new TenantSuspendedError("Tenant suspended by administrator");
-		});
-		const harness = await wireClientAndServer(backend);
+		const harness = await wireAuth(new TenantSuspendedError("Tenant suspended by administrator"));
 
 		// First call primes the gateway so the next returns null.
 		await harness.client.callTool({ name: "get_codebase_map", arguments: {} });

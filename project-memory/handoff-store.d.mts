@@ -1,5 +1,10 @@
 import type { HandoffEvidence } from "../src/local/handoff-evidence.js";
-import type { PortableBrief } from "./handoff-portable.mjs";
+import type {
+	PortableBrief,
+	ProjectChallenge,
+	ProjectCapsule,
+	ProjectEditProof,
+} from "./handoff-portable.mjs";
 
 /** Stable locally verified installation and current server-authorized repository identity. */
 export interface HandoffScope {
@@ -35,6 +40,7 @@ export function handoffDraftCipher(
 	options?: StoreOptions & { create?: boolean },
 ):
 	| {
+			readonly scopeDigest: string;
 			seal(header: DraftHeader, draft: object): string;
 			open<T>(header: DraftHeader, sealed: string): T | undefined;
 	  }
@@ -49,6 +55,11 @@ type OpenedHandoff<Checkpoint> = {
 	taskId: string;
 	pin: string;
 	cursor: number;
+	currentPin: string;
+	writerRef?: string;
+	writerSession: string;
+	legacyWriter?: boolean;
+	recovered?: boolean;
 	sessionRef: string;
 	checkpoint: Checkpoint & { imported?: Omit<PortableBrief, "salt"> };
 };
@@ -75,9 +86,22 @@ export function importHandoff(
 export function saveHandoff<Checkpoint extends object>(
 	scope: HandoffScope,
 	input: {
+		sourceClient?: "codex" | "claude-code";
+		progress?: boolean;
+		parentTaskId?: string;
+		links?: {
+			logicalId?: string;
+			parentId?: string;
+			blockedBy?: string[];
+			groupId?: string;
+			interruptionId?: string;
+		};
 		sessionRef: string;
 		cursor: number;
 		eventId?: string;
+		turnRef?: string;
+		receiptId?: string;
+		grantRef?: string;
 		checkpoint: Checkpoint;
 	} & (
 		| { taskId: string; expectedPin: string; writerRef?: string }
@@ -91,12 +115,52 @@ export function describeHandoff(
 	options?: SelectionOptions,
 ): { status: "available"; count: number; pin: string } | { status: Absent; count: number };
 
+export function closeHandoffTask(
+	scope: HandoffScope,
+	expected: { taskId: string; pin: string; writerRef: string },
+	options?: StoreOptions,
+): { status: "finished"; closureId: string } | { status: "stale" | "invalidated" | WriteFailure };
+export function recordHandoffResultReceipt(
+	scope: HandoffScope,
+	proof: {
+		taskId: string;
+		closureId: string;
+		result: {
+			summary: string;
+			reference?: string;
+			stage?: "local_commit" | "merged" | "published" | "live_verified";
+			operationId?: string;
+		};
+	},
+	options?: StoreOptions,
+): { status: "recorded" | "stale" | "invalidated" | WriteFailure };
+export function catalogHandoff(
+	scope: HandoffScope,
+	request: import("../runtime/handoff-tasks.mjs").HandoffTaskRequest,
+	options: {
+		home: string;
+		generation: string;
+		head: string;
+		canOpen: boolean;
+		current(): boolean;
+		managerSelection?: boolean;
+	},
+): import("../runtime/handoff-tasks.mjs").HandoffTaskResult;
+
 export function localHandoffTaskIds(scope: HandoffScope, options?: StoreOptions): string[];
 
 export function handoffManifest(
 	scope: HandoffScope,
 	options?: StoreOptions,
 ): HandoffManifest | undefined;
+
+export function handoffRetirementPending(scope: HandoffScope, options?: StoreOptions): boolean;
+
+export function advanceConflictingHandoffManifest(
+	scope: HandoffScope,
+	manifest: HandoffManifest,
+	options?: StoreOptions,
+): boolean;
 
 export function openHandoff<Checkpoint = Record<string, unknown>>(
 	scope: HandoffScope,
@@ -106,12 +170,58 @@ export function openHandoff<Checkpoint = Record<string, unknown>>(
 export function activeHandoffTask<Checkpoint = Record<string, unknown>>(
 	scope: HandoffScope,
 	sessionRef: string,
-	options?: StoreOptions,
+	options?: StoreOptions & { taskId?: string; turnRef?: string; goalRef?: string },
 ): (OpenedHandoff<Checkpoint> & { writerRef?: string }) | undefined;
+
+export function admitHandoff(
+	scope: HandoffScope,
+	selection: {
+		taskId: string;
+		pin: string;
+		sessionRef: string;
+		turnRef: string;
+		writerRef?: string;
+		cardCursor?: { fileRef: string; digest: string; end: number };
+	},
+	options?: StoreOptions,
+): { status: "admitted" | Absent | WriteFailure | "stale" };
+
+export interface HandoffWriterReview {
+	readonly version: string;
+	close(): void;
+}
+export function recoverHandoffWriter(
+	scope: HandoffScope,
+	input: { pin: string; review?: HandoffWriterReview },
+	options: {
+		home: string;
+		head: string;
+		generation: string;
+		current(): boolean;
+		editProof(): ProjectEditProof | false | undefined;
+	},
+):
+	| { status: "review"; review: HandoffWriterReview }
+	| { status: "recovered"; pin: string }
+	| {
+			status:
+				| "blocked"
+				| "invalidated"
+				| "edits-mismatch"
+				| "proof-unavailable"
+				| "stale"
+				| WriteFailure;
+	  };
 
 export function continueHandoff(
 	scope: HandoffScope,
 	selection: {
+		explicit?: boolean;
+		head?: string;
+		legacyEnvelope?: LegacyEnvelope;
+		installDraft?: (expected: { taskId: string; pin: string; writerRef: string }) => boolean;
+		observed?: { taskId: string; writerRef?: string };
+		handbackRef?: string;
 		pin: string;
 		sessionRef: string;
 		cardCursor?: { fileRef: string; digest: string; end: number };
@@ -125,11 +235,230 @@ export function continueHandoff(
 	),
 	options?: StoreOptions,
 ):
-	| { status: "continued"; taskId: string; pin: string; writerRef: string }
-	| { status: Absent | WriteFailure | "stale" };
+	| {
+			status: "continued";
+			taskId: string;
+			pin: string;
+			writerRef: string;
+			handbackRef?: string;
+			legacySettled?: boolean;
+	  }
+	| { status: Absent | WriteFailure | "stale" }
+	| { status: "assigned"; recoverable?: true }
+	| { status: "unresolved"; receipt?: string; client?: "codex" | "claude-code" };
 
 export function retireHandoff(
 	scope: HandoffScope,
 	taskId: string,
+	options?: StoreOptions & { sessionRef?: string; observed?: { pin: string; writerRef?: string } },
+): { status: Absent | WriteFailure | "stale" };
+export function finishHandoff(
+	scope: HandoffScope,
+	taskId: string,
+	options: StoreOptions & {
+		sessionRef: string;
+		observed: { pin: string; writerRef?: string };
+	},
+): { status: Absent | WriteFailure | "stale" | "finished" };
+
+interface DraftAuthority {
+	parentPin?: string;
+	goalRef?: string;
+	origin: string;
+	sessionRef: string;
+	turnRef: string;
+	grantRef?: string;
+	expected?: { taskId: string; pin: string; writerRef?: string };
+}
+
+type LegacyEnvelope = DraftHeader & { sealed: string };
+
+export function initializeHandoffDraft(
+	scope: HandoffScope,
+	authority: DraftAuthority,
+	install: (parentTaskId?: string) => boolean,
 	options?: StoreOptions,
-): { status: Absent | WriteFailure };
+): boolean | { status: "invalidated" | "busy" | "assigned" };
+
+export function reconcileLegacyHandoff(
+	scope: HandoffScope,
+	sessionRef: string,
+	envelope: LegacyEnvelope,
+	options?: StoreOptions,
+):
+	| { status: "unresolved" | "settled" | "invalidated" | WriteFailure; legacySettled?: boolean }
+	| undefined;
+
+export function handoffRetirementTarget(
+	scope: HandoffScope,
+	reference: string,
+	options?: StoreOptions,
+): { pin: string; writerRef?: string } | undefined;
+
+export function reserveHandoffEdit(
+	scope: HandoffScope,
+	admission: DraftAuthority & { id: string; client?: "codex" | "claude-code"; expiresAt?: number },
+	options?: StoreOptions,
+): { status: "admitted" | "completed" | "invalidated" | "stale" | WriteFailure };
+
+export function settleHandoffEdit(
+	scope: HandoffScope,
+	receipt: {
+		id: string;
+		sessionRef: string;
+		turnRef: string;
+		grantRef?: string;
+		writerRef?: string;
+	},
+	options?: StoreOptions,
+): { status: "settled" | "stale" | "invalidated" | WriteFailure };
+
+export function committedHandoffEdit(
+	scope: HandoffScope,
+	id: string,
+	sessionRef: string,
+	turnRef: string,
+	options?: StoreOptions & { grantRef?: string },
+): { status: "unchanged"; pin: string; taskId: string; committedPin: string } | undefined;
+
+export function discardHandoffReservations(
+	installation: string,
+	checkout: string,
+	home: string,
+): boolean | undefined;
+
+export function withHandoffMoveOwnership<T>(
+	scope: HandoffScope,
+	pin: string,
+	operation: () => T,
+	options?: StoreOptions & {
+		observed?: { taskId: string; currentPin: string; writerRef?: string };
+	},
+): { value: T } | undefined;
+
+export function nativeManagerRoute(
+	scope: HandoffScope,
+	options: {
+		home: string;
+		destination: string;
+		client: "codex" | "claude-code";
+		sessionRef: string;
+	},
+):
+	| undefined
+	| { status: "denied" | "starting" }
+	| {
+			status: "bound";
+			origin: string;
+			originScope: HandoffScope;
+			originBaseline: string;
+			baseline: string;
+			destinationBranch: string;
+			launchId: string;
+			generation: number;
+			consentGeneration: string;
+			head: string;
+			destinationIdentity: string;
+	  };
+export interface HandoffManagerAssignment {
+	id: string;
+	pin: string;
+	launchId: string;
+	generation: string | number;
+	writer?: string;
+}
+export interface HandoffManagerRun {
+	id: string;
+	authority: string;
+	memberCount?: number;
+	batch?: string;
+	assignments: HandoffManagerAssignment[];
+}
+export interface HandoffManagerStore {
+	authority: string;
+	unfinishedPin(pin: string): boolean;
+	task(id: string): { id: string } | undefined;
+	objective(task: { id: string } | undefined): { task?: string; nextAction?: string } | undefined;
+	verifiedResult(task: { id: string } | undefined): unknown;
+	dependencyResult(id: string): boolean;
+	pendingExternal(task: { id: string } | undefined): { stage: string; operationId: string } | null;
+	reserveWriter(
+		run: Pick<HandoffManagerRun, "authority">,
+		assignment: HandoffManagerAssignment,
+	): boolean;
+	expectSession(
+		run: HandoffManagerRun,
+		assignment: HandoffManagerAssignment,
+		sessionRef: string,
+	): boolean;
+	openOrigin(
+		run: HandoffManagerRun,
+		assignment: HandoffManagerAssignment,
+		event: {
+			session: string;
+			pin: string;
+			destination: string;
+			generation: string | number;
+			taskId: string;
+		},
+	): { pin: string; taskId: string; checkpoint: unknown };
+}
+export type HandoffManagerTransaction<T> = (
+	ledger: {
+		runs: HandoffManagerRun[];
+		batches?: { runId: string; pins: string[]; taskIds?: string[] }[];
+		prepared?: { runId: string; taskIds?: string[]; dispatch: { selection: { pin: string }[] } }[];
+	},
+	store: HandoffManagerStore,
+) => T;
+export function withHandoffManagerState<T>(
+	scope: HandoffScope,
+	options: {
+		home: string;
+		generation: string;
+		head?: string;
+		current(): boolean;
+		canOpen: boolean;
+		supervisorAuthorized?(launchId: string): boolean;
+		verifyEvent?(assignment: HandoffManagerAssignment, event: unknown): boolean;
+		reviewedSettlement?(assignment: HandoffManagerAssignment, event: unknown): boolean;
+	},
+	write: boolean,
+	operation: HandoffManagerTransaction<T>,
+): T;
+
+export type ProjectAction =
+	| { action: "challenge"; pin?: string; from?: string }
+	| { action: "pending"; message: ProjectChallenge; seal?: string }
+	| {
+			action: "prepare";
+			pin: string;
+			challenge: ProjectChallenge;
+			head: string;
+			edits: ProjectEditProof;
+	  }
+	| {
+			action: "park";
+			pin: string;
+			challenge: ProjectChallenge;
+			message: ProjectCapsule;
+			seal: string;
+			expiresAt: number;
+	  }
+	| { action: "retry"; pin: string }
+	| { action: "lookup"; message: ProjectCapsule }
+	| { action: "accept"; message: ProjectCapsule; baseline: HandoffEvidence; expiresAt: number };
+
+export interface ProjectResult {
+	status: string;
+	message?: ProjectChallenge | ProjectCapsule;
+	seal?: string;
+	pin?: string;
+	ref?: string;
+	state?: string;
+}
+export function projectHandoff(
+	scope: HandoffScope,
+	input: ProjectAction,
+	options: StoreOptions & { current: () => boolean },
+): ProjectResult;

@@ -50,7 +50,9 @@ import {
 	takeCredentialsForLogout,
 	writeCredentials,
 } from "../src/credentials.js";
-import { parseArgs } from "../src/helpers.js";
+import { DEFAULT_SERVER, parseArgs } from "../src/helpers.js";
+import { runInstall } from "../src/install.js";
+import type { ClientOutcome } from "../src/install-types.js";
 
 let home: string;
 let credentialsPath: string;
@@ -232,6 +234,85 @@ describe("feed sign-in lifecycle", () => {
 		expect(feedRootForCredentials(alternate)).not.toBe(feedRootForCredentials(credentialsPath));
 		await takeCredentialsForLogout(alternate);
 		expect(readFeedSignIn(credentialsPath)?.generation).toBe(original);
+	});
+});
+
+describe("Handoff in the install summary", () => {
+	async function summary(outcomes: ClientOutcome[], partial = false) {
+		const lines: string[] = [];
+		const status = await runInstall({
+			server: DEFAULT_SERVER,
+			scope: "global",
+			interactive: false,
+			afterConfigure: async () => {
+				if (partial) throw new Error("PRIVATE-SETUP-SENTINEL");
+			},
+			dependencies: {
+				discover: () => outcomes.map(({ client }) => ({ client, path: join(home, client) })),
+				preflightScope: () => [],
+				migrations: () => [],
+				savedCredentials: () => null,
+				authenticate: async () => ({ credentials }),
+				latest: async () => null,
+				runtime: async () => ({ command: process.execPath, args: [join(home, "index.js")] }),
+				launcher: async () => null,
+				configure: () => outcomes,
+				localAnalyzer: () => undefined,
+				freshRuntimeClients: () => [],
+				verifiedRuntimeClients: () => [],
+				attachRuntime: async () => false,
+				updateNotice: async () => {},
+				deadHooks: () => [],
+				foreignHooks: () => 0,
+				write: (...messages) => lines.push(...messages),
+			},
+		});
+		return { status, text: lines.join("\n") };
+	}
+
+	it.each([
+		"claude-code",
+		"codex",
+	] as const)("teaches recovery on fresh and repeat %s installs", async (client) => {
+		for (const status of ["configured", "already-configured"] as const) {
+			const result = await summary([{ client, status }]);
+			expect(result.status).toBe(0);
+			expect(result.text).toContain("Pharaoh handoff resume");
+			expect(result.text).toContain("https://pharaoh.so/docs/use-pharaoh/handoff");
+			expect(result.text).not.toContain(home);
+			expect(result.text).not.toContain(credentials.repos[0]);
+		}
+	});
+
+	it("keeps partial setup visible and qualifies the default even with two coding clients", async () => {
+		const result = await summary(
+			[
+				{ client: "claude-code", status: "configured" },
+				{ client: "codex", status: "already-configured" },
+			],
+			true,
+		);
+		expect(result.status).toBe(1);
+		expect(result.text).toContain("optional client setup could not finish");
+		expect(result.text.match(/Pharaoh handoff resume/g)).toHaveLength(1);
+		expect(result.text).toContain("Finish setup and sign in");
+		expect(result.text).toContain("trusted project memory hooks");
+		expect(result.text).toContain("automatic capture");
+		expect(result.text).toContain("Pharaoh handoff off");
+		expect(result.text).toContain("--disable-memory-hooks");
+		expect(result.text).toContain("--disable-memory-capture");
+		expect(result.text).not.toMatch(/SENTINEL|Handoff is (?:ready|enabled|active)/);
+	});
+
+	it("skips Handoff when no coding client received managed setup", async () => {
+		const result = await summary([
+			{ client: "cursor", status: "configured" },
+			{ client: "claude-desktop", status: "already-configured" },
+			{ client: "codex", status: "preserved-custom" },
+			{ client: "claude-code", status: "preserved-disabled" },
+		]);
+		expect(result.status).toBe(0);
+		expect(result.text).not.toContain("Handoff");
 	});
 });
 

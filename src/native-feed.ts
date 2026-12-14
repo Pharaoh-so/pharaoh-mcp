@@ -242,6 +242,25 @@ export class NativeFeedRuntime {
 		}
 	}
 
+	/**
+	 * The checkout captured by this installed Codex process, never supplied by the model.
+	 * Handoff verifies its own access. No feed preview or sharing grant is involved.
+	 */
+	codexCheckout(): string | undefined {
+		if (
+			this.closed ||
+			!this.registered ||
+			this.options.client !== "codex" ||
+			this.connection?.state !== "initialized" ||
+			this.metadata?.name !== "codex-mcp-client" ||
+			!this.adoptedGeneration ||
+			readFeedSignInGeneration(this.options) !== this.adoptedGeneration ||
+			readFeedRegistration(this.options) !== this.options.registration
+		)
+			return;
+		return this.checkout ?? undefined;
+	}
+
 	/** Expose a tool only after initialization and current sign-in adoption. */
 	available(): boolean {
 		if (

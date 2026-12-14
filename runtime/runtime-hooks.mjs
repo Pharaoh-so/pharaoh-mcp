@@ -32,7 +32,7 @@ import {
 	settleOwnedHandlers,
 	updateUserHooks,
 } from "../project-memory/hook-config.mjs";
-import { ensureLocalPrivatePaths } from "../project-memory/install-scope.mjs";
+import { ensureLocalPrivatePaths, installCheckout } from "../project-memory/install-scope.mjs";
 import {
 	claudeQuotaIncumbent,
 	composeClaudeQuotaStatusLine,
@@ -43,7 +43,11 @@ import {
 	syncRuntimeHooks as syncRuntimeHooksCore,
 	writeHookSettings as writeHookSettingsCore,
 } from "./runtime-hook-settings.mjs";
-import { runtimeScopeArguments, runtimeSettingsPath } from "./runtime-scope.mjs";
+import {
+	runtimeProfilePath,
+	runtimeScopeArguments,
+	runtimeSettingsPath,
+} from "./runtime-scope.mjs";
 import {
 	ensurePrivateDirectory,
 	privatePath,
@@ -89,11 +93,11 @@ const HANDOFF_HOOK_SECONDS = 9;
 const RESUME_HOOK_SECONDS = 20;
 
 // Absolute process deadlines leave time for the native client to receive the
-// result. Only an explicit resume may spend extra time analyzing saved work.
-export function handoffDeadline(input) {
+// result. Explicit resumes and managed takeover requests can spend more time checking saved work.
+export function handoffDeadline(input, batch = false) {
 	return input.hook_event_name === "UserPromptSubmit" &&
 		typeof input.prompt === "string" &&
-		/^pharaoh handoff resume(?: [\w-]{16,64})?$/i.test(input.prompt.trim())
+		(batch || /^pharaoh handoff resume(?: [\w-]{16,64}){0,2}$/i.test(input.prompt.trim()))
 		? RESUME_HOOK_SECONDS * 1000 - 1000
 		: HANDOFF_HOOK_SECONDS * 1000 - 600;
 }
@@ -106,6 +110,11 @@ const LOCAL_MCP_TOOLS =
 const powerShellWord = (value) => `'${String(value).replaceAll("'", "''")}'`;
 const editMatcher = (client) =>
 	client === "claude-code" ? "^(?:Edit|Write|MultiEdit)$" : "^apply_patch$";
+
+const CLAUDE_HANDOFF_SLOTS = [
+	["cardTasks", "PostToolUse", CLAUDE_TASK_CARDS],
+	["editFailures", "PostToolUseFailure", editMatcher("claude-code")],
+];
 
 const quotaWrapper = (value) => typeof value === "string" && value.includes(QUOTA_MARKER);
 
@@ -130,7 +139,9 @@ function worktreeOwnership(path, options) {
 			if (
 				record?.version !== 1 ||
 				typeof record.compaction !== "boolean" ||
-				(record.cardTasks !== undefined && typeof record.cardTasks !== "boolean") ||
+				CLAUDE_HANDOFF_SLOTS.some(
+					([key]) => record[key] !== undefined && typeof record[key] !== "boolean",
+				) ||
 				(record.quota !== undefined && !validQuotaOwner(record.quota, home))
 			)
 				throw new Error("Invalid saved-worktree ownership receipt.");
@@ -451,17 +462,18 @@ function commitWorktreeSettings(client, path, old, hookPath, options, plan) {
 				},
 			);
 			if (client === "claude-code")
-				current.cardTasks = Boolean(
-					hookPath &&
-						(previous.cardTasks ||
-							planned.hooks.PostToolUse?.some(
-								(group) =>
-									group.matcher === CLAUDE_TASK_CARDS &&
-									group.hooks.some((handler) =>
-										ownsHandler(handler, LOCAL_MARKER, "local-worktree-hook.mjs"),
-									),
-							)),
-				);
+				for (const [key, event, matcher] of CLAUDE_HANDOFF_SLOTS)
+					current[key] = Boolean(
+						hookPath &&
+							(previous[key] ||
+								planned.hooks[event]?.some(
+									(group) =>
+										group.matcher === matcher &&
+										group.hooks.some((handler) =>
+											ownsHandler(handler, LOCAL_MARKER, "local-worktree-hook.mjs"),
+										),
+								)),
+					);
 			if (JSON.stringify(previous) !== JSON.stringify(current)) save(current);
 		});
 	} catch {
@@ -477,7 +489,9 @@ function handoffSlots(client) {
 		...HANDOFF_BOUNDARIES.map((event) => [event]),
 		["PreToolUse", editMatcher(client)],
 		["PostToolUse", editMatcher(client)],
-		...(client === "claude-code" ? [["PostToolUse", CLAUDE_TASK_CARDS]] : []),
+		...(client === "claude-code"
+			? CLAUDE_HANDOFF_SLOTS.map(([, event, matcher]) => [event, matcher])
+			: []),
 	];
 }
 
@@ -591,8 +605,366 @@ function reinstalledWorktreeHooks(hooks, handler, home) {
 	return settled;
 }
 
+// The native and profile commands must agree on each event, matcher and timeout.
+function worktreeGroups(client, handler) {
+	const resets = client === "claude-code" ? ["StopFailure", "CwdChanged"] : ["Interrupt"];
+	return [
+		...["SessionStart", "SessionEnd", ...resets].map((event) => [event, { hooks: [handler] }]),
+		["PreToolUse", { matcher: LOCAL_MCP_TOOLS, hooks: [handler] }],
+		...handoffSlots(client).map(([event, matcher]) => [
+			event,
+			handoffGroup(handler, event, matcher),
+		]),
+	];
+}
+
+const LINKED = "--pharaoh-claude-linked-v1";
+const CLAUDE = "claude-code";
+const fingerprint = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const PROFILE_BYTES = 262_144;
+
+function linkedReceipt(options) {
+	const path = runtimeProfilePath(CLAUDE, options);
+	const directory = memoryClientRoot(options.home);
+	const profile = fingerprint(path);
+	const name = `claude-linked-${profile}.json`;
+	const file = join(directory, name);
+	return {
+		path,
+		directory,
+		profile,
+		name,
+		file,
+		read() {
+			if (!lstatSync(file, { throwIfNoEntry: false })) return;
+			for (const parent of [dirname(directory), directory]) privatePath(parent, true);
+			const value = readRuntimeJSON(file, PROFILE_BYTES);
+			if (value?.version !== 1 || !value.members || !value.groups)
+				throw new Error("Invalid Claude hook ownership.");
+			return value;
+		},
+	};
+}
+
+function linkedSlots(
+	hookPath,
+	{ node = process.execPath, viaLauncher, scope, server },
+	profile,
+	groups,
+	enrolling = false,
+) {
+	const mode = viaLauncher ? ["hook", "local-worktree"] : [];
+	const handler = markedHandler(CLAUDE, hookPath, node, LOCAL_MARKER, mode, scope, server);
+	return worktreeGroups(CLAUDE, handler).map(([event, local]) => {
+		const key = `${event} ${local.matcher ?? ""}`;
+		// Keep the shared executable if equivalent, preferring the installer's
+		// stable alias over the version-specific binary Node reports at startup.
+		const previous = groups[key]?.hooks[0];
+		const prior = previous?.args ? previous.command : quotedCommandNode(previous?.command);
+		const equivalent = sameNode(prior, node);
+		const profileNode = equivalent && (!enrolling || prior !== process.execPath) ? prior : node;
+		const migrate = prior && prior !== profileNode && (equivalent || !existsSync(prior));
+		const args = [profile, event, local.matcher ?? "-"];
+		const command = markedHandler(CLAUDE, hookPath, profileNode, LINKED, mode);
+		if (command.args) command.args.push(...args);
+		else command.command += ` ${args.map(shellWord).join(" ")}`;
+		const group = {
+			...local,
+			hooks: [
+				{
+					...local.hooks[0],
+					command: command.command,
+					...(command.args && { args: command.args }),
+				},
+			],
+		};
+		return { key, event, local, group, migrate, argv: [CLAUDE, LINKED, ...args] };
+	});
+}
+
+function markedGroups(config, event, expected, marker) {
+	return (config.hooks?.[event] ?? []).filter(
+		(group) =>
+			group.matcher === expected.matcher &&
+			group.hooks.some(
+				(handler) => handler.args?.includes(marker) || handler.command?.includes(marker),
+			),
+	);
+}
+
+// Ignore independent hooks in the same event. Two Pharaoh copies are ambiguous.
+function ownedGroup(config, event, expected, marker) {
+	const matches = markedGroups(config, event, expected, marker);
+	return matches.length === 1 && isDeepStrictEqual(matches[0], expected) ? matches[0] : undefined;
+}
+
+// A pending receipt can outlive the atomic settings replacement. Even a
+// disabled group proves the additions landed. Missing siblings were then
+// removed by the user and cannot authorize fallback or be added again.
+function unappliedProfileSlots(record, profile) {
+	if (!record?.pending) return [];
+	const { added } = record.pending;
+	for (const key of added) {
+		const event = key.split(" ")[0];
+		const expected = record.groups[key];
+		if (markedGroups(profile, event, expected, LINKED).length) return [];
+		// A user can change the matcher without changing the hook command.
+		if (
+			profile.hooks?.[event]?.some((group) =>
+				group.hooks.some((handler) => sameWorktreeHandler(handler, expected.hooks[0])),
+			)
+		)
+			return [];
+	}
+	return added;
+}
+
+// A custom profile can itself be a Git checkout, independent of every selected link.
+function profileScope(path) {
+	// The settings directory may be new. Its first existing parent must
+	// describe the same checkout the lexical walk below will inspect.
+	const directory = dirname(path);
+	const existing = lstatSync(directory, { throwIfNoEntry: false }) ? directory : dirname(directory);
+	if (realpathSync(existing) !== existing) throw new Error("Aliased Claude profile path.");
+	for (let root = dirname(path); ; root = dirname(root)) {
+		if (lstatSync(join(root, ".git"), { throwIfNoEntry: false })) return { kind: "local", root };
+		if (dirname(root) === root) return;
+	}
+}
+
+/** A single Claude profile route, shared only by selected linked checkouts. */
+export function reconcileClaudeLinks(hookPath, options = {}) {
+	if (options.scope?.kind !== "local" || options.settingsPath) return "disabled";
+	const { root } = options.scope;
+	try {
+		const checkout = hookPath && installCheckout(root);
+		if (checkout && (checkout.root !== root || checkout.main === root)) return "disabled";
+		const receipt = linkedReceipt(options);
+		const { path, profile, directory, name } = receipt;
+		if (!checkout && !receipt.read()) return "ready";
+		for (const parent of [dirname(directory), directory]) ensurePrivateDirectory(parent);
+		const work = () => {
+			const saved = receipt.read();
+			if (!checkout && !saved) return "ready";
+			const record = saved ?? { version: 1, members: {}, groups: {} };
+			const save = () => writeRuntimeJSON(directory, name, record, PROFILE_BYTES);
+			if (!checkout && record.members[root]) {
+				delete record.members[root];
+				save(); // Revoke before even attempting settings cleanup.
+			}
+			const guard = profileScope(path);
+			const { config, exists, identity } = readHookSettings(CLAUDE, path, undefined, true);
+			const hooks = { ...config.hooks };
+			// A competing profile edit can invalidate both snapshots without
+			// installing our commands. Settle the receipt before any early exit.
+			if (record.pending) {
+				const { removed, replaced = {}, after } = record.pending;
+				const live = (key, group) => ownedGroup(config, key.split(" ")[0], group, LINKED);
+				const committed = fingerprint(config) === after;
+				const unapplied =
+					identity === record.pending.identity
+						? record.pending.added
+						: unappliedProfileSlots(record, config);
+				for (const key of unapplied) delete record.groups[key];
+				if (committed) for (const key of removed) delete record.groups[key];
+				for (const [key, prior] of Object.entries(replaced))
+					if (live(key, prior)) record.groups[key] = prior;
+				delete record.pending;
+				save();
+			}
+			if (config.disableAllHooks === true && checkout) return "disabled";
+			ensureLocalPrivatePaths(guard, [path]);
+			const before = JSON.stringify(record);
+			const added = [];
+			const replaced = {};
+			let status = "ready";
+			if (checkout) {
+				const local = readHookSettings(
+					CLAUDE,
+					runtimeSettingsPath(CLAUDE, options),
+					undefined,
+					true,
+				).config;
+				if (local.disableAllHooks === true) return "disabled";
+				// Startup runs through the resolved Node binary. Preserve the
+				// persistent alias the installer placed in the native command.
+				const expected = expectedWorktreeHandlers(CLAUDE, hookPath, options);
+				const installed =
+					registeredWorktreeHandler(local, expected, "UserPromptSubmit") ??
+					registeredWorktreeHandler(local, expected, "SessionStart");
+				const member = {
+					id: checkout.id,
+					server: options.server,
+					node: quotedCommandNode(installed?.command) ?? options.node ?? process.execPath,
+					slots: {},
+				};
+				for (const slot of linkedSlots(
+					hookPath,
+					{ ...options, node: member.node },
+					profile,
+					record.groups,
+					true,
+				)) {
+					const { key, event, group } = slot;
+					if (!ownedGroup(local, event, slot.local, LOCAL_MARKER)) {
+						status = "disabled";
+						continue;
+					}
+					if (!Object.hasOwn(record.groups, key)) {
+						if (markedGroups({ hooks }, event, group, LINKED).length) {
+							status = "disabled";
+							continue;
+						}
+						record.groups[key] = group;
+						hooks[event] = [...(hooks[event] ?? []), group];
+						added.push(key);
+					} else if (slot.migrate) {
+						const owned = ownedGroup(config, event, record.groups[key], LINKED);
+						if (owned) {
+							replaced[key] = record.groups[key];
+							record.groups[key] = group;
+							hooks[event] = hooks[event].map((g) => (g === owned ? group : g));
+						}
+					}
+					if (
+						isDeepStrictEqual(record.groups[key], group) &&
+						ownedGroup({ hooks }, event, group, LINKED)
+					)
+						member.slots[key] = fingerprint(slot.local);
+					else status = "disabled";
+				}
+				if (!Object.keys(member.slots).length) return "disabled";
+				record.members[root] = member;
+			}
+			const removed = [];
+			for (const [key, group] of Object.entries(record.groups)) {
+				if (Object.values(record.members).some((member) => member.slots[key])) continue;
+				const event = key.split(" ")[0];
+				const owned = ownedGroup(config, event, group, LINKED);
+				if (!owned) continue;
+				hooks[event] = hooks[event].filter((g) => g !== owned);
+				if (!hooks[event].length) delete hooks[event];
+				removed.push(key);
+			}
+			const changed = added.length || removed.length || Object.keys(replaced).length;
+			if (changed) {
+				record.pending = {
+					identity,
+					added,
+					removed,
+					replaced,
+					after: fingerprint({ ...config, hooks }),
+				};
+				save();
+				writeHookSettings(
+					path,
+					config,
+					{ ...config, hooks },
+					exists,
+					identity,
+					process.platform === "win32",
+					guard,
+				);
+				for (const key of removed) delete record.groups[key];
+				delete record.pending;
+			}
+			if (changed || before !== JSON.stringify(record)) save();
+			return status;
+		};
+		const deadline = performance.now() + 750;
+		do {
+			const result = runtimeLock(directory, work, Date.now(), 60_000, `${name}.lock`);
+			if (result !== null) return result;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+		} while (performance.now() < deadline);
+	} catch {
+		// An unavailable profile must never break native checkout handling.
+	}
+	return "failed";
+}
+
+/** Reject stale cached commands, including a removed or edited individual matcher, before stdin. */
+export function linkedClaudeRoute(root, hookPath, argv, options) {
+	const receipt = linkedReceipt(options);
+	const record = receipt.read();
+	const member = record?.members[root];
+	if (!member || record.pending || !sameNode(member.node, process.execPath)) return;
+	const scope = { kind: "local", root };
+	const setup = { ...options, scope, node: member.node, server: member.server };
+	const slot = linkedSlots(hookPath, setup, receipt.profile, record.groups).find((slot) =>
+		isDeepStrictEqual(slot.argv, argv),
+	);
+	if (
+		!slot ||
+		member.slots[slot.key] !== fingerprint(slot.local) ||
+		!isDeepStrictEqual(record.groups[slot.key], slot.group)
+	)
+		return;
+	const checkout = installCheckout(root);
+	if (checkout.id !== member.id || checkout.main === root) return;
+	const live = (path, group, marker) => {
+		const { config } = readHookSettings(CLAUDE, path, undefined, true);
+		return config.disableAllHooks !== true && ownedGroup(config, slot.event, group, marker);
+	};
+	if (
+		!live(receipt.path, slot.group, LINKED) ||
+		!live(runtimeSettingsPath(CLAUDE, setup), slot.local, LOCAL_MARKER)
+	)
+		return;
+	return { scope, event: slot.event, matcher: slot.group.matcher, server: member.server };
+}
+
+/** Native commands have no event argument. Only read an event when some live
+ * checkout handler has no matching profile route, e.g. after an interrupted install. */
+export function nativeClaudeEvents(checkout, hookPath, options) {
+	const receipt = linkedReceipt(options);
+	const record = receipt.read();
+	const member = record?.members[checkout.root];
+	if (member && (member.id !== checkout.id || member.server !== options.server)) return [];
+	const { config: local } = readHookSettings(
+		CLAUDE,
+		runtimeSettingsPath(CLAUDE, options),
+		undefined,
+		true,
+	);
+	const { config: profile } = readHookSettings(CLAUDE, receipt.path, undefined, true);
+	if (local.disableAllHooks === true || profile.disableAllHooks === true) return [];
+	const expected = expectedWorktreeHandlers(CLAUDE, hookPath, options);
+	const slots = linkedSlots(
+		hookPath,
+		{ ...options, node: member?.node },
+		receipt.profile,
+		record?.groups ?? {},
+	);
+	const available = [];
+	const unapplied = unappliedProfileSlots(record, profile);
+	for (const slot of slots) {
+		const { key, event, local: group } = slot;
+		if (!registeredWorktreeHandler(local, expected, event, group.matcher)) continue;
+		const enrolled = record?.groups[key];
+		if (enrolled && !unapplied.includes(key) && !ownedGroup(profile, event, enrolled, LINKED))
+			continue;
+		if (
+			!record?.pending &&
+			isDeepStrictEqual(enrolled, slot.group) &&
+			member?.slots[key] === fingerprint(group) &&
+			sameNode(member.node, process.execPath) &&
+			ownedGroup(local, event, group, LOCAL_MARKER)
+		)
+			continue;
+		available.push({ event, matcher: group.matcher });
+	}
+	return available;
+}
+
 /** Merge or remove only Pharaoh's local-readiness hooks; native trust remains with the client. */
 export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
+	if (client === CLAUDE && !hookPath) reconcileClaudeLinks(null, options);
+	syncCheckoutHooks(client, hookPath, options);
+	if (client === CLAUDE && hookPath) reconcileClaudeLinks(hookPath, options);
+}
+
+function syncCheckoutHooks(client, hookPath, options) {
 	const path = options.settingsPath ?? runtimeSettingsPath(client, options);
 	if (hookPath) ensureLocalPrivatePaths(options.scope, [path]);
 	const home = hookPath ? portableHookHome(client, options.scope, options) : undefined;
@@ -630,16 +1002,8 @@ export function syncLocalWorktreeHooks(client, hookPath, options = {}) {
 			const old = { config, exists, identity };
 			return upgradeWorktreeHooks(client, path, old, hookPath, options, [handler], installed);
 		}
-		const resets = client === "claude-code" ? ["StopFailure", "CwdChanged"] : ["Interrupt"];
-		for (const event of ["SessionStart", "SessionEnd", ...resets])
-			hooks[event] = [...(hooks[event] ?? []), { hooks: [handler] }];
-		hooks.PreToolUse = [
-			...(hooks.PreToolUse ?? []),
-			{ matcher: LOCAL_MCP_TOOLS, hooks: [handler] },
-		];
-		for (const [event, matcher] of handoffSlots(client)) {
-			hooks[event] = [...(hooks[event] ?? []), handoffGroup(handler, event, matcher)];
-		}
+		for (const [event, group] of worktreeGroups(client, handler))
+			hooks[event] = [...(hooks[event] ?? []), group];
 		changed = true;
 	}
 	if (!changed && !parseForStatus) return;
@@ -655,7 +1019,16 @@ export function repairLocalWorktreeHooks(client, hookPath, options = {}) {
 	const path = runtimeSettingsPath(client, options);
 	const old = readHookSettings(client, path, undefined, true);
 	const expected = expectedWorktreeHandlers(client, hookPath, options);
-	upgradeWorktreeHooks(client, path, old, hookPath, options, expected);
+	upgradeWorktreeHooks(
+		client,
+		path,
+		old,
+		hookPath,
+		options,
+		expected,
+		old.config.hooks,
+		client === "codex",
+	);
 }
 
 function upgradeWorktreeHooks(
@@ -665,12 +1038,16 @@ function upgradeWorktreeHooks(
 	hookPath,
 	options,
 	expected,
-	installed = old.config.hooks,
+	installed,
+	preserveTimeouts = false,
 ) {
 	const { config, exists, identity } = old;
-	if (config.disableAllHooks === true) return;
-	const hooks = repairHandoffTimeouts(installed, client, expected);
-	const prompt = factoryGroup(hooks.UserPromptSubmit, expected, undefined, RESUME_HOOK_SECONDS);
+	if (!installed || config.disableAllHooks === true) return;
+	// Codex reviews each occupied slot, including its timeout. Only reinstall migrates it.
+	const hooks = preserveTimeouts ? installed : repairHandoffTimeouts(installed, client, expected);
+	const prompt =
+		factoryGroup(hooks.UserPromptSubmit, expected, undefined, RESUME_HOOK_SECONDS) ??
+		(preserveTimeouts && factoryGroup(hooks.UserPromptSubmit, expected, undefined, 3));
 	if (!prompt || !worktreeRegistered(config, expected, client, options)) {
 		// A customized or partial install can still have untouched slots. Only
 		// migrate those timeouts. Do not add a handler, quota adapter or receipt.
@@ -690,15 +1067,12 @@ function upgradeWorktreeHooks(
 		const next = { ...hooks };
 		if (!receipt.compaction && !HANDOFF_BOUNDARIES.some((event) => Object.hasOwn(next, event)))
 			for (const event of HANDOFF_BOUNDARIES) next[event] = [handoffGroup(handler, event)];
-		if (
-			client === "claude-code" &&
-			!receipt.cardTasks &&
-			!next.PostToolUse.some((group) => group.matcher === CLAUDE_TASK_CARDS)
-		)
-			next.PostToolUse = [
-				...next.PostToolUse,
-				handoffGroup(handler, "PostToolUse", CLAUDE_TASK_CARDS),
-			];
+		if (client === "claude-code")
+			for (const [key, event, matcher] of CLAUDE_HANDOFF_SLOTS) {
+				const groups = next[event] ?? [];
+				if (receipt[key] || groups.some((group) => group.matcher === matcher)) continue;
+				next[event] = [...groups, handoffGroup(handler, event, matcher)];
+			}
 		return { ...config, hooks: next };
 	});
 }
@@ -752,10 +1126,21 @@ function registeredWorktreeHandler(config, expected, event, matcher) {
 		.find((entry) => matchesHandler(entry, expected));
 }
 
-function worktreeRegistered(config, expected, client, { event, taskCard }) {
+function worktreeRegistered(config, expected, client, { event, taskCard, managedDestination }) {
 	if (config.disableAllHooks === true) return false;
 	const has = (event, matcher) =>
 		Boolean(registeredWorktreeHandler(config, expected, event, matcher));
+	if (
+		managedDestination &&
+		![
+			["SessionStart"],
+			["SessionEnd"],
+			["PreToolUse", LOCAL_MCP_TOOLS],
+			...(client === "claude-code" ? [["CwdChanged"]] : []),
+			...handoffSlots(client),
+		].every(([event, matcher]) => has(event, matcher))
+	)
+		return false;
 	return (
 		[
 			"UserPromptSubmit",
@@ -764,6 +1149,8 @@ function worktreeRegistered(config, expected, client, { event, taskCard }) {
 			...(HANDOFF_BOUNDARIES.includes(event) ? [event] : []),
 		].every((event) => has(event)) &&
 		(!taskCard || (client === "claude-code" && has("PostToolUse", CLAUDE_TASK_CARDS))) &&
+		(event !== "PostToolUseFailure" ||
+			(client === "claude-code" && has("PostToolUseFailure", editMatcher(client)))) &&
 		has("PostToolUse", editMatcher(client)) &&
 		has("PreToolUse", editMatcher(client))
 	);

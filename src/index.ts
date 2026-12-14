@@ -17,6 +17,7 @@ import { memoryScopeMatches, setMemoryInstallScope } from "../project-memory/ins
 import { resetHookPreferences, setMemoryCapture } from "../project-memory/preferences.mjs";
 import {
 	applyMemoryHookChoices,
+	type CodexMemoryLaunch,
 	chooseMemoryHooks,
 	configureChangeReview,
 	syncMemoryHooks,
@@ -24,6 +25,12 @@ import {
 import { logUpdate } from "../runtime/launcher-v1.mjs";
 import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
 import { AuthRequiredBackend, createSseBackend } from "./backend.js";
+import {
+	CLAUDE_DISPATCH,
+	CLAUDE_GENERATION,
+	resolveClaudeDispatch,
+	verifiedCodingClients,
+} from "./client-install.js";
 import { type Credentials, readCredentials, takeCredentialsForLogout } from "./credentials.js";
 import { createGateway } from "./gateway.js";
 import {
@@ -96,6 +103,7 @@ async function setupMemoryHooks(
 	note: (...lines: string[]) => void,
 	scope?: InstallScope,
 	portable = false,
+	codexLaunch?: CodexMemoryLaunch,
 ) {
 	try {
 		if (requested) setMemoryCapture(true);
@@ -108,7 +116,7 @@ async function setupMemoryHooks(
 		});
 		// Memory runs on its own (DECIDED 2026-11-10: hands-off), so install reports only its
 		// failures, which start "Pharaoh:". The Codex trust step is the summary's own check.
-		const notices = applyMemoryHookChoices(decision, { credentials, scope, portable });
+		const notices = applyMemoryHookChoices(decision, { credentials, scope, portable, codexLaunch });
 		note(...notices.filter((notice) => notice.startsWith("Pharaoh:")));
 	} catch {
 		note("Pharaoh: could not finish local project memory setup. MCP remains available.");
@@ -214,6 +222,16 @@ async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promi
 	const { syncLocalWorktreeHooks, syncUpdateNoticeHook } = await import(
 		"../runtime/runtime-hooks.mjs"
 	);
+	// Revoke the checkout before waiting on any remote runtime cleanup.
+	let outcomes: ReturnType<typeof cleanupManagedClients> | undefined;
+	if (client === "claude-code" && scope.kind === "local") {
+		try {
+			outcomes = cleanupManagedClients({ scope, client });
+		} catch {
+			printLines(RECORD_UNREADABLE);
+			return { ok: false, removed: false };
+		}
+	}
 	const notices = syncMemoryHooks({ clients: [client], scope });
 	notices.push(...cleanupInstallExtras(scope, [client]));
 	let runtimeCleaned = false;
@@ -229,9 +247,8 @@ async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promi
 	} catch {
 		notices.push("Pharaoh: scoped runtime cleanup needs attention. Retry the cleanup command.");
 	}
-	let outcomes: ReturnType<typeof cleanupManagedClients>;
 	try {
-		outcomes = cleanupManagedClients({ scope, client });
+		outcomes ??= cleanupManagedClients({ scope, client });
 	} catch {
 		notices.push(RECORD_UNREADABLE);
 		printLines(...notices);
@@ -340,10 +357,38 @@ const LOCAL_ONLY = new Set([
 
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
+	if (args[0] === "recover-claude") {
+		const { runClaudeRecovery } = await import("./update.js");
+		process.exitCode = await runClaudeRecovery(args.slice(1), fileURLToPath(import.meta.url));
+		if (process.exitCode)
+			printLines("Pharaoh could not confirm Claude recovery for this checkout.");
+		return;
+	}
+	// .124 exits for an unknown question tool on supported Node and refuses
+	// the named command on older Node. Never fall through to bare stdio.
+	// Named commands own their option values. A stray private flag on the
+	// commandless proxy path must still fail before runtime refusal or stdio.
+	const flags = args[0]?.startsWith("-") ? args : [unknownTopLevelFlag(args)];
+	if (
+		args[0] === CLAUDE_DISPATCH ||
+		flags.some((flag) => flag === CLAUDE_GENERATION || flag?.startsWith(`${CLAUDE_GENERATION}=`))
+	) {
+		const scoped = resolveClaudeDispatch(args, runningEntry(fileURLToPath(import.meta.url)));
+		if (!scoped) {
+			printLines("Pharaoh Local is not active for this Claude checkout.");
+			process.exitCode = 1;
+			return;
+		}
+		const refusal = runtimeRefusal();
+		if (refusal) return refuseRuntime(args, refusal);
+		process.argv.splice(2, args.length, ...scoped);
+		return runProxy(scoped, parseArgs(scoped), true);
+	}
 	// Everything else reaches Pharaoh, or installs something that will: a runtime that
 	// can't make post-quantum connections stops here, before any request or install step.
 	const refusal = runtimeRefusal();
-	if (refusal && !args.some((arg) => LOCAL_ONLY.has(arg))) return refuseRuntime(args, refusal);
+	if (refusal && (args[0] === "handoff" || !args.some((arg) => LOCAL_ONLY.has(arg))))
+		return refuseRuntime(args, refusal);
 	const explicitInstall = args[0] === "install";
 	if (explicitInstall) args.shift();
 	if (!explicitInstall && (await runSubcommand(args))) return;
@@ -397,14 +442,40 @@ async function refuseRuntime(args: string[], refusal: string): Promise<void> {
 /** Dispatch a named CLI command before interpreting flags for the interactive installer. */
 async function runSubcommand(args: string[]): Promise<boolean> {
 	if (args[0] === "handoff") {
-		const { runHandoffMoveCommand } = await import("../runtime/handoff-move-command.mjs");
+		// Detached wake-ups carry a selector only. The supervisor reopens
+		// the authenticated checkout and claims the recorded launch exactly once.
+		if (args[1] === "--supervise") {
+			const [, , launchId, client, server] = args;
+			if (
+				(args.length !== 4 && args.length !== 5) ||
+				!/^[a-f0-9-]{36}$/.test(launchId) ||
+				!["codex", "claude-code"].includes(client)
+			) {
+				process.exitCode = 2;
+				return true;
+			}
+			const { runHandoffSupervisor } = await import("../runtime/handoff.mjs");
+			await runHandoffSupervisor(launchId, client, server);
+			return true;
+		}
+		const { runHandoffManagerCommand, runHandoffMoveCommand, runHandoffTaskCommand } = await import(
+			"../runtime/handoff-move-command.mjs"
+		);
 		const { worktreeHookAnalysis } = await import("./local-host.js");
-		process.exitCode = await runHandoffMoveCommand(args.slice(1), {
+		const { readProjectEditProof } = await import("./handoff-project-edits.js");
+		const deps = {
+			readProjectEditProof,
 			analysis: worktreeHookAnalysis,
 			version: getPackageVersion(),
 			entry: runningEntry(fileURLToPath(import.meta.url)),
 			viaLauncher: Boolean(launcherInfo()),
-		});
+		};
+		process.exitCode =
+			args[1] === "manager"
+				? await runHandoffManagerCommand(args.slice(2), deps)
+				: args[1] === "tasks"
+					? await runHandoffTaskCommand(args.slice(2), deps)
+					: await runHandoffMoveCommand(args.slice(1), deps);
 		return true;
 	}
 	if (args[0] === "design") {
@@ -767,8 +838,8 @@ async function runInteractiveInstall(
 		...(explicitInstall &&
 			args.includes("--native-delegation") && { offerNativeDelegation: offerDelegationGuidance }),
 		// Questions print as they're asked; the outcomes wait for the install summary.
-		afterConfigure: (credentials, clients, note, scope, portable) =>
-			configureExtras(args, credentials, clients, note, scope, portable),
+		afterConfigure: (credentials, clients, note, scope, portable, codexLaunch) =>
+			configureExtras(args, credentials, clients, note, scope, portable, codexLaunch),
 	});
 }
 
@@ -814,6 +885,7 @@ async function configureExtras(
 	note: (...lines: string[]) => void,
 	scope: InstallScope,
 	portable: boolean,
+	codexLaunch?: CodexMemoryLaunch,
 ): Promise<void> {
 	setMemoryInstallScope(scope);
 	const codingClients = clients.filter(
@@ -833,6 +905,7 @@ async function configureExtras(
 		note,
 		scope,
 		portable,
+		codexLaunch,
 	);
 	if (extraFailures) throw new Error("Optional client setup needs attention.");
 }
@@ -896,13 +969,15 @@ interface ProxyLaunch {
 async function runProxy(
 	args: string[],
 	{ server, serverArgv, feedClient, feedRegistration }: ProxyLaunch,
+	claudeDispatch = false,
 ): Promise<void> {
-	const scope = await proxyScope(args);
+	const scope = await proxyScope(args, claudeDispatch);
 	setMemoryInstallScope(scope);
 	const outcome = await loadAndRefresh(server);
 	// Direct registrations keep the existing single-client installer. Only
 	// the signed launcher can establish a release to repair across clients.
-	const memoryRepair = launcherInfo()
+	const launcher = launcherInfo();
+	const memoryRepair = launcher
 		? managedMemoryRepair({
 				server,
 				serverArgv,
@@ -913,7 +988,21 @@ async function runProxy(
 				scope,
 			})
 		: undefined;
-	await memoryRepair?.run(outcome?.ok ? outcome.creds : null);
+	// A launch without feed flags can be shared. Only negotiation can identify
+	// the caller for repair, but an exact Codex registration can defer setup.
+	const install =
+		launcher &&
+		outcome?.ok &&
+		(feedClient === "codex" ||
+			(!feedClient &&
+				verifiedCodingClients({
+					scope,
+					runningLaunch: { command: process.execPath, args: [launcher.path, ...args] },
+					requireExactArgs: true,
+				}).includes("codex")))
+			? (current: () => boolean) => installSkillsQuietly(args, scope, server, current)
+			: undefined;
+	if (!install) await memoryRepair?.run(outcome?.ok ? outcome.creds : null);
 	const nativeFeed =
 		feedClient && feedRegistration
 			? new NativeFeedRuntime({
@@ -924,7 +1013,7 @@ async function runProxy(
 					credentials: outcome?.ok ? outcome.creds : undefined,
 				})
 			: undefined;
-	await installSkillsQuietly(args, scope, server);
+	if (!install) await installSkillsQuietly(args, scope, server);
 
 	// Needs auth: either no creds file OR refresh token is terminally rejected.
 	// Both cases: start in auth-required mode, wait for the user to complete
@@ -942,14 +1031,17 @@ async function runProxy(
 		handleRefreshFailure(outcome.action, outcome.message);
 		return; // unreachable — handleRefreshFailure calls process.exit
 	}
-	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair);
+	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair, install);
 }
 
 /**
  * The Local scope a managed launch names (--install-scope local --install-root
  * <root>), checked against this checkout; undefined for a Global launch.
  */
-async function proxyScope(args: string[]): Promise<InstallScope | undefined> {
+async function proxyScope(
+	args: string[],
+	claudeDispatch: boolean,
+): Promise<InstallScope | undefined> {
 	const scopeFlag = args.indexOf("--install-scope");
 	const rootFlag = args.indexOf("--install-root");
 	if (scopeFlag < 0 && rootFlag < 0) return undefined;
@@ -957,16 +1049,16 @@ async function proxyScope(args: string[]): Promise<InstallScope | undefined> {
 		throw new Error("Invalid scoped Pharaoh launch. Run the Local installer again.");
 	}
 	const scope: InstallScope = { kind: "local", root: args[rootFlag + 1] ?? "" };
-	const { verifiedCodingClients } = await import("./setup.js");
 	if (
 		!memoryScopeMatches(process.cwd(), scope) ||
 		!verifiedCodingClients({
 			scope,
+			requireExactArgs: claudeDispatch,
 			runningLaunch: {
 				command: process.execPath,
 				args: [runningEntry(fileURLToPath(import.meta.url)), ...args],
 			},
-		}).length
+		}).some((client) => !claudeDispatch || client === "claude-code")
 	)
 		throw new Error("Pharaoh Local is not active for this checkout. Run the Local installer here.");
 	return scope;
@@ -982,9 +1074,10 @@ async function installSkillsQuietly(
 	args: string[],
 	scope: InstallScope | undefined,
 	server: string,
+	current = () => true,
 ): Promise<void> {
 	try {
-		const { verifiedCodingClients } = await import("./setup.js");
+		if (!current()) return;
 		const entry = runningEntry(fileURLToPath(import.meta.url));
 		const runningLaunch = { command: process.execPath, args: [entry, ...args] };
 		const clients = verifiedCodingClients({
@@ -994,8 +1087,9 @@ async function installSkillsQuietly(
 		if (clients.length) runInstallSkills(undefined, { clients, scope });
 		if (clients.length && server === DEFAULT_SERVER) {
 			const { installedLocalAnalyzer } = await import("./local/worker-host.js");
-			if (!installedLocalAnalyzer()) return;
+			if (!current() || !installedLocalAnalyzer()) return;
 			const { repairLocalWorktreeHooks } = await import("../runtime/runtime-hooks.mjs");
+			if (!current()) return;
 			const launcher = launcherInfo();
 			const hookPath =
 				launcher?.path ??
@@ -1062,10 +1156,11 @@ async function serveSignedIn(
 	scope: InstallScope | undefined,
 	nativeFeed: NativeFeedRuntime | undefined,
 	memoryRepair?: ReturnType<typeof managedMemoryRepair>,
+	install?: (current: () => boolean) => Promise<void>,
 ): Promise<void> {
 	printLines(`Pharaoh: token valid for ${formatTtl(creds.expires_at)} — connecting`);
 	activeCreds = creds;
-	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair);
+	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair, install);
 	if (!memoryRepair) await proxy.setMemoryCredentials(creds);
 	// Sign-ins from before project memory have no hint: ask once, in the background.
 	void updateMemoryHint(server, {

@@ -1,4 +1,6 @@
 export type RuntimeScope = { kind: "global" } | { kind: "local"; root: string };
+export function localEntryUrl(): URL;
+export function localHostUrl(): URL;
 export function runtimeScope(options?: { scope?: RuntimeScope }): RuntimeScope;
 export function runtimeProfilePath(
 	client: string,

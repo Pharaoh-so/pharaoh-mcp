@@ -29,6 +29,29 @@ export const NPX_COMMAND = "npx @pharaoh-so/mcp";
 /** Explicit setup works in a terminal or a script; tool commands keep the base NPX command. */
 export const INSTALL_COMMAND = "npx @pharaoh-so/mcp@latest install";
 
+/** Explain Handoff without inspecting a checkout or claiming its hooks are running. */
+export function handoffGuidance(): string[] {
+	const command = `${NPX_COMMAND}@latest handoff`;
+	return [
+		"Handoff can save eligible tasks locally after a verified edit.",
+		"It's on by default starting in 0.3.115. Use a mapped repo on a supported",
+		"version of macOS or Linux.",
+		"Finish setup and sign in. Your client needs trusted project memory hooks",
+		'and automatic capture. Handoff stays off after "Pharaoh handoff off",',
+		"--disable-memory-hooks or --disable-memory-capture.",
+		"In 0.3.112 to 0.3.114, send this once per checkout in Claude Code or Codex.",
+		"Pharaoh handoff setup",
+		"Free saves tasks and shows the count. You need the free trial or Pro to",
+		"resume or move a task.",
+		"In the same checkout and branch, open a fresh Claude Code or Codex chat and send",
+		"Pharaoh handoff resume",
+		"For help moving a task, run these commands in your terminal.",
+		`${command} export --help`,
+		`${command} import --help`,
+		"https://pharaoh.so/docs/use-pharaoh/handoff",
+	];
+}
+
 /** The fallback when this computer has no client the installer can connect. */
 export const OTHER_WAYS_TO_CONNECT = "Other ways to connect: https://pharaoh.so/docs";
 
@@ -457,6 +480,8 @@ export function printUsage(): void {
 	printLines(
 		"Usage: pharaoh-mcp [options]",
 		"       pharaoh-mcp design [context|login|lint|propose|bootstrap|upgrade|uninstall|logout] --help",
+		"       pharaoh-mcp handoff tasks --help",
+		"       pharaoh-mcp handoff manager --help",
 		"       pharaoh-mcp handoff export|import --help",
 		"       pharaoh-mcp install [--scope global|local] [--path <repository>] [options]",
 		"       pharaoh-mcp cleanup --client <name> --scope global|local [--path <repository>]",

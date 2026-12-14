@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -8,13 +9,23 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
+import { saveHandoff } from "../project-memory/handoff-store.mjs";
+import {
+	createHandoffCatalogAccess,
+	createHandoffMoveAccess,
+	runHandoffTaskCommand,
+} from "../runtime/handoff-move-command.mjs";
 import {
 	isHandoffContinuation,
 	pendingHandoffTurn,
-	screenHandoffPrompt,
+	screenHandoffPrompt as screen,
 } from "../runtime/handoff-pending.mjs";
+import { pickHandoffTasks } from "../runtime/handoff-picker.mjs";
+import { type HandoffTaskSummary, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
+import { worktreeHookAnalysis } from "../src/local-host.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
 const draftScope = {
@@ -41,6 +52,15 @@ function startDraft(home: string, sessionRef: string, expiresAt: number) {
 	});
 }
 
+const fingerprint = (digit: string, path = "target.ts") => [[path, digit.repeat(64)]];
+const before = fingerprint("a");
+const after = fingerprint("b");
+const changedAgain = fingerprint("c");
+const memoryFiles = (home: string, prefix = "handoff-turn-") => {
+	const root = memoryClientRoot(home);
+	return existsSync(root) ? readdirSync(root).filter((name) => name.startsWith(prefix)) : [];
+};
+
 it("seals independent session drafts and refuses expired receipts", () => {
 	const home = temporaryHome();
 	const clock = vi.spyOn(Date, "now");
@@ -53,19 +73,13 @@ it("seals independent session drafts and refuses expired receipts", () => {
 	const two = { task: "Add the made-up second session task." };
 	first.start(one, undefined);
 	second.start(two, undefined);
-	const drafts = readdirSync(memoryClientRoot(home)).filter((name) =>
-		name.startsWith("handoff-turn-"),
-	);
-	const retained = drafts
-		.map((name) => readFileSync(join(memoryClientRoot(home), name), "utf8"))
-		.join("\n");
+	const root = memoryClientRoot(home);
+	const drafts = memoryFiles(home);
+	const retained = drafts.map((name) => readFileSync(join(root, name), "utf8")).join("\n");
 	expect(retained).not.toContain(one.task);
 	expect(retained).not.toContain(two.task);
 	expect(first.read()?.authored).toEqual(one);
 	expect(second.read()?.authored).toEqual(two);
-	const before = [["target.ts", "a".repeat(64)]];
-	const after = [["target.ts", "b".repeat(64)]];
-	const changedAgain = [["target.ts", "c".repeat(64)]];
 	first.observe("call", before);
 	const transcript = { gaps: ["card-evidence-unavailable"] };
 	expect(first.verify("call", undefined, after, transcript)).toMatchObject({ after, transcript });
@@ -94,15 +108,13 @@ it("seals independent session drafts and refuses expired receipts", () => {
 	expect(neverSave).not.toHaveBeenCalled();
 });
 
-it("advances a boundary while another session writes and fences all prior receipts", () => {
+it("advances a boundary while preserving each outstanding admission and rejecting duplicate callbacks", () => {
 	const home = temporaryHome();
 	const expires = Date.now() + 300_000;
 	const other = startDraft(home, "a".repeat(64), expires);
 	const turn = startDraft(home, "b".repeat(64), expires);
 	const prior = { taskId: "fixture", pin: "before" };
 	const next = { ...prior, pin: "after" };
-	const before = [["target.ts", "a".repeat(64)]];
-	const after = [["target.ts", "b".repeat(64)]];
 	other.start({ task: "Fix another fixture." });
 	other.observe("other", before);
 	expect(other.verify("other", undefined, after)).toBeTruthy();
@@ -116,9 +128,16 @@ it("advances a boundary while another session writes and fences all prior receip
 		return { taskId: "other", pin: "saved", status: "saved" };
 	});
 	expect(boundary).toHaveBeenCalledOnce();
-	expect(turn.read()).toMatchObject({ expected: next, edits: [] });
-	// No post callbacks ever arrive. Neither the verified nor the unverified IDs may reopen.
-	for (let i = 0; i < 24; i++) turn.observe(String(i), after);
+	expect(turn.read().expected).toEqual(next);
+	expect(turn.read().completed).toEqual([]);
+	expect(turn.read().edits).toHaveLength(24);
+	for (let i = 0; i < 24; i++) {
+		const id = String(i);
+		turn.observe(id, after);
+		expect(turn.verify(id, prior, after)).toBe(false);
+		expect(turn.verify(id, next, after)).toBeTruthy();
+		turn.stale(id);
+	}
 	expect(turn.read().edits).toEqual([]);
 	turn.observe("fresh", after);
 	expect(turn.verify("fresh", next, before)).toBeTruthy();
@@ -165,6 +184,101 @@ it.each([
 	expect(draft.promote(id(26), expected, files(26), () => saved)).toEqual(saved);
 	draft.observe(id(51), files(26));
 	expect(draft.verify(id(51), saved, files(27))).toBeTruthy();
+});
+
+// Pre-inline formats must still match the writer's 0.3.114 task.
+function screenHandoffPrompt(prompt: string) {
+	const result = screen(prompt);
+	if (!result || !("task" in result)) return result;
+	const { goalRef, ...authored } = result;
+	const lines = prompt
+		.split(/\r?\n/)
+		.filter((line) => !/^\s*next action:/i.test(line))
+		.map((line) => line.trim().replace(/\s+/g, " "))
+		.filter(Boolean);
+	expect(goalRef).toBe(createHash("sha256").update(JSON.stringify(lines)).digest("hex"));
+	return authored;
+}
+
+const requests = [
+	"Create a new endpoint for task archiving in the tasks router.",
+	"Write a migration that adds a due_date column to tasks.",
+	"Build a dashboard page that lists overdue tasks.",
+	"Debug why the webhook dispatcher retries forever.",
+	"Migrate the logger to pino.",
+	"Delete the unused validators in shared/validators.ts.",
+	"Improve error messages when the JWT is expired.",
+	"Optimize the notification query, it is slow.",
+	"Upgrade express to v5.",
+	"Convert the auth middleware to async/await.",
+	"Extend the user model with a timezone field.",
+	"Rewrite the email sender to use SES.",
+	"Investigate the 500 on POST /tasks and fix it.",
+];
+
+it.each([
+	...requests,
+	"Fix the status message when no changes are detected.",
+	"Fix the login bug in src/auth/routes.ts, then run the auth tests.",
+	"Add a test.",
+	"Please refactor the parser.",
+	"Can you add coverage?",
+	"Can you fix the stale return value?",
+	"We need to add coverage for the save path.",
+])("keeps the authored objective and legacy identity (case %$)", (task) => {
+	expect(screenHandoffPrompt(task)).toEqual({ task });
+});
+
+it("removes only one inline next step from task identity and keeps Git limits", () => {
+	const task = "Fix the parser.";
+	const nextAction = "Run the focused test.";
+	const inline = `${task} Next action: ${nextAction}`;
+	const limit = "Do not push.";
+	const legacy = screen(`${task} ${limit}\nNext action: Check empty input.`);
+	const saved = screen(`${inline} ${limit}`);
+	const unpunctuated = "Fix the parser Next action: Test the fix.";
+	expect(screen(`${unpunctuated} ${limit}`)?.task).toBe(`Fix the parser ${limit}`);
+	expect(screen(`${task}\n- Next action: ${nextAction}`)).toEqual(screen(inline));
+	for (const extra of [
+		"If tests fail, next action: Run the fallback.",
+		"Do not store empty records.",
+		"Do not store this field in the database.",
+		"Do not save the contents of this field.",
+		"Do not store the session ID in a cookie.",
+		"Do not save any of these records.",
+	])
+		expect(screenHandoffPrompt(`${task} ${extra}`)).toEqual({ task });
+	expect(saved).toEqual({ ...legacy, task: `${task} ${limit}`, nextAction });
+	expect(screen(`${task} ${limit} next action: ${nextAction}`)).toEqual(saved);
+	expect(screen(`${inline} Also handle blanks.`)?.goalRef).not.toBe(screen(inline)?.goalRef);
+	expect(screen(`${inline} If it fails, do not push.`)?.task).toBe(task);
+	const prefix = `${task} Do not push`;
+	expect(screen(`${prefix} Next action: ${nextAction}`)?.task).toBe(prefix);
+	for (const prompt of [
+		`${inline} Next action: Do something else.`,
+		`${inline}\nNext action: Do something else.`,
+		"Fix the parser Next action: Run git push. Do not push.",
+		`${task} Next action: Run git push. ${limit}`,
+		`${task} Do not commit. Next action: Create a commit.`,
+	])
+		expect(screen(prompt)).toBeUndefined();
+});
+
+it("keeps only a reason for blocked edit requests, even outside the extracted task", () => {
+	for (const prompt of [
+		"Implement password reset by email.",
+		"Add a password_reset field.",
+		"Fix the login bug; run tests.",
+		"Fix the bug where `tasks` don't show up",
+		"Fix the password check using made-up values.",
+		"Change it to `return 2`.",
+		"Fix the parser. Next action: Check the credential.",
+		"Fix the parser. Next action: Test it.\n> Private password field",
+		"Fix the parser.\nDo not commit.\nPassword: example",
+		"Fix the parser.\n```\nDo not push.\n```",
+		"Fix the parser.\n~~~\nDo not commit.\n~~~",
+	])
+		expect(screen(prompt)).toEqual({ reason: "unsafe_prompt" });
 });
 
 it("keeps the requested check and explicit Git limits without copying background text", () => {
@@ -224,9 +338,6 @@ it("keeps the requested check and explicit Git limits without copying background
 		"Do not push.\nNext action: Remember to push the branch.",
 		"Do not commit.\nNext action: Be sure to commit.",
 		"Do not push.\nNext action: Run tests. Force-push the branch.",
-		"Do not commit.\nPassword: example",
-		"```\nDo not push.\n```",
-		"~~~\nDo not commit.\n~~~",
 	])
 		expect(screenHandoffPrompt(`${task}\n${note}`)).toBeUndefined();
 	expect(screenHandoffPrompt(`${task.padEnd(360, "x")}\n${limit}`)).toBeUndefined();
@@ -243,25 +354,32 @@ it("keeps a short authored objective and an explicitly labeled next action", () 
 	expect(
 		screenHandoffPrompt("Fix the target.\n\nSome background.\nNext action: Run the focused test."),
 	).toEqual({ task: "Fix the target.", nextAction: "Run the focused test." });
-	for (const [prompt, task] of [
-		["Can you fix the stale return value?", "Can you fix the stale return value?"],
-		["We need to add coverage for the save path.", "We need to add coverage for the save path."],
-		[
-			"# Save flow\nThe checkout fixture is ready.\nCould you add a focused regression?",
-			"Could you add a focused regression?",
-		],
-		[
-			"The checkout fixture is ready. Can you fix the stale return value?",
-			"Can you fix the stale return value?",
-		],
-	])
-		expect(screenHandoffPrompt(prompt), prompt).toEqual({ task });
+	const background = "The checkout fixture is ready.";
+	const add = "Could you add a focused regression?";
+	const fix = "Can you fix the stale return value?";
+	expect(screenHandoffPrompt(`# Save flow\n${background}\n${add}`)).toEqual({ task: add });
+	expect(screenHandoffPrompt(`${background} ${fix}`)).toEqual({ task: fix });
 	for (const prompt of [
 		"/compact",
 		"Do not use project memory.",
 		"Fix this in a read-only pass.",
-		"Fix the password check using made-up values.",
-		"Change it to `return 2`.",
+		"Investigate the login issue.",
+		"Write a summary of this issue.",
+		"Create a plan for the migration.",
+		"Debug the parser, but don't make edits.",
+		"Investigate why the password check failed.",
+		"Debug this in a read-only pass.",
+		"Build a parser. Do not save this task.",
+		"Fix the parser. Do not save any of this conversation.",
+		"Fix the parser. Do not save the contents of this conversation.",
+		"Do not save this\nFix the parser.",
+		"Fix the parser. Do not save the contents of\nthis conversation.",
+		"Fix the parser. Do not retain a summary of the last part of our chat.",
+		"Fix the parser. Never record a copy of the contents of this.",
+		"Fix the parser. Don't remember this.",
+		"Fix the parser. Never store any part of our chat.",
+		"Build the parser. No handoff.",
+		"Build the parser. No edits.",
 		"Can you fix this later? For now, do not edit any files.",
 		"Can you fix the return value without editing?",
 		"Read-only: Can you fix the stale return value?",
@@ -277,69 +395,377 @@ const native = it.skipIf(process.platform === "win32");
 native(
 	"delivers visual guidance while the first Handoff authorization is slow",
 	() => {
-		const home = temporaryHome();
-		const { send } = checkoutFixture(home, "linked");
+		const { home, send } = hookCheckout();
 		const input = {
-			hook_event_name: "UserPromptSubmit",
+			...submission("Fix the pricing cards padding."),
 			session_id: "visual",
 			turn_id: "visual-turn",
-			prompt: "Fix the pricing cards padding.",
 		};
 		const designCue = "Use the made-up design near ui/Pricing.tsx.";
 		const response = send(input, { plan: "trial", authorityDelay: 2600, designCue });
 		expect(response.authorityRequests).toBe(1);
 		expect(response.context).toContain(designCue);
-		expect(readdirSync(memoryClientRoot(home)).some((n) => n.startsWith("handoff-turn-"))).toBe(
-			true,
-		);
+		expect(memoryFiles(home).length).toBeGreaterThan(0);
 	},
 	15_000,
 );
 
+const submission = (prompt: string) => ({ hook_event_name: "UserPromptSubmit", prompt });
+const changes = [{ path: "target.ts", change: "modified" }];
+const resume = "Pharaoh handoff resume";
+const readerLock = (boundClient: string) => ({
+	boundClient,
+	readOnly: true,
+	receipt: expect.any(String),
+});
+const turnId = (host: string, n: number) =>
+	host === "codex" ? { turn_id: `turn-${n}` } : { prompt_id: `turn-${n}` };
+const receipt = (rows: string) => `Success. Updated the following files:\n${rows}`;
+const success = receipt("M target.ts");
+const patch = (text: string, path = "target.ts") => ({
+	command: `*** Begin Patch\n*** Update File: ${path}\n@@\n+${text}\n*** End Patch`,
+});
+const patchCall = (tool_use_id: string, tool_input = patch("fixture")) => ({
+	tool_name: "apply_patch",
+	tool_use_id,
+	tool_input,
+});
+const beforeEdit = (call: object) => ({ ...call, hook_event_name: "PreToolUse" });
+const afterEdit = (call: object, tool_response: unknown) => ({
+	...call,
+	hook_event_name: "PostToolUse",
+	tool_response,
+});
+const reply = (result: { context: string }) => JSON.parse(result.context);
+const replacement = (file_path: string, n: number) => ({
+	file_path,
+	old_string: `return ${n}`,
+	new_string: `return ${n + 1}`,
+});
+function catalogFile(home: string, suffix = ".json") {
+	const directory = join(memoryClientRoot(home), "handoff-v1");
+	const filename = readdirSync(directory).find((name) => name.endsWith(suffix));
+	if (!filename) throw new Error(`Missing fixture catalog ${suffix}`);
+	return join(directory, filename);
+}
+
+function hookCheckout(mode: "linked" | "caller" = "linked", turnSpacingMs = 0) {
+	const home = temporaryHome();
+	const checkout = checkoutFixture(home, mode, turnSpacingMs);
+	const catalog = () => JSON.parse(readFileSync(catalogFile(home), "utf8"));
+	const session =
+		(identity: object, options: object = {}) =>
+		(input: object) =>
+			checkout.send({ ...identity, ...input }, options);
+	const claude = (session_id: string, prompt_id: string) =>
+		session({ session_id, prompt_id }, { client: "claude-code", plan: "premium" });
+	const editFile = (tool_use_id: string, file: string, n = 1) => ({
+		tool_use_id,
+		tool_name: "Edit",
+		tool_input: replacement(join(checkout.cwd, file), n),
+	});
+	return { ...checkout, home, catalog, session, claude, editFile };
+}
+
+function expectSingleSave(catalog: ReturnType<typeof hookCheckout>["catalog"]) {
+	expect(catalog().tasks).toHaveLength(1);
+	expect(catalog().tasks[0].revisions).toHaveLength(1);
+}
+
+const privacyPrompts = [
+	["Debug the parser. Please avoid saving this conversation.", false],
+	["Debug the parser. Do not save this conversation.", false],
+	["Debug the parser. Avoid saving this field in the database.", true],
+	["Debug the parser.", true],
+	["Build a parser. Stop saving this conversation.", false],
+	["Build a parser. Do not save this turn.", false],
+	["Build a parser. Avoid recording the contents of the current turn.", false],
+	["Build a parser. Do not save this turn ID.", true],
+	["Build a parser. Do not save the turn’s ID.", true],
+	["Build a parser. Do not save the turn's ID.", true],
+	["Build a parser. Do not save the turn’s ID. Do not save this turn.", false],
+	["Build a parser. Do not save the turn's ID. Do not save this turn.", false],
+	["Build a parser. Do not save the turn field.", true],
+	[
+		"Build a parser. Stop saving the field in the database, and do not save anything from this turn.",
+		false,
+	],
+	["Build a parser. Stop saving this field in the database.", true],
+	["Build a parser. Do not stop saving this conversation.", true],
+	["Build a parser.", true],
+] as const;
+native.each(
+	["codex", "claude-code"].flatMap((client) =>
+		privacyPrompts.map(([prompt, capture]) => ({ client, prompt, capture })),
+	),
+)(
+	"screens the entire automatic prompt before drafting ($client, $prompt)",
+	({ client, prompt, capture }) => {
+		const { home, cwd, session, write, editFile, catalog } = hookCheckout();
+		const identity = { session_id: "privacy-fixture", ...turnId(client, 1) };
+		const event = session(identity, { client, plan: "trial", hostedMode: "ready" });
+		const directory = join(memoryClientRoot(home), "handoff-v1");
+		const observe = (input: object, stage: "prompt" | "pre" | "post") => {
+			const result = event(input);
+			expect(result.hostedRequests).toBeInstanceOf(Array);
+			if (!capture) expect(result.hostedRequests).not.toContain("mirror");
+			expect(memoryFiles(home)).toHaveLength(capture ? 1 : 0);
+			const exists =
+				existsSync(directory) && readdirSync(directory).some((name) => name.endsWith(".json"));
+			const state = exists ? catalog() : {};
+			expect(state.tasks ?? []).toHaveLength(capture && stage === "post" ? 1 : 0);
+			expect(state.reservations ?? []).toHaveLength(capture && stage === "pre" ? 1 : 0);
+			return result;
+		};
+		observe(submission(prompt), "prompt");
+		const codex = client === "codex";
+		const edit = codex ? patchCall("privacy-edit") : editFile("privacy-edit", "target.ts");
+		observe(beforeEdit(edit), "pre");
+		write("target.ts", "export function target() { return 2; }\n");
+		const response = codex ? success : { filePath: join(cwd, "target.ts") };
+		const post = observe(afterEdit(edit, response), "post");
+		if (capture) {
+			expectSingleSave(catalog);
+			expect(reply(post).status).toBe("saved");
+			expect(post.hostedRequests).toEqual(["mirror"]);
+		} else {
+			expect(screen(prompt.split(".")[0] + ".", prompt)).toBeUndefined();
+			expect(post.context).toBe("");
+		}
+	},
+	20000,
+);
+
 native.each([
+	{ combined: false, rows: "M after.ts", valid: true },
+	{ combined: true, rows: "M after.ts\nM two.ts", valid: true },
+	{ combined: true, rows: "M after.ts", valid: false },
+	{ combined: false, rows: "M after.ts\nM outside.md", valid: false },
+	{ combined: false, rows: "M after.ts\n\nD before.ts", valid: false },
+	{ combined: true, rows: "M after.ts\nM after.ts", valid: false },
+	{ combined: false, rows: "M before.ts", valid: false },
+	{ combined: false, rows: "D after.ts", valid: false },
+	{ combined: true, rows: "M after.ts\nA two.ts", valid: false },
+])(
+	"checks the complete Codex move receipt (case %$)",
+	({ combined, rows, valid }) => {
+		const { cwd, session, write, git, catalog } = hookCheckout("caller");
+		write("before.ts", "export const a = 1;\n");
+		write("two.ts", "export const b = 1;\n");
+		git("add", "before.ts", "two.ts");
+		git("commit", "-m", "Add made-up move sources");
+		const event = session(
+			{ session_id: "move-fixture", turn_id: "move-turn" },
+			{ plan: "premium" },
+		);
+		event(submission("Fix the made-up parser."));
+		const command =
+			"*** Begin Patch\n*** Update File: before.ts\n*** Move to: after.ts\n@@\n-export const a = 1;\n+export const a = 2;\n" +
+			(combined
+				? "*** Update File: two.ts\n@@\n-export const b = 1;\n+export const b = 2;\n"
+				: "") +
+			"*** End Patch\n";
+		const edit = patchCall("move-edit", { command });
+		event(beforeEdit(edit));
+		expect(catalog().reservations).toHaveLength(1);
+		rmSync(join(cwd, "before.ts"));
+		write("after.ts", "export const a = 2;\n");
+		if (combined) write("two.ts", "export const b = 2;\n");
+		const post = afterEdit(edit, receipt(`${rows}\n`));
+		const saved = event(post);
+		if (!valid) {
+			expect(saved.context).toBe("");
+			expect(catalog().tasks).toEqual([]);
+			return;
+		}
+		expect(saved.context).toContain('"saved"');
+		const { pin } = reply(saved);
+		expect(event(post).context).toBe("");
+		expectSingleSave(catalog);
+		const opened = event({
+			...submission(`${resume} ${pin}`),
+			session_id: "move-reader",
+			turn_id: "move-review",
+		});
+		expect(reply(opened).observedChanges).toEqual([
+			{ path: "after.ts", change: "added" },
+			{ path: "before.ts", change: "removed" },
+			...(combined ? [{ path: "two.ts", change: "modified" }] : []),
+		]);
+	},
+	20000,
+);
+
+native.each(["reuse", "expired", "success", "error", "noop"])(
+	"binds Codex moves before filtering paths (%s)",
+	(mode) => {
+		const { cwd, home, write, catalog, session } = hookCheckout("caller");
+		const event = session({ session_id: "move-writer", turn_id: "turn" }, { plan: "premium" });
+		const reuse = mode === "reuse";
+		const source = reuse ? "old.ts" : "one.ts";
+		write(source, "export const n = 1;\n");
+		event(submission("Fix the made-up parser."));
+		const seed = patchCall("seed");
+		event(beforeEdit(seed));
+		write("target.ts", "export const changed = true;\n");
+		const { pin } = reply(event(afterEdit(seed, success)));
+		const move = (to: string) =>
+			patchCall("move", {
+				command:
+					`*** Begin Patch\n*** Update File: ${source}\n*** Move to: ${to}\n@@\n-export const n = 1;\n+export const n = 2;\n` +
+					(reuse ? "*** Add File: old.ts\n+export const replacement = true;\n" : "") +
+					"*** End Patch\n",
+			});
+		const edit = move(reuse ? "new.ts" : "notes-a.md");
+		event(beforeEdit(edit));
+		const state = catalog();
+		expect(state.reservations).toMatchObject([{ taskId: state.tasks[0].id }]);
+		if (reuse || mode === "expired") {
+			if (!reuse) {
+				state.reservations[0].expiresAt = Date.now() - 1;
+				writeFileSync(catalogFile(home), JSON.stringify(state));
+				event({
+					...submission("Fix another made-up issue."),
+					session_id: "other",
+					turn_id: "compact",
+				});
+				expect(catalog().unresolved).toHaveLength(1);
+				expect(catalog().reservations).toEqual([]);
+			}
+			const reader = session({ session_id: "move-reader" }, { plan: "premium" });
+			let turn = 0;
+			const prompt = (command: string) =>
+				reader({ ...submission(`Pharaoh handoff ${command}`), turn_id: `read-${++turn}` });
+			const opened = reply(prompt(`resume ${pin}`));
+			expect(opened).toMatchObject({ status: "opened", readOnly: true, pin });
+			if (reuse) expect(opened).toMatchObject(readerLock("codex"));
+			else {
+				expect(opened.message).toMatch(/expired.*Pharaoh handoff off.*Pharaoh handoff setup/i);
+				expect(opened.message).not.toMatch(/legacy/i);
+				expect(reply(prompt("off")).status).toBe("disabled");
+				expect(catalog().unresolved).toEqual([]);
+				expect(prompt("setup").context).toContain("Pharaoh handoff consent");
+				expect(reply(prompt("consent")).status).toBe("enabled");
+				const resumed = reply(prompt(`resume ${pin}`));
+				expect(resumed.pin).toBe(pin);
+				expect(resumed.readOnly).toBeUndefined();
+			}
+			return;
+		}
+		if (mode === "success") rmSync(join(cwd, source));
+		const response = mode === "error" ? { success: false } : receipt("M notes-b.md");
+		const wrong = afterEdit(move("notes-b.md"), response);
+		expect(event(wrong).context).toBe("");
+		expect(catalog().reservations).toEqual(state.reservations);
+		expectSingleSave(catalog);
+		if (mode !== "success") rmSync(join(cwd, source));
+		write("notes-a.md", "export const n = 2;\n");
+		expect(reply(event(afterEdit(edit, receipt("M notes-a.md")))).status).toBe("saved");
+		expect(catalog().reservations).toEqual([]);
+	},
+	30_000,
+);
+
+native.each([
+	{ hook_event_name: "PostToolUse", tool_response: { success: false } },
+	{ hook_event_name: "PostToolUse", tool_response: { is_error: true } },
+	{ hook_event_name: "PostToolUse", tool_response: { isError: true } },
+	{ hook_event_name: "PostToolUseFailure", error: "Made-up edit failed." },
+])(
+	"leaves a different path pending after an error callback (case %$)",
+	(failure) => {
+		const { cwd, write, claude, catalog, editFile } = hookCheckout();
+		for (const file of ["one.ts", "two.ts"]) write(file, "export function test() { return 1; }\n");
+		const event = claude("callback-fixture", "callback-turn");
+		event(submission("Fix the made-up parser."));
+		const edit = editFile("first-edit", "one.ts");
+		const other = editFile("other-edit", "two.ts");
+		event(beforeEdit(edit));
+		const first = catalog().reservations;
+		expect(first).toHaveLength(1);
+		event(beforeEdit(other));
+		const both = catalog().reservations;
+		expect(both).toHaveLength(2);
+		expect(event({ ...edit, ...failure, tool_input: other.tool_input }).context).toBe("");
+		expect(catalog().reservations).toEqual(both);
+		expect(event({ ...other, ...failure }).context).toBe("");
+		expect(catalog().reservations).toEqual(first);
+		write("one.ts", "export function test() { return 2; }\n");
+		const post = afterEdit(edit, { filePath: join(cwd, "one.ts") });
+		expect(reply(event(post)).status).toBe("saved");
+		expect(event(post).context).toBe("");
+		expect(catalog().reservations).toEqual([]);
+		expectSingleSave(catalog);
+	},
+	30000,
+);
+
+const roundTrips = (example: string, revise = false) => {
+	const task = { tier: "premium", delay: 0, example, revise };
+	return ["codex", "claude-code"].map((client) => ({ ...task, client, reader: client }));
+};
+native.each<{
+	client: string;
+	reader: string;
+	tier: string;
+	delay: number;
+	scenario?: "access" | "continuation";
+	example?: string;
+	fresh?: boolean;
+	revise?: boolean;
+}>([
+	...requests.flatMap((task) => roundTrips(task)),
+	...roundTrips("Fix the parser.", true),
+	{ client: "codex", reader: "claude-code", tier: "expired-trial", delay: 0, fresh: true },
+	{ client: "claude-code", reader: "codex", tier: "premium", delay: 0, fresh: true },
 	{ client: "codex", reader: "claude-code", tier: "free", delay: 0 },
 	{ client: "claude-code", reader: "codex", tier: "trial", delay: 0 },
 	{ client: "codex", reader: "claude-code", tier: "free", delay: 1350 },
 	{ client: "claude-code", reader: "codex", tier: "trial", delay: 1350 },
-	{ client: "codex", reader: "codex", tier: "free", delay: 0, access: true },
-	{ client: "codex", reader: "codex", tier: "free", delay: 0, access: false },
+	{ client: "codex", reader: "codex", tier: "free", delay: 0, scenario: "access" },
+	{ client: "codex", reader: "codex", tier: "free", delay: 0, scenario: "continuation" },
 	{ client: "codex", reader: "codex", tier: "free", delay: 2_300 },
 ])(
 	"recovers the first interrupted $tier edit from $client in $reader with $delay ms per check (case %$)",
-	({ client, reader, tier, delay, access }) => {
-		const home = temporaryHome();
-		const checkout = checkoutFixture(home, "linked");
-		const { send, cwd, sibling, headA: captureHead } = checkout;
+	({ client, reader, tier, delay, scenario, fresh, example, revise }) => {
+		// Exercise refusals and offline replay on one checkout, online continuation on another.
+		const continuingTask = scenario === "continuation";
+		const checkout = hookCheckout("linked", 15_000);
+		const { home, send, cwd, sibling, headA: captureHead } = checkout;
 		const write = (value: number) =>
 			checkout.write("target.ts", `export function target() { return ${value}; }\n`);
 		const crossClient = client !== reader;
 		// The existing trusted registrations can save before an upgrade adds compaction hooks.
-		const hookSettings = join(home, ".codex", "hooks.json");
-		const settings = JSON.parse(readFileSync(hookSettings, "utf8"));
-		delete settings.hooks.PreCompact;
-		delete settings.hooks.PostCompact;
-		writeFileSync(hookSettings, JSON.stringify(settings));
+		if (!fresh && !example) {
+			const hookSettings = join(home, ".codex", "hooks.json");
+			const settings = JSON.parse(readFileSync(hookSettings, "utf8"));
+			delete settings.hooks.PreCompact;
+			delete settings.hooks.PostCompact;
+			writeFileSync(hookSettings, JSON.stringify(settings));
+		}
 		const event = (input: object, plan = tier, actor = 42, hostedMode?: string, host = client) => {
 			// Delay the denied and accepted saves and recovery. Keep the local probes fast.
 			const authorityDelay = hostedMode || crossClient ? delay : 0;
 			return send(input, { client: host, plan, actor, hostedMode, authorityDelay });
 		};
 		let turn = 0;
-		const turnId = (host: string, n: number) =>
-			host === "codex" ? { turn_id: `turn-${n}` } : { prompt_id: `turn-${n}` };
 		const sender = "sender-ordinary";
 		const receiver = "receiver-fresh";
-		function prompt(session: string, text: string, plan?: string, mode?: string, path = cwd) {
-			const host = session === sender ? client : reader;
-			const input = {
-				session_id: session,
-				prompt: text,
-				cwd: path,
-				hook_event_name: "UserPromptSubmit",
-			};
-			return event({ ...input, ...turnId(host, ++turn) }, plan, 42, mode, host);
+		function prompt(
+			session_id: string,
+			prompt: string,
+			plan?: string,
+			mode?: string,
+			path = cwd,
+			readOnly = false,
+		) {
+			const host = session_id === sender ? client : reader;
+			const input = { session_id, ...submission(prompt), cwd: path, ...turnId(host, ++turn) };
+			const permission = readOnly ? { permission_mode: "read-only" } : {};
+			return event({ ...input, ...permission }, plan, 42, mode, host);
 		}
-
+		const inspect = (session: string, request: string, plan?: string, readOnly = true) =>
+			prompt(session, request, plan, undefined, cwd, readOnly).context;
 		const atSibling = (text: string, mode = "ready", plan = "free") =>
 			prompt("sibling-session", text, plan, mode, sibling);
 		const enableSibling = () => {
@@ -348,7 +774,6 @@ native.each([
 				status: "enabled",
 			});
 		};
-		const resume = "Pharaoh handoff resume";
 		const unavailable = {
 			status: "unavailable",
 			message: "Send the Handoff command again in a new turn.",
@@ -370,32 +795,43 @@ native.each([
 		expect(notice.authorityRequests).toBe(0);
 		expect(notice.systemMessage).toContain(resume);
 		expect(notice.systemMessage).not.toContain("Pharaoh handoff setup");
-		const objective = "Can you fix the target function's return value?";
+		const objective =
+			fresh || (crossClient && delay)
+				? "Implement sign-in recovery by email."
+				: "Can you fix the target function's return value?";
 		const excludedDetail = "Fixture background that must stay out of the checkpoint.";
 		const root = memoryClientRoot(home);
 		const files = (prefix: string) =>
 			existsSync(root) ? readdirSync(root).filter((n) => n.startsWith(prefix)) : [];
 		expect(files("handoff-choice-")).toEqual([]);
+		if (fresh) {
+			const installed = files("handoff-");
+			const rejected = prompt(sender, "Implement password reset by email.");
+			expect(rejected.context).toMatch(/Handoff.*didn.t save.*restate.*verified edit/i);
+			expect(rejected.context).not.toMatch(/password|email|status.*saved/i);
+			expect(rejected.authorityRequests).toBeGreaterThan(0);
+			expect(files("handoff-")).toEqual(installed);
+		}
 		const nextAction = "Run the focused test.";
+		const separator = fresh || delay ? " " : "\n";
 		const goal = crossClient
-			? `${objective}\nNext action: ${nextAction}\n${excludedDetail} Leave the change uncommitted.`
+			? `${objective}${separator}Next action: ${nextAction}\n${excludedDetail} Leave the change uncommitted.`
 			: `## Task\n\n${excludedDetail}\n${objective}`;
-		const start = prompt(sender, goal);
+		const bulleted = (step: string) => `${example}\n- Next action: ${step}`;
+		const start = prompt(sender, revise ? bulleted(nextAction) : (example ?? goal));
 		expect(start.authorityRequests).toBe(1);
-		expect(start.context).not.toContain(objective);
+		expect(start.context).not.toContain(example ?? objective);
 		const file = join(cwd, "target.ts");
 		const claude = client === "claude-code";
-		const command =
-			"*** Begin Patch\n*** Update File: target.ts\n@@\n+fixture patch text\n*** End Patch";
+		const targetEdit = (value: number) =>
+			claude ? replacement(file, value) : patch("fixture patch text");
+		const senderTurn = turn;
 		const edit = {
 			session_id: sender,
-			...turnId(client, turn),
+			...turnId(client, senderTurn),
 			tool_name: claude ? "Edit" : "apply_patch",
-			tool_input: claude
-				? { file_path: file, old_string: "return 1", new_string: "return 2" }
-				: { command },
+			tool_input: targetEdit(1),
 		};
-		const success = "Success. Updated the following files:\nM target.ts";
 		function runEdit(
 			hook_event_name: string,
 			tool_use_id: string,
@@ -409,7 +845,24 @@ native.each([
 			const response = hook_event_name === "PostToolUse" ? { tool_response } : {};
 			return event({ ...input, ...response, ...overrides }, plan, actor, hostedMode);
 		}
-		if (!crossClient) {
+		if (fresh) {
+			const failed = claude ? { is_error: true } : "Patch failed";
+			const negative = { success: false, content: [{ type: "text", text: success }] };
+			const wrong = "other.ts";
+			const mismatch = claude
+				? { filePath: join(cwd, wrong) }
+				: success.replace("target.ts", wrong);
+			const invalid = { failed, negative, missing: undefined, mismatch };
+			for (const [call, tool_response] of Object.entries(invalid)) {
+				runEdit("PreToolUse", call);
+				write(3);
+				expect(runEdit("PostToolUse", call, { tool_response }).context).toBe("");
+				expect(runEdit("PostToolUse", call).context).toBe("");
+				write(1);
+			}
+			expect(summary()).toEqual(empty);
+		}
+		if (!crossClient && !example && !continuingTask) {
 			expect(summary()).toEqual(empty);
 			expect(runEdit("PostToolUse", "unmatched").context).toBe("");
 			runEdit("PreToolUse", "noop");
@@ -418,14 +871,49 @@ native.each([
 		}
 		expect(runEdit("PreToolUse", "changed").authorityRequests).toBe(1);
 		write(2);
-		const changes = [{ path: "target.ts", change: "modified" }];
 		const baseline = { head: captureHead, branch: "main" };
-		const task = crossClient ? `${objective} Leave the change uncommitted.` : objective;
+		const task =
+			example ?? (crossClient ? `${objective} Leave the change uncommitted.` : objective);
 		const recoveredTask = { task, observedChanges: changes, baseline, status: "opened" };
-		if (crossClient) {
+		if (crossClient || example) {
 			const saved = JSON.parse(runEdit("PostToolUse", "changed").context);
 			expect(saved).toMatchObject({ status: "saved", pin: expect.stringMatching(/^[\w-]{32}$/) });
 			const { pin } = saved;
+			if (example) {
+				const open = (pin: string) =>
+					JSON.parse(inspect(receiver, `${resume} ${pin}`, tier, Boolean(revise)));
+				const first = open(pin);
+				expect(first).toMatchObject({ ...recoveredTask, pin });
+				if (revise) {
+					expect(first).toMatchObject({ taskId: expect.any(String), nextAction });
+					// Inspection keeps the sender in charge. Claim the same pin and return it.
+					expect(first.readOnly).toBe(true);
+					const taken = JSON.parse(prompt(receiver, `${resume} ${pin}`).context);
+					expect(taken).toMatchObject({ taskId: first.taskId, pin });
+					expect(taken.handbackCommand).toMatch(
+						new RegExp("^Pharaoh handoff resume " + pin + " [A-Za-z0-9_-]{32}$"),
+					);
+					expect(JSON.parse(prompt(sender, taken.handbackCommand).context)).toMatchObject({
+						status: "opened",
+						taskId: first.taskId,
+						pin,
+					});
+					const step = "Check the empty input.";
+					prompt(sender, bulleted(step));
+					const change = { ...turnId(client, turn), tool_input: targetEdit(2) };
+					runEdit("PreToolUse", "revised", change);
+					write(3);
+					const second = JSON.parse(runEdit("PostToolUse", "revised", change).context);
+					expect(second.status).toBe("saved");
+					expect(second.pin).not.toBe(pin);
+					expect(open(second.pin)).toMatchObject({
+						...recoveredTask,
+						taskId: first.taskId,
+						nextAction: step,
+					});
+				}
+				return;
+			}
 			const memory = {
 				hook_event_name: "PreToolUse",
 				tool_name: "mcp__pharaoh__pharaoh_memory_recall",
@@ -434,22 +922,22 @@ native.each([
 				tool_input: { repo: "example/handoff-fixture", terms: ["target"] },
 			};
 			const readerPlan = tier === "trial" ? "trial" : "premium";
-			const recall = (session_id: string, client: string) =>
-				send({ ...memory, session_id, ...turnId(client, turn) }, { client, plan: readerPlan })
-					.denied;
-			expect(recall(sender, client)).toBeUndefined();
+			const recall = (session_id: string, client: string, id = turn) =>
+				send({ ...memory, session_id, ...turnId(client, id) }, { client, plan: readerPlan }).denied;
+			expect(recall(sender, client, senderTurn)).toBeUndefined();
 			event({ ...edit, hook_event_name: claude ? "StopFailure" : "Interrupt" });
-			const fresh = prompt("fresh-reader", delay ? `${resume} ${pin}` : resume, readerPlan);
-			expect(JSON.parse(fresh.context)).toMatchObject({
-				...recoveredTask,
-				pin,
-				nextAction,
-				nextActionSource: "authored",
-			});
+			const request = delay || fresh ? `${resume} ${pin}` : resume;
+			const reopened = JSON.parse(prompt("fresh-reader", request, readerPlan).context);
+			if (fresh) {
+				// The file changed before the malformed callbacks. None proved the edit was a no-op.
+				expect(reopened).toMatchObject(readerLock(client));
+			}
+			const exact = { ...recoveredTask, pin, nextAction };
+			expect(reopened).toMatchObject({ ...exact, nextActionSource: "authored" });
 			expect(recall("fresh-reader", reader)).toContain("used local checkout analysis");
 			if (readerPlan === "trial" && delay) {
 				const pro = prompt("fresh-pro", `${resume} ${pin}`, "premium");
-				expect(JSON.parse(pro.context)).toMatchObject({ ...recoveredTask, pin, nextAction });
+				expect(JSON.parse(pro.context)).toMatchObject(exact);
 			}
 			const session_id = "account-switch";
 			const switched = (hook_event_name: string, prompt?: string) => {
@@ -461,7 +949,8 @@ native.each([
 			expect(startup.systemMessage).toContain("If this account has access");
 			expect(startup.systemMessage).toContain(resume);
 			expect(JSON.parse(switched("UserPromptSubmit", resume).context)).toEqual(unavailable);
-			expect(summary()).toEqual(localLock(1, pin));
+			for (const tier of fresh ? ["free", "expired-trial"] : ["free"])
+				expect(JSON.parse(prompt(receiver, resume, tier).context)).toEqual(localLock(1, pin));
 			const other = prompt("sibling-reader", `${resume} ${pin}`, "premium", undefined, sibling);
 			expect(JSON.parse(other.context)).toEqual({
 				...empty,
@@ -469,29 +958,40 @@ native.each([
 			});
 			return;
 		}
-		expect(runEdit("PostToolUse", "changed", { turn_id: "other-turn" }).context).toBe("");
-		expect(runEdit("PostToolUse", "changed", {}, 43).context).toBe("");
+		const hostedState = join(home, ".pharaoh", "fixture-handoff-hosted.json");
+		const readHosted = (): Record<string, { taskIds: string[] }> =>
+			JSON.parse(readFileSync(hostedState, "utf8"));
 		const retry = (plan: string, mode?: string) =>
 			runEdit("PostToolUse", "changed", {}, 42, plan, mode);
-		const failedConfirmation = retry("confirmation-unavailable");
-		expect(failedConfirmation).toEqual({ context: "", authorityRequests: 2 });
-		expect(retry("confirmation-revoked", "ready")).toEqual({
-			context: "",
-			authorityRequests: 2,
-			hostedRequests: [],
-		});
-		expect(summary()).toEqual(empty);
-		const unavailableMirror = retry("free", "mirror-offline");
-		expect(unavailableMirror.context).toMatch(/"status":"saved","pin":"[\w-]+"/);
-		expect(unavailableMirror.hostedRequests).toEqual(["mirror"]);
-		expect(unavailableMirror.authorityRequests).toBe(2);
-		const hostedState = join(home, ".pharaoh", "fixture-handoff-hosted.json");
-		expect(existsSync(hostedState)).toBe(false);
-		const { pin } = JSON.parse(unavailableMirror.context);
+		const saveInterrupted = () => {
+			if (continuingTask) {
+				const saved = JSON.parse(retry("free", "ready").context);
+				expect(saved.status).toBe("saved");
+				return saved.pin;
+			}
+			expect(runEdit("PostToolUse", "changed", { turn_id: "other-turn" }).context).toBe("");
+			expect(runEdit("PostToolUse", "changed", {}, 43).context).toBe("");
+			const failedConfirmation = retry("confirmation-unavailable");
+			expect(failedConfirmation).toEqual({ context: "", authorityRequests: 2 });
+			expect(retry("confirmation-revoked", "ready")).toEqual({
+				context: "",
+				authorityRequests: 2,
+				hostedRequests: [],
+			});
+			expect(summary()).toEqual(empty);
+			const unavailableMirror = retry("free", "mirror-offline");
+			expect(unavailableMirror.context).toMatch(/"status":"saved","pin":"[\w-]+"/);
+			expect(unavailableMirror.hostedRequests).toEqual(["mirror"]);
+			expect(unavailableMirror.authorityRequests).toBe(2);
+			expect(existsSync(hostedState)).toBe(false);
+			const { pin } = JSON.parse(unavailableMirror.context);
+			expect(runEdit("PostToolUse", "changed").context).toBe("");
+			expect(summary()).toEqual(localLock(1, pin));
+			return pin;
+		};
+		const pin = saveInterrupted();
 		const resumePin = `${resume} ${pin}`;
 		const openPin = () => JSON.parse(prompt(receiver, resumePin, "premium").context);
-		expect(runEdit("PostToolUse", "changed").context).toBe("");
-		expect(summary()).toEqual(localLock(1, pin));
 		event({ ...edit, hook_event_name: "Interrupt" });
 		if (delay) {
 			const fresh = prompt("fresh-premium", resume, "premium", "ready");
@@ -499,33 +999,32 @@ native.each([
 			expect(JSON.parse(fresh.context)).toMatchObject({ ...recoveredTask, pin });
 			return;
 		}
-		const replay = hosted();
-		expect(replay.hostedRequests).toEqual(["mirror", "count"]);
-		const locked = (count: number) => ({
-			...localLock(count, pin),
-			sources: { local: 1, hosted: count, overlap: 1 },
-		});
-		expect(JSON.parse(replay.context)).toEqual(locked(1));
-		const readHosted = (): Record<string, { taskIds: string[] }> =>
-			JSON.parse(readFileSync(hostedState, "utf8"));
-		const recorded = readHosted();
-		expect(Object.values(recorded)).toEqual([
-			{ sequence: 1, taskIds: [expect.stringMatching(/^[\w-]{32}$/)] },
-		]);
-		const otherInstallation = "z".repeat(32);
-		writeFileSync(
-			hostedState,
-			JSON.stringify({
-				...recorded,
-				[otherInstallation]: { sequence: 1, taskIds: ["y".repeat(32)] },
-			}),
-		);
-		const combined = hosted();
-		expect(combined.hostedRequests).toContain("count");
-		expect(JSON.parse(combined.context)).toEqual(locked(2));
-		writeFileSync(hostedState, JSON.stringify(recorded));
 		enableSibling();
-		if (access) {
+		if (!continuingTask) {
+			const replay = hosted();
+			expect(replay.hostedRequests).toEqual(["mirror", "count"]);
+			const locked = (count: number) => ({
+				...localLock(count, pin),
+				sources: { local: 1, hosted: count, overlap: 1 },
+			});
+			expect(JSON.parse(replay.context)).toEqual(locked(1));
+			const recorded = readHosted();
+			expect(Object.values(recorded)).toEqual([
+				{ sequence: 1, taskIds: [expect.stringMatching(/^[\w-]{32}$/)] },
+			]);
+			const otherInstallation = "z".repeat(32);
+			writeFileSync(
+				hostedState,
+				JSON.stringify({
+					...recorded,
+					[otherInstallation]: { sequence: 1, taskIds: ["y".repeat(32)] },
+				}),
+			);
+			const combined = hosted();
+			expect(combined.hostedRequests).toContain("count");
+			expect(JSON.parse(combined.context)).toEqual(locked(2));
+			writeFileSync(hostedState, JSON.stringify(recorded));
+
 			for (const plan of ["free", "expired-trial", "trial", "premium"]) {
 				const canOpen = plan === "premium" || plan === "trial";
 				const remote = atSibling(resume, "ready", plan);
@@ -545,13 +1044,13 @@ native.each([
 		const siblingSaved = JSON.parse(atSibling(siblingTask, "mirror-offline").context);
 		expect(siblingSaved).toMatchObject({ status: "saved", taskId: expect.any(String) });
 		expect(JSON.parse(atSibling("Pharaoh handoff off").context)).toEqual({ status: "disabled" });
-		const afterOff = hosted();
-		expect(afterOff.hostedRequests).toEqual(["mirror", "count"]);
-		expect(JSON.parse(afterOff.context)).toMatchObject(localLock(1, pin));
-		const hostedIds = Object.values(readHosted()).flatMap((manifest) => manifest.taskIds);
-		expect(hostedIds).not.toContain(siblingSaved.taskId);
+		if (!continuingTask) {
+			const afterOff = hosted();
+			expect(afterOff.hostedRequests).toEqual(["mirror", "count"]);
+			expect(JSON.parse(afterOff.context)).toMatchObject(localLock(1, pin));
+			const hostedIds = Object.values(readHosted()).flatMap((manifest) => manifest.taskIds);
+			expect(hostedIds).not.toContain(siblingSaved.taskId);
 
-		if (access) {
 			const preferenceFile = join(memoryClientRoot(home), "hook-preferences-v1.json");
 			for (const preference of [{ memory: false }, { capture: false }]) {
 				writeFileSync(
@@ -589,14 +1088,12 @@ native.each([
 				expect(JSON.parse(deniedDuringResume.context)).toEqual(revoked);
 				if (hostedMode) expect(deniedDuringResume.hostedRequests).toEqual([]);
 			}
-			const catalog = join(memoryClientRoot(home), "handoff-v1");
-			const key = readdirSync(catalog).find((name) => name.endsWith(".key"));
-			if (!key) throw new Error("Expected a synthetic Handoff checkpoint key");
-			chmodSync(join(catalog, key), 0o644);
+			const key = catalogFile(home, ".key");
+			chmodSync(key, 0o644);
 			try {
 				expect(openPin()).toEqual({ status: "invalidated" });
 			} finally {
-				chmodSync(join(catalog, key), 0o600);
+				chmodSync(key, 0o600);
 			}
 		}
 		const context = prompt(receiver, resume, "premium").context;
@@ -618,30 +1115,36 @@ native.each([
 			"fingerprint",
 		])
 			expect(context).not.toContain(excluded);
-		// After the refusal cases, the original task must still open intact.
-		if (access) return;
-		const done = prompt(receiver, `Pharaoh handoff done ${opened.pin}`, "free", "mirror-offline");
-		expect(JSON.parse(done.context).status).toBe("retired");
+		const withdrawal = prompt(
+			receiver,
+			`Pharaoh handoff withdraw ${opened.pin}`,
+			"free",
+			"mirror-offline",
+		);
+		expect(JSON.parse(withdrawal.context).status).toBe("retired");
 		expect(openPin()).toMatchObject({ status: "retired", count: 0 });
-		const staleHosted = hosted("mirror-offline");
-		expect(staleHosted.hostedRequests).toEqual(["mirror", "count"]);
-		expect(staleHosted.hostedCount).toBe(1);
-		expect(JSON.parse(staleHosted.context)).toEqual(empty);
-		const recoveredHosted = hosted();
-		expect(JSON.parse(recoveredHosted.context)).toMatchObject({
-			status: "missing",
-			count: 0,
-			sources: { local: 0, hosted: 0, overlap: 0 },
-		});
-		expect(Object.values(readHosted())).toEqual([{ sequence: 3, taskIds: [] }]);
-		expect(runEdit("PostToolUse", "changed").context).toBe("");
-		expect(summary()).toEqual(empty);
+		if (!continuingTask) {
+			const staleHosted = hosted("mirror-offline");
+			expect(staleHosted.hostedRequests).toEqual(["mirror", "count"]);
+			expect(staleHosted.hostedCount).toBe(1);
+			expect(JSON.parse(staleHosted.context)).toEqual(empty);
+			const recoveredHosted = hosted();
+			expect(JSON.parse(recoveredHosted.context)).toMatchObject({
+				status: "missing",
+				count: 0,
+				sources: { local: 0, hosted: 0, overlap: 0 },
+			});
+			expect(Object.values(readHosted())).toEqual([{ sequence: 3, taskIds: [] }]);
+			expect(runEdit("PostToolUse", "changed").context).toBe("");
+			expect(summary()).toEqual(empty);
+		} else expect(JSON.parse(hosted().context)).toMatchObject({ status: "missing", count: 0 });
 		// A replay can receive a new grant epoch for the same native turn. Its durable origin stays retired.
 		event({ ...edit, hook_event_name: "UserPromptSubmit", prompt: objective });
 		runEdit("PreToolUse", "replayed-turn");
 		write(3);
 		expect(runEdit("PostToolUse", "replayed-turn").context).toBe("");
 		expect(summary()).toEqual(empty);
+		if (!continuingTask) return;
 		prompt(sender, `${objective}\nNext action: Run the focused test.`);
 		const routes = ["app/(admin)/page.tsx", "app/users/[id]/page.tsx"];
 		for (const path of routes) mkdirSync(dirname(join(cwd, path)), { recursive: true });
@@ -667,7 +1170,7 @@ native.each([
 		const response = { ...nextTurn, tool_response: [success, ...additions].join("\n") };
 		const saved = runEdit("PostToolUse", "new-turn", response, 42, "free", "ready");
 		expect(JSON.parse(saved.context).status).toBe("saved");
-		const mixedContext = prompt(receiver, resume, "premium").context;
+		const mixedContext = inspect(receiver, resume, "premium");
 		const authored = JSON.parse(mixedContext);
 		expect(Object.values(readHosted())).toEqual([
 			expect.objectContaining({ taskIds: [authored.taskId] }),
@@ -704,6 +1207,7 @@ native.each([
 		write(6);
 		expect(runEdit("PostToolUse", "delayed-second", otherTurn).context).toBe("");
 		expect(summary()).toEqual(localLock(1, authored.pin));
+		const earlierDrafts = new Set(files("handoff-turn-"));
 		prompt(sender, "We need to add a made-up follow-up check.");
 		const beforeOff = { turn_id: `turn-${turn}` };
 		runEdit("PreToolUse", "before-off", beforeOff);
@@ -712,7 +1216,8 @@ native.each([
 			name,
 			bytes: readFileSync(join(root, name)),
 		}));
-		expect(staleDrafts).toHaveLength(1);
+		// Prior turns can retain independent edit evidence. This prompt owns one new draft.
+		expect(staleDrafts.filter(({ name }) => !earlierDrafts.has(name))).toHaveLength(1);
 		expect(prompt(receiver, "Pharaoh handoff off").context).toBe('{"status":"disabled"}');
 		expect(files("handoff-turn-")).toEqual([]);
 		prompt(receiver, "Pharaoh handoff setup");
@@ -759,8 +1264,8 @@ native.each([
 			}
 			event({ ...nativeTurn, hook_event_name: "Interrupt" });
 			for (const pin of [previous, revision]) {
-				const readback = prompt("fixture-pin-reader", `${resume} ${pin}`, "premium");
-				const recovered = JSON.parse(readback.context);
+				const readback = inspect("fixture-pin-reader", `${resume} ${pin}`, "premium");
+				const recovered = JSON.parse(readback);
 				expect(recovered).toMatchObject({
 					status: "opened",
 					pin,
@@ -777,4 +1282,421 @@ native.each([
 		}
 	},
 	40_000,
+);
+
+native(
+	"saves twice to each selected automatic task across fresh client sessions",
+	() => {
+		const {
+			home,
+			cwd,
+			send,
+			write,
+			editFile,
+			session: bindSession,
+		} = hookCheckout("linked", 15_000);
+		let value = 1;
+		let serial = 0;
+		function turn(session: string, client: string, prompt: string, tier?: string) {
+			const plan = tier ?? (client === "codex" ? "trial" : "premium");
+			const number = ++serial;
+			const native = { session_id: session, ...turnId(client, number) };
+			const codex = client === "codex";
+			const event = bindSession(native, { client, plan });
+			const opened = event(submission(prompt));
+			return {
+				context: opened.context,
+				read: () => reply(opened),
+				save(afterAdmission?: () => void, status: "saved" | "unsaved" = "saved", retryAck = false) {
+					const callId = `edit-turn-${number}`;
+					const edit = codex ? patchCall(callId) : editFile(callId, "target.ts", value);
+					const tool_response = codex ? success : { filePath: join(cwd, "target.ts") };
+					event(beforeEdit({ ...edit, tool_response }));
+					afterAdmission?.();
+					write("target.ts", `export function target() { return ${++value}; }\n`);
+					const completion = afterEdit(edit, tool_response);
+					let verifiedDraft: { path: string; bytes: Buffer } | undefined;
+					if (retryAck) {
+						const root = memoryClientRoot(home);
+						const drafts = memoryFiles(home, "handoff-turn-v2-").map((name) => join(root, name));
+						const before = drafts.map((path) => readFileSync(path));
+						send({ ...native, ...completion }, { client, plan: "confirmation-unavailable" });
+						const changed = drafts.filter(
+							(path, index) => !before[index].equals(readFileSync(path)),
+						);
+						expect(changed).toHaveLength(1);
+						verifiedDraft = { path: changed[0], bytes: readFileSync(changed[0]) };
+					}
+					const post = reply(event(completion));
+					if (verifiedDraft) {
+						writeFileSync(verifiedDraft.path, verifiedDraft.bytes);
+						expect(reply(event(completion))).toEqual(post);
+						expect(event(completion).context).toBe("");
+					}
+					expect(post.status).toBe(status);
+					if (status === "unsaved") expect(post.message).toContain("storage is full");
+					const hook_event_name = codex ? "Interrupt" : "StopFailure";
+					event({ hook_event_name, error: "rate_limit" });
+					return post.pin;
+				},
+			};
+		}
+		const sender = (i: number, prompt = `Fix the made-up target for sample ${i}.`) =>
+			turn(`sender-${i - 1}`, "codex", prompt);
+		const pins = Array.from({ length: 10 }, (_, i) => sender(i + 1).save());
+		const catalog = catalogFile(home);
+		const tasks = (): { id: string; revisions: { pin: string }[] }[] =>
+			JSON.parse(readFileSync(catalog, "utf8")).tasks;
+		const original = tasks();
+		for (const i of [2, 5, 8]) {
+			const task = original.find((task) => task.revisions[0].pin === pins[i - 1]);
+			if (!task) throw new Error(`Missing original task ${i}`);
+			let pin = pins[i - 1];
+			const taskId = task.id;
+			const current = () => tasks().find((t) => t.id === taskId);
+			const handback = (command: string, pin: string) => {
+				const restored = sender(i, command);
+				const opened = { status: "opened", taskId, pin, handbackCommand: expect.any(String) };
+				expect(restored.read()).toMatchObject(opened);
+				return restored;
+			};
+			for (const client of ["claude-code", "codex"]) {
+				const session = `receiver-${client}-task-${i}`;
+				const request = `${resume} ${pin}`;
+				const claude = client === "claude-code";
+				const first = i === 2 && claude;
+				const rejected = (session: string, plan?: string) =>
+					expect(turn(session, client, request, plan).read().status).toBe("unavailable");
+				if (first) {
+					const busy = join(memoryClientRoot(home), "handoff-drafts.lock");
+					mkdirSync(busy, { mode: 0o700 });
+					try {
+						rejected("failed-claimant");
+					} finally {
+						rmSync(busy, { recursive: true });
+					}
+					expect(current()).toEqual(task);
+					rejected("unconfirmed-claimant", "superseded-analysis");
+					expect(current()).toEqual(task);
+				}
+				let receiver = turn(session, client, request);
+				if (i === 5 && claude) {
+					const command = receiver.read().handbackCommand;
+					const returned = handback(command, pin);
+					receiver = turn(session, client, returned.read().handbackCommand);
+					expect(receiver.read().handbackCommand).not.toBe(command);
+					expect(sender(i, command).read()).not.toHaveProperty("handbackCommand");
+				}
+				if (claude) {
+					expect(sender(i).context).toContain("Another session holds the saved checkpoint");
+					expect(tasks()).toHaveLength(10);
+				}
+				expect(receiver.read()).toMatchObject({ taskId, pin, observedChanges: changes });
+				const edit = claude ? turn(session, client, "Please continue the saved task.") : receiver;
+				const checkLock = () => {
+					const competing = turn("competing-reader", "codex", request);
+					expect(competing.read()).toMatchObject({ ...readerLock(client), taskId, pin });
+				};
+				const successor = edit.save(checkLock, "saved", first);
+				const revisions = current()?.revisions;
+				const latest = revisions?.slice(0, 2).map((r) => r.pin);
+				expect(latest).toEqual([successor, pin]);
+				if (i === 8 && claude) {
+					const reopened = turn(session, client, `${resume} ${successor}`);
+					const command = reopened.read().handbackCommand;
+					expect(command).toEqual(expect.any(String));
+					// Release this claim by advancing the handed-back head before the next receiver.
+					pin = handback(command, successor).save();
+				} else pin = successor;
+			}
+		}
+		expect(tasks()).toHaveLength(10);
+		for (const task of original.filter(
+			(t) => ![2, 5, 8].some((i) => pins[i - 1] === t.revisions[0].pin),
+		))
+			expect(tasks().find((t) => t.id === task.id)).toEqual(task);
+		for (let i = 11; i <= 16; i++)
+			turn(`sender-${i}`, "codex", `Fix the made-up capacity sample ${i}.`).save();
+		const full = tasks();
+		expect(full).toHaveLength(16);
+		const overflow = turn("capacity-limit", "codex", "Fix the made-up seventeenth sample.");
+		overflow.save(undefined, "unsaved");
+		expect(tasks()).toEqual(full);
+	},
+	180_000,
+);
+
+it("rechecks a paused native callback after a different file advances its receipt", () => {
+	const turn = startDraft(temporaryHome(), "b".repeat(64), Date.now() + 300_000);
+	const initial = { taskId: "task", writerRef: "original-writer", pin: "P" };
+	const successor = { ...initial, pin: "Q" };
+	const final = { ...successor, pin: "R" };
+	const otherBefore = fingerprint("d", "other.ts");
+	const otherAfter = fingerprint("e", "other.ts");
+	turn.start(undefined, initial);
+	turn.observe("first", before);
+	turn.observe("paused", otherBefore);
+	const paused = turn.read().edits.find((edit: { call: string }) => edit.call === "paused");
+	expect(paused.expected).toEqual(initial);
+	expect(turn.verify("first", initial, after)).toBeTruthy();
+	turn.promote("first", initial, after, () => ({ ...successor, status: "saved" }));
+	const refreshed = turn.currentReceipt("paused", () => successor);
+	expect(refreshed.receipt.expected).toEqual(successor);
+	expect(turn.verify("paused", refreshed.receipt.expected, otherAfter)).toBeTruthy();
+	expect(
+		turn.promote("paused", successor, otherAfter, () => ({ ...final, status: "saved" })),
+	).toMatchObject(final);
+	expect(turn.read().edits).toEqual([]);
+	turn.observe("late", otherAfter);
+	expect(
+		turn.currentReceipt("late", () => ({ ...final, writerRef: "other-writer" })),
+	).toBeUndefined();
+	expect(turn.read().edits[0].conflicted).toBe(true);
+});
+
+native(
+	"settles only Claude's unchanged failed edit from the matching call, tool and grant",
+	() => {
+		const { home, cwd, write, catalog, claude, editFile } = hookCheckout();
+		const event = claude("failure-sender", "fixture-prompt");
+		event(submission("Fix the made-up target file."));
+		const path = join(cwd, "target.ts");
+		const edit = editFile("edit-success", "target.ts");
+		event(beforeEdit(edit));
+		write("target.ts", "export function target() { return 2; }\n");
+		const post = { hook_event_name: "PostToolUse", tool_response: { filePath: path } };
+		const { pin } = reply(event({ ...edit, ...post }));
+		expect(pin).toBeTruthy();
+		const failed = { ...edit, tool_use_id: "edit-missing-text" };
+		event(beforeEdit(failed));
+		const catalogPath = catalogFile(home);
+		const before = catalog();
+		expect(before.reservations).toHaveLength(1);
+		const failure = {
+			...failed,
+			hook_event_name: "PostToolUseFailure",
+			error: "String to replace not found in file.",
+			is_interrupt: false,
+		};
+		for (const mismatch of [
+			{ tool_use_id: "edit-other" },
+			{ tool_name: "Write" },
+			{ prompt_id: "another-prompt" },
+			{ session_id: "another-session" },
+			{ tool_input: { ...edit.tool_input, file_path: join(cwd, "other.ts") } },
+			{ error: "" },
+			{ tool_response: { success: true } },
+		]) {
+			expect(event({ ...failure, ...mismatch }).context).toBe("");
+			expect(catalog().reservations).toEqual(before.reservations);
+		}
+		const stale = structuredClone(before);
+		stale.reservations[0].grantRef = createHash("sha256").update("old grant").digest("hex");
+		writeFileSync(catalogPath, JSON.stringify(stale));
+		expect(event(failure).context).toBe("");
+		expect(catalog().reservations).toEqual(stale.reservations);
+		writeFileSync(catalogPath, JSON.stringify(before));
+		expect(event(failure).context).toBe("");
+		expect(catalog().reservations).toHaveLength(0);
+		expect(event(failure).context).toBe("");
+		expect(event({ ...failed, ...post }).context).toBe("");
+		expect(catalog().tasks).toEqual(before.tasks);
+
+		const receiver = { session_id: "failure-receiver", prompt_id: "receiver-prompt" };
+		const opened = event({ ...receiver, ...submission(`${resume} ${pin}`) });
+		expect(reply(opened)).toMatchObject({ status: "opened", pin });
+		const partial = { ...receiver, tool_use_id: "partial-edit" };
+		event(beforeEdit({ ...edit, ...partial }));
+		const reserved = catalog().reservations;
+		expect(reserved).toHaveLength(1);
+		write("target.ts", "export function target() { return 3; }\n");
+		expect(event({ ...failure, ...partial }).context).toBe("");
+		expect(catalog().reservations).toEqual(reserved);
+	},
+	30_000,
+);
+
+native(
+	"lists ten interrupted edits, prepares 2, 5 and 8, and permits Free removal through real adapters",
+	async () => {
+		const { home, cwd, analyzer, launcher, session, git, write, rateClock, nextTurn } =
+			hookCheckout("caller", 20_000);
+		let serial = 0;
+		const query = (args: string, plan: string) => {
+			const reader = session(
+				{ session_id: "catalog-reader", turn_id: `reader-${++serial}` },
+				{ plan },
+			);
+			const response = reader(submission("Pharaoh handoff tasks" + args));
+			expect(response.context).not.toContain("SENTINEL");
+			return reply(response);
+		};
+		const child = (pin: string) => `Pharaoh handoff child ${pin}\n`;
+		const parcel = (n: number) => `parcel-${n}.ts`;
+		const fixture = (n: number, parent?: string) => {
+			const path = parcel(n);
+			const event = session({ session_id: `sender-${n}`, turn_id: `write-${n}` });
+			write(path, "export const parcel = 1;\n");
+			const prefix = parent ? child(parent) : "";
+			const promptReply = event(submission(`${prefix}Fix the made-up SENTINEL parcel ${n}.`));
+			if (parent) expect(reply(promptReply)).toMatchObject({ status: "pending" });
+			return (attempt: number) => {
+				const call = patchCall(`save-${n}-${attempt}`, patch("fixture", path));
+				event(beforeEdit(call));
+				write(path, `export const parcel = ${attempt + 1};\n`);
+				return event(afterEdit(call, receipt(`M ${path}`)));
+			};
+		};
+		const invalid = session({ session_id: "invalid-parent", turn_id: "incorrect-pin" });
+		const missingParent = invalid(
+			submission(child("X".repeat(32)) + "Fix the made-up invalid parent."),
+		);
+		expect(reply(missingParent)).toMatchObject({ status: "unavailable" });
+		const pins: string[] = [];
+		for (let n = 1; n <= 10; n++) {
+			const post = fixture(n, n === 10 ? pins[8] : undefined)(1);
+			expect(post.context).toContain('"saved"');
+			pins.push(reply(post).pin);
+		}
+		const path = catalogFile(home);
+		const snapshot = () => readFileSync(path, "utf8");
+		const initial = snapshot();
+		expect(initial).not.toMatch(/SENTINEL|parcel-/);
+		let tier = "free";
+		let offline = false;
+		const mirrored: unknown[] = [];
+		const fetcher: typeof fetch = async (url, request) => {
+			if (String(url).endsWith("/authority"))
+				return Response.json({
+					actor: 42,
+					tenantId: "fixture-tenant",
+					installationId: 3,
+					githubRepoId: 7,
+					repoAccessEpoch: 1,
+					canOpen: tier === "trial" || tier === "premium",
+				});
+			expect(String(url)).toMatch(/\/mirror$/);
+			mirrored.push(JSON.parse(String(request?.body)));
+			return offline ? new Response(null, { status: 503 }) : Response.json({ status: "mirrored" });
+		};
+		const deps = {
+			analysis: { ...worktreeHookAnalysis, installedLocalAnalyzer: () => analyzer },
+			rateClock,
+			home,
+			cwd,
+			entry: launcher,
+			env: {},
+			viaLauncher: true,
+			fetcher,
+		};
+		const obtain = createHandoffCatalogAccess(deps);
+		// CLI and picker actions consume the same window as native prompt turns.
+		const access = () => {
+			nextTurn();
+			return obtain();
+		};
+		const cli = async (args: string[]) => {
+			nextTurn();
+			const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+			try {
+				const status = await runHandoffTaskCommand(["--client", "codex", ...args], deps);
+				const text = out.mock.calls.map((call) => call[0]).join("");
+				expect(text).not.toContain("SENTINEL");
+				return { text, status };
+			} finally {
+				out.mockRestore();
+			}
+		};
+		const free = query("", "free");
+		expect(free).toMatchObject({ status: "ok", counts: { ready: 10 }, canOpen: false });
+		expect(free.tasks).toBeUndefined();
+		expect((await cli(["list"])).text).not.toContain("parcel-");
+		await expect(createHandoffMoveAccess(deps)()).rejects.toThrow("Premium");
+		for (tier of ["trial", "premium"]) {
+			const page = query("", tier);
+			expect(page.status).toBe("ok");
+			const tasks: HandoffTaskSummary[] = page.tasks;
+			const selected = [2, 5, 8].map((n) => {
+				const task = tasks.find((t) => t.title.includes(parcel(n)));
+				if (!task) throw new Error(`Missing task for ${parcel(n)}`);
+				return task.pin;
+			});
+			expect(selected).toEqual([pins[1], pins[4], pins[7]]);
+			expect(query(" detail " + selected[0], tier).tasks[0].sourceClient).toBe("codex");
+			const commands = selected.map((pin) => `${resume} ${pin}`);
+			const args = ["select", "--version", page.version, "--", ...selected];
+			const chosen: HandoffTaskSummary[] = query(" " + args.join(" "), tier).tasks;
+			expect(chosen.map((t) => t.command)).toEqual(commands);
+			const detail = await cli(["detail", selected[0]]);
+			expect(detail.text).toContain("parcel-2.ts");
+			const output = await cli(args);
+			expect(output.text.split("\n").filter((line) => line.startsWith(resume + " "))).toEqual(
+				commands,
+			);
+			expect(snapshot()).toBe(initial);
+		}
+		const run = (request: Parameters<typeof runHandoffTasks>[0]) =>
+			runHandoffTasks(request, { access });
+		const list = () => run({ action: "list" });
+		const previous = await list();
+		// The last save was a child of task 9. The first visible root is 9, not 10.
+		const input = Object.assign(new PassThrough(), {
+			isTTY: true,
+			isRaw: false,
+			setRawMode: vi.fn(),
+		});
+		const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 20 });
+		output.resume();
+		const picked = pickHandoffTasks(previous, run, { input, output });
+		for (const name of ["space", "return"]) input.emit("keypress", name, { name });
+		expect((await picked)?.tasks?.map((t) => t.pin).sort()).toEqual(pins.slice(8).sort());
+		git("commit", "--allow-empty", "-m", "Advance made-up HEAD");
+		const sends = mirrored.length;
+		const stale = await run({ action: "select", version: previous.version, pins: [pins[0]] });
+		expect(stale.status).toBe("stale");
+		expect(mirrored).toHaveLength(sends);
+		const { taskScope } = await access();
+		const filler = [];
+		for (let i = 10; i < 16; i++) {
+			const receipt = saveHandoff(
+				taskScope,
+				{ sessionRef: String(i).padStart(64, "f"), cursor: 0, checkpoint: { madeUp: i } },
+				{ home },
+			);
+			if (receipt.status !== "saved") throw new Error("Expected a made-up slot.");
+			filler.push(receipt.pin);
+		}
+		const full = fixture(17);
+		const failure = full(1);
+		expect(failure.context).toContain("unsaved");
+		expect(JSON.parse(snapshot()).reservations).toEqual([]);
+		const all = await list();
+		expect(all.counts?.ready).toBe(16);
+		const archive = await run({ action: "archive", pins: filler, version: all.version });
+		expect(archive.status).toBe("ok");
+		const retried = full(2);
+		expect(retried.context).toContain('"saved"');
+		expect(JSON.parse(snapshot()).reservations).toEqual([]);
+		const recovered = await list();
+		expect(recovered.tasks?.filter((task) => task.title.includes("parcel-17.ts"))).toHaveLength(1);
+		tier = "free";
+		const fresh = query("", "free");
+		const deletion = " delete --version " + fresh.version;
+		const preview = query(deletion + " -- " + pins[0], "free");
+		expect(preview.status).toBe("confirm");
+		const confirm = `${deletion} --confirm ${preview.confirmation} -- ${pins[0]}`;
+		expect(query(confirm, "free").counts.ready).toBe(10);
+		const { version } = await list();
+		const remove = { action: "delete" as const, purge: true as const, version };
+		const { confirmation } = await run(remove);
+		offline = true;
+		expect((await run({ ...remove, confirmation })).counts?.ready).toBe(0);
+		const pending = mirrored.at(-1);
+		expect(pending).toMatchObject({ taskIds: [] });
+		offline = false;
+		expect((await cli(["list"])).status).toBe(0);
+		expect(mirrored.at(-1)).toEqual(pending);
+		expect(JSON.stringify(mirrored)).not.toMatch(/SENTINEL|parcel-|codex/);
+	},
+	180_000,
 );

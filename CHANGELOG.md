@@ -7,26 +7,163 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- With runtime analytics enrolled, Claude Code and Codex count the code searches an agent still runs after a Pharaoh answer: within its next five tool calls or ten minutes, before the next prompt or Pharaoh answer. Each search is sorted on your machine into test files, callers, literal text, code bodies, file reads or not a search, and each session sends only those counts per Pharaoh tool. Patterns, commands, paths and results stay on your machine. Nothing is sent after `--skip-runtime` or `--runtime-revoke`, and the server takes none until the public notice describes them.
-- Claude Code: the routing hook now also catches symbol searches made through the shell. A `grep -r`, `rg` or `git grep` for a code identifier over TypeScript, JavaScript or Python in a repo gets the same once-per-session pointer to the Pharaoh tool that answers it. Running the command again goes through. Text searches, greps on command output, logs and other files run untouched.
-- `install` and `--doctor` say when the Node that runs Claude Code's feed hook starts too slowly for parallel-agent notices. The hook has 150 ms from Node's own start, and a Node built without a startup snapshot (Homebrew's `node@22` is) spends much of that starting, so on a busy machine notices were skipped without a word. `install` adds one line naming that Node when it has no snapshot or takes 75 ms or more to start; while notices are on, `--doctor` says how long it takes to start, never its path.
-- After sign-in, setup prints one line on what Pharaoh keeps: "Structure only, never your code or prompts", with a link to the security page. If you share diagnostics, it says "Diagnostics on: shares short excerpts, which can include prompts or code" instead.
+## [0.3.131] - 2026-12-14 (prepared)
 
 ### Changed
-- Setup asks no questions about Pharaoh's own setup. It adds the Pharaoh-first line to your global `CLAUDE.md` and Codex `AGENTS.md`, and turns on the structural hints (a Pharaoh query when your agent greps for code; a note when an edited file differs from the mapped revision) in each client. Earlier the hints question came once per client. A no you gave to the line before still stands, through `--clean` and `--logout` too, and a line you removed stays removed. Hints you turned off stay off until you run setup with `--memory-hooks`. `--clean` removes the line; `--disable-memory-hooks` turns the hints off.
-- `install` writes each client's Pharaoh entry before it shows the sign-in code. If the sign-in times out or the terminal closes, every client still has Pharaoh, and its first tool call asks you to sign in. Running `install` again signs you in and adds the hooks. When the sign-in doesn't finish, the last lines name the connected clients and say what running it again adds. With `--server`, or beside a saved sign-in from another server, entries are still written only after sign-in, so a saved refresh token never goes to a server it didn't come from. A client whose first sign-in didn't finish names `--runtime-enable`, since the rerun no longer enrolls it in runtime analytics by default.
+- Updated `runtime/handoff-pending.mjs`, `runtime/handoff-picker.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `src/client-install.ts`.
+
+## [0.3.130] - 2026-12-14
+
+### Changed
+- Updated `runtime/handoff-manager.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff-workers.mjs`, `runtime/launcher-v1.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `runtime/runtime-hooks.d.mts`, `runtime/runtime-hooks.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/local/scope.ts`, `src/proxy-server.ts`, `src/update.ts`.
+
+## [0.3.129] - 2026-12-14
+
+### Changed
+- Updated `project-memory/handoff-store.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `runtime/handoff-manager.mjs`, `runtime/handoff-move-command.d.mts`, `runtime/handoff-move-command.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `runtime/handoff.d.mts`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`, `src/local-host.ts`, `src/handoff-tools.ts`.
+
+## [0.3.128] - 2026-12-14
+
+### Changed
+- Updated `project-memory/handoff-store.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`.
+
+## [0.3.127] - 2026-12-14
+
+### Changed
+- Updated `project-memory/handoff-store.d.mts`, `project-memory/handoff-store.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `runtime/handoff-manager.mjs`, `runtime/handoff-move-command.d.mts`, `runtime/handoff-move-command.mjs`, `runtime/handoff-tasks.d.mts`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `runtime/handoff.d.mts`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`, `runtime/runtime-hooks.d.mts`, `runtime/runtime-hooks.mjs`, `src/local-host.ts`, `src/handoff-tools.ts`.
+
+## [0.3.126] - 2026-12-13
+
+### Changed
+- Updated `src/doctor.ts`, `src/helpers.ts`, `src/install.ts`.
+
+## [0.3.125] - 2026-12-13
+
+### Changed
+- Updated `project-memory/install-scope.d.mts`, `project-memory/install-scope.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/proxy-server.ts`.
+
+## [0.3.124] - 2026-12-13
 
 ### Fixed
-- Project memory stays on in conversations that never saw local checkout facts. A conversation was locked out of memory recall, expand and capture whenever a word like "background" or "design" appeared in text Claude Code or another agent added (task notifications, reminders, a session brief's heading), and, on main since #2125, on every prompt that read recorded decisions. Now only a design cue that is actually shown locks the conversation, harness text never triggers one, and a refusal says why instead of blaming the worktree.
-- Claude Code: Project Memory's automatic capture works on a busy machine again. Its hooks had 3 seconds, and under load Claude Code cancelled them before they recorded the passing check, so no capture was ever offered. They now have 10 seconds; the other hooks keep 3.
-- A prompt that is only Claude Code's own text, such as a finished background task's notice, no longer reads project history. Each notice used to cost a request to Pharaoh and could add the same recorded decisions to the conversation again.
-- Claude Code's Global native context hooks run `"$HOME/.pharaoh/bin/pharaoh-hook"` like the other Pharaoh hooks, instead of this computer's Node and launcher paths. They carry no registration: the launcher adds the one each computer's own `install` saved, so a runtime it falls back to gets it too, and a computer that never installed the feed stays silent. A `~/.claude/settings.json` synced between computers no longer runs feed hooks that fail on the other one. `install` replaces the old absolute entries, including another computer's. Codex, Windows and Local installs keep their commands.
+- Signed updates keep trusted Codex hooks in their approved positions and leave removed diagnostics off.
+- After a Handoff chat stops, you can review the task in the terminal and recover it. The old session can't write to the new checkpoint.
+
+## [0.3.123] - 2026-12-13
+
+### Added
+- You can move a reviewed Handoff project between independent checkouts and return it to the original checkout.
+
+### Fixed
+- The Handoff terminal picker leaves waiting chats out of `All ready`.
+
+## [0.3.122] - 2026-12-13
+
+### Added
+- You can resume selected Handoff tasks in Codex or Claude Code. Each task runs in its own checkout.
+
+## [0.3.121] - 2026-12-13
+
+### Fixed
+- Codex can see saved changes on the first question while Pharaoh updates.
+
+## [0.3.120] - 2026-12-13
+
+### Added
+- Choose which private Handoff tasks to continue in chat or from the terminal.
+
+## [0.3.119] - 2026-12-13
+
+### Fixed
+- If a chat stops again after you resume a Handoff task, Pharaoh saves new progress to the task you selected.
+
+## [0.3.118] - 2026-12-12
+
+### Fixed
+- Handoff can save a coding request after a verified edit even if you didn't spell out the next step. When you resume, it suggests reviewing the saved changes and affected callers.
+
+## [0.3.117] - 2026-12-12
+
+### Fixed
+- Claude Code checks whether you installed Pharaoh for the project or for your account before looking up callers in saved files or using Project Memory.
+
+## [0.3.116] - 2026-12-12
+
+### Fixed
+- You can resume and move Handoff tasks during a Premium trial.
+- Handoff keeps your Git restrictions with the task. Repeating the consent command checks whether you still have access.
+- Signed updates repair both Claude Code and Codex when you've set up both clients.
+
+## [0.3.115] - 2026-12-12
+
+### Changed
+- Handoff saves progress by default after your first verified edit in an eligible checkout. Previous opt-outs still apply.
+
+## [0.3.114] - 2026-12-12
+
+### Fixed
+- Handoff keeps the task current through long turns and gives access checks more time to finish when you save or resume.
+
+## [0.3.113] - 2026-12-11
+
+### Added
+- You can move a Handoff task to another computer. Review the export, then import it into a matching checkout.
+
+## [0.3.112] - 2026-12-11
+
+### Added
+- To enable Handoff in a checkout, send `Pharaoh handoff setup` in Claude Code or Codex. Read the notice and send `Pharaoh handoff consent` in the same chat if you agree.
+- Handoff saves a private checkpoint after a verified edit. With Premium, send `Pharaoh handoff resume` in a new chat in the same client, checkout and branch.
+
+## [0.3.111] - 2026-12-11
+
+### Added
+- With local analyzer 0.1.21, `get_blast_radius` can list direct calls to a function in your saved files, one call per row.
+
+## [0.3.110] - 2026-12-11
+
+### Changed
+- If you connected before setup explained usage reporting, the next interactive install asks once whether to share basic usage. Answer no to keep reporting off.
+
+## [0.3.109] - 2026-12-11
+
+### Fixed
+- Local analyzer 0.1.20 no longer reports incomplete coverage for class calls it can trace through an explicit constructor.
+
+## [0.3.108] - 2026-12-11
+
+### Fixed
+- The feed hook retries until its deadline when another agent holds the lock. A brief delay could make you miss a notice.
+
+### Changed
+- Change review checks file metadata for dependency changes instead of hashing every file.
+- The package pins local analyzer 0.1.19. npm installs it as an optional dependency.
+
+## [0.3.107] - 2026-12-10
+
+### Changed
+- Local analyzer 0.1.18 reads the module name from CommonJS re-exports when tracing callers in saved files.
+
+## [0.3.106] - 2026-12-10
+
+### Added
+- Claude Code suggests a Pharaoh tool the first time you search for a code symbol with `grep -r`, `rg` or `git grep`. Repeating the search runs it.
+- `install` and `--doctor` warn when Node starts too slowly for Claude Code to receive notices from parallel agents.
+- Setup explains what Pharaoh keeps after sign-in and tells you when diagnostics can include code or prompts.
+- With runtime analytics on, Claude Code and Codex count searches after a Pharaoh answer for up to five tool calls or ten minutes. Search terms, paths and results stay on your machine.
+
+### Changed
+- By default, `install` adds Pharaoh to each client before showing the sign-in code. If sign-in times out, you can sign in on the first tool call. Run `install` again to add the hooks.
+- Setup adds Pharaoh guidance and structural hints to Claude Code and Codex without asking again. It respects previous opt-outs and leaves removed guidance out.
+- Local analysis uses a two-second deadline when a parser stalls. npm installs local analyzer 0.1.17 with this release.
+
+### Fixed
+- Project Memory gives Claude Code capture hooks 10 seconds to record a passing check on a busy machine, up from 3 seconds.
+- Text added by a client no longer turns off Project Memory. A background task notice by itself no longer reads project history.
+- Claude Code's global feed hooks use the launcher on each computer, so syncing settings no longer copies machine-specific commands.
 
 ### Removed
-- The package ships and installs no skills and no `/plan` or `/review` slash commands. The Claude Code plugin keeps the Grep routing hook; `--install-skills` refreshes it and OpenClaw's MCP entry.
-- The next install removes what earlier versions wrote, while it is provably unchanged: the plugin's skills, Codex skills in `~/.agents/skills/`, Claude personal skills, and slash commands whose bytes match the digest recorded when Pharaoh wrote them. Edited or unverifiable copies stay and setup names them. `--install-skills` removes each OpenClaw skill folder its manifest lists when the folder holds only the SKILL.md earlier versions rewrote on every install; a symlink, or a folder with anything else in it, stays and is named. A skill or command without Pharaoh's marker, a symlink, and a file Git tracks in a `--scope local` checkout are never touched.
-- `NOTICE`: the superpowers-derived skills it credited no longer ship.
+- The package drops skills, MCP prompts, `/plan`, `/review` and the skills' `NOTICE` file. The Claude Code plugin keeps the Grep routing hook.
+- Setup removes unchanged skills and commands that Pharaoh installed. It keeps edited or unverifiable files.
 
 ## [0.3.105] - 2026-12-06
 

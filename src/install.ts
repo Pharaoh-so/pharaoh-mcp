@@ -5,6 +5,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
+import type { CodexMemoryLaunch } from "../project-memory/setup.mjs";
 import {
 	nativeFeedDependencyState,
 	nativeFeedHookNode,
@@ -12,7 +13,7 @@ import {
 	syncNativeFeedHooks,
 } from "../runtime/feed-hooks.mjs";
 import { classifyFeedProfile } from "../runtime/feed-profiles.mjs";
-import { LAUNCHER_NAME } from "../runtime/launcher-v1.mjs";
+import { LAUNCHER_NAME, selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
 import {
 	automaticRuntimeIntent,
 	disableRuntime,
@@ -53,6 +54,7 @@ import {
 	abortOnEnter,
 	askYesNo,
 	DEFAULT_SERVER,
+	handoffGuidance,
 	INSTALL_COMMAND,
 	NPX_COMMAND,
 	type Progress,
@@ -501,6 +503,7 @@ export interface InstallOptions {
 		note: (...lines: string[]) => void,
 		scope: InstallScope,
 		portable: boolean,
+		codexLaunch?: CodexMemoryLaunch,
 	) => Promise<void>;
 	/** Optional, separately consented guidance for a managed Global pilot connection. */
 	offerNativeDelegation?: (
@@ -757,7 +760,15 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 	);
 	const codingClients = codingClientsOf(outcomes);
 	const portable = portableHooks(plan, launcher, configuredLaunch.command, codingClients);
-	const extras = await runAfterConfigure(plan, credentials, codingClients, portable.ready);
+	const extras = await runAfterConfigure(
+		plan,
+		credentials,
+		codingClients,
+		portable.ready,
+		launch,
+		configuredLaunch,
+		launcher,
+	);
 	const run: ConnectedInstall = {
 		...plan,
 		ui,
@@ -1101,19 +1112,42 @@ function reportSlowHookNode({
 
 /** The caller's optional client setup: its notes, and whether it failed (a nonzero exit). */
 async function runAfterConfigure(
-	{ options, scope }: InstallPlan,
+	{ options, scope, dependencies }: InstallPlan,
 	credentials: Credentials,
 	codingClients: ClientId[],
 	portable: boolean,
+	launch: LaunchConfig,
+	runningLaunch: LaunchConfig,
+	launcher: string | null,
 ): Promise<{ notes: string[]; extrasFailed: boolean }> {
 	const notes: string[] = [];
 	try {
+		const codexLaunch: CodexMemoryLaunch | undefined =
+			launcher && scope.kind === "global" && codingClients.includes("codex")
+				? {
+						node: runningLaunch.command,
+						launcher,
+						entry: launch.args[0],
+						selectVersion,
+						stagedReleaseVerified,
+						registered: (minimumVersion) =>
+							dependencies
+								.verifiedRuntimeClients({
+									scope,
+									runningLaunch,
+									requireWorktreeHooks: true,
+									requiredProxy: { server: options.server, minimumVersion },
+								})
+								.includes("codex"),
+					}
+				: undefined;
 		await options.afterConfigure?.(
 			credentials,
 			codingClients,
 			(...lines) => notes.push(...lines),
 			scope,
 			portable,
+			...(codexLaunch ? [codexLaunch] : []),
 		);
 		return { notes, extrasFailed: false };
 	} catch {
@@ -1464,6 +1498,7 @@ async function attachRuntimeAnalytics(run: ConnectedInstall): Promise<void> {
 function writeSummary({
 	options,
 	dependencies,
+	codingClients,
 	outcomes,
 	notes,
 	targets,
@@ -1480,6 +1515,8 @@ function writeSummary({
 		codexHookUntrusted(dirname(codex.path))
 	)
 		write("! Codex: trust the Pharaoh hook in /hooks");
+	// Registration alone skips project memory setup. The CLI supplies afterConfigure.
+	if (options.afterConfigure && codingClients.length) write(...handoffGuidance());
 	// Always print once for editors install does not auto-write (VS Code, Windsurf, …).
 	write(`Other MCP clients: ${remoteMcpUrl(options.server)}`);
 	return connected;

@@ -41,7 +41,7 @@ export function installHandoffFixture(home: string, machine?: "source" | "destin
 }
 
 /** Same made-up repo for a first edit in a linked tree or a later edit in the main checkout. */
-export function checkoutFixture(home: string, mode: "linked" | "caller") {
+export function checkoutFixture(home: string, mode: "linked" | "caller", turnSpacingMs = 0) {
 	const { analyzer, run } = handoffHookFixture(home);
 	const launcher = installHandoffFixture(home);
 	const sibling = join(home, "checkout");
@@ -64,7 +64,22 @@ export function checkoutFixture(home: string, mode: "linked" | "caller") {
 	}
 	const headA = git("rev-parse", "HEAD");
 	const defaults = { client: "codex", actor: 42, plan: "free", launcher };
-	const send = (input: object, options: object) =>
-		run({ ...defaults, ...options, input: { cwd, ...input } });
-	return { analyzer, launcher, sibling, cwd, git, write, headA, send };
+	// Compress the inter-turn pauses of long sessions without advancing a
+	// single hook's deadline, ownership clock, or the interval between edits.
+	let rateOffset = 0;
+	const turns = new Set<string>();
+	const rateClock = turnSpacingMs ? () => Date.now() + rateOffset : undefined;
+	const nextTurn = () => {
+		rateOffset += turnSpacingMs;
+	};
+	const send = (input: object, options: object) => {
+		const event = input as Record<string, unknown>;
+		if (turnSpacingMs && event.hook_event_name === "UserPromptSubmit") {
+			const turn = JSON.stringify([event.session_id, event.turn_id ?? event.prompt]);
+			if (!turns.has(turn)) nextTurn();
+			turns.add(turn);
+		}
+		return run({ ...defaults, ...options, rateOffset, input: { cwd, ...input } });
+	};
+	return { analyzer, launcher, sibling, cwd, git, write, headA, send, rateClock, nextTurn };
 }
