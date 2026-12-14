@@ -472,12 +472,20 @@ function expectSingleSave(catalog: ReturnType<typeof hookCheckout>["catalog"]) {
 	expect(catalog().tasks[0].revisions).toHaveLength(1);
 }
 
-native.each([
+const privacyPrompts = [
 	["Debug the parser. Please avoid saving this conversation.", false],
 	["Debug the parser. Do not save this conversation.", false],
 	["Debug the parser. Avoid saving this field in the database.", true],
 	["Debug the parser.", true],
 	["Build a parser. Stop saving this conversation.", false],
+	["Build a parser. Do not save this turn.", false],
+	["Build a parser. Avoid recording the contents of the current turn.", false],
+	["Build a parser. Do not save this turn ID.", true],
+	["Build a parser. Do not save the turn’s ID.", true],
+	["Build a parser. Do not save the turn's ID.", true],
+	["Build a parser. Do not save the turn’s ID. Do not save this turn.", false],
+	["Build a parser. Do not save the turn's ID. Do not save this turn.", false],
+	["Build a parser. Do not save the turn field.", true],
 	[
 		"Build a parser. Stop saving the field in the database, and do not save anything from this turn.",
 		false,
@@ -485,35 +493,44 @@ native.each([
 	["Build a parser. Stop saving this field in the database.", true],
 	["Build a parser. Do not stop saving this conversation.", true],
 	["Build a parser.", true],
-] as const)(
-	"screens the entire automatic prompt before drafting (%s)",
-	(prompt, capture) => {
-		const { home, session, write, catalog: readCatalog } = hookCheckout();
-		const identity = { session_id: "privacy-fixture", turn_id: "privacy-turn" };
-		const event = session(identity, { plan: "trial", hostedMode: "ready" });
-		const drafts = () => memoryFiles(home);
-		const started = event(submission(prompt));
-		const before = drafts();
-		const edit = patchCall("privacy-edit");
-		const pre = event(beforeEdit(edit));
-		write("target.ts", "export const changed = true;\n");
-		const post = event(afterEdit(edit, success));
-		expect(before).toHaveLength(capture ? 1 : 0);
-		expect(drafts()).toHaveLength(capture ? 1 : 0);
+] as const;
+native.each(
+	["codex", "claude-code"].flatMap((client) =>
+		privacyPrompts.map(([prompt, capture]) => ({ client, prompt, capture })),
+	),
+)(
+	"screens the entire automatic prompt before drafting ($client, $prompt)",
+	({ client, prompt, capture }) => {
+		const { home, cwd, session, write, editFile, catalog } = hookCheckout();
+		const identity = { session_id: "privacy-fixture", ...turnId(client, 1) };
+		const event = session(identity, { client, plan: "trial", hostedMode: "ready" });
 		const directory = join(memoryClientRoot(home), "handoff-v1");
-		const exists =
-			existsSync(directory) && readdirSync(directory).some((name) => name.endsWith(".json"));
-		const catalog = exists ? readCatalog() : {};
-		expect(catalog.tasks ?? []).toHaveLength(capture ? 1 : 0);
-		expect(catalog.reservations ?? []).toEqual([]);
+		const observe = (input: object, stage: "prompt" | "pre" | "post") => {
+			const result = event(input);
+			expect(result.hostedRequests).toBeInstanceOf(Array);
+			if (!capture) expect(result.hostedRequests).not.toContain("mirror");
+			expect(memoryFiles(home)).toHaveLength(capture ? 1 : 0);
+			const exists =
+				existsSync(directory) && readdirSync(directory).some((name) => name.endsWith(".json"));
+			const state = exists ? catalog() : {};
+			expect(state.tasks ?? []).toHaveLength(capture && stage === "post" ? 1 : 0);
+			expect(state.reservations ?? []).toHaveLength(capture && stage === "pre" ? 1 : 0);
+			return result;
+		};
+		observe(submission(prompt), "prompt");
+		const codex = client === "codex";
+		const edit = codex ? patchCall("privacy-edit") : editFile("privacy-edit", "target.ts");
+		observe(beforeEdit(edit), "pre");
+		write("target.ts", "export function target() { return 2; }\n");
+		const response = codex ? success : { filePath: join(cwd, "target.ts") };
+		const post = observe(afterEdit(edit, response), "post");
 		if (capture) {
-			expect(catalog.tasks[0].revisions).toHaveLength(1);
+			expectSingleSave(catalog);
 			expect(reply(post).status).toBe("saved");
+			expect(post.hostedRequests).toEqual(["mirror"]);
 		} else {
 			expect(screen(prompt.split(".")[0] + ".", prompt)).toBeUndefined();
 			expect(post.context).toBe("");
-			for (const result of [started, pre, post])
-				expect(result.hostedRequests).not.toContain("mirror");
 		}
 	},
 	20000,

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
-import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { constants, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { lstat, open, readlink, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -133,6 +133,7 @@ async function runClaimedWorker(assignment, service, signal, launch) {
 	)
 		throw new Error("unverified native client");
 	const channel = await service.openLaunchChannel(assignment);
+	let staged;
 	try {
 		if (
 			!channel?.environment ||
@@ -150,12 +151,16 @@ async function runClaimedWorker(assignment, service, signal, launch) {
 		// An obsolete preflight must never replace a later launch's locator.
 		// Only the winner of the durable admission may publish the binding.
 		await installation.bind?.();
+		if (installation.currentExecutable)
+			staged = await privateAppLaunch(executable, installation.currentExecutable);
+		const program = staged?.path ?? executable;
 		// Recheck both independently pinned trees after the last asynchronous gate.
 		if (!(await matchingHandoffCheckout(assignment))) throw new Error("isolated checkout mismatch");
 		signal.throwIfAborted();
 		if (assignment.destinationIdentity && directoryIdentity(cwd) !== assignment.destinationIdentity)
 			throw new Error("assigned checkout replaced");
-		const child = spawn(executable, args, {
+		staged?.verify();
+		const child = spawn(program, args, {
 			cwd,
 			shell: false,
 			signal,
@@ -184,7 +189,7 @@ async function runClaimedWorker(assignment, service, signal, launch) {
 			child.once("error", (error) => {
 				// Aborting requests SIGTERM. An observed exit proves this child stopped.
 				if (error.name === "AbortError") return;
-				if (!spawned && child.pid === undefined && error.syscall === `spawn ${executable}`) {
+				if (!spawned && child.pid === undefined && error.syscall === `spawn ${program}`) {
 					launch.beforeSpawn = true;
 					signal.removeEventListener("abort", finishStop);
 					clearTimeout(killTimer);
@@ -217,7 +222,11 @@ async function runClaimedWorker(assignment, service, signal, launch) {
 		await service.recordExit(assignment, result, { coverage: "partial" });
 		if (failed) throw new Error("unverified native startup");
 	} finally {
-		await channel.close();
+		try {
+			staged?.remove();
+		} finally {
+			await channel.close();
+		}
 	}
 }
 
@@ -569,11 +578,39 @@ function nativeEnvironment() {
 	};
 }
 
+function trustedEntry(info) {
+	return !(Number(info.mode) & 0o022) && [0, process.getuid?.()].includes(Number(info.uid));
+}
+
+// A writable parent can replace the entry below it, even a private directory.
+function trustedDirectories(directory, anchor, macApp = false) {
+	if (!isAbsolute(anchor) || realpathSync(anchor) !== anchor) return false;
+	for (let path = directory; ; path = dirname(path)) {
+		const parent = statSync(path);
+		// macOS lets system administrators install apps here. Only the system
+		// Applications directory can have that mode, never the app or its contents.
+		const systemApplications =
+			macApp &&
+			path === "/Applications" &&
+			parent.uid === 0 &&
+			parent.gid === 80 &&
+			(parent.mode & 0o7777) === 0o775;
+		if (!parent.isDirectory() || !(systemApplications || trustedEntry(parent))) return false;
+		if (path === anchor) return true;
+		if (path === dirname(path)) return false;
+	}
+}
+
+function trustedExecutable(executable, anchor, macApp = false) {
+	const file = statSync(executable, { bigint: true });
+	if (!file.isFile() || !(Number(file.mode) & 0o111) || !trustedEntry(file)) return false;
+	return trustedDirectories(dirname(executable), anchor, macApp) && file;
+}
+
 export function standaloneCodexExecutable(home, platform = process.platform, arch = process.arch) {
 	const root = join(home, ".codex/packages/standalone/releases");
 	const command = join(home, ".local/bin/codex");
 	try {
-		if (!isAbsolute(home) || realpathSync(home) !== home) return;
 		const executable = realpathSync(command);
 		const release = dirname(dirname(executable));
 		const target =
@@ -586,46 +623,93 @@ export function standaloneCodexExecutable(home, platform = process.platform, arc
 			target[2] !== { arm64: "aarch64", x64: "x86_64" }[arch] ||
 			(platform !== "darwin" && platform !== "linux") ||
 			(target[3] === "apple-darwin") !== (platform === "darwin") ||
-			executable !== join(release, "bin", "codex")
+			executable !== join(release, "bin", "codex") ||
+			!trustedExecutable(executable, home)
 		)
 			return;
-		const info = statSync(executable);
-		if (
-			!info.isFile() ||
-			!(info.mode & 0o111) ||
-			info.mode & 0o022 ||
-			![0, process.getuid?.()].includes(info.uid)
-		)
-			return;
-		for (let path = dirname(executable); path !== home; path = dirname(path)) {
-			const parent = statSync(path);
-			if (parent.mode & 0o022 || ![0, process.getuid?.()].includes(parent.uid)) return;
-		}
 		return { binDirectory: dirname(command), verifiedExecutable: executable };
 	} catch {}
 }
 
-function nativeExecutable(client) {
+// Staging always checks the entire canonical path, including the parents
+// of the user's home. The system Applications exception is source-only.
+function verifyStagingDirectory(home, directory = home) {
+	const uid = process.getuid();
+	if (
+		!isAbsolute(home) ||
+		realpathSync(directory) !== directory ||
+		statSync(home).uid !== uid ||
+		!trustedDirectories(directory, sep)
+	)
+		throw new Error("unverified native client");
+	if (directory !== home) {
+		const stage = statSync(directory);
+		if (stage.uid !== uid || stage.mode & 0o077) throw new Error("unverified native client");
+	}
+}
+
+// /Applications can change after any pathname check. Copy only from the
+// verified open file and give spawn a path beneath a private, trusted parent.
+async function privateAppLaunch(executable, current) {
+	const home = homedir();
+	verifyStagingDirectory(home);
+	const directory = mkdtempSync(join(home, ".pharaoh-worker-"));
+	const path = join(directory, "codex");
+	const remove = () => rmSync(directory, { recursive: true, force: true });
+	try {
+		const source = await open(
+			executable,
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+		try {
+			const file = await source.stat({ bigint: true });
+			if (!file.isFile() || !current(file)) throw new Error("unverified native client");
+			const bytes = source.createReadStream({ autoClose: false, end: Number(file.size) - 1 });
+			await writeFile(path, bytes, { flag: "wx", mode: 0o500 });
+			if (!current(await source.stat({ bigint: true })))
+				throw new Error("unverified native client");
+			const verify = () => {
+				verifyStagingDirectory(home, directory);
+				const copy = lstatSync(path, { bigint: true });
+				if (
+					!copy.isFile() ||
+					copy.uid !== BigInt(process.getuid()) ||
+					(copy.mode & 0o777n) !== 0o500n ||
+					copy.size !== file.size
+				)
+					throw new Error("unverified native client");
+			};
+			verify();
+			return { path, remove, verify };
+		} finally {
+			await source.close();
+		}
+	} catch (error) {
+		remove();
+		throw error;
+	}
+}
+
+export function nativeExecutable(client, platform = process.platform) {
 	const home = homedir();
 	const nodeBin = dirname(process.execPath);
 	if (client === "codex") {
-		const standalone = standaloneCodexExecutable(home);
+		const standalone = standaloneCodexExecutable(home, platform);
 		if (standalone) return standalone;
 	}
+	const app = "/Applications/Codex.app/Contents/Resources/codex";
 	const candidates =
 		client === "codex"
 			? [
-					[
-						"/Applications/Codex.app/Contents/Resources/codex",
-						"/Applications/Codex.app/Contents/Resources/codex",
-					],
+					[app, app, sep],
 					[
 						join(nodeBin, "codex"),
 						join(dirname(nodeBin), "lib/node_modules/@openai/codex/bin/codex.js"),
+						nodeBin.startsWith(home + sep) ? home : sep,
 					],
 				]
-			: [[join(home, ".local/bin/claude"), join(home, ".local/share/claude/versions")]];
-	for (const [command, expected] of candidates) {
+			: [[join(home, ".local/bin/claude"), join(home, ".local/share/claude/versions"), home]];
+	for (const [command, expected, anchor] of candidates) {
 		try {
 			const executable = realpathSync(command);
 			if (
@@ -635,15 +719,18 @@ function nativeExecutable(client) {
 					: executable !== expected
 			)
 				continue;
-			const stat = statSync(executable);
-			if (
-				!stat.isFile() ||
-				!(stat.mode & 0o111) ||
-				stat.mode & 0o022 ||
-				![0, process.getuid?.()].includes(stat.uid)
-			)
-				continue;
-			return { binDirectory: dirname(command), verifiedExecutable: executable };
+			const macApp = platform === "darwin" && command === app;
+			const file = trustedExecutable(executable, anchor, macApp);
+			if (!file) continue;
+			const installation = { binDirectory: dirname(command), verifiedExecutable: executable };
+			if (!macApp) return installation;
+			const sameFile = (other) =>
+				other && other.dev === file.dev && other.ino === file.ino && other.ctimeNs === file.ctimeNs;
+			installation.currentExecutable = (opened = file) =>
+				sameFile(opened) &&
+				realpathSync(command) === executable &&
+				sameFile(trustedExecutable(executable, anchor, macApp));
+			return installation;
 		} catch {}
 	}
 }

@@ -44,7 +44,7 @@ const READ_ONLY = [
 const RETENTION_DIRECTIVE =
 	/\b(?:(?:do\s+not|don['’]t|never)\s+(?:ever\s+)?(?:save|record|remember|capture|store|persist|retain|log)|(?:avoid|(?<!\b(?:not|don['’]t|never)\s+(?:ever\s+)?)stop)\s+(?:saving|recording|remembering|capturing|storing|persisting|retaining|logging))\b/i;
 const PRIVATE_OBJECT =
-	/\b(?:tasks?|prompts?|requests?|chats?|sessions?|conversations?|discussions?|exchanges?|transcripts?|work|details?|messages?|history|context|handoff|memory)\b/g;
+	/\b(?:tasks?|prompts?|requests?|chats?|sessions?|conversations?|turns?|discussions?|exchanges?|transcripts?|work|details?|messages?|history|context|handoff|memory)\b/g;
 
 // A retention request can name the conversation deep inside the object,
 // e.g. "a copy of the contents of this conversation". Check the whole
@@ -54,7 +54,7 @@ function namesPrivateObject(phrase) {
 		const suffix = phrase.slice(noun.index + noun[0].length);
 		// In "session ID" and "message field" the noun describes an application
 		// attribute. Keep looking for a separate instruction about the chat.
-		if (/^[ -](?:ids?|keys?|fields?|columns?|attributes?)\b/.test(suffix)) continue;
+		if (/^(?:['’]s)?[ -](?:ids?|keys?|fields?|columns?|attributes?)\b/.test(suffix)) continue;
 		return true;
 	}
 	return false;
