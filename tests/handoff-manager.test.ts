@@ -13,6 +13,7 @@ import {
 	recordHandoffEvent,
 	recordHandoffSupervisorFailure,
 	runHandoffManager,
+	runInstalledHandoffManager,
 	selectHandoffTasks,
 } from "../runtime/handoff-manager.mjs";
 
@@ -79,23 +80,36 @@ function fixture() {
 	};
 	return { state, catalog, grant, deps, starts };
 }
+type Fixture = ReturnType<typeof fixture>;
+function competingGrant(grant: Fixture["grant"], sameTask: boolean) {
+	const first = grant.selection[0];
+	const second = sameTask ? { destination: join(first.destination, "other") } : { id: "birch" };
+	return { ...grant, runId: "second", selection: [{ ...first, ...second }] };
+}
+
+function writerEvents(
+	{ state, catalog, grant, starts }: Pick<Fixture, "state" | "catalog" | "grant" | "starts">,
+	defaults: object,
+) {
+	const { id: taskId, destination, generation, pin } = grant.selection[0];
+	const base = {
+		launchId: starts[0],
+		taskId,
+		destination,
+		generation,
+		pin,
+		session: "fictional-session",
+		...defaults,
+	};
+	return (kind: string, more: object = {}) =>
+		recordHandoffEvent(state, catalog, { kind, ...base, ...more });
+}
 it.each([
 	"task",
 	"destination",
 ])("allows one start when separate requests race on %s", async (conflict) => {
 	const { grant, deps, starts } = fixture();
-	const other = {
-		...grant,
-		runId: "second",
-		selection: [
-			{
-				...grant.selection[0],
-				...(conflict === "task"
-					? { destination: join(grant.selection[0].destination, "other") }
-					: { id: "birch" }),
-			},
-		],
-	};
+	const other = competingGrant(grant, conflict === "task");
 	const replies = await Promise.allSettled([
 		runHandoffManager(grant, deps),
 		runHandoffManager(other, deps),
@@ -108,19 +122,10 @@ it("keeps uncertain ownership across pause, exit and recovery", async () => {
 	await runHandoffManager(grant, deps);
 	await runHandoffManager({ ...grant, action: "recover" }, deps);
 	expect(starts).toHaveLength(1);
-	const event = (kind: string) =>
-		recordHandoffEvent(state, catalog, {
-			kind,
-			launchId: starts[0],
-			taskId: grant.selection[0].id,
-			destination: grant.selection[0].destination,
-			generation: 1,
-			session: "fictional-session",
-			pin: grant.selection[0].pin,
-			operationId: "first-edit",
-			digest: "edit",
-			receipt: "saved",
-		});
+	const event = writerEvents(
+		{ state, catalog, grant, starts },
+		{ operationId: "first-edit", digest: "edit", receipt: "saved" },
+	);
 	event("bind");
 	event("opened");
 	event("admit");
@@ -142,6 +147,107 @@ function leaves(grant: ReturnType<typeof fixture>["grant"], length: number) {
 		destination: join(first.destination, String(i)),
 	}));
 }
+
+it("keeps ten batch reservations queued until the worker budget can cover a launch", async () => {
+	const { grant, deps, starts, state, catalog } = fixture();
+	const batch = { ...grant, selection: leaves(grant, 10), batch: { input: { op: "start" } } };
+	let ready = false;
+	const reserve = vi.fn(() => ready);
+	const scheduled = { ...deps, window: { reserve } };
+	const deferred = await runHandoffManager(batch, scheduled);
+	expect(starts).toEqual([]);
+	expect(deferred.assignments.every((a) => a.phase === "reserved")).toBe(true);
+	ready = true;
+	const recover = { ...batch, action: "recover" };
+	const wakes: string[] = [];
+	const pending = {
+		...scheduled,
+		wake: async (_id: string, launch: string) => {
+			wakes.push(launch);
+		},
+	};
+	await runHandoffManager(recover, pending);
+	await runHandoffManager(recover, pending);
+	expect(wakes).toEqual([deferred.assignments[0].launchId]);
+	await deps.wake(grant.runId, wakes[0]);
+	await runHandoffManager(recover, scheduled);
+	expect(starts).toEqual(wakes);
+	expect(claimHandoffWorker(state, catalog, deferred.assignments[1].launchId)).toBeUndefined();
+});
+
+it("keeps the same writer through two transient pre-spawn windows, never replays an uncertain spawn", async () => {
+	const { grant, state, catalog, deps } = fixture();
+	const observed = { ...catalog, supervisorAuthorized: () => true };
+	const batch = { ...grant, batch: { input: { op: "start" } } };
+	const launches: string[] = [];
+	const admitted: string[] = [];
+	const runtime = {
+		...deps,
+		window: { reserve: () => true },
+		transact: (op: (s: typeof state, c: typeof observed) => unknown) => op(state, observed),
+		wake: async (_run: string, id: string) => {
+			launches.push(id);
+			const supervisor = createHandoffSupervisorService(id, runtime);
+			const assignment = await supervisor.claim();
+			expect(assignment).toBeDefined();
+			const transient = Object.assign(new Error("busy"), { status: 503 });
+			if (launches.length < 3) {
+				await supervisor.recordFailure(assignment, true, transient);
+				return;
+			}
+			expect(await supervisor.admitSpawn()).toBe(true);
+			admitted.push(id);
+			await supervisor.recordFailure(assignment, false, transient);
+		},
+	};
+	await runHandoffManager(batch, runtime);
+	const recover = { ...batch, action: "recover" };
+	await runHandoffManager(recover, runtime);
+	await runHandoffManager(recover, runtime);
+	const result = await runHandoffManager(recover, runtime);
+	expect(launches).toHaveLength(3);
+	expect(new Set(launches).size).toBe(1);
+	expect(admitted).toEqual([launches[0]]);
+	expect(result.assignments[0]).toMatchObject({
+		spawnAdmitted: true,
+		failure: "supervision_uncertain",
+	});
+	expect(result.assignments[0].released).toBeFalsy();
+});
+
+it.each([
+	"revoked",
+	"cancelled",
+])("checks for %s access after waiting and before revealing work", async (reason) => {
+	let budget = 60000;
+	const access = vi.fn(async () => {
+		throw new Error(reason);
+	});
+	const wake = vi.fn();
+	const wait = vi.fn(async () => {});
+	const current = vi.fn(() => true);
+	const services = {
+		access,
+		wake,
+		preflight: vi.fn(),
+		nativeSessionRef: "a".repeat(64),
+		window: { delay: () => budget, wait },
+		current,
+	};
+	const request = { action: "batch", op: "wait", grant: "w".repeat(32) } as const;
+	const cooling = await runInstalledHandoffManager(request, services);
+	expect(cooling.status).toBe("waiting");
+	expect(cooling.tasks).toBeUndefined();
+	expect(access).not.toHaveBeenCalled();
+	wait.mockImplementationOnce(async () => {
+		budget = 0;
+		if (reason === "cancelled") current.mockReturnValue(false);
+	});
+	const result = await runInstalledHandoffManager(request, services);
+	expect(result.tasks).toBeUndefined();
+	expect(wake).not.toHaveBeenCalled();
+	expect(access).toHaveBeenCalledTimes(reason === "revoked" ? 1 : 0);
+});
 
 it("recovers after four starts and leaves a fifth queued", async () => {
 	const { grant, deps, starts } = fixture();
@@ -269,16 +375,7 @@ it.each([
 		} catch(error){if(error.message!=="assignment conflict")throw error;}
 	`,
 	);
-	const second = {
-		...grant,
-		runId: "second",
-		selection: [
-			{
-				...grant.selection[0],
-				...(conflict === "origin" ? { destination: join(root, "birch") } : { id: "birch" }),
-			},
-		],
-	};
+	const second = competingGrant(grant, conflict === "origin");
 	await Promise.all(
 		[grant, second].map((request) =>
 			execute(process.execPath, [script, root, ledger, starts, JSON.stringify(request)]),
@@ -343,17 +440,7 @@ it("completes reviewed handback once after two exact origin saves", async () => 
 			return true;
 		},
 	};
-	const base = {
-		launchId: starts[0],
-		taskId: grant.selection[0].id,
-		destination: grant.selection[0].destination,
-		generation: 1,
-		session: "fictional-session",
-		pin: grant.selection[0].pin,
-		observedAt: 1,
-	};
-	const event = (kind: string, more = {}) =>
-		recordHandoffEvent(state, service, { kind, ...base, ...more });
+	const event = writerEvents({ state, catalog: service, grant, starts }, { observedAt: 1 });
 	event("bind");
 	event("opened");
 	for (const id of ["one", "two"]) {
@@ -409,30 +496,16 @@ it("races recovery of a selected dependent without starting its outside prerequi
 it("denies a third checkout, a stale generation and a different session before edit admission", async () => {
 	const { grant, deps, state, starts, catalog } = fixture();
 	await runHandoffManager(grant, deps);
-	const base = {
-		launchId: starts[0],
-		destination: grant.selection[0].destination,
-		taskId: "maple",
-		generation: 1,
-		session: "fictional-owner",
-		pin: grant.selection[0].pin,
-	};
-	recordHandoffEvent(state, catalog, { ...base, kind: "bind" });
-	recordHandoffEvent(state, catalog, { ...base, kind: "opened" });
+	const event = writerEvents({ state, catalog, grant, starts }, { session: "fictional-owner" });
+	event("bind");
+	event("opened");
 	for (const change of [
 		{ session: "fictional-other" },
 		{ generation: 0 },
-		{ destination: join(base.destination, "third") },
+		{ destination: join(grant.selection[0].destination, "third") },
 	]) {
-		expect(() =>
-			recordHandoffEvent(state, catalog, {
-				...base,
-				...change,
-				kind: "admit",
-				digest: "fake-edit",
-				operationId: "never-admitted",
-			}),
-		).toThrow();
+		const edit = { digest: "fake-edit", operationId: "never-admitted" };
+		expect(() => event("admit", { ...edit, ...change })).toThrow();
 	}
 	const status = await runHandoffManager({ ...grant, action: "status" }, deps);
 	expect(status.assignments[0].operations).toEqual([]);

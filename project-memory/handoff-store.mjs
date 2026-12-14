@@ -2624,6 +2624,32 @@ export function hasNativeManagerSession(installation, { home, destination, clien
 	}
 }
 
+// This is a pacing hint only. The authenticated route and both consents
+// still have to be checked before returning data or changing the writer.
+export function nativeManagerLaunch(installation, { home, destination, client, sessionRef }, pin) {
+	try {
+		const ledger = readManagerLedger(installationPaths(installation, home));
+		const matches = ledger?.runs.flatMap((run) =>
+			run.paced && !run.paused
+				? run.assignments.filter(
+						(a) =>
+							!a.released &&
+							a.spawnAdmitted &&
+							a.destination === destination &&
+							a.provider === (client === "claude-code" ? "claude" : client),
+					)
+				: [],
+		);
+		if (matches?.length !== 1) return;
+		const [a] = matches;
+		if (pin && (a.pin !== pin || a.exit)) return;
+		if (!a.expectedSession) return pin ? null : undefined;
+		if (a.expectedSession === sessionRef) return a.launchId;
+	} catch {
+		return;
+	}
+}
+
 function readManagerLedger(paths) {
 	const { manager } = readCatalog(paths);
 	return manager

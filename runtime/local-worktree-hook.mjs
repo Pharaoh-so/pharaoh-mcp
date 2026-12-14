@@ -118,6 +118,10 @@ const deny = (reason = RETRY_CUE) => ({
 		permissionDecisionReason: reason,
 	},
 });
+const denyManagedEdit = () =>
+	deny(
+		"Pharaoh could not reserve this managed edit. Leave the files unchanged. Wait one minute and retry the same tool after checking the worktree.",
+	);
 
 function privateDirectory(home, create) {
 	if (!isAbsolute(home)) throw new Error("Private worktree state requires an absolute home.");
@@ -2109,6 +2113,7 @@ async function handoffTurn(input, options) {
 				options.handoffPrompt && firstPromptRequest(input.prompt).prompt === input.prompt.trim(),
 			promptReady: options.promptReady,
 			automaticEdit,
+			managedEdit: options.managedEdit,
 			eligibleTaskCard,
 			editFingerprints,
 			pendingFingerprints,
@@ -2120,6 +2125,16 @@ async function handoffTurn(input, options) {
 	} catch {
 		// An unavailable Handoff command leaves the rest of the native hook usable.
 	}
+}
+
+// The feed only walks 32 parents. Verify the analyzer's root directly when
+// the hook runs deeper, both for edit ownership and for memory readiness.
+function analyzerCheckoutRoot(cwd, analysis, analyzer, deadline) {
+	if (!analyzer || typeof cwd !== "string" || !isAbsolute(cwd)) return null;
+	const evidence = analysis.resolveLocalCheckout(cwd, analyzer.reader, deadline);
+	if (evidence.kind !== "checkout") return null;
+	const root = evidence.checkout.root;
+	return resolveFeedCheckout(root) === root ? root : null;
 }
 
 /**
@@ -2164,8 +2179,57 @@ export async function runHook(
 		!claimedTool(input);
 	const editFailure = input.hook_event_name === "PostToolUseFailure";
 	if (editFailure && (client !== "claude-code" || !nativeIdentifier(input.tool_use_id))) return;
-	if ((save || editFailure) && !nativeEditPaths(input, client, false).length) return;
-	const analysis = await loadAnalysis();
+	// What registrations name: the stable launcher when it started this hook, as for the proxy.
+	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
+	const entry = typeof launcher === "string" ? launcher : fileURLToPath(localEntryUrl());
+	const serverIndex = argv.indexOf("--server");
+	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
+	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
+	let analysis;
+	let editRoot;
+	let managedEdit;
+	// Check ownership independently of the short-lived grant. Expired turns,
+	// missing bindings and early hook exits cannot authorize a managed edit.
+	if (
+		save &&
+		input.hook_event_name === "PreToolUse" &&
+		(client === "codex"
+			? input.tool_name === "apply_patch"
+			: ["Edit", "Write", "MultiEdit"].includes(input.tool_name))
+	) {
+		const session = conversationMemoryBinding(client, nativeIdentifier(input.session_id));
+		editRoot = resolveFeedCheckout(input.cwd);
+		if (!editRoot && session) {
+			analysis = await loadAnalysis();
+			editRoot = analyzerCheckoutRoot(
+				input.cwd,
+				analysis,
+				analysis?.installedLocalAnalyzer?.(),
+				performance.now() + 1_500,
+			);
+		}
+		if (editRoot && session && URL.canParse(server ?? PROJECT_MEMORY_ORIGIN)) {
+			const { assignedHandoffEditor } = await import("./handoff.mjs");
+			const origin = new URL(server ?? PROJECT_MEMORY_ORIGIN).origin;
+			if (
+				await assignedHandoffEditor(entry, origin, scope, {
+					home,
+					destination: editRoot,
+					...session,
+				})
+			)
+				managedEdit = false;
+		}
+	}
+	if ((save || editFailure) && !nativeEditPaths(input, client, false).length)
+		return managedEdit === false ? denyManagedEdit() : undefined;
+	try {
+		analysis ??= await loadAnalysis();
+	} catch (error) {
+		if (managedEdit === false) return denyManagedEdit();
+		throw error;
+	}
+	if (managedEdit === false && !analysis?.handoffAuthority) return denyManagedEdit();
 	const {
 		visualRequest,
 		readFirstPromptDesign,
@@ -2176,12 +2240,6 @@ export async function runHook(
 		verifiedCodingClients,
 		installedLocalAnalyzer,
 	} = analysis;
-	// What registrations name: the stable launcher when it started this hook, as for the proxy.
-	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
-	const entry = typeof launcher === "string" ? launcher : fileURLToPath(localEntryUrl());
-	const serverIndex = argv.indexOf("--server");
-	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
-	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
 	const managed = (requireWorktreeHooks = false, sessionStartEntry = undefined) =>
 		verifiedCodingClients({
 			...(sessionStartEntry && { sessionStartEntry }),
@@ -2205,19 +2263,13 @@ export async function runHook(
 	const registered = managed(false, canRepair ? fileURLToPath(localEntryUrl()) : undefined);
 	const analyzer = registered ? installedLocalAnalyzer() : undefined;
 	const deadline = performance.now() + 1_500;
-	const ready = () => {
-		let root = resolveFeedCheckout(input.cwd);
-		if (!root && analyzer && typeof input.cwd === "string" && isAbsolute(input.cwd)) {
-			// The feed's short directory walk can stop below a deep checkout.
-			// Use the local analyzer's own evidence, then verify its root directly.
-			const evidence = resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
-			if (evidence.kind !== "checkout") return false;
-			root = evidence.checkout.root;
-			if (resolveFeedCheckout(root) !== root) return false;
-		}
-		return checkoutMemoryReady(home, scope, root);
-	};
-	let verified = analyzer && ready();
+	// Reuse the edit's exact root (including a failed lookup). Prompt reads
+	// still resolve afresh each time they check readiness.
+	const ready = (
+		root = resolveFeedCheckout(input.cwd) ??
+			analyzerCheckoutRoot(input.cwd, analysis, analyzer, deadline),
+	) => checkoutMemoryReady(home, scope, root);
+	let verified = analyzer && ready(editRoot);
 	let credentials = verified
 		? readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536)
 		: undefined;
@@ -2273,6 +2325,9 @@ export async function runHook(
 		eligibleTaskCard,
 		automaticPrompt,
 		automaticEdit,
+		managedEdit: (admitted) => {
+			managedEdit = admitted;
+		},
 		quotaCurrent,
 	};
 	// A failed native edit may settle a reservation, never publish a save or a graph cue.
@@ -2347,6 +2402,7 @@ export async function runHook(
 				});
 		}
 		const message = await handoffTurn(input, handoffOptions);
+		if (managedEdit === false) return denyManagedEdit();
 		// A lost grant or stale turn must never deliver the earlier reply, even its status.
 		if (handoffPrompt)
 			return context(

@@ -1495,10 +1495,8 @@ native(
 native(
 	"lists ten interrupted edits, prepares 2, 5 and 8, and permits Free removal through real adapters",
 	async () => {
-		const { home, cwd, analyzer, launcher, session, git, write, rateClock } = hookCheckout(
-			"caller",
-			15_000,
-		);
+		const { home, cwd, analyzer, launcher, session, git, write, rateClock, nextTurn } =
+			hookCheckout("caller", 20_000);
 		let serial = 0;
 		const query = (args: string, plan: string) => {
 			const reader = session(
@@ -1567,8 +1565,14 @@ native(
 			viaLauncher: true,
 			fetcher,
 		};
-		const access = createHandoffCatalogAccess(deps);
+		const obtain = createHandoffCatalogAccess(deps);
+		// CLI and picker actions consume the same window as native prompt turns.
+		const access = () => {
+			nextTurn();
+			return obtain();
+		};
 		const cli = async (args: string[]) => {
+			nextTurn();
 			const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 			try {
 				const status = await runHandoffTaskCommand(["--client", "codex", ...args], deps);

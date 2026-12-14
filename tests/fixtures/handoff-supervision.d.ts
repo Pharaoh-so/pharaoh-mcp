@@ -159,6 +159,7 @@ declare module "*/runtime/handoff-manager.mjs" {
 	): {
 		claim(): Promise<Assignment | undefined>;
 		admitSpawn(): boolean | Promise<boolean>;
+		recordFailure(worker: Assignment | undefined, beforeSpawn: boolean, error: unknown): unknown;
 		recordExit(worker: null, result: import("../../runtime/handoff-workers.mjs").Exit): unknown;
 		continueSupervision(): boolean | Promise<boolean>;
 	};

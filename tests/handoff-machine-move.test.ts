@@ -51,7 +51,7 @@ function install(root: string, machine: "source" | "destination", proxy: string)
 	const cwd = join(home, "checkout");
 	const launcher = installHandoffFixture(home, machine);
 	expect(statSync(home).mode & 0o777).toBe(0o700);
-	return { machine, home, launcher, cwd, proxy };
+	return { machine, home, launcher, cwd, proxy, rateOffset: 0 };
 }
 
 function env(home: string) {
@@ -86,6 +86,9 @@ function checkoutState(cwd: string) {
 }
 
 function invoke(machine: Machine, runner: string, args: object) {
+	// Simulate the user moving between reviews and chats. Only the request
+	// window advances. An edit and its receipt stay in the same turn.
+	if ("operation" in args) machine.rateOffset += 20_000;
 	return JSON.parse(
 		execFileSync(process.execPath, ["--import", tsx, join(runners, runner)], {
 			cwd: machine.cwd,
@@ -120,6 +123,7 @@ function chat(machine: Machine, client: Client, session_id: string, authorityDel
 	};
 	const prompt = (prompt: string, plan?: string) => {
 		turn++;
+		machine.rateOffset += 20_000;
 		return event("UserPromptSubmit", { prompt }, plan);
 	};
 	return {

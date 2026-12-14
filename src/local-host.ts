@@ -188,6 +188,8 @@ export function handoffHost(
 								return runAuthorizedHandoffManager(request, {
 									access,
 									nativeSessionRef: binding.sessionRef,
+									current: active,
+									home: homedir(),
 								});
 							}
 						: undefined,
