@@ -25,6 +25,11 @@ declare module "*/runtime/handoff-workers.mjs" {
 		branch: string;
 	};
 	type Exit = { code: number | null; exitSignal: NodeJS.Signals | null };
+	type Executable = {
+		binDirectory: string;
+		verifiedExecutable: string;
+		currentExecutable?(opened?: import("node:fs").BigIntStats): boolean;
+	};
 	interface WorkerAdapter {
 		wake?(
 			runId: string,
@@ -34,12 +39,7 @@ declare module "*/runtime/handoff-workers.mjs" {
 		verifyInstallation(
 			worker: Worker,
 			cwd: string,
-		): Awaitable<{
-			trustedCheckout: boolean;
-			hooksVerified: boolean;
-			binDirectory: string;
-			verifiedExecutable: string;
-		}>;
+		): Awaitable<Executable & { trustedCheckout: boolean; hooksVerified: boolean }>;
 		verifyBaseline(worker: Worker): Awaitable<boolean>;
 		openLaunchChannel(
 			worker: Worker,
@@ -76,7 +76,11 @@ declare module "*/runtime/handoff-workers.mjs" {
 		home: string,
 		platform?: NodeJS.Platform,
 		arch?: string,
-	): { binDirectory: string; verifiedExecutable: string } | undefined;
+	): Executable | undefined;
+	function nativeExecutable(
+		client: "codex" | "claude-code",
+		platform?: NodeJS.Platform,
+	): Executable | undefined;
 }
 
 declare module "*/runtime/handoff-manager.mjs" {

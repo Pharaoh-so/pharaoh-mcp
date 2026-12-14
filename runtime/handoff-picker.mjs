@@ -1,6 +1,6 @@
 import { emitKeypressEvents } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
-import { handoffVerification, parseHandoffTaskArgs } from "./handoff-tasks.mjs";
+import { handoffVerification, parseHandoffTaskArgs, readOnlyTask } from "./handoff-tasks.mjs";
 
 const terminal = { input: process.stdin, output: process.stdout };
 const states = ["ready", "later", "archived", "finished"];
@@ -269,7 +269,8 @@ export function pickHandoffTasks(page, run, { input, output } = terminal) {
 			resolve(result);
 		};
 		function cancel() {
-			end();
+			// Returning closes the command's authority. Let a submitted write settle first.
+			if (busy !== "write") end();
 		}
 		function toggle(pins, { replace = false } = {}) {
 			if ((!replace || selected.size === pins.length) && pins.every((pin) => selected.has(pin))) {
@@ -285,7 +286,7 @@ export function pickHandoffTasks(page, run, { input, output } = terminal) {
 			}
 		}
 		async function submit(request, after = end) {
-			busy = true;
+			busy = readOnlyTask(request) ? "read" : "write";
 			redraw();
 			try {
 				const result = await run(request);

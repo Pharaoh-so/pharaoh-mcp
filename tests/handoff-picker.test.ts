@@ -1,6 +1,12 @@
+import { once } from "node:events";
 import { PassThrough } from "node:stream";
+import { setImmediate as nextTick } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
-import { runHandoffManagerCommand } from "../runtime/handoff-move-command.mjs";
+import { saveHandoff } from "../project-memory/handoff-store.mjs";
+import {
+	runHandoffManagerCommand,
+	runHandoffTaskCommand,
+} from "../runtime/handoff-move-command.mjs";
 import * as picker from "../runtime/handoff-picker.mjs";
 import { pickHandoffTasks, runHandoffPicker } from "../runtime/handoff-picker.mjs";
 import * as catalog from "../runtime/handoff-tasks.mjs";
@@ -11,6 +17,7 @@ import {
 	parseHandoffTaskArgs,
 } from "../runtime/handoff-tasks.mjs";
 import { worktreeHookAnalysis } from "../src/local-host.js";
+import { temporaryHome } from "./fixtures/handoff-install.js";
 
 const pin = (i: number) => String(i).padStart(32, "-");
 const version = "Q".repeat(32);
@@ -45,35 +52,32 @@ function terminal(columns = 72) {
 	output.on("data", (chunk) => {
 		transcript += chunk.toString();
 	});
-	const key = (name: string) => input.emit("keypress", name, { name });
+	const key = (...names: string[]) => {
+		for (const name of names) input.emit("keypress", name, { name });
+	};
 	return { input, output, key, text: () => transcript };
 }
 
+function openPicker(rows: HandoffTaskSummary[], columns = 72) {
+	const t = terminal(columns);
+	const run = vi.fn(async () => page);
+	return { t, run, result: pickHandoffTasks({ ...page, tasks: rows }, run, t) };
+}
+const selection = (...pins: string[]) => ({ action: "select", pins, version });
+const childrenOfFirst = (...indices: number[]) =>
+	tasks.map((task, i) => (indices.includes(i) ? { ...task, parentId: tasks[0].taskId } : task));
+
 it("selects exactly 2, 5 and 8 in the terminal and the same dash-leading pins in text", async () => {
 	const t = terminal();
-	const run = vi.fn(
-		async (request: HandoffTaskRequest): Promise<HandoffTaskResult> => ({
-			...page,
-			tasks: tasks.filter((task) => request.pins?.includes(task.pin)),
-		}),
-	);
+	const run = vi.fn(async ({ pins }: HandoffTaskRequest) => ({
+		...page,
+		tasks: tasks.filter((task) => pins?.includes(task.pin)),
+	}));
 	const result = pickHandoffTasks(page, run, t);
-	for (const name of [
-		"down",
-		"space",
-		"down",
-		"down",
-		"down",
-		"space",
-		"down",
-		"down",
-		"down",
-		"space",
-		"return",
-	])
-		t.key(name);
+	const next = ["down", "down", "down", "space"];
+	t.key("down", "space", ...next, ...next, "return");
 	await result;
-	const expected = { action: "select", pins: [pin(2), pin(5), pin(8)], version };
+	const expected = selection(pin(2), pin(5), pin(8));
 	expect(run).toHaveBeenCalledWith(expected);
 	expect(parseHandoffTaskArgs(["select", "--version", version, "--", ...expected.pins])).toEqual(
 		expected,
@@ -82,13 +86,8 @@ it("selects exactly 2, 5 and 8 in the terminal and the same dash-leading pins in
 	expect(t.input.listenerCount("keypress")).toBe(0);
 });
 
-it.each([
-	"none",
-	"x",
-	"space",
-])("selects only available pins with All ready after %s", async (prior) => {
-	const t = terminal();
-	const run = vi.fn(async () => page);
+const priorKeys = ["none", "x", "space"];
+it.each(priorKeys)("selects only available pins with All ready after %s", async (prior) => {
 	const busy = {
 		...tasks[0],
 		reason: "An assignment or edit is still open.",
@@ -102,38 +101,23 @@ it.each([
 		reason: "Check dependencies before continuing.",
 		dependencyOnly: true as const,
 	};
-	const result = pickHandoffTasks(
-		{
-			...page,
-			tasks: [busy, child, queued, { ...tasks[3], state: "later" }],
-		},
-		run,
-		t,
-	);
+	const later = { ...tasks[3], state: "later" as const };
+	const { t, run, result } = openPicker([busy, child, queued, later]);
 	if (prior !== "none") t.key(prior);
-	t.key("left");
-	t.key("*");
+	t.key("left", "*");
 	expect(run).not.toHaveBeenCalled();
 	t.key("return");
-	expect(run).toHaveBeenCalledExactlyOnceWith({
-		action: "select",
-		version,
-		pins: [pin(2), pin(3)],
-	});
+	expect(run).toHaveBeenCalledExactlyOnceWith(selection(pin(2), pin(3)));
 	await result;
 	expect(t.input.setRawMode.mock.calls).toEqual([[true], [false]]);
 });
 
 it("submits nothing when every task is waiting or All ready is toggled off", async () => {
 	for (const prior of ["none", "x", "*"]) {
-		const t = terminal();
-		const run = vi.fn(async () => page);
 		const row = prior === "*" ? tasks[0] : { ...tasks[0], reason: "Waiting on a session card." };
-		const done = pickHandoffTasks({ ...page, tasks: [row] }, run, t);
+		const { t, run, result: done } = openPicker([row]);
 		if (prior !== "none") t.key(prior);
-		t.key("*");
-		t.key("return");
-		t.key("escape");
+		t.key("*", "return", "escape");
 		expect(await done).toBeUndefined();
 		expect(run).not.toHaveBeenCalled();
 		expect(t.input.listenerCount("keypress")).toBe(0);
@@ -142,25 +126,15 @@ it("submits nothing when every task is waiting or All ready is toggled off", asy
 });
 
 it("uses only known links for a branch, survives collapse and marks unselected siblings", async () => {
-	const t = terminal();
-	const children = tasks.map((task, i) =>
-		i === 1 || i === 2 ? { ...task, parentId: tasks[0].taskId } : task,
-	);
-	const run = vi.fn(async () => page);
-	const result = pickHandoffTasks({ ...page, tasks: children }, run, t);
-	for (const key of ["space", "left", "return"]) t.key(key);
+	const { t, run, result } = openPicker(childrenOfFirst(1, 2));
+	t.key("space", "left", "return");
 	await result;
-	expect(run).toHaveBeenCalledWith({ action: "select", pins: [pin(1), pin(2), pin(3)], version });
+	expect(run).toHaveBeenCalledWith(selection(pin(1), pin(2), pin(3)));
 });
 
 it("keeps cancellation safe on resize, strips hostile text and restores the terminal", async () => {
-	const t = terminal(36);
-	const run = vi.fn(async () => page);
-	const result = pickHandoffTasks(
-		{ ...page, tasks: [{ ...tasks[0], title: "\u001b]52;c;hello\u0007\n\u202e fake" }] },
-		run,
-		t,
-	);
+	const hostile = { ...tasks[0], title: "\u001b]52;c;hello\u0007\n\u202e fake" };
+	const { t, run, result } = openPicker([hostile], 36);
 	t.output.columns = 23;
 	t.output.emit("resize");
 	t.key("escape");
@@ -171,19 +145,152 @@ it("keeps cancellation safe on resize, strips hostile text and restores the term
 	expect(t.output.listenerCount("resize")).toBe(0);
 });
 
+const actions = [
+	["archive", "a", "archived"],
+	["restore", "r", "ready", "archive"],
+	["delete", "d", undefined],
+	["snooze", "s", "later"],
+	["pin", "p", "ready"],
+	["unpin", "p", "ready", "pin"],
+] as const;
+
+function savedTask() {
+	const home = temporaryHome();
+	const taskScope = {
+		localInstallation: "a".repeat(64),
+		tenantId: "fixture",
+		installationId: 17,
+		githubRepoId: 44,
+		repoAccessEpoch: 1,
+		actorId: 67,
+		repo: "made-up/fixture",
+		branch: "main",
+		checkout: "made-up",
+	};
+	const checkpoint = { objective: "Made-up picker task" };
+	const draft = { sessionRef: "a".repeat(64), cursor: 0, checkpoint };
+	const saved = saveHandoff(taskScope, draft, { home });
+	if (saved.status !== "saved") throw Error("Missing picker fixture");
+	const session = {
+		home,
+		taskScope,
+		generation: "fixture",
+		head: "a".repeat(40),
+		canOpen: true,
+		current: () => true,
+		confirm: async () => true,
+		reconcile: async () => true,
+		withConsent: <T>(fn: () => T) => fn(),
+	};
+	return { session, pins: [saved.pin] };
+}
+
+const interruptions = actions.flatMap((row) =>
+	["escape", "ctrl-c", "end", "close"].flatMap((event) =>
+		["denied", "approved", "committed"].map((stage) => ({ row, action: row[0], event, stage })),
+	),
+);
+const command = { analysis: worktreeHookAnalysis, entry: "/made-up/pharaoh" };
+it.each(interruptions)("settles $action through the task command despite $event ($stage)", async ({
+	row,
+	event,
+	stage,
+}) => {
+	const [action, key, state, setup] = row;
+	const { session, pins } = savedTask();
+	const access = async () => session;
+	const run = catalog.runHandoffTasks;
+	const list = () => run({ action: "list" }, { access });
+	if (setup) {
+		const { version } = await list();
+		const prepared = await run({ action: setup, pins, version }, { access });
+		expect(prepared.status).toBe("ok");
+	}
+	const before = await list();
+	const t = terminal();
+	const reached = once(t.input, "held");
+	const release = once(t.input, "release").then(() => stage === "approved");
+	const hold = () => {
+		t.input.emit("held");
+		return release;
+	};
+	const committed = stage === "committed";
+	const held = { ...session, [committed ? "reconcile" : "confirm"]: hold };
+	// Only replace access. The command owns current() throughout the write.
+	const submit = vi.spyOn(catalog, "runHandoffTasks").mockImplementation((r, deps) => {
+		const writing = r.action === action && (action !== "delete" || r.confirmation);
+		return run(r, { ...deps, access: async () => (writing ? held : session) });
+	});
+	const pick = picker.runHandoffPicker;
+	const tty = vi.spyOn(picker, "runHandoffPicker").mockImplementation((a, r) => pick(a, r, t));
+	try {
+		const opened = once(t.output, "data");
+		const settled = vi.fn();
+		const done = runHandoffTaskCommand([], command).finally(settled);
+		await opened;
+		if (action === "restore") t.key("tab", "tab");
+		t.key("space", key);
+		if (action === "delete") {
+			await nextTick();
+			expect(t.text()).toContain("Delete saved work?");
+			t.key("y");
+		}
+		await reached;
+		const during = await list();
+		expect(during.version !== before.version).toBe(committed);
+		if (event === "escape") t.key(event);
+		else if (event === "ctrl-c") t.input.emit("keypress", "\x03", { ctrl: true, name: "c" });
+		else {
+			if (event === "end") t.input.emit("end");
+			t.input.emit("close");
+		}
+		await nextTick();
+		expect(settled).not.toHaveBeenCalled();
+		expect(t.input.setRawMode.mock.calls).toEqual([[true]]);
+		t.input.emit("release");
+		const denied = stage === "denied";
+		expect(await done).toBe(denied ? 1 : 0);
+		const receipt = state ? "Updated the selected tasks." : "Removed the selected saved context.";
+		expect(t.text()).toContain(denied ? "Check your Pharaoh sign-in" : receipt);
+		const final = await list();
+		if (denied) expect(final).toEqual(before);
+		else {
+			expect(final.version).not.toBe(before.version);
+			if (committed) expect(final).toEqual(during);
+			expect(final.tasks).toMatchObject(state ? [{ state, pinned: action === "pin" }] : []);
+		}
+		const calls = submit.mock.calls.map(([r]) => r.action);
+		expect(calls).toEqual(state ? ["list", action] : ["list", "delete", "delete"]);
+		expect(t.input.setRawMode.mock.calls).toEqual([[true], [false]]);
+		expect(t.input.listenerCount("keypress")).toBe(0);
+	} finally {
+		t.input.emit("release");
+		tty.mockRestore();
+		submit.mockRestore();
+	}
+});
+
+it.each(["n", "return", "d"])("cancels a pending read (%s) before it resolves", async (name) => {
+	const t = terminal();
+	const run = vi.fn(() => once(t.input, "release").then(() => page));
+	const done = pickHandoffTasks({ ...page, nextCursor: pin(11) }, run, t);
+	t.key("x", name, "escape");
+	expect(run).toHaveBeenCalledOnce();
+	expect(await done).toBeUndefined();
+	expect(t.input.setRawMode.mock.calls).toEqual([[true], [false]]);
+	const text = t.text();
+	t.input.emit("release");
+	await nextTick();
+	expect(t.text()).toBe(text);
+	expect(t.input.setRawMode).toHaveBeenCalledTimes(2);
+});
+
 it("does not accept stale selection after downgrade or erase on a type-ahead return", async () => {
 	const t = terminal();
-	const run = vi.fn(
-		async (): Promise<HandoffTaskResult> => ({
-			status: "denied",
-			canOpen: false,
-			counts: page.counts,
-		}),
-	);
+	const denied: HandoffTaskResult = { status: "denied", canOpen: false, counts: page.counts };
+	const run = vi.fn(async () => denied);
 	const result = pickHandoffTasks(page, run, t);
-	t.key("space");
-	t.key("d");
-	t.key("return");
+	t.key("space", "d", "return");
 	expect((await result)?.status).toBe("denied");
 	expect(run).toHaveBeenCalledTimes(1);
 	expect(t.text().split("\x1b[0J").at(-1)).not.toContain("Made-up");
@@ -232,13 +339,8 @@ it.each([
 		);
 		const done = pickHandoffTasks(free, run, t);
 		if (mode === "purge") t.key("p");
-		else {
-			t.key("d");
-			for (const c of pin(4)) t.key(c);
-			t.key("return");
-		}
-		t.key("return");
-		t.key("y");
+		else t.key("d", ...pin(4), "return");
+		t.key("return", "y");
 		expect(run).toHaveBeenCalledTimes(1);
 		await Promise.resolve();
 		t.output.emit("resize");
@@ -246,40 +348,29 @@ it.each([
 		expect(t.text()).not.toContain("Made-up target");
 		t.key(outcome === "cancel" ? "escape" : "y");
 		expect((await done)?.status).toBe(outcome === "cancel" ? undefined : outcome);
-		const base = {
-			action: "delete",
-			version,
-			...(mode === "purge" ? { purge: true } : { pins: [pin(4)] }),
-		};
+		const scope = mode === "purge" ? { purge: true } : { pins: [pin(4)] };
+		const base = { action: "delete", version, ...scope };
 		expect(run.mock.calls.map(([request]) => request)).toEqual(
 			outcome === "cancel" ? [base] : [base, { ...base, confirmation }],
 		);
 	}
 });
 it("lets x choose a parent alone and Space fetch a missing page without selecting a sibling", async () => {
-	const children = tasks.map((task, i) =>
-		i === 1 ? { ...task, parentId: tasks[0].taskId } : task,
-	);
+	const children = childrenOfFirst(1);
 	for (const single of [true, false]) {
 		const t = terminal();
-		const run = vi.fn(
-			async (request: HandoffTaskRequest): Promise<HandoffTaskResult> =>
-				request.action === "detail" ? { ...page, tasks: children.slice(0, 2) } : page,
+		const detail = { ...page, tasks: children.slice(0, 2) };
+		const run = vi.fn(async ({ action }: HandoffTaskRequest) =>
+			action === "detail" ? detail : page,
 		);
-		const done = pickHandoffTasks(
-			{ ...page, tasks: [children[0], children[2]], nextCursor: "N".repeat(32) },
-			run,
-			t,
-		);
+		const first = { ...page, tasks: [children[0], children[2]], nextCursor: "N".repeat(32) };
+		const done = pickHandoffTasks(first, run, t);
 		t.key(single ? "x" : "space");
 		await Promise.resolve();
 		t.key("return");
 		expect(await done).toBe(page);
-		expect(run).toHaveBeenLastCalledWith({
-			action: "select",
-			version,
-			pins: single ? [pin(1)] : [pin(1), pin(2)],
-		});
+		const expected = single ? selection(pin(1)) : selection(pin(1), pin(2));
+		expect(run).toHaveBeenLastCalledWith(expected);
 	}
 });
 
@@ -310,7 +401,7 @@ it("keeps unfinished proof pending in terminal lists and details", async () => {
 		const picked = pickHandoffTasks(result, run, tty);
 		for (let i = 0; i < 3; i++) {
 			tty.key("tab");
-			await new Promise<void>((resolve) => setImmediate(resolve));
+			await nextTick();
 		}
 		expect(tty.text()).toContain(label);
 		tty.key("escape");
@@ -352,10 +443,7 @@ it.each([
 		const selection = original(data, read, io);
 		for (let i = 0; i < 4; i++) io.key("tab");
 		if (status === "escape") io.key("escape");
-		else {
-			io.key("space");
-			io.key("return");
-		}
+		else io.key("space", "return");
 		return selection;
 	});
 	const error = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -363,10 +451,7 @@ it.each([
 	const tty = streams.map((s) => Object.getOwnPropertyDescriptor(s, "isTTY"));
 	try {
 		for (const s of streams) Object.defineProperty(s, "isTTY", { value: true, configurable: true });
-		const exit = await runHandoffManagerCommand([], {
-			analysis: worktreeHookAnalysis,
-			entry: "/made-up/pharaoh",
-		});
+		const exit = await runHandoffManagerCommand([], command);
 		expect(run.mock.calls[0]?.[0]).toEqual({ action: "list" });
 		expect(run.mock.calls[1]?.[0]).toEqual({ action: "list", cursor: pin(6), version });
 		if (status === "changed") {

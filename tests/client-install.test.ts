@@ -966,18 +966,8 @@ describe("checkout-scoped installation", () => {
 		local(main);
 		const git = (...args: string[]) =>
 			execFileSync("git", ["-C", main, ...args], { stdio: "pipe" });
-		git(
-			"-c",
-			"user.name=Fixture",
-			"-c",
-			"user.email=fixture@example.invalid",
-			"-c",
-			"commit.gpgsign=false",
-			"commit",
-			"--allow-empty",
-			"-qm",
-			"fixture",
-		);
+		const author = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+		git(...author, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture");
 		if (bare) {
 			const parent = join(home, "repo.git");
 			git("clone", "--bare", "-q", main, parent);
@@ -987,18 +977,14 @@ describe("checkout-scoped installation", () => {
 			b = join(home, "link two");
 		for (const root of [a, b]) git("worktree", "add", "-q", "--detach", root);
 		const scoped = (root: string) => ({ ...options, scope: { kind: "local" as const, root } });
-		const runtime = (root: string) => ({
-			command: process.execPath,
-			args: [
-				managed(),
-				"--server",
-				root === a ? "https://a.example" : "https://b.example",
-				"--install-scope",
-				"local",
-				"--install-root",
-				root,
-			],
-		});
+		const runtime = (root: string) => {
+			const server = root === a ? "https://a.example" : "https://b.example";
+			const scope = ["--install-scope", "local", "--install-root", root];
+			const args = [managed(), "--server", server, ...scope];
+			return { command: process.execPath, args };
+		};
+		const verified = (root: string, runningLaunch = runtime(root)) =>
+			verifiedCodingClients({ ...scoped(root), runningLaunch, requireExactArgs: true });
 		const setup = (root: string, nativeFeed = false) =>
 			configure([localCode()], { ...scoped(root), nativeFeed }, runtime(root))[0];
 		const project = (root: string) => readJson(code().path).projects[root]?.mcpServers?.pharaoh;
@@ -1006,7 +992,7 @@ describe("checkout-scoped installation", () => {
 			resolveClaudeDispatch(args, managed(), cwd, options);
 		const cleanup = (root: string) =>
 			cleanupManagedClients({ ...scoped(root), client: "claude-code" })[0];
-		return { main, a, b, git, scoped, runtime, setup, project, dispatch, cleanup };
+		return { main, a, b, git, scoped, runtime, setup, project, dispatch, cleanup, verified };
 	}
 
 	const recordPath = () => join(home, ".pharaoh", "client-installations.json");
@@ -1082,30 +1068,42 @@ describe("checkout-scoped installation", () => {
 		expect(dispatch(a, args)).toBeUndefined();
 	});
 
+	function setDisabled(main: string, disabledMcpServers: string[]) {
+		const doc = readJson(code().path);
+		doc.projects[main].disabledMcpServers = disabledMcpServers;
+		writeJson(code().path, doc);
+	}
+
 	it.each([
-		true,
-		false,
-	])("restores exactly the selected main launch after the last link (main first %s)", (mainFirst) => {
-		const { main, a, b, setup, project, scoped, dispatch, cleanup, runtime } = family();
+		[true, false],
+		[false, false],
+		[true, true],
+		[false, true],
+	])("restores exactly the selected main launch after the last link (main first %s, disabled %s)", (mainFirst, disabled) => {
+		const { main, a, b, setup, project, scoped, dispatch, cleanup, runtime, verified } = family();
 		writeJson(code().path, { projects: { [main]: { allowedTools: ["Read"] } } });
 		for (const root of mainFirst ? [main, a, b] : [a, b, main])
 			expect(setup(root).status).toBe("configured");
 		expect(setup(main).status).toBe("already-configured");
 		for (const root of [main, a, b]) {
 			expect(dispatch(root)).toEqual(runtime(root).args.slice(1));
-			expect(
-				verifiedCodingClients({
-					...scoped(root),
-					runningLaunch: runtime(root),
-					requireExactArgs: true,
-				}),
-			).toEqual(["claude-code"]);
+			expect(verified(root)).toEqual(["claude-code"]);
 		}
 		cleanup(b);
 		expect(dispatch(main)).toBeDefined();
-		cleanup(a);
+		if (disabled) {
+			setDisabled(main, ["other", "pharaoh"]);
+			expect(verifiedCodingClients(scoped(main))).toEqual([]);
+		}
+		expect(cleanup(a).status).toBe("configured");
 		expect(project(main)).toEqual(runtime(main));
 		expect(readJson(code().path).projects[main].allowedTools).toEqual(["Read"]);
+		if (disabled) {
+			const doc = readJson(code().path);
+			expect(doc.projects[main].disabledMcpServers).toEqual(["other", "pharaoh"]);
+			expect(verifiedCodingClients(scoped(main))).toEqual([]);
+			setDisabled(main, ["other"]);
+		}
 		expect(verifiedCodingClients(scoped(main))).toEqual(["claude-code"]);
 		setup(a);
 		cleanup(main);
@@ -1115,16 +1113,27 @@ describe("checkout-scoped installation", () => {
 		expect(project(main)).toBeUndefined();
 	});
 
-	it("revokes a removed linked checkout during logout without losing the selected main launch", () => {
+	it.each([
+		false,
+		true,
+	])("revokes a removed linked checkout during logout (missing disabled main %s)", (missing) => {
 		const { main, a, git, setup, scoped, project, runtime } = family();
 		setup(main);
 		setup(a);
+		if (missing) setDisabled(main, ["pharaoh"]);
 		git("worktree", "remove", a);
+		if (missing) rmSync(main, { recursive: true });
 		expect(recordedLocalRoots(options)).toContain(a);
 		expect(cleanupManagedClients(scoped(a))[0].status).toBe("configured");
-		expect(project(main)).toEqual(runtime(main));
 		expect(project(a)).toBeUndefined();
-		expect(verifiedCodingClients(scoped(main))).toEqual(["claude-code"]);
+		expect(project(main)).toEqual(missing ? undefined : runtime(main));
+		if (missing) {
+			expect(readJson(code().path).projects[main].disabledMcpServers).toEqual(["pharaoh"]);
+			const data = readJson(recordPath());
+			const [group] = Object.keys(data.claude);
+			expect(Object.keys(data.claude[group].members)).toEqual([main]);
+			expect(data.pending).toEqual({});
+		} else expect(verifiedCodingClients(scoped(main))).toEqual(["claude-code"]);
 	});
 
 	it("requires explicit main setup for a path-only receipt, even at the same replaced path", () => {
@@ -1203,15 +1212,13 @@ describe("checkout-scoped installation", () => {
 	});
 
 	it("denies direct proxy verification when a link becomes an ordinary repository", () => {
-		const { a, git, setup, project, runtime, scoped } = family();
+		const { a, git, setup, project, runtime, verified } = family();
 		setup(a);
-		const verify = () =>
-			verifiedCodingClients({ ...scoped(a), runningLaunch: runtime(a), requireExactArgs: true });
-		expect(verify()).toEqual(["claude-code"]);
+		expect(verified(a)).toEqual(["claude-code"]);
 		git("worktree", "move", a, `${a}-old`);
 		local(a);
 		expect(project(a)).toEqual(runtime(a));
-		expect(verify()).toEqual([]);
+		expect(verified(a)).toEqual([]);
 	});
 
 	it.each([
@@ -1689,7 +1696,7 @@ describe("checkout-scoped installation", () => {
 		"Node",
 		"pinned entry",
 	])("migrates the shared %s without changing member servers, scopes or feeds", (changed) => {
-		const { main, a, b, scoped, runtime, project, cleanup } = family();
+		const { main, a, b, scoped, runtime, project, cleanup, verified } = family();
 		const oldNode = join(home, "previous", "node");
 		const command = changed === "Node" ? oldNode : process.execPath;
 		write(oldNode, "old executable");
@@ -1728,13 +1735,7 @@ describe("checkout-scoped installation", () => {
 		expect(args).not.toEqual(previous);
 		for (const root of [main, a, b]) {
 			expect(resolveClaudeDispatch(args, entry, root, options)).toEqual(next(root).args.slice(1));
-			expect(
-				verifiedCodingClients({
-					...scoped(root),
-					runningLaunch: next(root),
-					requireExactArgs: true,
-				}),
-			).toEqual(["claude-code"]);
+			expect(verified(root, next(root))).toEqual(["claude-code"]);
 		}
 		cleanup(a);
 		cleanup(b);

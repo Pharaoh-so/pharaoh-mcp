@@ -2310,15 +2310,15 @@ function cleanupClaude(
 	if (!edited && receipt && (linked || !shared)) putProject(document, target);
 	if (group.dispatch && !Object.keys(group.members).some((path) => path !== main)) {
 		if (shared) {
-			const restore =
-				linked &&
-				!view.mainDisabled &&
-				!view.overlap &&
-				mainLaunch &&
-				currentFeed(mainLaunch, settings(options).home)
+			let restore =
+				linked && !view.overlap && mainLaunch && currentFeed(mainLaunch, settings(options).home)
 					? mainLaunch
 					: undefined;
-			if (restore && checkout) verifyMember(group, main);
+			if (restore && checkout) {
+				// Provenance can revoke a vanished link but cannot restore a vanished main.
+				if (lstatSync(main, { throwIfNoEntry: false })) verifyMember(group, main);
+				else restore = undefined;
+			}
 			putProject(document, mainTarget, restore);
 		}
 		delete group.dispatch;
