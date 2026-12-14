@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.130] - 2026-12-14 (prepared)
+## [0.3.131] - 2026-12-14 (prepared)
+
+### Changed
+- Updated `runtime/handoff-pending.mjs`, `runtime/handoff-picker.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `src/client-install.ts`.
+
+## [0.3.130] - 2026-12-14
 
 ### Changed
 - Updated `runtime/handoff-manager.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff-workers.mjs`, `runtime/launcher-v1.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `runtime/runtime-hooks.d.mts`, `runtime/runtime-hooks.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/local/scope.ts`, `src/proxy-server.ts`, `src/update.ts`.
