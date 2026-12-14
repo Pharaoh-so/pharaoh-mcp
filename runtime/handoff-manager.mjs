@@ -2171,7 +2171,7 @@ export async function runInstalledHandoffManager(input, deps) {
 		if (!(await session.confirm()) || !session.current()) return { status: "denied" };
 		// Confirmation can outlive the inspected bytes. Check again after the network wait.
 		if (guards.some((guard) => guard() !== true)) return { status: "denied" };
-		if (grant.batch && grant.reviewEvidence) {
+		if (grant.reviewEvidence) {
 			const row = transaction(false, (s) =>
 				ownedRun(s, grant).assignments.find((a) => a.currentPin === grant.pin),
 			);
@@ -2179,7 +2179,8 @@ export async function runInstalledHandoffManager(input, deps) {
 				!row ||
 				!assignedCheckout(row) ||
 				(await handoffCheckoutDigest(row.origin)) !== row.originBaseline ||
-				(await handoffCheckoutDigest(row.destination, true)) !== grant.reviewEvidence ||
+				(await handoffCheckoutDigest(row.destination, Boolean(grant.batch))) !==
+					grant.reviewEvidence ||
 				git(row.destination, "rev-parse", "HEAD") !== reviewedHead ||
 				(grant.reviewableEdit && (await reviewableEdit(row)) !== grant.reviewableEdit)
 			)

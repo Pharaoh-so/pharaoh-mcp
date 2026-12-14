@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "5ac6ef0dd3ad645e0eb68051dc226c23495db9ef",
-  "payloadSha256": "2eed5f6348bd8317f5dce6c26cd12aa32e6ac05c8b01f2485847388c2c01e681",
+  "commit": "acac0ffe16508a0ad7d4c7b97e59cf6d73475bfd",
+  "payloadSha256": "9c3e2a52b7ae9c12b99d526290c858a6d49600442d7cb5bfa62fc15e8d595a51",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -396,7 +396,7 @@
     },
     {
       "path": "runtime/handoff-manager.mjs",
-      "sha256": "0db5c643aa93cddb4e70024b1e1ef37e7f848eeafc8b16df9a2ff6a9543918b1",
+      "sha256": "8218d6a876372498cab765969a7d80ebb87bcf2c3b946bd8812b3afcb7823234",
       "mode": "100644"
     },
     {
@@ -426,7 +426,7 @@
     },
     {
       "path": "runtime/handoff-pending.mjs",
-      "sha256": "32f8317efb8b733d63f113469d965b7833efce6e268799b98f79a8dd21d7fe3d",
+      "sha256": "db8edaa65548054034c90b243273dcdbce9b0fdd8c02ea6c324a8eca44f48af5",
       "mode": "100644"
     },
     {
@@ -466,7 +466,7 @@
     },
     {
       "path": "runtime/handoff-workers.mjs",
-      "sha256": "5569a808ab72e893f4d384d72c13ed9189978c935bbc25d9d04fdb7733a6305f",
+      "sha256": "fa3dc1b3de05d87baee2d3316e9331497f73050d88f9712abf4b7a154801bc42",
       "mode": "100644"
     },
     {
@@ -486,17 +486,17 @@
     },
     {
       "path": "runtime/launcher-v1.mjs",
-      "sha256": "66644355036a6f40313b6db625deb5bcedd0a90c3b1f5698bec42217fa99b9fc",
+      "sha256": "a6b75f8258eacb75c9f0bf4fdf84a89c025ab291b94952f3a208f722746b53ff",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "4c1d9cabaf261f2ba77e611d4ed891a6dbf735ec78c613831758a702bef2512c",
+      "sha256": "5084696d1c6e8481b728d1aff4eea680c1c97c2e804b03a3912bcbcf59437c31",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "fb94bb60c2d57cae41af2e1776ecb66a8536efbff0005c6f123224dcf9917292",
+      "sha256": "77e186e7b8eaa02348335008e982da1c296abb59d530dec606975157a8044586",
       "mode": "100644"
     },
     {
@@ -581,12 +581,12 @@
     },
     {
       "path": "runtime/runtime-hooks.d.mts",
-      "sha256": "e4c5241ebaa4f993e890327d9d9fc1bc472538857fda442a6d9415860de5c95a",
+      "sha256": "3476a03856d2d8fc1bb089c4df7cc8a2aeb8b4dfdcb2014547778ba0ded1f5b3",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-hooks.mjs",
-      "sha256": "6a94421b30e6fd0d227a76674f67f5f7aee41c24007b5b8c294237f80004037b",
+      "sha256": "bd6dbe48352b6d49039f155cc085578173c677ac6b4d301bccb5d2408a72ebfd",
       "mode": "100644"
     },
     {
@@ -681,7 +681,7 @@
     },
     {
       "path": "src/client-install.ts",
-      "sha256": "183b9e9125e9e614d735c61c5e0ba54131aef0da46e140ae6214804fddf92589",
+      "sha256": "564fcff4abe52bc4c2ad91d610f0313feed36c2b42f87ae7b4124c85388163a0",
       "mode": "100644"
     },
     {
@@ -776,7 +776,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "01cf68f4addd7cc94d61c68f6de1423248da6664363757eee2aba4973afa7916",
+      "sha256": "6e83d1ec9aef38c637fba5da2cfab051226a5b4b3efb6a48796b6cce1510c88b",
       "mode": "100644"
     },
     {
@@ -811,7 +811,7 @@
     },
     {
       "path": "src/local-host.ts",
-      "sha256": "baee05a12ad2c22b9aa8bec2c56e46e2fa320548715c8fc27d3a201e5a2c32e1",
+      "sha256": "e5320fba17235fdef2388348beb06ba110bf76c6fa4d4565e44837d21db4e3e1",
       "mode": "100644"
     },
     {
@@ -851,7 +851,7 @@
     },
     {
       "path": "src/local/scope.ts",
-      "sha256": "62e8de1e7e1189009eca16760b2a98777bb164d0e17d43478c6b1570495d6637",
+      "sha256": "4a9f140d6278c9d6df6f95a144b0196a125fd0e718779087f878cb33e908289e",
       "mode": "100644"
     },
     {
@@ -886,7 +886,7 @@
     },
     {
       "path": "src/proxy-server.ts",
-      "sha256": "b0dd54479e5b3446606b55659d0265933d2eef1c2761fecdc360a9e21e87631e",
+      "sha256": "740381dd6eab4088df4903290fd04b0af45760d37d39f374c6ea41a3bbaa236a",
       "mode": "100644"
     },
     {
@@ -926,7 +926,7 @@
     },
     {
       "path": "src/update.ts",
-      "sha256": "6eceed9aca8e47a42d3989c01115209ac7c1678669b1d0a54e6b321773c014ac",
+      "sha256": "5e782ebf9397962ae74a706a81da66fb9b27a1956ca81f53759ef212cebf9043",
       "mode": "100644"
     },
     {
@@ -936,7 +936,7 @@
     },
     {
       "path": "tests/auth-flow-e2e.integration.test.ts",
-      "sha256": "4d99add7336d888e73ddc4b649b77042823326bc6a2ffcfd95ffc8aaed0b93fd",
+      "sha256": "65e6a6841409e432ce9f062d7c686122bd1325335569257a0f1dd34172afc325",
       "mode": "100644"
     },
     {
@@ -956,7 +956,7 @@
     },
     {
       "path": "tests/client-install.test.ts",
-      "sha256": "3c72280310b461a24049ddf87965c95dba3295470b3af547660122a412c50c57",
+      "sha256": "7553344f7ef4d114657f8553efb7764d5f2691dfd4eac5873ad31066fbf36321",
       "mode": "100644"
     },
     {
@@ -1071,7 +1071,7 @@
     },
     {
       "path": "tests/handoff-automatic.test.ts",
-      "sha256": "aabe4dcc0a866cdd8d17e4dc13c7beb6f7999b1d6947274cedfccf5ed65cf69c",
+      "sha256": "e60041a1ce4ad6f2e7c7934b1db3fe521b8fd7ca3282d1b6842490780bcbde94",
       "mode": "100644"
     },
     {
@@ -1156,7 +1156,7 @@
     },
     {
       "path": "tests/handoff-workers.test.ts",
-      "sha256": "3e90d64dcbe628b872cd4bafa809aecd411e29a9159a9790b8dab96313db93b4",
+      "sha256": "5a9465645158a4c03d3aaa19168b713a32cc0125d72b2c66c489f20a1fff95d5",
       "mode": "100644"
     },
     {
@@ -1176,7 +1176,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "45ff7414cc6d3080d62e9aa31f983c1d98835919efed0ff04688b87b1c2b032a",
+      "sha256": "57c921a36ca29ace890efb98cb6ccc89ce07dfb6b22adad74ac0f7b1a76aacca",
       "mode": "100644"
     },
     {
@@ -1201,7 +1201,7 @@
     },
     {
       "path": "tests/local-worktree-hook.test.ts",
-      "sha256": "5321a25cb5a10c307da087a6faf891e3ca89939ad9de5d6c3bfde190f95cf40e",
+      "sha256": "e5bcce16eba2000ab20264e1f378ed5a9a78194bd36fc21d07918f9161532e90",
       "mode": "100644"
     },
     {
@@ -1281,7 +1281,7 @@
     },
     {
       "path": "tests/runtime.test.ts",
-      "sha256": "64981ea66090c59576be24b8cea6837e7ac29dfcc09ef9308fd1ee5816ec8037",
+      "sha256": "8d906437ef0a6d899526abf78b139d90a75361007e33f2a01436d3017564b7dd",
       "mode": "100644"
     },
     {

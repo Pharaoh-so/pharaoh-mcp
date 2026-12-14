@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
@@ -6,7 +6,6 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import {
 	handoffDraftCipher,
@@ -100,20 +99,16 @@ export function workerCommand(provider, pin, sessionId = randomUUID()) {
 export async function superviseHandoffWorker(launchId, service, signal) {
 	const assignment = await service.claim(launchId);
 	if (!assignment) return;
-	let attempted = false;
+	const launch = { beforeSpawn: true };
 	try {
-		return await runClaimedWorker(assignment, service, signal, () => {
-			attempted = true;
-		});
+		return await runClaimedWorker(assignment, service, signal, launch);
 	} catch (error) {
-		// Only this supervisor can distinguish an admission that never reached
-		// spawn from one where a child might already have made changes.
-		await service.recordFailure(assignment, !attempted, error);
+		await service.recordFailure(assignment, launch.beforeSpawn, error);
 		throw error;
 	}
 }
 
-async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
+async function runClaimedWorker(assignment, service, signal, launch) {
 	const { provider, pin, destination } = assignment;
 	const sessionId = provider === "claude" ? randomUUID() : undefined;
 	const { file, args } = workerCommand(provider, pin, sessionId);
@@ -160,13 +155,22 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 		signal.throwIfAborted();
 		if (assignment.destinationIdentity && directoryIdentity(cwd) !== assignment.destinationIdentity)
 			throw new Error("assigned checkout replaced");
-		attemptingSpawn();
 		const child = spawn(executable, args, {
 			cwd,
 			shell: false,
 			signal,
 			env: channel.environment,
 			stdio: ["ignore", provider === "codex" ? "pipe" : "ignore", "ignore"],
+		});
+		// A synchronous refusal never returned a child. Once spawn returns, keep
+		// the writer reserved unless the OS positively rejects this launch.
+		launch.beforeSpawn = false;
+		let spawned = false;
+		const started = new Promise((resolve) => {
+			child.once("spawn", () => {
+				spawned = true;
+				resolve();
+			});
 		});
 		const observedExit = new Promise((resolve, reject) => {
 			// Stop only this live ChildProcess. Descendants remain uncovered.
@@ -179,7 +183,13 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 			if (signal.aborted) finishStop();
 			child.once("error", (error) => {
 				// Aborting requests SIGTERM. An observed exit proves this child stopped.
-				if (error.name !== "AbortError") reject(error);
+				if (error.name === "AbortError") return;
+				if (!spawned && child.pid === undefined && error.syscall === `spawn ${executable}`) {
+					launch.beforeSpawn = true;
+					signal.removeEventListener("abort", finishStop);
+					clearTimeout(killTimer);
+				}
+				reject(error);
 			});
 			child.once("exit", (code, exitSignal) => {
 				signal.removeEventListener("abort", finishStop);
@@ -187,21 +197,17 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 				resolve({ code, exitSignal });
 			});
 		});
-		const identify =
-			provider === "codex"
-				? firstCodexSession(child.stdout).then(async (id) => {
-						if (
-							(await service.expectSession(
-								assignment,
-								conversationMemoryBinding("codex", id).sessionRef,
-							)) !== true
-						)
-							throw new Error("native session mismatch");
-					})
-				: Promise.resolve();
 		let failed = false;
-		const checked = identify
-			.then(() => service.workerStarted?.())
+		const checked = started
+			.then(async () => {
+				if (provider === "codex") {
+					const id = await firstCodexSession(child.stdout);
+					const session = conversationMemoryBinding("codex", id).sessionRef;
+					if ((await service.expectSession(assignment, session)) !== true)
+						throw new Error("native session mismatch");
+				}
+				await service.workerStarted?.();
+			})
 			.catch(() => {
 				failed = true;
 				child.kill("SIGKILL");
@@ -215,29 +221,62 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 	}
 }
 
-const findFiles = promisify(execFile);
-
-// Git omits ignored files, but a worker can still edit them. The native physical
-// walk checks link counts in one process, without reading ignored contents or
-// sending a dependency tree across the Node boundary. Stop on the first match.
-async function checkIndependentFiles(root) {
-	let result;
+// Walk physical entries, including ignored files. Only symlinks get a NUL
+// terminator. A hard link prints a final newline-terminated path and stops
+// the scan. Reject that tail even if the path has since been replaced.
+async function* checkoutLinks(root) {
+	const scan = spawn(
+		"/usr/bin/find",
+		["-P", ".", "-type", "l", "-print0", "-o", "-type", "f", "-links", "+1", "-print", "-quit"],
+		{
+			cwd: root,
+			env: { LC_ALL: "C" },
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 15000,
+			killSignal: "SIGKILL",
+		},
+	);
+	const completed = new Promise((resolve) => {
+		scan.once("error", () => resolve(false));
+		scan.once("close", (code) => resolve(code === 0));
+	});
+	let tail = Buffer.alloc(0);
 	try {
-		result = await findFiles(
-			"/usr/bin/find",
-			["-P", ".", "-type", "f", "-links", "+1", "-print", "-quit"],
-			{
-				cwd: root,
-				env: { LC_ALL: "C" },
-				maxBuffer: 65536,
-				timeout: 15000,
-				killSignal: "SIGKILL",
-			},
-		);
-	} catch {
+		for await (const chunk of scan.stdout) {
+			const bytes = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+			let start = 0;
+			for (let end = bytes.indexOf(0); end !== -1; end = bytes.indexOf(0, start)) {
+				yield bytes.subarray(start, end);
+				start = end + 1;
+			}
+			tail = bytes.subarray(start);
+		}
+		if (!(await completed)) throw new Error("checkout isolation unavailable");
+		if (tail.length) throw new Error("shared checkout file");
+	} finally {
+		if (scan.exitCode === null) scan.kill("SIGKILL");
+		await completed;
+	}
+}
+
+async function checkIndependentFiles(root) {
+	const directory = Buffer.from(root);
+	const prefix = Buffer.from(root + sep);
+	try {
+		for await (const name of checkoutLinks(root)) {
+			const path = Buffer.concat([prefix, name]);
+			if (!(await lstat(path)).isSymbolicLink()) throw new Error("shared checkout file");
+			const target = await realpath(path, { encoding: "buffer" }).catch(() => null);
+			if (
+				!target ||
+				!(target.equals(directory) || target.subarray(0, prefix.length).equals(prefix))
+			)
+				throw new Error("shared checkout file");
+		}
+	} catch (error) {
+		if (error.message === "shared checkout file") throw error;
 		throw new Error("checkout isolation unavailable");
 	}
-	if (result.stdout.length) throw new Error("shared checkout file");
 }
 
 // A dropped receipt is reviewable only for a single exact, unambiguous

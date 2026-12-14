@@ -42,7 +42,7 @@ const READ_ONLY = [
 	/\b(?:keep (?:this|it) private|(?:no|skip|disable|without|do not use|don['’]t use) (?:pharaoh )?(?:handoff|(?:project )?memory))\b/i,
 ];
 const RETENTION_DIRECTIVE =
-	/\b(?:(?:do\s+not|don['’]t|never)\s+(?:ever\s+)?(?:save|record|remember|capture|store|persist|retain|log)|avoid\s+(?:saving|recording|remembering|capturing|storing|persisting|retaining|logging))\b([^.!?;]*)/gi;
+	/\b(?:(?:do\s+not|don['’]t|never)\s+(?:ever\s+)?(?:save|record|remember|capture|store|persist|retain|log)|(?:avoid|(?<!\b(?:not|don['’]t|never)\s+(?:ever\s+)?)stop)\s+(?:saving|recording|remembering|capturing|storing|persisting|retaining|logging))\b/i;
 const PRIVATE_OBJECT =
 	/\b(?:tasks?|prompts?|requests?|chats?|sessions?|conversations?|discussions?|exchanges?|transcripts?|work|details?|messages?|history|context|handoff|memory)\b/g;
 
@@ -72,15 +72,21 @@ function refersToTurn(phrase) {
 	);
 }
 
+function declinesTurnRetention(rest) {
+	// A bare opt-out can precede the task on its own line. Also check for
+	// a reference that wraps onto the following line.
+	const text = rest.toLowerCase();
+	const line = text.split(/[\r\n]/, 1)[0].trim();
+	if (!line || /^[,:]/.test(line) || refersToTurn(line)) return true;
+	const phrase = text.trim().replace(/\s+/g, " ");
+	return namesPrivateObject(phrase) || refersToTurn(phrase);
+}
+
 function declinesCapture(prompt) {
-	for (const [, rest] of prompt.matchAll(RETENTION_DIRECTIVE)) {
-		// A bare opt-out can precede the task on its own line. Also check the
-		// full sentence for a reference that wraps onto the following line.
-		const text = rest.toLowerCase();
-		const line = text.split(/[\r\n]/, 1)[0].trim();
-		if (!line || /^[,:]/.test(line) || refersToTurn(line)) return true;
-		const phrase = text.trim().replace(/\s+/g, " ");
-		if (namesPrivateObject(phrase) || refersToTurn(phrase)) return true;
+	// An instruction about an application field can precede a separate opt-out.
+	for (const sentence of prompt.split(/[.!?;]/)) {
+		const [, ...objects] = sentence.split(RETENTION_DIRECTIVE);
+		if (objects.some(declinesTurnRetention)) return true;
 	}
 	return false;
 }

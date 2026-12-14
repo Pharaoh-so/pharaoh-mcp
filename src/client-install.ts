@@ -9,6 +9,7 @@ import {
 	fsyncSync,
 	lstatSync,
 	mkdirSync,
+	opendirSync,
 	openSync,
 	readdirSync,
 	readFileSync,
@@ -29,10 +30,21 @@ import { shellWord } from "../project-memory/local.mjs";
 import { nativeFeedRegistration, nativeFeedSettingsPath } from "../runtime/feed-hooks.mjs";
 import {
 	deriveFeedCohortKey,
+	feedCheckoutIdentity,
+	feedServerOrigin,
 	readFeedRegistration,
-	readFeedSignInGeneration,
 } from "../runtime/feed-identity.mjs";
-import { createFeedStore } from "../runtime/feed-store.mjs";
+import {
+	ensureFeedDirectory,
+	feedHash,
+	privateFeedPath,
+	readFeedJSON,
+	removeFeedFile,
+	retryFeedLock,
+	writeFeedJSON,
+} from "../runtime/feed-io.mjs";
+import { readFeedSignIn } from "../runtime/feed-signin.mjs";
+import { createFeedStore, feedProofIdentity } from "../runtime/feed-store.mjs";
 import {
 	LAUNCHER_NAME,
 	readPointer,
@@ -41,6 +53,8 @@ import {
 	usableVersion,
 	withActivateLockSync,
 } from "../runtime/launcher-v1.mjs";
+import { reconcileClaudeLinks } from "../runtime/runtime-hooks.mjs";
+import { acquireCredentialsLock, readCredentials } from "./credentials.js";
 import { DEFAULT_MCP_URL, DEFAULT_SERVER } from "./helpers.js";
 import { gitWorktreeRoot } from "./install-scope.js";
 import type {
@@ -85,7 +99,13 @@ interface ClaudeGroup {
 	converted?: Record<string, true>;
 }
 
+interface RepairGuard {
+	revision: string;
+	check(): void;
+}
+
 interface PendingClaude {
+	recovery?: string;
 	root: string;
 	id: string;
 	revokedKey?: string;
@@ -1056,7 +1076,13 @@ function owned(target: ClientTarget, value: unknown, data: Provenance): Receipt 
 }
 
 /** Replace a validated file only while its read version remains current. */
-function atomicReplace(path: string, before: Snapshot, next: string, scope?: InstallScope): void {
+function atomicReplace(
+	path: string,
+	before: Snapshot,
+	next: string,
+	scope?: InstallScope,
+	check?: () => void,
+): void {
 	if (Buffer.byteLength(next) > MAX_CONFIG_BYTES) throw new Error("Configuration is too large.");
 	const parent = dirname(path);
 	mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -1076,6 +1102,7 @@ function atomicReplace(path: string, before: Snapshot, next: string, scope?: Ins
 		} finally {
 			closeSync(fd);
 		}
+		check?.();
 		if (!unchanged(path, before))
 			throw new Error("The configuration changed during installation. Run install again.");
 		renameSync(temporary, path);
@@ -1381,10 +1408,15 @@ function settingsText(data: unknown) {
 	return `${JSON.stringify(data, null, "\t")}\n`;
 }
 
-function saveProvenance(options: ClientInstallOptions, before: Snapshot, data: Provenance) {
+function saveProvenance(
+	options: ClientInstallOptions,
+	before: Snapshot,
+	data: Provenance,
+	check?: () => void,
+) {
 	const path = provenancePath(options);
 	const text = settingsText(data);
-	atomicReplace(path, before, text);
+	atomicReplace(path, before, text, undefined, check);
 	const saved = snapshot(path);
 	if (saved.text !== text) throw new Error("The installation record changed during setup.");
 	return saved;
@@ -1396,12 +1428,13 @@ function finishClaude(
 	data: Provenance,
 	key: string,
 	pending: PendingClaude,
+	check?: () => void,
 ) {
 	if (claudeEntries(json(snapshot(pending.group.path).text), pending) !== pending.after)
 		throw new Error("Claude settings changed during installation.");
 	delete data.pending?.[key];
 	publishClaude(data, key, pending);
-	return saveProvenance(options, before, data);
+	return saveProvenance(options, before, data, check);
 }
 
 /** Publish only after read-back. Keep exact entry fingerprints for recovery across unrelated edits. */
@@ -1413,6 +1446,7 @@ function commitClaude(
 	document: Document,
 	group: ClaudeGroup,
 	updates = new Map<string, LaunchConfig>(),
+	repair?: RepairGuard,
 ) {
 	const {
 		key,
@@ -1450,6 +1484,7 @@ function commitClaude(
 	const change = { root, id, group, receipts, revokedKey };
 	const pending = {
 		...change,
+		recovery: repair?.revision,
 		before: claudeEntries(json(before.text), change),
 		after: claudeEntries(document, change),
 	};
@@ -1457,9 +1492,20 @@ function commitClaude(
 	data.pending[key] = pending;
 	// A pending record cannot authorize a launch. Revoke even if the config write fails.
 	if (!updates.size && data.claude?.[key]) delete data.claude[key].members[root];
-	const staged = saveProvenance(options, record.before, data);
-	if (pending.before !== pending.after) atomicReplace(target.path, before, settingsText(document));
-	finishClaude(options, staged, data, key, pending);
+	const staged = saveProvenance(options, record.before, data, repair?.check);
+	if (pending.before !== pending.after)
+		atomicReplace(
+			target.path,
+			before,
+			settingsText(document),
+			undefined,
+			repair &&
+				(() => {
+					repair.check();
+					requireRecovery(unchanged(provenancePath(options), staged));
+				}),
+		);
+	finishClaude(options, staged, data, key, pending, repair?.check);
 }
 
 function newGroup(view: ClaudeRegistration): ClaudeGroup {
@@ -1522,7 +1568,7 @@ function configureClaude(
 	target: LocalClaude,
 	launch: LaunchConfig,
 	options: ClientInstallOptions & { migrateLegacy?: boolean },
-	repair?: LaunchConfig,
+	repair?: RepairGuard,
 ) {
 	const before = snapshot(target.path);
 	const document = json(before.text);
@@ -1548,7 +1594,6 @@ function configureClaude(
 			legacy(current) ? RECOVERY : undefined,
 		);
 	const group = newGroup(view);
-	if (repair && !repairAllowed(view, launch, repair, options)) return result(target, "unavailable");
 	const updates = new Map([[root, launch]]);
 	if (linked || group.dispatch) {
 		if (!scopedClaudeLaunch(launch, root)) throw new Error("Invalid scoped Claude launch.");
@@ -1583,7 +1628,7 @@ function configureClaude(
 	if (linked || !group.dispatch) putProject(document, target, launch);
 	const same = JSON.stringify(current) === JSON.stringify(launch);
 	if (!same || !view.active || !view.group || view.pending)
-		commitClaude(view, options, record, before, document, group, updates);
+		commitClaude(view, options, record, before, document, group, updates, repair);
 	return result(
 		target,
 		same && view.active ? "already-configured" : "configured",
@@ -1621,78 +1666,546 @@ function currentFeed(launch: LaunchConfig, home: string) {
 	);
 }
 
-/** A legacy path receipt alone survives replacement. A live, matching feed proof
- * also checks the physical checkout and the current sign-in and registration. */
-function repairAllowed(
-	view: ClaudeRegistration,
-	launch: LaunchConfig,
-	running: LaunchConfig,
-	options: ClientInstallOptions,
-) {
-	const { home } = settings(options);
-	const { root } = view.checkout;
-	if (
-		!view.linked ||
-		view.pending ||
-		view.group?.converted?.[root] ||
-		(view.group?.converted && !view.shared) ||
-		!view.receipt ||
-		view.receipt.checkoutId !== undefined ||
-		JSON.stringify(launch) !== view.receipt.entry ||
-		!scopedClaudeLaunch(launch, root) ||
-		!sameRunningRuntime(launch, running) ||
-		!sameLocalLaunch(launch, running, "claude-code") ||
-		!currentFeed(launch, home)
-	)
-		return false;
-	const parsed = proxyLaunchOptions(launch.args);
-	if (!parsed?.registration) return false;
-	const signIn = readFeedSignInGeneration({ home });
-	if (!signIn) return false;
-	const server = parsed.serverArgv[1] ?? DEFAULT_SERVER;
-	const cohort = deriveFeedCohortKey({
-		client: "claude-code",
-		registration: parsed.registration,
-		server,
-		serverArgv: parsed.serverArgv,
-		signIn,
-		checkout: root,
-	});
-	if (!cohort) return false;
-	const proof = createFeedStore({ home }).readAccessProof({ cohort });
-	return proof?.checkout === root && proof.issuer === new URL(server).origin;
+function requireRecovery(valid: unknown): asserts valid {
+	if (!valid) throw new Error("Claude recovery evidence changed.");
 }
 
-/** SessionStart only. Never bootstrap enrollment from a hook, or replace deleted discovery. */
-export function repairClaudeDiscovery(
+const cohortName = /^[a-f0-9]{64}$/;
+function privateNames(path: string, limit = 1024) {
+	if (!privateFeedPath(path, true, true)) return [];
+	const dir = opendirSync(path);
+	const names: string[] = [];
+	try {
+		for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+			requireRecovery(names.length < limit);
+			names.push(entry.name);
+		}
+		return names.sort();
+	} finally {
+		dir.closeSync();
+	}
+}
+
+// readScopeRevision in .124 persists this state before a proof or a root exists.
+function revisionOnly(state: Document) {
+	const lists = [
+		"events",
+		"previewEvents",
+		"recipients",
+		"observations",
+		"receipts",
+		"hostedWatches",
+	];
+	const keys = [
+		"version",
+		"cohort",
+		"revision",
+		"updatedAt",
+		"sequence",
+		"eviction",
+		"previewEviction",
+		"producer",
+		...lists,
+	];
+	return (
+		Object.keys(state).length === keys.length &&
+		keys.every((key) => Object.hasOwn(state, key)) &&
+		state.version === 1 &&
+		typeof state.revision === "string" &&
+		/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(state.revision) &&
+		Number.isSafeInteger(state.updatedAt) &&
+		Number(state.updatedAt) > 0 &&
+		state.sequence === 0 &&
+		state.eviction === 0 &&
+		state.previewEviction === 0 &&
+		object(state.producer) &&
+		!Object.keys(state.producer).length &&
+		lists.every((key) => Array.isArray(state[key]) && !state[key].length)
+	);
+}
+
+type RecoveryScope = Parameters<typeof deriveFeedCohortKey>[0];
+
+/** A Codex proof can coexist with Claude's, but only its own installed launch
+ * identifies it. The feed hashes the literal --server arguments, including a slash. */
+function codexRecoveryCohorts(home: string, scope: RecoveryScope, data: Provenance) {
+	const keys = new Set<string>();
+	const registration = readFeedRegistration({ home, client: "codex" });
+	if (!registration) return keys;
+	const root = scope.checkout;
+	const targets: ClientTarget[] = [
+		{ client: "codex", path: join(root, ".codex", "config.toml"), scope: { kind: "local", root } },
+	];
+	const profile = process.env.CODEX_HOME || join(home, ".codex");
+	if (isAbsolute(profile))
+		targets.push({
+			client: "codex",
+			path: join(profile, "config.toml"),
+			scope: { kind: "global" },
+		});
+	for (const target of targets) {
+		try {
+			if (!lstatSync(dirname(target.path), { throwIfNoEntry: false })?.isDirectory()) continue;
+			const document = toml(snapshot(target.path).text);
+			const launch = entry(document, "codex");
+			if (!persistentLaunch(launch) || disabled(document, launch) || !owned(target, launch, data))
+				continue;
+			const parsed = proxyLaunchOptions(launch.args);
+			if (parsed?.client !== "codex" || parsed.registration !== registration) continue;
+			const server = parsed.serverArgv[1] ?? DEFAULT_SERVER;
+			const local =
+				target.scope?.kind === "local" ? ["--install-scope", "local", "--install-root", root] : [];
+			if (
+				feedServerOrigin(server) !== feedServerOrigin(scope.server) ||
+				canonical(parsed.baseArgs) !== canonical([launch.args[0], ...parsed.serverArgv, ...local])
+			)
+				continue;
+			const key = deriveFeedCohortKey({
+				...scope,
+				client: "codex",
+				registration,
+				server,
+				serverArgv: parsed.serverArgv,
+			});
+			if (key) keys.add(key);
+		} catch {
+			// An unreadable installation cannot explain any proof for this checkout.
+		}
+	}
+	return keys;
+}
+
+/** The active proof reader deliberately hides expired and retired generations.
+ * Recovery also needs their negative evidence before trusting a path-only receipt. */
+function recoveryHistory(home: string, dir: string, scope: RecoveryScope, data: Provenance) {
+	const current = deriveFeedCohortKey(scope);
+	const identity = feedCheckoutIdentity(scope.checkout);
+	requireRecovery(current && identity);
+	const siblings = codexRecoveryCohorts(home, scope, data);
+	const relevant = new Set([current]);
+	const history = new Map<string, boolean>();
+	const evidence: unknown[] = [identity];
+	let budget = 8 * 1024 * 1024,
+		remaining = 4096;
+	function read(path: string, limit = 4096) {
+		const stat = privateFeedPath(path);
+		budget -= stat.size;
+		requireRecovery(--remaining >= 0 && budget >= 0 && stat.nlink === 1);
+		const value = readFeedJSON(path, limit);
+		requireRecovery(object(value) && value.version === 1);
+		return value;
+	}
+	function attribute(cohort: string, value: unknown) {
+		requireRecovery(
+			object(value) &&
+				typeof value.checkout === "string" &&
+				isAbsolute(value.checkout) &&
+				typeof value.signIn === "string" &&
+				typeof value.checkoutIdentity === "string" &&
+				cohortName.test(value.checkoutIdentity),
+		);
+		// A second adapter may share the checkout, never the authority to repair Claude.
+		if (siblings.has(cohort)) {
+			requireRecovery(
+				value.checkout === scope.checkout &&
+					value.signIn === scope.signIn &&
+					value.checkoutIdentity === identity,
+			);
+			history.set(cohort, false);
+			return false;
+		}
+		const expected = deriveFeedCohortKey({ ...scope, signIn: value.signIn });
+		const here = value.checkout === scope.checkout;
+		requireRecovery(expected && (cohort === expected) === here && (here || cohort !== current));
+		requireRecovery(!history.has(cohort) || history.get(cohort) === here);
+		history.set(cohort, here);
+		if (here) {
+			requireRecovery(value.checkoutIdentity === identity);
+			relevant.add(cohort);
+			evidence.push(value);
+		}
+		return here;
+	}
+	let proofIdentity: string | undefined;
+	const proofs = join(dir, "proofs"),
+		roots = join(dir, "roots"),
+		states = join(dir, "state");
+	for (const name of privateNames(proofs)) {
+		const cohort = name.slice(0, -5);
+		requireRecovery(cohortName.test(cohort) && name.endsWith(".json"));
+		if (!attribute(cohort, read(join(proofs, name)))) continue;
+		const proof = createFeedStore({ home }).readAccessProof({ cohort });
+		requireRecovery(
+			cohort === current &&
+				proof?.checkout === scope.checkout &&
+				proof.issuer === feedServerOrigin(scope.server),
+		);
+		proofIdentity = feedProofIdentity(proof);
+	}
+	for (const cohort of privateNames(roots)) {
+		requireRecovery(cohortName.test(cohort));
+		for (const name of privateNames(join(roots, cohort), 64)) {
+			const root = read(join(roots, cohort, name));
+			requireRecovery(
+				root.cohort === cohort &&
+					typeof root.rootId === "string" &&
+					name === feedHash(root.rootId) + ".json",
+			);
+			attribute(cohort, root);
+		}
+	}
+	for (const name of privateNames(states, 2048)) {
+		const cohort = name.slice(0, -5);
+		if (name.endsWith(".lock") && cohortName.test(cohort)) continue;
+		requireRecovery(name.endsWith(".json") && cohortName.test(cohort));
+		const state = read(join(states, name), 262144);
+		requireRecovery(state.cohort === cohort);
+		if (state.dormantHostedProof !== undefined)
+			requireRecovery(!attribute(cohort, state.dormantHostedProof));
+		if (history.get(cohort) === false) continue;
+		if (cohort !== current || !proofIdentity) requireRecovery(revisionOnly(state));
+		else requireRecovery(state.proofIdentity && !state.dormantHostedProof);
+		relevant.add(cohort);
+		evidence.push(state);
+	}
+	requireRecovery(relevant.size <= 64);
+	const authority = (proof?: string) => digest([current, identity, proof]);
+	return {
+		automatic: !!proofIdentity,
+		authority: authority(proofIdentity),
+		pathOnly: authority(),
+		cohorts: [...relevant].sort(),
+		evidence: digest(evidence),
+	};
+}
+
+function assessRecovery(root: string, running?: LaunchConfig) {
+	const home = homedir(),
+		path = claudeProfile({});
+	const target = claudeTarget(path, root);
+	const document = json(snapshot(path).text);
+	const launch = targetEntry(document, target);
+	requireRecovery(scopedClaudeLaunch(launch, root) && currentFeed(launch, home));
+	const record = readProvenance({});
+	const receipt = owned(target, launch, record.data);
+	requireRecovery(receipt && receipt.checkoutId === undefined);
+	const parsed = proxyLaunchOptions(launch.args);
+	const launcher = join(realpathSync(home), ".pharaoh", "runtimes", "mcp", LAUNCHER_NAME);
+	requireRecovery(
+		parsed?.registration &&
+			launch.args[0] === launcher &&
+			sameRunningRuntime(launch, running ?? { command: process.execPath, args: [launcher] }) &&
+			(!running || sameLocalLaunch(launch, running, "claude-code")),
+	);
+	const view = claudeRegistration(target, document, record.data);
+	const { pending, checkout, group } = view;
+	requireRecovery(
+		view.linked &&
+			!view.blocked &&
+			!view.overlap &&
+			!group?.members[root] &&
+			(!group?.converted || view.shared) &&
+			(!group || (group.mainId === checkout.mainId && (!group.dispatch || view.shared))) &&
+			!Object.values(record.data.claude ?? {}).some(
+				(g) => g.path === path && (g.main === root || g.converted?.[root]),
+			),
+	);
+	let replaced = false;
+	if (pending) {
+		requireRecovery(
+			pending.recovery &&
+				pending.id === checkout.id &&
+				pending.root === root &&
+				pending.group.mainId === checkout.mainId &&
+				pending.receipts[root]?.entry === receipt.entry &&
+				Object.keys(pending.receipts).length === 1,
+		);
+		const fingerprint = claudeEntries(document, pending);
+		replaced = fingerprint === pending.after;
+		requireRecovery(
+			replaced ? discoveryMatches(pending.group, view.discovery) : fingerprint === pending.before,
+		);
+	}
+	requireRecovery(replaced || !claudeConflict(view));
+	const credentials = join(home, ".pharaoh", "credentials.json");
+	const signIn = readFeedSignIn(credentials);
+	const server = parsed.serverArgv[1] ?? DEFAULT_SERVER;
+	requireRecovery(signIn && signIn.server === feedServerOrigin(server));
+	const saved = readCredentials(credentials);
+	requireRecovery(saved && new URL(saved.sse_url).origin === signIn.server);
+	const history = recoveryHistory(
+		home,
+		signIn.root,
+		{
+			client: "claude-code",
+			registration: parsed.registration,
+			server,
+			serverArgv: parsed.serverArgv,
+			signIn: signIn.generation,
+			checkout: root,
+		},
+		record.data,
+	);
+	const key = digest([checkout, path, signIn.generation, receipt]);
+	// Persist only stable authority across attempts. Within an attempt every write
+	// still requires the same full snapshot under the current set of cohort locks.
+	const stamp = (evidence: string) => digest([key, group, evidence]);
+	const authority = stamp(history.authority);
+	// A confirmed path-only repair can gain its first proof between attempts.
+	// A proof-backed repair must still match the identity it started with.
+	if (pending && pending.recovery !== authority)
+		requireRecovery(
+			history.automatic &&
+				pending.recovery === stamp(history.pathOnly) &&
+				decision({ dir: signIn.root, key }) === "accepted",
+		);
+	const revision = digest([key, group, history]);
+	return {
+		target,
+		record,
+		view,
+		document,
+		launch,
+		credentials,
+		dir: signIn.root,
+		history,
+		key,
+		authority,
+		revision,
+		replaced,
+		server: parsed.serverArgv[1],
+	};
+}
+
+type Recovery = { dir: string; key: string };
+type Confirm = (root: string) => Promise<boolean | null | undefined>;
+
+// Serialize the claim, never the human interaction. A process that exits without
+// answering leaves no decision and a dead owner can be reclaimed on retry.
+function decision({ dir, key }: Recovery, action?: "claim" | "accept" | "decline" | "release") {
+	const name = `claude-recovery-${key}.json`;
+	const path = join(dir, name);
+	const inspect = () => {
+		const saved = privateFeedPath(path, false, true) ? readFeedJSON(path, 1024) : undefined;
+		if (saved === undefined) return "open";
+		requireRecovery(object(saved));
+		if (saved.answer === true) return "accepted";
+		if (saved.answer === false) return "declined";
+		requireRecovery(
+			typeof saved.pid === "number" && Number.isSafeInteger(saved.pid) && saved.pid > 0,
+		);
+		if (saved.pid === process.pid) return "owned";
+		try {
+			process.kill(saved.pid, 0);
+			return "busy";
+		} catch (error) {
+			requireRecovery((error as NodeJS.ErrnoException).code === "ESRCH");
+			return "open";
+		}
+	};
+	if (!action) return inspect();
+	return retryFeedLock(
+		dir,
+		() => {
+			const status = inspect();
+			if (action === "claim") {
+				if (status !== "open") return status;
+				writeFeedJSON(dir, name, { pid: process.pid });
+				return "claimed";
+			}
+			requireRecovery(status === "owned");
+			if (action === "release") removeFeedFile(path);
+			else writeFeedJSON(dir, name, { answer: action === "accept" });
+			return action === "accept" ? "accepted" : "declined";
+		},
+		`${name}.lock`,
+		Date.now,
+		() => false,
+	);
+}
+
+/** Only an explicit retry may finish profile setup for an already restored registration. */
+function restoredClaude(root: string) {
+	const home = homedir();
+	const target = claudeTarget(claudeProfile({}), root);
+	const { data } = readProvenance({});
+	const view = claudeRegistration(target, json(snapshot(target.path).text), data);
+	const launch = view.current;
+	if (
+		!view.active ||
+		!view.linked ||
+		!view.shared ||
+		view.pending ||
+		!scopedClaudeLaunch(launch, root)
+	)
+		return;
+	const parsed = proxyLaunchOptions(launch.args);
+	const launcher = join(realpathSync(home), ".pharaoh", "runtimes", "mcp", LAUNCHER_NAME);
+	if (
+		!parsed?.registration ||
+		!currentFeed(launch, home) ||
+		!sameRunningRuntime(launch, { command: process.execPath, args: [launcher] })
+	)
+		return;
+	const credentials = join(home, ".pharaoh", "credentials.json");
+	const saved = readCredentials(credentials);
+	const server = parsed.serverArgv[1];
+	const signIn = readFeedSignIn(credentials);
+	if (
+		!signIn ||
+		!saved ||
+		signIn.server !== feedServerOrigin(server ?? DEFAULT_SERVER) ||
+		new URL(saved.sse_url).origin !== signIn.server
+	)
+		return;
+	return { launch, server };
+}
+
+async function finishClaudeProfile(entry: string, root: string) {
+	let release: (() => void) | undefined;
+	try {
+		release = await acquireCredentialsLock(join(homedir(), ".pharaoh", "credentials.json"));
+		const target = claudeTarget(claudeProfile({}), root);
+		return withClientLocks(
+			target,
+			{},
+			() => {
+				const active = restoredClaude(root);
+				const launcher = verifiedRepairLauncher(homedir(), entry);
+				if (
+					!active ||
+					!launcher ||
+					launcher.path !== active.launch.args[0] ||
+					readPointer(launcher.root, "current.json")?.version !== launcher.version
+				)
+					return false;
+				return reconcileClaudeLinks(launcher.path, {
+					scope: target.scope,
+					node: active.launch.command,
+					viaLauncher: true,
+					server: active.server,
+				});
+			},
+			250,
+		);
+	} catch {
+		return "failed" as const;
+	} finally {
+		release?.();
+	}
+}
+
+/** Read-only eligibility check for the interactive updater. */
+export function claudeRecoveryRoot(cwd: string, retry = false) {
+	try {
+		const { root } = installCheckout(cwd);
+		if (retry && restoredClaude(root)) return root;
+		const candidate = assessRecovery(root);
+		const status = decision(candidate);
+		if (status === "accepted" || status === "open") return root;
+	} catch {
+		// No instruction for ambiguous, unowned or already converted launches.
+	}
+}
+
+async function repairDiscovery(
+	entry: string,
+	root: string,
+	running?: LaunchConfig,
+	confirm?: Confirm,
+) {
+	try {
+		if (confirm && restoredClaude(root)) return await finishClaudeProfile(entry, root);
+		const initial = assessRecovery(root, running);
+		const { target, dir, history, revision, credentials } = initial;
+		const verify = () => {
+			const launcher = verifiedRepairLauncher(homedir(), entry);
+			requireRecovery(
+				launcher &&
+					launcher.path === initial.launch.args[0] &&
+					readPointer(launcher.root, "current.json")?.version === launcher.version,
+			);
+		};
+		verify();
+		let status = decision(initial);
+		if (status === "open" && !history.automatic && confirm) {
+			status = decision(initial, "claim");
+			if (status === "claimed") {
+				let answer: boolean | null | undefined;
+				try {
+					answer = await confirm(root);
+				} finally {
+					status = decision(initial, answer == null ? "release" : answer ? "accept" : "decline");
+				}
+			}
+		}
+		if (status !== "accepted" && !(status === "open" && history.automatic)) return false;
+		// Credentials, installation, feed registry, then sorted cohort locks.
+		const release = await acquireCredentialsLock(credentials);
+		let committed = false;
+		try {
+			const state = ensureFeedDirectory(join(dir, "state"));
+			const check = () => {
+				verify();
+				const next = assessRecovery(root, running);
+				requireRecovery(decision(initial) === status && next.revision === revision);
+				return next;
+			};
+			const commit = () => {
+				const { view, record, document, replaced, launch } = check();
+				if (replaced && view.pending) {
+					requireRecovery(
+						retryClaude(record.data, view.key, view.pending, document, view.checkout),
+					);
+					finishClaude({}, record.before, record.data, view.key, view.pending, check);
+					return true;
+				}
+				return (
+					configureClaude(target, launch, {}, { revision: initial.authority, check }).status ===
+					"configured"
+				);
+			};
+			const deadline = performance.now() + 250;
+			const late = () => performance.now() >= deadline;
+			const lock = (index: number): boolean | null =>
+				index === history.cohorts.length
+					? commit()
+					: retryFeedLock(
+							state,
+							() => lock(index + 1),
+							`${history.cohorts[index]}.lock`,
+							Date.now,
+							late,
+						);
+			committed =
+				withClientLocks(
+					target,
+					{},
+					() => retryFeedLock(dir, () => lock(0), "registry.lock", Date.now, late),
+					250,
+				) === true;
+		} finally {
+			release();
+		}
+		if (!committed) return false;
+		return await finishClaudeProfile(entry, root);
+	} catch {
+		return false;
+	}
+}
+
+/** Native SessionStart may use live proof but can never claim an interactive prompt. */
+export async function repairClaudeDiscovery(
 	entry: string,
 	scope: InstallScope | undefined,
 	running: LaunchConfig,
 ) {
-	if (scope?.kind !== "local") return;
-	try {
-		const options = { scope };
-		const target = claudeTarget(claudeProfile(options), scope.root);
-		const value = targetEntry(json(snapshot(target.path).text), target);
-		if (!scopedClaudeLaunch(value, scope.root) || !sameLocalLaunch(value, running, "claude-code"))
-			return;
-		const data = readProvenance(options).data;
-		if (!owned(target, value, data)) return;
-		// Most sessions already have a membership. Avoid verifying a release or
-		// taking a lock for a previously converted checkout, even after removal.
-		if (
-			Object.values(data.claude ?? {}).some(
-				(group) =>
-					group.path === target.path &&
-					(group.main === scope.root || group.converted?.[scope.root]),
-			)
-		)
-			return;
-		if (verifiedRepairLauncher(homedir(), entry)?.path !== running.args[0]) return;
-		withClientLocks(target, options, () => configureClaude(target, value, options, running), 0);
-	} catch {
-		// Optional repair must leave the ordinary native hook usable.
-	}
+	if (scope?.kind === "local") await repairDiscovery(entry, scope.root, running);
+}
+
+/** Called only by the signed launcher's terminal dispatch. */
+export function recoverClaudeDiscovery(entry: string, root: string, confirm: Confirm) {
+	return repairDiscovery(entry, root, undefined, confirm);
 }
 
 /** Resolve only the invoking Claude checkout, before starting any proxy services. */
@@ -2525,6 +3038,7 @@ export function verifiedCodingClients(
 		requiredProxy?: { minimumVersion: string; server: string };
 		/** Require the managed launch to carry this native feed registration. */
 		requiredFeedRegistration?: string;
+		requireCurrentFeed?: boolean;
 		/** Only worktree-hook writers need native hook consent. */
 		requireWorktreeHooks?: boolean;
 		rejectProjectOverrides?: boolean;
@@ -2572,6 +3086,7 @@ export function verifiedCodingClients(
 					projectOverrides(document, options.projectRoot)) ||
 				!persistentLaunch(value) ||
 				!owned(target, value, data) ||
+				(options.requireCurrentFeed && !currentFeed(value, home)) ||
 				(options.requiredFeedRegistration &&
 					proxyLaunchOptions(value.args)?.registration !== options.requiredFeedRegistration) ||
 				(options.runningLaunch && !sameRunningRuntime(value, options.runningLaunch)) ||

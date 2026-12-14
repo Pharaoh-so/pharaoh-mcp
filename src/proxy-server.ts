@@ -88,7 +88,7 @@ import type { InstallScope } from "./install-types.js";
 import { type LocalBlastRuntime, type LocalDelivery, localRefusal } from "./local/contracts.js";
 import { selectBlastRoute } from "./local/dispatch.js";
 import { createLocalBlastRuntime } from "./local/runtime.js";
-import { handoffHost, localHost } from "./local-host.js";
+import { handoffHost, localHost, reconcileClaudeStartup } from "./local-host.js";
 import { NATIVE_SHARE_TOOL, type NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { sameCredentialSnapshot } from "./refresh.js";
@@ -1084,7 +1084,15 @@ export class ProxyServer {
 		if (this.stopping || this.repairing !== operation) return;
 		this.repairing = undefined;
 		if (this.clientInitialized) {
-			if (repaired) this.ensureHooks(this.server.getClientVersion());
+			const info = this.server.getClientVersion();
+			if (repaired) this.ensureHooks(info);
+			else
+				reconcileClaudeStartup(
+					nativeMemoryClient(info) ?? undefined,
+					this.installScope,
+					this.designServer,
+					this.memoryCredentials,
+				);
 			this.connectFeed();
 		}
 		if (this.installDue) this.installOnce();
@@ -1162,6 +1170,12 @@ export class ProxyServer {
 			}
 			return;
 		}
+		reconcileClaudeStartup(
+			client ?? undefined,
+			this.installScope,
+			this.designServer,
+			this.memoryCredentials,
+		);
 		// The MCP identity can arrive before device sign-in finishes.
 		const repair = this.memoryRepair;
 		const identified = client && repair?.identify(client, this.installing);

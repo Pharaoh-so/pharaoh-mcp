@@ -1119,13 +1119,14 @@ describe("auth-flow E2E", () => {
 			);
 			const command = JSON.parse(readFileSync(settingsPath, "utf8")).hooks.UserPromptSubmit[0]
 				.hooks[0].command as string;
-			const run = (command: string) =>
+			const run = (command: string, launchRoot = root) =>
 				execFileSync("/bin/sh", ["-c", command], {
 					cwd: root,
 					env: {
 						...process.env,
 						HOME: homeDir,
 						CLAUDE_CONFIG_DIR: undefined,
+						CLAUDE_PROJECT_DIR: launchRoot,
 						CODEX_HOME: undefined,
 					},
 					input: JSON.stringify({
@@ -1138,6 +1139,8 @@ describe("auth-flow E2E", () => {
 					timeout: 10_000,
 				});
 			const privateState = join(homeDir, ".pharaoh", "local-worktree");
+			run(command, homeDir);
+			expect(existsSync(privateState)).toBe(false);
 			run(command.replace(mockServer.url, "https://wrong-server.invalid"));
 			expect(existsSync(privateState)).toBe(false);
 			run(command);

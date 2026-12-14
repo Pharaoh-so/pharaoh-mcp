@@ -1,6 +1,6 @@
 /** Permission-neutral native handoff. Scope records and dispatch proof stay on-device. */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, watch } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,7 +14,7 @@ import {
 import { safeRecap } from "../project-memory/execute-turn.mjs";
 import { nativeEditPaths } from "../project-memory/graph-cues.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
-import { memoryInstallScope } from "../project-memory/install-scope.mjs";
+import { installCheckout, memoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
 	markSessionLocal,
@@ -49,6 +49,7 @@ import {
 } from "./runtime-storage.mjs";
 
 const MARKER = "--pharaoh-local-worktree-v1";
+const LINKED = "--pharaoh-claude-linked-v1";
 const CLIENTS = ["claude-code", "codex"];
 const BLAST = "mcp__pharaoh__get_blast_radius";
 const STATUS = "mcp__pharaoh__pharaoh_local_worktree_status";
@@ -2150,6 +2151,7 @@ export async function runHook(
 	loadAnalysis,
 	{
 		readInput = readHookInput,
+		repairClaudeDiscovery,
 		handoffFetch,
 		argv = process.argv.slice(2),
 		home = homedir(),
@@ -2160,14 +2162,107 @@ export async function runHook(
 	} = {},
 ) {
 	if (!CLIENTS.includes(client)) return;
+	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
+	const entry = typeof launcher === "string" ? launcher : fileURLToPath(localEntryUrl());
+	let scope = runtimeScopeFromArguments(argv);
+	if (!scope) return;
+	const serverIndex = argv.indexOf("--server");
+	let server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
+	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
+	let route;
+	let preflight;
+	let windowsAnalyzer;
+	const launch = env.CLAUDE_PROJECT_DIR;
+	if (argv[1] === LINKED) {
+		if (client !== "claude-code" || !launch || quotaCurrent) return;
+		try {
+			const root = resolveFeedCheckout(launch);
+			if (
+				!root ||
+				realpathSync(launch) === root ||
+				resolveFeedCheckout(process.cwd()) !== root ||
+				!lstatSync(join(root, ".git")).isFile()
+			)
+				return;
+			// The pinned Windows analyzer installs the private-path ACL reader.
+			if (process.platform === "win32") {
+				preflight = await loadAnalysis();
+				windowsAnalyzer = preflight.installedLocalAnalyzer();
+				if (!windowsAnalyzer) return;
+			}
+			const { linkedClaudeRoute } = await import("./runtime-hooks.mjs");
+			route = linkedClaudeRoute(root, launcher ?? fileURLToPath(import.meta.url), argv, {
+				home,
+				env,
+				viaLauncher: !!launcher,
+			});
+			if (!route) return;
+			({ scope, server } = route);
+			preflight ??= await loadAnalysis();
+			if (
+				!preflight
+					.verifiedCodingClients({
+						scope,
+						projectRoot: root,
+						runningLaunch: running(),
+						rejectProjectOverrides: true,
+						requireWorktreeHooks: true,
+						requireCurrentFeed: true,
+					})
+					.includes(client)
+			)
+				return;
+		} catch {
+			return;
+		}
+	}
+	function running() {
+		return {
+			command: process.execPath,
+			args: [entry, ...(server ? ["--server", server] : []), ...runtimeScopeArguments(scope)],
+		};
+	}
+	const localClaude = client === "claude-code" && scope.kind === "local" && !quotaCurrent;
+	if (
+		localClaude &&
+		((!launch && argv[1] === MARKER) || !runtimeScopeMatches(scope, { inputCwd: launch }))
+	)
+		return;
+	// A working profile handler owns its event. Keep enabled native handlers
+	// available for the other events when Claude also loads checkout settings.
+	let fallback;
+	if (
+		localClaude &&
+		launch &&
+		!route &&
+		realpathSync(launch) !== scope.root &&
+		lstatSync(join(scope.root, ".git")).isFile()
+	) {
+		const checkout = installCheckout(launch);
+		if (checkout.main !== scope.root) {
+			const { nativeClaudeEvents } = await import("./runtime-hooks.mjs");
+			fallback = nativeClaudeEvents(checkout, launcher ?? fileURLToPath(import.meta.url), {
+				scope,
+				server,
+				home,
+				env,
+				viaLauncher: !!launcher,
+			});
+			if (!fallback.length) return;
+		}
+	}
 	const input = await readInput();
-	if (!input) return;
+	if (!input || (localClaude && typeof input.cwd !== "string")) return;
+	const accepts = ({ event, matcher }) =>
+		event === input.hook_event_name &&
+		(!matcher ||
+			(typeof input.tool_name === "string" && new RegExp(matcher).test(input.tool_name)));
+	if ((route && !accepts(route)) || (fallback && !fallback.some(accepts))) return;
 	if (quotaCurrent) {
 		const { freshClaudeQuota } = await import("./handoff-quota.mjs");
 		if (client !== "claude-code" || !quotaCurrent() || !freshClaudeQuota(input)) return;
 	}
-	const scope = runtimeScopeFromArguments(argv);
-	if (!scope || !runtimeScopeMatches(scope, { inputCwd: input.cwd })) return;
+	if (!runtimeScopeMatches(scope, { inputCwd: input.cwd })) return;
 	const eligibleTaskCard =
 		client === "claude-code" &&
 		input.hook_event_name === "PostToolUse" &&
@@ -2179,13 +2274,7 @@ export async function runHook(
 		!claimedTool(input);
 	const editFailure = input.hook_event_name === "PostToolUseFailure";
 	if (editFailure && (client !== "claude-code" || !nativeIdentifier(input.tool_use_id))) return;
-	// What registrations name: the stable launcher when it started this hook, as for the proxy.
-	const launcher = globalThis[Symbol.for("pharaoh.launcher")]?.path;
-	const entry = typeof launcher === "string" ? launcher : fileURLToPath(localEntryUrl());
-	const serverIndex = argv.indexOf("--server");
-	const server = serverIndex < 0 ? undefined : argv[serverIndex + 1];
-	if (serverIndex >= 0 && (!server || server.startsWith("--"))) return;
-	let analysis;
+	let analysis = preflight;
 	let editRoot;
 	let managedEdit;
 	// Check ownership independently of the short-lived grant. Expired turns,
@@ -2200,11 +2289,11 @@ export async function runHook(
 		const session = conversationMemoryBinding(client, nativeIdentifier(input.session_id));
 		editRoot = resolveFeedCheckout(input.cwd);
 		if (!editRoot && session) {
-			analysis = await loadAnalysis();
+			analysis ??= await loadAnalysis();
 			editRoot = analyzerCheckoutRoot(
 				input.cwd,
 				analysis,
-				analysis?.installedLocalAnalyzer?.(),
+				windowsAnalyzer ?? analysis?.installedLocalAnalyzer?.(),
 				performance.now() + 1_500,
 			);
 		}
@@ -2240,28 +2329,20 @@ export async function runHook(
 		verifiedCodingClients,
 		installedLocalAnalyzer,
 	} = analysis;
-	const managed = (requireWorktreeHooks = false, sessionStartEntry = undefined) =>
+	if (launcher && localClaude && !route && input.hook_event_name === "SessionStart")
+		await repairClaudeDiscovery?.(fileURLToPath(localEntryUrl()), scope, running());
+	const managed = (requireWorktreeHooks = false) =>
 		verifiedCodingClients({
-			...(sessionStartEntry && { sessionStartEntry }),
-			runningLaunch: {
-				command: process.execPath,
-				args: [entry, ...(server ? ["--server", server] : []), ...runtimeScopeArguments(scope)],
-			},
+			runningLaunch: running(),
 			rejectProjectOverrides: true,
 			requireWorktreeHooks,
 			projectRoot: input.cwd,
 			scope,
+			...(route && { requireCurrentFeed: true }),
 		}).includes(client);
-	const canRepair =
-		launcher &&
-		client === "claude-code" &&
-		!quotaCurrent &&
-		scope.kind === "local" &&
-		input.hook_event_name === "SessionStart" &&
-		typeof input.cwd === "string" &&
-		isAbsolute(input.cwd);
-	const registered = managed(false, canRepair ? fileURLToPath(localEntryUrl()) : undefined);
-	const analyzer = registered ? installedLocalAnalyzer() : undefined;
+	const registered = managed();
+	if (route && !registered) return managedEdit === false ? denyManagedEdit() : undefined;
+	const analyzer = registered ? (windowsAnalyzer ?? installedLocalAnalyzer()) : undefined;
 	const deadline = performance.now() + 1_500;
 	// Reuse the edit's exact root (including a failed lookup). Prompt reads
 	// still resolve afresh each time they check readiness.
@@ -2640,11 +2721,17 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
 			}
 			process.kill(process.pid, exit.signal);
 		} else process.exitCode = exit.code;
-	} else if (marker === MARKER) {
+	} else if (marker === MARKER || marker === LINKED) {
 		try {
 			const result = await runHook(
 				client,
 				async () => (await import(ANALYSIS.href)).worktreeHookAnalysis,
+				{
+					repairClaudeDiscovery: async (...args) => {
+						const host = await import(ANALYSIS.href);
+						await host.repairClaudeSession(...args);
+					},
+				},
 			);
 			if (result) process.stdout.write(JSON.stringify(result));
 		} catch {
