@@ -4,7 +4,7 @@ import { readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
-import { handoffDraftCipher } from "../project-memory/handoff-store.mjs";
+import { handoffDraftCipher, legacyDraftPruner } from "../project-memory/handoff-store.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
 import {
 	ensurePrivateDirectory,
@@ -42,7 +42,7 @@ const READ_ONLY = [
 	/\b(?:keep (?:this|it) private|(?:no|skip|disable|without|do not use|don['’]t use) (?:pharaoh )?(?:handoff|(?:project )?memory))\b/i,
 ];
 const RETENTION_DIRECTIVE =
-	/\b(?:do\s+not|don['’]t|never)\s+(?:ever\s+)?(?:save|record|remember|capture|store|persist|retain|log)\b([^.!?;]*)/gi;
+	/\b(?:(?:do\s+not|don['’]t|never)\s+(?:ever\s+)?(?:save|record|remember|capture|store|persist|retain|log)|avoid\s+(?:saving|recording|remembering|capturing|storing|persisting|retaining|logging))\b([^.!?;]*)/gi;
 const PRIVATE_OBJECT =
 	/\b(?:tasks?|prompts?|requests?|chats?|sessions?|conversations?|discussions?|exchanges?|transcripts?|work|details?|messages?|history|context|handoff|memory)\b/g;
 
@@ -316,14 +316,32 @@ function draftLock(directory, file, operation) {
 }
 
 /** The caller holds the catalog lock and, on creation, the file it replaces. */
-function pruneDrafts(directory, group, replacing) {
+function pruneDrafts(home, installation, group, replacing) {
+	const directory = memoryClientRoot(home);
+	let pruneLegacy;
 	let live = 0;
 	for (const name of readdirSync(directory).filter((name) => DRAFT_FILE.test(name))) {
 		if (name === replacing) continue;
 		const path = join(directory, name);
 		const draft = readRuntimeJSON(path, MAX_BYTES);
 		if (!draft) continue;
-		if (draft.expiresAt <= Date.now() || (group && draft.group === group)) {
+		const revoked = group && draft.group === group;
+		if (draft.expiresAt <= Date.now() || revoked) {
+			// Expired legacy evidence no longer occupies a live slot. Only
+			// revocation for this checkout can drop an unresolved guard.
+			if (!revoked && !name.startsWith("handoff-turn-v2-")) {
+				draftLock(directory, name, () => {
+					try {
+						pruneLegacy ??= legacyDraftPruner(home, installation);
+						const guard = pruneLegacy(readRuntimeJSON(path, MAX_BYTES));
+						if (guard === null) unlinkSync(path);
+						else if (guard) writeRuntimeJSON(directory, name, guard, MAX_BYTES);
+					} catch {
+						// Keep the original evidence if cleanup cannot replace it.
+					}
+				});
+				continue;
+			}
 			// No other session can start a replacement under the catalog lock.
 			// Count a busy draft against the cap until a later prune.
 			const removed = draftLock(directory, name, () => {
@@ -453,7 +471,8 @@ export function pendingHandoffTurn({
 				if (previous)
 					return previous.origin === origin && sameExpected(previous.expected, expected);
 				return catalogLock(directory, () => {
-					if (pruneDrafts(directory, undefined, file) >= MAX_DRAFTS) return false;
+					if (pruneDrafts(home, scope.localInstallation, undefined, file) >= MAX_DRAFTS)
+						return false;
 					const install = (parentTaskId) =>
 						write({
 							expiresAt,
@@ -475,7 +494,8 @@ export function pendingHandoffTurn({
 						if (!current() || expiresAt <= Date.now()) return false;
 						if (previous)
 							return previous.origin === origin && sameExpected(previous.expected, expected);
-						if (pruneDrafts(directory, undefined, file) >= MAX_DRAFTS) return false;
+						if (pruneDrafts(home, scope.localInstallation, undefined, file) >= MAX_DRAFTS)
+							return false;
 						installed = write({ expiresAt, expected, origin, edits: [], completed: [] }) === true;
 						return installed;
 					});
@@ -485,13 +505,14 @@ export function pendingHandoffTurn({
 			);
 		},
 		read,
-		observe(call, before, tool, reserve) {
+		observe(call, before, { tool, patchDigest } = {}, reserve) {
 			return update((previous, write) => {
 				const existing = previous?.edits.find((item) => item.call === call);
 				if (existing) {
 					if (
 						existing.conflicted ||
 						existing.tool !== tool ||
+						existing.patchDigest !== patchDigest ||
 						JSON.stringify(existing.before) !== JSON.stringify(before)
 					)
 						return false;
@@ -506,7 +527,10 @@ export function pendingHandoffTurn({
 					return;
 				const stored = write({
 					...previous,
-					edits: [...previous.edits, { call, before, tool, expected: previous.expected }],
+					edits: [
+						...previous.edits,
+						{ call, before, tool, patchDigest, expected: previous.expected },
+					],
 				});
 				if (!stored || !reserve) return stored;
 				const admission = reserve(previous);
@@ -612,7 +636,9 @@ export function discardHandoffCheckoutDrafts(home, installation, checkout) {
 	try {
 		privatePath(dirname(directory), true);
 		privatePath(directory, true);
-		catalogLock(directory, () => pruneDrafts(directory, draftGroup(installation, checkout)));
+		catalogLock(directory, () =>
+			pruneDrafts(home, installation, draftGroup(installation, checkout)),
+		);
 	} catch {
 		// The consent generation still fences state that could not be removed.
 	}

@@ -70,6 +70,8 @@ const NOTICE = [
 	"Send Pharaoh handoff consent to enable it, then Pharaoh handoff resume to reopen a saved task.",
 ].join("\n\n");
 const RETRY = "Send the Handoff command again in a new turn.";
+const EXPIRED_EDIT =
+	"The time to confirm this edit expired. Stop all work here and check your files. To clear all pending drafts in this checkout, send Pharaoh handoff off. Then send Pharaoh handoff setup.";
 const RESTATE =
 	"Handoff didn't save this request. Restate the task in plain language without private details, then make a verified edit.";
 const SETUP =
@@ -598,6 +600,12 @@ export async function runHandoff(input, options) {
 		epoch,
 		expiresAt,
 	} = options;
+	// Fingerprints cover only local source files. Bind the exact ordered patch
+	// and its working directory, including endpoints outside that set.
+	const patchDigest =
+		automaticEdit && client === "codex" && typeof input.tool_input?.command === "string"
+			? digest([input.cwd, input.tool_input.command])
+			: undefined;
 	if (request?.syntax) {
 		return quoted({
 			status: "unavailable",
@@ -1028,12 +1036,13 @@ export async function runHandoff(input, options) {
 					if (op) return;
 					if (baseline !== a.baseline) throw new Error("managed checkout changed");
 					apply("admit", { operationId, digest: digest(fingerprints) });
-					a.operations.at(-1).before = fingerprints;
+					Object.assign(a.operations.at(-1), { before: fingerprints, patchDigest });
 					return;
 				}
 				if (
 					!op ||
 					op.receipt ||
+					op.patchDigest !== patchDigest ||
 					op.before?.length !== fingerprints.length ||
 					op.before.some(([path], i) => path !== fingerprints[i][0])
 				)
@@ -1444,6 +1453,8 @@ export async function runHandoff(input, options) {
 						sameCheckout(live.head) &&
 						stillEnabled();
 					const result = choice.update(() => claimWithDraft({ claimImport }));
+					if (result?.reason === "compacted" && stillEnabled() && sameCheckout(live.head))
+						return respond({ status: "unavailable", pin: opened.pin, message: EXPIRED_EDIT });
 					if (
 						result?.status === "assigned" &&
 						result.recoverable &&
@@ -1487,9 +1498,11 @@ export async function runHandoff(input, options) {
 									? result.recoverable && baseline.head === live.head && sameCheckout(live.head)
 										? recover
 										: "Another session holds this checkpoint."
-									: result.receipt
-										? "Check the session that started this edit. Its completion receipt is still unresolved."
-										: "Review this checkpoint in the original client session. The legacy draft has no verifiable completion receipt for this head.",
+									: result.reason === "compacted"
+										? EXPIRED_EDIT
+										: result.receipt
+											? "Check the session that started this edit. Its completion receipt is still unresolved."
+											: "Review this checkpoint in the original client session. The legacy draft has no verifiable completion receipt for this head.",
 						};
 					if (request.handbackRef && !writable) return unavailable();
 					if (!writable) disposition = { readOnly: true };
@@ -1755,21 +1768,26 @@ export async function runHandoff(input, options) {
 						() =>
 							stillEnabled() &&
 							sameCheckout() &&
-							pending.observe(call, before, input.tool_name, ({ origin, expected }) =>
-								reserveHandoffEdit(
-									taskScope,
-									{
-										id: receiptId,
-										expiresAt: pendingEdit.expiresAt,
-										origin,
-										expected,
-										turnRef,
-										sessionRef: binding.sessionRef,
-										client,
-										grantRef,
-									},
-									{ home },
-								),
+							pending.observe(
+								call,
+								before,
+								{ tool: input.tool_name, patchDigest },
+								({ origin, expected }) =>
+									reserveHandoffEdit(
+										taskScope,
+										{
+											id: receiptId,
+											patchDigest,
+											expiresAt: pendingEdit.expiresAt,
+											origin,
+											expected,
+											turnRef,
+											sessionRef: binding.sessionRef,
+											client,
+											grantRef,
+										},
+										{ home },
+									),
 							),
 					);
 					if (admission !== true)
@@ -1805,6 +1823,8 @@ export async function runHandoff(input, options) {
 		if (pendingEdit) {
 			let receipt = pendingEdit.edits.find((edit) => edit.call === call);
 			if (!receipt || receipt.conflicted || (editFailure && receipt.after)) return;
+			const samePatch = receipt.patchDigest === patchDigest;
+			if (!samePatch && receipt.patchDigest !== undefined) return;
 			// The catalog write may have committed just before the draft acknowledgment was lost.
 			if (receipt.after) {
 				const committed = committedHandoffEdit(taskScope, receiptId, binding.sessionRef, turnRef, {
@@ -1821,6 +1841,9 @@ export async function runHandoff(input, options) {
 					return quoted({ status: "saved", pin: committed.committedPin });
 				}
 			}
+			// A pre-upgrade receipt without a digest can acknowledge an already
+			// committed pin above, but cannot prove a new patch save or no-op.
+			if (!samePatch) return;
 			const consumeReceipt = () => {
 				// Settle the exact admission before removing the draft's evidence. A late
 				// successful callback cannot save against a consumed reservation.
@@ -1829,6 +1852,7 @@ export async function runHandoff(input, options) {
 						taskScope,
 						{
 							id: receiptId,
+							patchDigest,
 							grantRef,
 							sessionRef: binding.sessionRef,
 							turnRef,
@@ -1839,18 +1863,27 @@ export async function runHandoff(input, options) {
 				)
 					pending.stale(call);
 			};
-			if (editFailure) {
-				if (receipt.tool !== input.tool_name) return;
-				// Claude reports failures without a response. Verify the actual callback
-				// paths as well as the bytes, so a different target cannot release this edit.
+			if (
+				!quota &&
+				(editFailure ||
+					input.tool_response?.success === false ||
+					input.tool_response?.is_error === true ||
+					input.tool_response?.isError === true)
+			) {
+				if (receipt.after || receipt.tool !== input.tool_name) return;
+				// Verify the callback's own input. Reading just the reserved paths
+				// would let a failure for a different file consume this admission.
 				const current = editFingerprints(false);
 				if (
-					current &&
-					JSON.stringify(current) === JSON.stringify(receipt.before) &&
-					stillEnabled() &&
-					sameCheckout()
+					!current ||
+					current.length !== receipt.before.length ||
+					current.some(([path], index) => path !== receipt.before[index][0]) ||
+					!stillEnabled() ||
+					!sameCheckout()
 				)
-					consumeReceipt();
+					return;
+				if (JSON.stringify(current) === JSON.stringify(receipt.before)) consumeReceipt();
+				else if (!editFailure) pending.conflict(call);
 				return;
 			}
 			// An ambiguous callback fences replay but cannot certify settlement.
@@ -1858,17 +1891,9 @@ export async function runHandoff(input, options) {
 				!quota &&
 				(!eligibleCheckpoint ||
 					(receipt.tool !== undefined && receipt.tool !== input.tool_name) ||
-					!input.tool_response ||
-					input.tool_response.success === false)
+					!input.tool_response)
 			) {
-				const nativeFailure =
-					receipt.tool === input.tool_name &&
-					(input.tool_response?.success === false ||
-						input.tool_response?.is_error === true ||
-						input.tool_response?.isError === true);
-				const current = nativeFailure && pendingFingerprints(receipt.before.map(([path]) => path));
-				if (current && JSON.stringify(current) === JSON.stringify(receipt.before)) consumeReceipt();
-				else pending.conflict(call);
+				pending.conflict(call);
 				return;
 			}
 			// A sibling callback can promote every receipt while this callback is reading evidence.
@@ -2023,7 +2048,7 @@ export async function runHandoff(input, options) {
 				const result = saveHandoff(
 					taskScope,
 					{
-						...(draft && { receiptId, grantRef, parentTaskId }),
+						...(draft && { receiptId, grantRef, parentTaskId, patchDigest }),
 						sourceClient: client,
 						progress: Boolean(changes?.length),
 						...(prior && {
@@ -2068,6 +2093,7 @@ export async function runHandoff(input, options) {
 						taskScope,
 						{
 							id: receiptId,
+							patchDigest,
 							grantRef,
 							sessionRef: binding.sessionRef,
 							turnRef,

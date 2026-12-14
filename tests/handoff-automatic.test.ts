@@ -52,9 +52,14 @@ function startDraft(home: string, sessionRef: string, expiresAt: number) {
 	});
 }
 
-const before = [["target.ts", "a".repeat(64)]];
-const after = [["target.ts", "b".repeat(64)]];
-const changedAgain = [["target.ts", "c".repeat(64)]];
+const fingerprint = (digit: string, path = "target.ts") => [[path, digit.repeat(64)]];
+const before = fingerprint("a");
+const after = fingerprint("b");
+const changedAgain = fingerprint("c");
+const memoryFiles = (home: string, prefix = "handoff-turn-") => {
+	const root = memoryClientRoot(home);
+	return existsSync(root) ? readdirSync(root).filter((name) => name.startsWith(prefix)) : [];
+};
 
 it("seals independent session drafts and refuses expired receipts", () => {
 	const home = temporaryHome();
@@ -69,7 +74,7 @@ it("seals independent session drafts and refuses expired receipts", () => {
 	first.start(one, undefined);
 	second.start(two, undefined);
 	const root = memoryClientRoot(home);
-	const drafts = readdirSync(root).filter((name) => name.startsWith("handoff-turn-"));
+	const drafts = memoryFiles(home);
 	const retained = drafts.map((name) => readFileSync(join(root, name), "utf8")).join("\n");
 	expect(retained).not.toContain(one.task);
 	expect(retained).not.toContain(two.task);
@@ -390,21 +395,17 @@ const native = it.skipIf(process.platform === "win32");
 native(
 	"delivers visual guidance while the first Handoff authorization is slow",
 	() => {
-		const home = temporaryHome();
-		const { send } = checkoutFixture(home, "linked");
+		const { home, send } = hookCheckout();
 		const input = {
-			hook_event_name: "UserPromptSubmit",
+			...submission("Fix the pricing cards padding."),
 			session_id: "visual",
 			turn_id: "visual-turn",
-			prompt: "Fix the pricing cards padding.",
 		};
 		const designCue = "Use the made-up design near ui/Pricing.tsx.";
 		const response = send(input, { plan: "trial", authorityDelay: 2600, designCue });
 		expect(response.authorityRequests).toBe(1);
 		expect(response.context).toContain(designCue);
-		expect(readdirSync(memoryClientRoot(home)).some((n) => n.startsWith("handoff-turn-"))).toBe(
-			true,
-		);
+		expect(memoryFiles(home).length).toBeGreaterThan(0);
 	},
 	15_000,
 );
@@ -419,10 +420,23 @@ const readerLock = (boundClient: string) => ({
 });
 const turnId = (host: string, n: number) =>
 	host === "codex" ? { turn_id: `turn-${n}` } : { prompt_id: `turn-${n}` };
-const success = "Success. Updated the following files:\nM target.ts";
-const patch = (text: string) => ({
-	command: `*** Begin Patch\n*** Update File: target.ts\n@@\n+${text}\n*** End Patch`,
+const receipt = (rows: string) => `Success. Updated the following files:\n${rows}`;
+const success = receipt("M target.ts");
+const patch = (text: string, path = "target.ts") => ({
+	command: `*** Begin Patch\n*** Update File: ${path}\n@@\n+${text}\n*** End Patch`,
 });
+const patchCall = (tool_use_id: string, tool_input = patch("fixture")) => ({
+	tool_name: "apply_patch",
+	tool_use_id,
+	tool_input,
+});
+const beforeEdit = (call: object) => ({ ...call, hook_event_name: "PreToolUse" });
+const afterEdit = (call: object, tool_response: unknown) => ({
+	...call,
+	hook_event_name: "PostToolUse",
+	tool_response,
+});
+const reply = (result: { context: string }) => JSON.parse(result.context);
 const replacement = (file_path: string, n: number) => ({
 	file_path,
 	old_string: `return ${n}`,
@@ -434,6 +448,233 @@ function catalogFile(home: string, suffix = ".json") {
 	if (!filename) throw new Error(`Missing fixture catalog ${suffix}`);
 	return join(directory, filename);
 }
+
+function hookCheckout(mode: "linked" | "caller" = "linked", turnSpacingMs = 0) {
+	const home = temporaryHome();
+	const checkout = checkoutFixture(home, mode, turnSpacingMs);
+	const catalog = () => JSON.parse(readFileSync(catalogFile(home), "utf8"));
+	const session =
+		(identity: object, options: object = {}) =>
+		(input: object) =>
+			checkout.send({ ...identity, ...input }, options);
+	const claude = (session_id: string, prompt_id: string) =>
+		session({ session_id, prompt_id }, { client: "claude-code", plan: "premium" });
+	const editFile = (tool_use_id: string, file: string, n = 1) => ({
+		tool_use_id,
+		tool_name: "Edit",
+		tool_input: replacement(join(checkout.cwd, file), n),
+	});
+	return { ...checkout, home, catalog, session, claude, editFile };
+}
+
+function expectSingleSave(catalog: ReturnType<typeof hookCheckout>["catalog"]) {
+	expect(catalog().tasks).toHaveLength(1);
+	expect(catalog().tasks[0].revisions).toHaveLength(1);
+}
+
+native.each([
+	["Please avoid saving this conversation.", false],
+	["Do not save this conversation.", false],
+	["Avoid saving this field in the database.", true],
+	["", true],
+] as const)(
+	"screens the entire automatic prompt before drafting (%s)",
+	(suffix, capture) => {
+		const { home, session, write, catalog: readCatalog } = hookCheckout();
+		const identity = { session_id: "privacy-fixture", turn_id: "privacy-turn" };
+		const event = session(identity, { plan: "trial", hostedMode: "ready" });
+		const drafts = () => memoryFiles(home);
+		const prompt = `Debug the parser. ${suffix}`.trim();
+		const started = event(submission(prompt));
+		const before = drafts();
+		const edit = patchCall("privacy-edit");
+		const pre = event(beforeEdit(edit));
+		write("target.ts", "export const changed = true;\n");
+		const post = event(afterEdit(edit, success));
+		expect(before).toHaveLength(capture ? 1 : 0);
+		expect(drafts()).toHaveLength(capture ? 1 : 0);
+		const directory = join(memoryClientRoot(home), "handoff-v1");
+		const exists =
+			existsSync(directory) && readdirSync(directory).some((name) => name.endsWith(".json"));
+		const catalog = exists ? readCatalog() : {};
+		expect(catalog.tasks ?? []).toHaveLength(capture ? 1 : 0);
+		expect(catalog.reservations ?? []).toEqual([]);
+		if (capture) {
+			expect(catalog.tasks[0].revisions).toHaveLength(1);
+			expect(reply(post).status).toBe("saved");
+		} else {
+			expect(screen("Debug the parser.", prompt)).toBeUndefined();
+			expect(post.context).toBe("");
+			for (const result of [started, pre, post])
+				expect(result.hostedRequests).not.toContain("mirror");
+		}
+	},
+	20000,
+);
+
+native.each([
+	{ combined: false, rows: "M after.ts", valid: true },
+	{ combined: true, rows: "M after.ts\nM two.ts", valid: true },
+	{ combined: true, rows: "M after.ts", valid: false },
+	{ combined: false, rows: "M after.ts\nM outside.md", valid: false },
+	{ combined: false, rows: "M after.ts\n\nD before.ts", valid: false },
+	{ combined: true, rows: "M after.ts\nM after.ts", valid: false },
+	{ combined: false, rows: "M before.ts", valid: false },
+	{ combined: false, rows: "D after.ts", valid: false },
+	{ combined: true, rows: "M after.ts\nA two.ts", valid: false },
+])(
+	"checks the complete Codex move receipt (case %$)",
+	({ combined, rows, valid }) => {
+		const { cwd, session, write, git, catalog } = hookCheckout("caller");
+		write("before.ts", "export const a = 1;\n");
+		write("two.ts", "export const b = 1;\n");
+		git("add", "before.ts", "two.ts");
+		git("commit", "-m", "Add made-up move sources");
+		const event = session(
+			{ session_id: "move-fixture", turn_id: "move-turn" },
+			{ plan: "premium" },
+		);
+		event(submission("Fix the made-up parser."));
+		const command =
+			"*** Begin Patch\n*** Update File: before.ts\n*** Move to: after.ts\n@@\n-export const a = 1;\n+export const a = 2;\n" +
+			(combined
+				? "*** Update File: two.ts\n@@\n-export const b = 1;\n+export const b = 2;\n"
+				: "") +
+			"*** End Patch\n";
+		const edit = patchCall("move-edit", { command });
+		event(beforeEdit(edit));
+		expect(catalog().reservations).toHaveLength(1);
+		rmSync(join(cwd, "before.ts"));
+		write("after.ts", "export const a = 2;\n");
+		if (combined) write("two.ts", "export const b = 2;\n");
+		const post = afterEdit(edit, receipt(`${rows}\n`));
+		const saved = event(post);
+		if (!valid) {
+			expect(saved.context).toBe("");
+			expect(catalog().tasks).toEqual([]);
+			return;
+		}
+		expect(saved.context).toContain('"saved"');
+		const { pin } = reply(saved);
+		expect(event(post).context).toBe("");
+		expectSingleSave(catalog);
+		const opened = event({
+			...submission(`${resume} ${pin}`),
+			session_id: "move-reader",
+			turn_id: "move-review",
+		});
+		expect(reply(opened).observedChanges).toEqual([
+			{ path: "after.ts", change: "added" },
+			{ path: "before.ts", change: "removed" },
+			...(combined ? [{ path: "two.ts", change: "modified" }] : []),
+		]);
+	},
+	20000,
+);
+
+native.each(["reuse", "expired", "success", "error", "noop"])(
+	"binds Codex moves before filtering paths (%s)",
+	(mode) => {
+		const { cwd, home, write, catalog, session } = hookCheckout("caller");
+		const event = session({ session_id: "move-writer", turn_id: "turn" }, { plan: "premium" });
+		const reuse = mode === "reuse";
+		const source = reuse ? "old.ts" : "one.ts";
+		write(source, "export const n = 1;\n");
+		event(submission("Fix the made-up parser."));
+		const seed = patchCall("seed");
+		event(beforeEdit(seed));
+		write("target.ts", "export const changed = true;\n");
+		const { pin } = reply(event(afterEdit(seed, success)));
+		const move = (to: string) =>
+			patchCall("move", {
+				command:
+					`*** Begin Patch\n*** Update File: ${source}\n*** Move to: ${to}\n@@\n-export const n = 1;\n+export const n = 2;\n` +
+					(reuse ? "*** Add File: old.ts\n+export const replacement = true;\n" : "") +
+					"*** End Patch\n",
+			});
+		const edit = move(reuse ? "new.ts" : "notes-a.md");
+		event(beforeEdit(edit));
+		const state = catalog();
+		expect(state.reservations).toMatchObject([{ taskId: state.tasks[0].id }]);
+		if (reuse || mode === "expired") {
+			if (!reuse) {
+				state.reservations[0].expiresAt = Date.now() - 1;
+				writeFileSync(catalogFile(home), JSON.stringify(state));
+				event({
+					...submission("Fix another made-up issue."),
+					session_id: "other",
+					turn_id: "compact",
+				});
+				expect(catalog().unresolved).toHaveLength(1);
+				expect(catalog().reservations).toEqual([]);
+			}
+			const reader = session({ session_id: "move-reader" }, { plan: "premium" });
+			let turn = 0;
+			const prompt = (command: string) =>
+				reader({ ...submission(`Pharaoh handoff ${command}`), turn_id: `read-${++turn}` });
+			const opened = reply(prompt(`resume ${pin}`));
+			expect(opened).toMatchObject({ status: "opened", readOnly: true, pin });
+			if (reuse) expect(opened).toMatchObject(readerLock("codex"));
+			else {
+				expect(opened.message).toMatch(/expired.*Pharaoh handoff off.*Pharaoh handoff setup/i);
+				expect(opened.message).not.toMatch(/legacy/i);
+				expect(reply(prompt("off")).status).toBe("disabled");
+				expect(catalog().unresolved).toEqual([]);
+				expect(prompt("setup").context).toContain("Pharaoh handoff consent");
+				expect(reply(prompt("consent")).status).toBe("enabled");
+				const resumed = reply(prompt(`resume ${pin}`));
+				expect(resumed.pin).toBe(pin);
+				expect(resumed.readOnly).toBeUndefined();
+			}
+			return;
+		}
+		if (mode === "success") rmSync(join(cwd, source));
+		const response = mode === "error" ? { success: false } : receipt("M notes-b.md");
+		const wrong = afterEdit(move("notes-b.md"), response);
+		expect(event(wrong).context).toBe("");
+		expect(catalog().reservations).toEqual(state.reservations);
+		expectSingleSave(catalog);
+		if (mode !== "success") rmSync(join(cwd, source));
+		write("notes-a.md", "export const n = 2;\n");
+		expect(reply(event(afterEdit(edit, receipt("M notes-a.md")))).status).toBe("saved");
+		expect(catalog().reservations).toEqual([]);
+	},
+	30_000,
+);
+
+native.each([
+	{ hook_event_name: "PostToolUse", tool_response: { success: false } },
+	{ hook_event_name: "PostToolUse", tool_response: { is_error: true } },
+	{ hook_event_name: "PostToolUse", tool_response: { isError: true } },
+	{ hook_event_name: "PostToolUseFailure", error: "Made-up edit failed." },
+])(
+	"leaves a different path pending after an error callback (case %$)",
+	(failure) => {
+		const { cwd, write, claude, catalog, editFile } = hookCheckout();
+		for (const file of ["one.ts", "two.ts"]) write(file, "export function test() { return 1; }\n");
+		const event = claude("callback-fixture", "callback-turn");
+		event(submission("Fix the made-up parser."));
+		const edit = editFile("first-edit", "one.ts");
+		const other = editFile("other-edit", "two.ts");
+		event(beforeEdit(edit));
+		const first = catalog().reservations;
+		expect(first).toHaveLength(1);
+		event(beforeEdit(other));
+		const both = catalog().reservations;
+		expect(both).toHaveLength(2);
+		expect(event({ ...edit, ...failure, tool_input: other.tool_input }).context).toBe("");
+		expect(catalog().reservations).toEqual(both);
+		expect(event({ ...other, ...failure }).context).toBe("");
+		expect(catalog().reservations).toEqual(first);
+		write("one.ts", "export function test() { return 2; }\n");
+		const post = afterEdit(edit, { filePath: join(cwd, "one.ts") });
+		expect(reply(event(post)).status).toBe("saved");
+		expect(event(post).context).toBe("");
+		expect(catalog().reservations).toEqual([]);
+		expectSingleSave(catalog);
+	},
+	30000,
+);
 
 const roundTrips = (example: string, revise = false) => {
 	const task = { tier: "premium", delay: 0, example, revise };
@@ -465,9 +706,8 @@ native.each<{
 	({ client, reader, tier, delay, scenario, fresh, example, revise }) => {
 		// Exercise refusals and offline replay on one checkout, online continuation on another.
 		const continuingTask = scenario === "continuation";
-		const home = temporaryHome();
-		const checkout = checkoutFixture(home, "linked", 15_000);
-		const { send, cwd, sibling, headA: captureHead } = checkout;
+		const checkout = hookCheckout("linked", 15_000);
+		const { home, send, cwd, sibling, headA: captureHead } = checkout;
 		const write = (value: number) =>
 			checkout.write("target.ts", `export function target() { return ${value}; }\n`);
 		const crossClient = client !== reader;
@@ -1023,8 +1263,14 @@ native.each<{
 native(
 	"saves twice to each selected automatic task across fresh client sessions",
 	() => {
-		const home = temporaryHome();
-		const { cwd, send, write } = checkoutFixture(home, "linked", 15_000);
+		const {
+			home,
+			cwd,
+			send,
+			write,
+			editFile,
+			session: bindSession,
+		} = hookCheckout("linked", 15_000);
 		let value = 1;
 		let serial = 0;
 		function turn(session: string, client: string, prompt: string, tier?: string) {
@@ -1032,29 +1278,23 @@ native(
 			const number = ++serial;
 			const native = { session_id: session, ...turnId(client, number) };
 			const codex = client === "codex";
-			const event = (input: object) => send({ ...native, ...input }, { client, plan });
+			const event = bindSession(native, { client, plan });
 			const opened = event(submission(prompt));
 			return {
 				context: opened.context,
-				read: () => JSON.parse(opened.context),
+				read: () => reply(opened),
 				save(afterAdmission?: () => void, status: "saved" | "unsaved" = "saved", retryAck = false) {
-					const path = join(cwd, "target.ts");
-					const call = {
-						tool_use_id: `edit-turn-${number}`,
-						tool_name: codex ? "apply_patch" : "Edit",
-						tool_input: codex ? patch("fixture") : replacement(path, value),
-						tool_response: codex ? success : { filePath: path },
-					};
-					event({ ...call, hook_event_name: "PreToolUse" });
+					const callId = `edit-turn-${number}`;
+					const edit = codex ? patchCall(callId) : editFile(callId, "target.ts", value);
+					const tool_response = codex ? success : { filePath: join(cwd, "target.ts") };
+					event(beforeEdit({ ...edit, tool_response }));
 					afterAdmission?.();
 					write("target.ts", `export function target() { return ${++value}; }\n`);
-					const completion = { ...call, hook_event_name: "PostToolUse" };
+					const completion = afterEdit(edit, tool_response);
 					let verifiedDraft: { path: string; bytes: Buffer } | undefined;
 					if (retryAck) {
 						const root = memoryClientRoot(home);
-						const drafts = readdirSync(root)
-							.filter((name) => name.startsWith("handoff-turn-v2-"))
-							.map((name) => join(root, name));
+						const drafts = memoryFiles(home, "handoff-turn-v2-").map((name) => join(root, name));
 						const before = drafts.map((path) => readFileSync(path));
 						send({ ...native, ...completion }, { client, plan: "confirmation-unavailable" });
 						const changed = drafts.filter(
@@ -1063,10 +1303,10 @@ native(
 						expect(changed).toHaveLength(1);
 						verifiedDraft = { path: changed[0], bytes: readFileSync(changed[0]) };
 					}
-					const post = JSON.parse(event(completion).context);
+					const post = reply(event(completion));
 					if (verifiedDraft) {
 						writeFileSync(verifiedDraft.path, verifiedDraft.bytes);
-						expect(JSON.parse(event(completion).context)).toEqual(post);
+						expect(reply(event(completion))).toEqual(post);
 						expect(event(completion).context).toBe("");
 					}
 					expect(post.status).toBe(status);
@@ -1163,13 +1403,12 @@ native(
 );
 
 it("rechecks a paused native callback after a different file advances its receipt", () => {
-	const home = temporaryHome();
-	const turn = startDraft(home, "b".repeat(64), Date.now() + 300_000);
+	const turn = startDraft(temporaryHome(), "b".repeat(64), Date.now() + 300_000);
 	const initial = { taskId: "task", writerRef: "original-writer", pin: "P" };
 	const successor = { ...initial, pin: "Q" };
 	const final = { ...successor, pin: "R" };
-	const otherBefore = [["other.ts", "d".repeat(64)]];
-	const otherAfter = [["other.ts", "e".repeat(64)]];
+	const otherBefore = fingerprint("d", "other.ts");
+	const otherAfter = fingerprint("e", "other.ts");
 	turn.start(undefined, initial);
 	turn.observe("first", before);
 	turn.observe("paused", otherBefore);
@@ -1194,24 +1433,19 @@ it("rechecks a paused native callback after a different file advances its receip
 native(
 	"settles only Claude's unchanged failed edit from the matching call, tool and grant",
 	() => {
-		const home = temporaryHome();
-		const { cwd, send, write } = checkoutFixture(home, "linked");
-		const sender = { session_id: "failure-sender", prompt_id: "fixture-prompt" };
-		const claude = { client: "claude-code", plan: "premium" };
-		const event = (input: object) => send({ ...sender, ...input }, claude);
+		const { home, cwd, write, catalog, claude, editFile } = hookCheckout();
+		const event = claude("failure-sender", "fixture-prompt");
 		event(submission("Fix the made-up target file."));
 		const path = join(cwd, "target.ts");
-		const tool_input = replacement(path, 1);
-		const edit = { tool_name: "Edit", tool_use_id: "edit-success", tool_input };
-		event({ ...edit, hook_event_name: "PreToolUse" });
+		const edit = editFile("edit-success", "target.ts");
+		event(beforeEdit(edit));
 		write("target.ts", "export function target() { return 2; }\n");
 		const post = { hook_event_name: "PostToolUse", tool_response: { filePath: path } };
-		const { pin } = JSON.parse(event({ ...edit, ...post }).context);
+		const { pin } = reply(event({ ...edit, ...post }));
 		expect(pin).toBeTruthy();
 		const failed = { ...edit, tool_use_id: "edit-missing-text" };
-		event({ ...failed, hook_event_name: "PreToolUse" });
+		event(beforeEdit(failed));
 		const catalogPath = catalogFile(home);
-		const catalog = () => JSON.parse(readFileSync(catalogPath, "utf8"));
 		const before = catalog();
 		expect(before.reservations).toHaveLength(1);
 		const failure = {
@@ -1246,9 +1480,9 @@ native(
 
 		const receiver = { session_id: "failure-receiver", prompt_id: "receiver-prompt" };
 		const opened = event({ ...receiver, ...submission(`${resume} ${pin}`) });
-		expect(JSON.parse(opened.context)).toMatchObject({ status: "opened", pin });
+		expect(reply(opened)).toMatchObject({ status: "opened", pin });
 		const partial = { ...receiver, tool_use_id: "partial-edit" };
-		event({ ...edit, ...partial, hook_event_name: "PreToolUse" });
+		event(beforeEdit({ ...edit, ...partial }));
 		const reserved = catalog().reservations;
 		expect(reserved).toHaveLength(1);
 		write("target.ts", "export function target() { return 3; }\n");
@@ -1261,82 +1495,48 @@ native(
 native(
 	"lists ten interrupted edits, prepares 2, 5 and 8, and permits Free removal through real adapters",
 	async () => {
-		const home = temporaryHome();
-		const { cwd, analyzer, launcher, send, git, write, rateClock } = checkoutFixture(
-			home,
+		const { home, cwd, analyzer, launcher, session, git, write, rateClock } = hookCheckout(
 			"caller",
 			15_000,
 		);
 		let serial = 0;
 		const query = (args: string, plan: string) => {
-			const response = send(
-				{
-					hook_event_name: "UserPromptSubmit",
-					session_id: "catalog-reader",
-					turn_id: "reader-" + ++serial,
-					prompt: "Pharaoh handoff tasks" + args,
-				},
+			const reader = session(
+				{ session_id: "catalog-reader", turn_id: `reader-${++serial}` },
 				{ plan },
 			);
+			const response = reader(submission("Pharaoh handoff tasks" + args));
 			expect(response.context).not.toContain("SENTINEL");
-			return JSON.parse(response.context);
+			return reply(response);
 		};
+		const child = (pin: string) => `Pharaoh handoff child ${pin}\n`;
+		const parcel = (n: number) => `parcel-${n}.ts`;
 		const fixture = (n: number, parent?: string) => {
-			const path = "parcel-" + n + ".ts";
-			const turn = { session_id: "sender-" + n, turn_id: "write-" + n };
+			const path = parcel(n);
+			const event = session({ session_id: `sender-${n}`, turn_id: `write-${n}` });
 			write(path, "export const parcel = 1;\n");
-			const promptReply = send(
-				{
-					...turn,
-					hook_event_name: "UserPromptSubmit",
-					prompt:
-						(parent ? "Pharaoh handoff child " + parent + "\n" : "") +
-						"Fix the made-up SENTINEL parcel " +
-						n +
-						".",
-				},
-				{},
-			);
-			if (parent) expect(JSON.parse(promptReply.context)).toMatchObject({ status: "pending" });
+			const prefix = parent ? child(parent) : "";
+			const promptReply = event(submission(`${prefix}Fix the made-up SENTINEL parcel ${n}.`));
+			if (parent) expect(reply(promptReply)).toMatchObject({ status: "pending" });
 			return (attempt: number) => {
-				const call = {
-					...turn,
-					tool_name: "apply_patch",
-					tool_use_id: "save-" + n + "-" + attempt,
-					tool_input: {
-						command: "*** Begin Patch\n*** Update File: " + path + "\n@@\n+fixture\n*** End Patch",
-					},
-				};
-				send({ ...call, hook_event_name: "PreToolUse" }, {});
-				write(path, "export const parcel = " + (attempt + 1) + ";\n");
-				return send(
-					{
-						...call,
-						hook_event_name: "PostToolUse",
-						tool_response: "Success. Updated the following files:\nM " + path,
-					},
-					{},
-				);
+				const call = patchCall(`save-${n}-${attempt}`, patch("fixture", path));
+				event(beforeEdit(call));
+				write(path, `export const parcel = ${attempt + 1};\n`);
+				return event(afterEdit(call, receipt(`M ${path}`)));
 			};
 		};
-		const missingParent = send(
-			{
-				hook_event_name: "UserPromptSubmit",
-				session_id: "invalid-parent",
-				turn_id: "incorrect-pin",
-				prompt: "Pharaoh handoff child " + "X".repeat(32) + "\nFix the made-up invalid parent.",
-			},
-			{},
+		const invalid = session({ session_id: "invalid-parent", turn_id: "incorrect-pin" });
+		const missingParent = invalid(
+			submission(child("X".repeat(32)) + "Fix the made-up invalid parent."),
 		);
-		expect(JSON.parse(missingParent.context)).toMatchObject({ status: "unavailable" });
+		expect(reply(missingParent)).toMatchObject({ status: "unavailable" });
 		const pins: string[] = [];
 		for (let n = 1; n <= 10; n++) {
 			const post = fixture(n, n === 10 ? pins[8] : undefined)(1);
 			expect(post.context).toContain('"saved"');
-			pins.push(JSON.parse(post.context).pin);
+			pins.push(reply(post).pin);
 		}
-		const root = join(memoryClientRoot(home), "handoff-v1");
-		const path = join(root, readdirSync(root).find((name) => name.endsWith(".json")) ?? "missing");
+		const path = catalogFile(home);
 		const snapshot = () => readFileSync(path, "utf8");
 		const initial = snapshot();
 		expect(initial).not.toMatch(/SENTINEL|parcel-/);
@@ -1387,28 +1587,30 @@ native(
 		for (tier of ["trial", "premium"]) {
 			const page = query("", tier);
 			expect(page.status).toBe("ok");
-			const resolved = [2, 5, 8].map(
-				(n) =>
-					page.tasks.find((task: HandoffTaskSummary) => task.title.includes("parcel-" + n + ".ts"))
-						.pin,
-			);
-			expect(resolved).toEqual([pins[1], pins[4], pins[7]]);
-			expect(query(" detail " + resolved[0], tier).tasks[0].sourceClient).toBe("codex");
-			const commands = resolved.map((pin) => "Pharaoh handoff resume " + pin);
-			expect(
-				query(" select --version " + page.version + " -- " + resolved.join(" "), tier).tasks.map(
-					(t: HandoffTaskSummary) => t.command,
-				),
-			).toEqual(commands);
-			const detail = await cli(["detail", resolved[0]]);
+			const tasks: HandoffTaskSummary[] = page.tasks;
+			const selected = [2, 5, 8].map((n) => {
+				const task = tasks.find((t) => t.title.includes(parcel(n)));
+				if (!task) throw new Error(`Missing task for ${parcel(n)}`);
+				return task.pin;
+			});
+			expect(selected).toEqual([pins[1], pins[4], pins[7]]);
+			expect(query(" detail " + selected[0], tier).tasks[0].sourceClient).toBe("codex");
+			const commands = selected.map((pin) => `${resume} ${pin}`);
+			const args = ["select", "--version", page.version, "--", ...selected];
+			const chosen: HandoffTaskSummary[] = query(" " + args.join(" "), tier).tasks;
+			expect(chosen.map((t) => t.command)).toEqual(commands);
+			const detail = await cli(["detail", selected[0]]);
 			expect(detail.text).toContain("parcel-2.ts");
-			const output = await cli(["select", "--version", page.version, "--", ...resolved]);
-			expect(
-				output.text.split("\n").filter((line) => line.startsWith("Pharaoh handoff resume ")),
-			).toEqual(commands);
+			const output = await cli(args);
+			expect(output.text.split("\n").filter((line) => line.startsWith(resume + " "))).toEqual(
+				commands,
+			);
 			expect(snapshot()).toBe(initial);
 		}
-		const previous = await runHandoffTasks({ action: "list" }, { access });
+		const run = (request: Parameters<typeof runHandoffTasks>[0]) =>
+			runHandoffTasks(request, { access });
+		const list = () => run({ action: "list" });
+		const previous = await list();
 		// The last save was a child of task 9. The first visible root is 9, not 10.
 		const input = Object.assign(new PassThrough(), {
 			isTTY: true,
@@ -1417,22 +1619,13 @@ native(
 		});
 		const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 20 });
 		output.resume();
-		const picked = pickHandoffTasks(previous, (request) => runHandoffTasks(request, { access }), {
-			input,
-			output,
-		});
+		const picked = pickHandoffTasks(previous, run, { input, output });
 		for (const name of ["space", "return"]) input.emit("keypress", name, { name });
 		expect((await picked)?.tasks?.map((t) => t.pin).sort()).toEqual(pins.slice(8).sort());
 		git("commit", "--allow-empty", "-m", "Advance made-up HEAD");
 		const sends = mirrored.length;
-		expect(
-			(
-				await runHandoffTasks(
-					{ action: "select", version: previous.version, pins: [pins[0]] },
-					{ access },
-				)
-			).status,
-		).toBe("stale");
+		const stale = await run({ action: "select", version: previous.version, pins: [pins[0]] });
+		expect(stale.status).toBe("stale");
 		expect(mirrored).toHaveLength(sends);
 		const { taskScope } = await access();
 		const filler = [];
@@ -1449,31 +1642,27 @@ native(
 		const failure = full(1);
 		expect(failure.context).toContain("unsaved");
 		expect(JSON.parse(snapshot()).reservations).toEqual([]);
-		const all = await runHandoffTasks({ action: "list" }, { access });
+		const all = await list();
 		expect(all.counts?.ready).toBe(16);
-		expect(
-			(await runHandoffTasks({ action: "archive", pins: filler, version: all.version }, { access }))
-				.status,
-		).toBe("ok");
+		const archive = await run({ action: "archive", pins: filler, version: all.version });
+		expect(archive.status).toBe("ok");
 		const retried = full(2);
 		expect(retried.context).toContain('"saved"');
 		expect(JSON.parse(snapshot()).reservations).toEqual([]);
-		const recovered = await runHandoffTasks({ action: "list" }, { access });
+		const recovered = await list();
 		expect(recovered.tasks?.filter((task) => task.title.includes("parcel-17.ts"))).toHaveLength(1);
 		tier = "free";
 		const fresh = query("", "free");
 		const deletion = " delete --version " + fresh.version;
 		const preview = query(deletion + " -- " + pins[0], "free");
 		expect(preview.status).toBe("confirm");
-		expect(
-			query(deletion + " --confirm " + preview.confirmation + " -- " + pins[0], "free").counts
-				.ready,
-		).toBe(10);
-		const version = (await runHandoffTasks({ action: "list" }, { access })).version;
+		const confirm = `${deletion} --confirm ${preview.confirmation} -- ${pins[0]}`;
+		expect(query(confirm, "free").counts.ready).toBe(10);
+		const { version } = await list();
 		const remove = { action: "delete" as const, purge: true as const, version };
-		const { confirmation } = await runHandoffTasks(remove, { access });
+		const { confirmation } = await run(remove);
 		offline = true;
-		expect((await runHandoffTasks({ ...remove, confirmation }, { access })).counts?.ready).toBe(0);
+		expect((await run({ ...remove, confirmation })).counts?.ready).toBe(0);
 		const pending = mirrored.at(-1);
 		expect(pending).toMatchObject({ taskIds: [] });
 		offline = false;
