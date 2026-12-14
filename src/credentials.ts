@@ -47,6 +47,8 @@ const LOCK_POLL_MS = 50;
  * token to upgrade from.
  */
 const SCHEMA_VERSION = 2;
+// The runtime, memory and feed hooks reject larger files.
+const CREDENTIALS_READ_LIMIT = 65_536;
 
 /** Stored credential shape. */
 export interface Credentials {
@@ -66,6 +68,8 @@ export interface Credentials {
 	github_login: string | null;
 	tenant_name: string | null;
 	repos: string[];
+	/** Full mapped count when the display list on disk is shortened. */
+	repo_count?: number;
 	/** Device sign-in hint only; the server authorizes every memory operation. */
 	project_memory?: Array<{ repo: string; revision: string | null }>;
 	project_memory_status?: "unavailable";
@@ -81,6 +85,43 @@ export interface Credentials {
 
 /** Default credential file path (route-grep-hook.ts checks the same file to know Pharaoh is signed in). */
 export const CREDENTIALS_PATH = join(homedir(), ".pharaoh", "credentials.json");
+
+/** Old sign-ins store the complete list. Later writes may shorten it again. */
+export function mappedRepoCount({ repo_count, repos }: Credentials): number {
+	return repo_count !== undefined && Number.isSafeInteger(repo_count) && repo_count >= repos.length
+		? repo_count
+		: repos.length;
+}
+
+/** The server authorizes repositories. Only trim local hints, never session fields. */
+function serializeCredentials(creds: Credentials): string {
+	const original = JSON.stringify(creds, null, "\t");
+	if (Buffer.byteLength(original) <= CREDENTIALS_READ_LIMIT) return original;
+
+	// Prefer the memory hint to display names. Partial hint refreshes can also
+	// accumulate more entries than an ordinary sign-in would return.
+	const stored: Credentials = { ...creds, repo_count: mappedRepoCount(creds) };
+	for (const key of ["repos", "project_memory"] as const) {
+		const entries = stored[key];
+		if (!entries?.length) continue;
+		let low = 0;
+		let high = entries.length;
+		let best: string | undefined;
+		while (low <= high) {
+			const count = Math.floor((low + high) / 2);
+			const candidate = JSON.stringify({ ...stored, [key]: entries.slice(0, count) });
+			if (Buffer.byteLength(candidate) <= CREDENTIALS_READ_LIMIT) {
+				best = candidate;
+				low = count + 1;
+			} else {
+				high = count - 1;
+			}
+		}
+		if (best !== undefined) return best;
+		stored[key] = [];
+	}
+	throw new Error("Sign-in data exceeds the credentials file size limit.");
+}
 
 /**
  * Read and parse stored credentials. Returns null if missing, unreadable,
@@ -107,7 +148,7 @@ export function writeCredentials(creds: Credentials, path = CREDENTIALS_PATH): v
 	ensureDir(path);
 	const tmp = `${path}.${randomUUID()}.tmp`;
 	try {
-		writeFileSync(tmp, JSON.stringify(creds, null, "\t"), { mode: 0o600 });
+		writeFileSync(tmp, serializeCredentials(creds), { mode: 0o600 });
 		renameSync(tmp, path);
 	} catch (err) {
 		rmSync(tmp, { force: true });
