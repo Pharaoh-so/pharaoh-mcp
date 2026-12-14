@@ -20,6 +20,7 @@ export interface HandoffTaskRequest {
 	/** The current head pin of the exact subtree requested for detail. */
 	branch?: string;
 	state?: HandoffTaskState;
+	sourceClient?: "claude-code" | "codex";
 	version?: string;
 	cursor?: string;
 	purge?: true;
@@ -89,5 +90,9 @@ export function validHandoffTaskRequest(request: unknown): request is HandoffTas
 export function parseHandoffTaskArgs(args: string[]): HandoffTaskRequest | undefined;
 export function runHandoffTasks(
 	request: HandoffTaskRequest,
-	deps: { access: () => Promise<HandoffCatalogSession>; current?: () => boolean },
+	deps: {
+		access: () => Promise<HandoffCatalogSession>;
+		current?: () => boolean;
+		managerSelection?: boolean;
+	},
 ): Promise<HandoffTaskResult>;

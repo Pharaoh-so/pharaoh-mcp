@@ -129,6 +129,8 @@ function verifiedAccess(
 		client,
 		server,
 		fetcher,
+		rateClock,
+		background = false,
 	},
 	catalog,
 ) {
@@ -151,8 +153,10 @@ function verifiedAccess(
 		const credentials = credentialsAt();
 		const origin = new URL(server ?? api.PROJECT_MEMORY_ORIGIN).origin;
 		if (!credentials || new URL(credentials.sse_url).origin !== origin) unavailable();
-		const localCurrent = () => {
-			const now = resolve();
+		const localCurrent = (checkingHead = false) => {
+			// A live HEAD read already re-resolves the root and validates its
+			// origin and worktree identity. A nested cwd still needs its own check.
+			const now = checkingHead && cwd === checkout.root ? checkout : resolve();
 			return (
 				now?.worktreeId === checkout.worktreeId &&
 				now.repoSlug === checkout.repoSlug &&
@@ -161,7 +165,15 @@ function verifiedAccess(
 				JSON.stringify(credentialsAt()) === JSON.stringify(credentials)
 			);
 		};
-		const request = { server, timeoutMs: 5000, fetcher };
+		const request = {
+			server,
+			timeoutMs: 5000,
+			fetcher,
+			home,
+			rateClock,
+			background,
+			canSend: localCurrent,
+		};
 		const authority = await api.requestHandoffAuthority(checkout.repoSlug, credentials, request);
 		const live = () => analysis.readHandoffCheckout(checkout, analyzer, AbortSignal.timeout(4000));
 		const first = live();
@@ -170,9 +182,18 @@ function verifiedAccess(
 			(!catalog && !authority.canOpen) ||
 			(!first?.branch && !(managedDestination && first?.branch === null && first.head)) ||
 			!first.head ||
-			!localCurrent()
+			!localCurrent(true)
 		)
 			unavailable();
+		const atOriginalHead = () => {
+			if (!localCurrent(true)) return false;
+			const now = live();
+			return (
+				now?.worktreeId === checkout.worktreeId &&
+				now.branch === first.branch &&
+				now.head === first.head
+			);
+		};
 		const consentFor = catalog ? handoff.handoffCatalogConsent : handoff.handoffMoveConsent;
 		const consent = await consentFor({
 			...selected,
@@ -181,38 +202,47 @@ function verifiedAccess(
 			checkout,
 			authority,
 			branch: first.branch ?? `detached@${first.head}`,
-			current: () => {
-				if (!localCurrent()) return false;
-				const identity = live();
-				return (
-					identity?.worktreeId === checkout.worktreeId &&
-					identity.branch === first.branch &&
-					identity.head === first.head
-				);
-			},
+			current: atOriginalHead,
 		});
 		if (!consent) unavailable();
 		const current = () => localCurrent() && consent.current();
 		if (catalog) {
-			const valid = () => {
-				if (!current()) return false;
-				const now = live();
-				return (
-					now?.worktreeId === checkout.worktreeId &&
-					now.branch === first.branch &&
-					now.head === first.head
-				);
-			};
+			const valid = () => consent.current() && atOriginalHead();
 			const { taskScope, generation } = consent;
 			const confirm = async () => {
 				if (!valid()) return false;
 				const latest = await api.requestHandoffAuthority(checkout.repoSlug, credentials, request);
 				return JSON.stringify(latest) === JSON.stringify(authority) && valid();
 			};
+			let mirrorFailure;
+			const publish = async (manifest, getManifest) => {
+				const canSend = () =>
+					valid() && JSON.stringify(getManifest(taskScope, { home })) === JSON.stringify(manifest);
+				if (!canSend()) return false;
+				try {
+					const { status } = await api.requestHandoffMirror(
+						checkout.repoSlug,
+						authority,
+						manifest,
+						credentials,
+						{ ...request, canSend },
+					);
+					if (status === "stale") mirrorFailure = "stale";
+					return ["mirrored", "unchanged"].includes(status) && canSend();
+				} catch (error) {
+					if (error instanceof api.PilotError && error.mirrorFailure) {
+						mirrorFailure = error.mirrorFailure;
+						if (mirrorFailure === "conflict" && canSend() && (await confirm()) && canSend())
+							return "conflict";
+					}
+					return false;
+				}
+			};
 			return {
 				home,
 				root: checkout.root,
 				client: selected.client,
+				projectLocal: selected.scope.kind === "local",
 				hookSettingsPath: runtimeSettingsPath(selected.client, {
 					home,
 					env,
@@ -230,21 +260,20 @@ function verifiedAccess(
 				confirm,
 				tryWithConsent: (action) => consent.tryWithConsent(() => valid() && action()),
 				withConsent: (action) => consent.withConsent(() => valid() && action()),
-				reconcile: () =>
-					handoff.reconcileHandoff(taskScope, home, async (manifest, getManifest) => {
-						const canSend = () =>
-							valid() &&
-							JSON.stringify(getManifest(taskScope, { home })) === JSON.stringify(manifest);
-						if (!canSend()) return false;
-						const { status } = await api.requestHandoffMirror(
-							checkout.repoSlug,
-							authority,
-							manifest,
-							credentials,
-							{ ...request, canSend },
-						);
-						return ["mirrored", "unchanged"].includes(status) && canSend();
-					}),
+				mirrorFailure: () => mirrorFailure,
+				async reconcile() {
+					mirrorFailure = undefined;
+					try {
+						if (await handoff.reconcileHandoff(taskScope, home, publish)) {
+							mirrorFailure = undefined;
+							return true;
+						}
+					} catch {
+						// A lost mirror reply cannot undo the durable local close.
+					}
+					mirrorFailure ??= "unavailable";
+					return false;
+				},
 			};
 		}
 		return {

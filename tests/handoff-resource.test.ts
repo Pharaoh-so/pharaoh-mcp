@@ -283,6 +283,8 @@ it("rejects invalid scope and forged confirmations before calling the catalog", 
 		{ action: "detail", pins: [pin(1)] },
 		{ action: "list", cursor: pin(0) },
 		{ action: "list", state: "all" },
+		{ action: "list", sourceClient: "unrecognized" },
+		{ ...selected, sourceClient: "codex" },
 		{ ...selected, action: "delete" },
 	])
 		expect((await call(q)).isError).toBe(true);
@@ -662,6 +664,46 @@ it("invalidates a pending action when its client closes the connection", async (
 	await checked;
 	await request;
 	expect(observed).toEqual([false]);
+});
+
+it.each([
+	true,
+	false,
+])("keeps provider scoped discovery private across MCP pages (App %s)", async (ui) => {
+	const { client, call, run } = await harness({ ui });
+	const tools = (await client.listTools()).tools;
+	const field = "properties.handoff.properties.sourceClient";
+	expect(tools.find((t) => t.name === read)?.inputSchema).toHaveProperty(
+		field,
+		expect.objectContaining({ enum: ["claude-code", "codex"] }),
+	);
+	expect(tools.find((t) => t.name === write)?.inputSchema).not.toHaveProperty(field);
+	const request = { action: "list", sourceClient: "claude-code", state: "archived" };
+	const cursor = pin(33);
+	run.mockResolvedValueOnce({
+		...snapshot,
+		nextCursor: cursor,
+		tasks: [{ ...tasks[0], state: "archived", sourceClient: "claude-code" }],
+	});
+	const response = await call(request);
+	if (ui) expect(response.structuredContent).toBeUndefined();
+	else
+		expect(response.structuredContent).toMatchObject({
+			sourceClient: "claude-code",
+			nextCursor: cursor,
+		});
+	expect(JSON.stringify(response.content)).toContain(tasks[0].pin);
+	expect(JSON.stringify(response.content)).toContain("sourceClient claude-code");
+	const next = { ...request, cursor, version };
+	run.mockResolvedValueOnce({
+		...snapshot,
+		tasks: [{ ...tasks[1], state: "archived", sourceClient: "codex" }],
+	});
+	const mismatched = await call(next);
+	expect(run.mock.calls.at(-1)?.[0]).toEqual(next);
+	expect(mismatched.isError).toBe(true);
+	expect(JSON.stringify(mismatched)).not.toContain(tasks[1].pin);
+	expect(forwarded).not.toHaveBeenCalled();
 });
 
 it("defaults to Ready in text as well as chat and allows explicit history", async () => {

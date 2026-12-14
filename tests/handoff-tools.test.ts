@@ -2,8 +2,13 @@
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { conversationMemoryBinding } from "../project-memory/local.mjs";
 import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
+import type { HandoffManagerSession } from "../runtime/handoff.mjs";
+import type { Backend } from "../src/backend.js";
+import { HandoffConnection } from "../src/handoff-tools.js";
 import { handoffHost } from "../src/local-host.js";
 
 const f = vi.hoisted(() => ({
@@ -13,6 +18,7 @@ const f = vi.hoisted(() => ({
 	checkout: vi.fn(),
 	access: vi.fn(),
 	catalog: vi.fn(),
+	manager: vi.fn(),
 }));
 vi.mock("../src/credentials.js", async (original) => ({
 	...(await original<typeof import("../src/credentials.js")>()),
@@ -31,7 +37,11 @@ vi.mock("../src/local/worker-host.js", () => ({
 	installedLocalAnalyzer: () => ({ reader: "fixture" }),
 }));
 vi.mock("../runtime/handoff-move-command.mjs", () => ({ createHandoffCatalogAccess: f.access }));
-vi.mock("../runtime/handoff-tasks.mjs", () => ({ runHandoffTasks: f.catalog }));
+vi.mock("../runtime/handoff-tasks.mjs", async (original) => ({
+	...(await original<typeof import("../runtime/handoff-tasks.mjs")>()),
+	runHandoffTasks: f.catalog,
+}));
+vi.mock("../runtime/handoff.mjs", () => ({ runAuthorizedHandoffManager: f.manager }));
 
 const savedArgs = process.argv;
 const registration = "224b3702-3471-4a3e-a70c-84d05d3d3219";
@@ -130,4 +140,145 @@ it.each([
 	expect(host.bind("codex")).toBeUndefined();
 	process.argv = savedArgs.slice(0, 2);
 	expect(handoffHost(scope, connection).bind("codex")).toBeUndefined();
+});
+
+const batch = "pharaoh_handoff_batch";
+const thread = "12345678-1234-1234-1234-123456789abc";
+const start = { op: "start", grant: "g".repeat(32) };
+const signal = new AbortController().signal;
+
+function managed(roots: boolean, lease = true) {
+	const server = {
+		getClientVersion: () => ({ name: "codex-mcp-client", version: "0.1" }),
+		getClientCapabilities: () => ({
+			...(roots && { roots: { listChanged: true } }),
+			...(lease && { extensions: { "codex/connection-lease": {} } }),
+		}),
+		listRoots: async () => ({ roots: [{ uri }] }),
+		setNotificationHandler: vi.fn(),
+	} as unknown as Server;
+	const backend = { name: "sse", matchesCredentials: () => true } as unknown as Backend;
+	const creds = { ...f.credentials(), expires_at: new Date(Date.now() + 60_000).toISOString() };
+	f.credentials.mockReturnValue(creds);
+	const connection = { codexCheckout: vi.fn(() => root) };
+	return new HandoffConnection(server, () => backend, handoffHost(undefined, connection), creds);
+}
+
+it.each([
+	true,
+	false,
+])("binds a batch to the native Codex thread, including explicit roots %s", async (roots) => {
+	const c = managed(roots);
+	expect((await c.tools(signal)).some((tool) => tool.name === batch)).toBe(true);
+	f.manager.mockResolvedValue({
+		status: "ok",
+		private: "do not return",
+		tasks: [{ title: "fixture", failedPrerequisite: "fictional-parent", unsafe: "do not return" }],
+	});
+	expect((await c.call(batch, start, signal)).isError).toBe(true);
+	expect((await c.call(batch, { ...start, threadId: thread }, signal, thread)).isError).toBe(true);
+	expect((await c.call(batch, { ...start, op: "finish" }, signal, thread)).isError).toBe(true);
+	expect(f.manager).not.toHaveBeenCalled();
+	const result = await c.call(batch, start, signal, thread);
+	expect(result.isError).toBeFalsy();
+	expect(JSON.stringify(result)).not.toContain("do not return");
+	expect(JSON.stringify(result)).toContain("fictional-parent");
+	expect(f.manager).toHaveBeenCalledWith(
+		{ action: "batch", ...start },
+		expect.objectContaining({
+			nativeSessionRef: conversationMemoryBinding("codex", thread)?.sessionRef,
+		}),
+	);
+	expect(f.manager.mock.calls[0][1].rootIntent).toBeUndefined();
+	expect((await c.call(batch, start, signal, registration)).isError).toBe(true);
+	expect((await c.call(batch, start, signal, thread)).isError).toBe(true);
+	expect(f.manager).toHaveBeenCalledTimes(1);
+	expect(
+		(await managed(roots).call(batch, { ...start, op: "wait" }, signal, thread)).isError,
+	).toBeFalsy();
+});
+
+it("rejects inventory connections and stops when the checkout registration changes", async () => {
+	const inventory = managed(false, false);
+	expect((await inventory.tools(signal)).some((tool) => tool.name === batch)).toBe(false);
+	expect((await inventory.call(batch, start, signal, thread)).isError).toBe(true);
+	const c = managed(true);
+	f.manager.mockImplementationOnce(async () => {
+		f.registration.mockReturnValue("changed");
+		return { status: "ok", message: "private" };
+	});
+	expect((await c.call(batch, start, signal, thread)).isError).toBe(true);
+	expect(f.manager).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the grant across reviews and requires a pin and snapshot per worker", async () => {
+	const c = managed(true);
+	f.manager.mockResolvedValue({ status: "ok" });
+	const worker = { ...start, pin: "p".repeat(32), snapshot: "a".repeat(64) };
+	const review = { ...worker, op: "review", verdict: "pass", check: "Checked fixture output" };
+	for (const args of [
+		{ ...review, check: "" },
+		{ ...review, check: "x".repeat(241) },
+		{ ...review, check: "hidden\ncontrol" },
+		{ ...review, verdict: "done" },
+		{ ...review, snapshot: "a".repeat(63) },
+		{ ...review, pin: "p".repeat(31) },
+		{ ...review, rootIntent: true },
+		{ ...worker, op: "finish", verdict: "pass" },
+		{ ...worker, op: "continue", check: "prior result" },
+	]) {
+		expect((await c.call(batch, args, signal, thread)).isError).toBe(true);
+	}
+	expect(f.manager).not.toHaveBeenCalled();
+	for (const args of [
+		start,
+		{ ...start, op: "wait" },
+		review,
+		{ ...worker, op: "finish" },
+		{ ...review, verdict: "retry" },
+		{ ...worker, op: "continue" },
+	]) {
+		expect((await c.call(batch, args, signal, thread)).isError).toBeFalsy();
+		expect(f.manager).toHaveBeenLastCalledWith({ action: "batch", ...args }, expect.any(Object));
+	}
+});
+
+it("stops ongoing operations and withholds private replies when the transport is cancelled", async () => {
+	const controller = new AbortController();
+	const c = managed(true);
+	const confirm = vi.fn(async () => true);
+	const reconcile = vi.fn(async () => true);
+	const write = vi.fn();
+	const consent = (fn: () => unknown) => fn();
+	f.access.mockReturnValueOnce(async () => ({
+		root,
+		client: "codex",
+		current: () => true,
+		withConsent: consent,
+		tryWithConsent: consent,
+		confirm,
+		reconcile,
+	}));
+	let observed: unknown;
+	f.manager.mockImplementationOnce(
+		async (_input, { access }: { access: () => Promise<HandoffManagerSession> }) => {
+			const session = await access();
+			const initially = session.current();
+			controller.abort();
+			observed = [
+				initially,
+				session.current(),
+				await session.confirm(),
+				await session.reconcile(),
+				session.withConsent(write),
+				session.tryWithConsent?.(write),
+			];
+			return { status: "ok", message: "private reply" };
+		},
+	);
+	const result = await c.call(batch, start, controller.signal, thread);
+	expect(observed).toEqual([true, false, false, false, false, false]);
+	for (const callback of [confirm, reconcile, write]) expect(callback).not.toHaveBeenCalled();
+	expect(result.isError).toBe(true);
+	expect(JSON.stringify(result)).not.toContain("private reply");
 });

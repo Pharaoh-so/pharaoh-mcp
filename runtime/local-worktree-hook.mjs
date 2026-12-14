@@ -1942,7 +1942,9 @@ async function handoffTurn(input, options) {
 	}
 	try {
 		const { handoffHooksRegistered, handoffDeadline } = await import("./runtime-hooks.mjs");
-		const deadline = quotaCurrent ? quotaDeadline : handoffDeadline(input);
+		const deadline = quotaCurrent
+			? quotaDeadline
+			: handoffDeadline(input, options.handoffIntent?.kind === "manage");
 		const evidence = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
 		if (evidence.kind !== "checkout") return;
 		const { checkout } = evidence;
@@ -2184,10 +2186,15 @@ export async function runHook(
 						listLocalCheckoutPaths(checkout, analyzer.reader, deadline),
 				}
 			: undefined;
+	const direct = input.hook_event_name === "UserPromptSubmit" && typeof input.prompt === "string";
+	const handoffIntent =
+		direct &&
+		client === "codex" &&
+		analysis.handoffAuthority &&
+		firstPromptRequest(input.prompt).prompt === input.prompt.trim() &&
+		(await import("./handoff.mjs")).handoffPromptIntent(input);
 	const handoffPrompt =
-		input.hook_event_name === "UserPromptSubmit" &&
-		typeof input.prompt === "string" &&
-		/^\s*pharaoh handoff\b/i.test(input.prompt);
+		direct && (/^\s*pharaoh handoff\b/i.test(input.prompt) || Boolean(handoffIntent));
 	const handoffEdit =
 		input.hook_event_name === "PostToolUse" && nativeEditPaths(input, client).length > 0;
 	const automaticPrompt =
@@ -2214,6 +2221,7 @@ export async function runHook(
 		managed,
 		quotaDeadline: designDeadline,
 		handoffPrompt,
+		handoffIntent,
 		handoffFetch,
 		eligibleCheckpoint: handoffEdit || handoffBoundary,
 		eligibleTaskCard,

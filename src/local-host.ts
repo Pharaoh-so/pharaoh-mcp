@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
+import { conversationMemoryBinding } from "../project-memory/local.mjs";
 import {
 	PROJECT_MEMORY_ORIGIN,
 	requestHandoffAuthority,
@@ -18,7 +19,9 @@ import {
 	requestHandoffMirror,
 } from "../project-memory/memory-api.mjs";
 import { readFeedRegistration } from "../runtime/feed-identity.mjs";
+import type { HandoffManagerSession } from "../runtime/handoff.mjs";
 import type { LocalWorktreeAnalysis } from "../runtime/local-worktree-hook.mjs";
+import { runtimeUuid } from "../runtime/runtime-native.mjs";
 import { repairClaudeDiscovery, verifiedCodingClients } from "./client-install.js";
 import { readCredentials } from "./credentials.js";
 import { readFirstPromptDesign, visualRequest } from "./design-first-prompt.js";
@@ -126,29 +129,68 @@ export function handoffHost(
 				}).includes(client);
 			};
 			if (!current()) return;
+			const catalogAccess = async () => {
+				const { createHandoffCatalogAccess } = await import("../runtime/handoff-move-command.mjs");
+				return createHandoffCatalogAccess({
+					analysis: worktreeHookAnalysis,
+					entry,
+					client,
+					server,
+					cwd: checkout.root,
+					version: getPackageVersion(),
+					viaLauncher: !!launcherInfo(),
+				});
+			};
+			const sameCheckout = () => resolve()?.worktreeId === checkout.worktreeId;
 			return {
 				root: checkout.root,
 				requiresThread,
 				current,
 				async run(request, guard) {
-					const [{ runHandoffTasks }, { createHandoffCatalogAccess }] = await Promise.all([
+					const [{ runHandoffTasks }, access] = await Promise.all([
 						import("../runtime/handoff-tasks.mjs"),
-						import("../runtime/handoff-move-command.mjs"),
+						catalogAccess(),
 					]);
-					const access = createHandoffCatalogAccess({
-						analysis: worktreeHookAnalysis,
-						entry,
-						client,
-						server,
-						cwd: checkout.root,
-						version: getPackageVersion(),
-						viaLauncher: !!launcherInfo(),
-					});
-					return runHandoffTasks(request, {
-						access,
-						current: () => guard() && resolve()?.worktreeId === checkout.worktreeId,
-					});
+					return runHandoffTasks(request, { access, current: () => guard() && sameCheckout() });
 				},
+				batch:
+					client === "codex" && feed === "codex" && registration
+						? async (request, thread, guard) => {
+								const binding = runtimeUuid(thread) && conversationMemoryBinding("codex", thread);
+								// The connection guard checks this registration on every call.
+								const active = () => guard() && sameCheckout();
+								if (!binding || !active()) return { status: "denied" };
+								const [{ runAuthorizedHandoffManager }, obtain] = await Promise.all([
+									import("../runtime/handoff.mjs"),
+									catalogAccess(),
+								]);
+								const access = async (): Promise<HandoffManagerSession> => {
+									if (!active()) throw Error("Handoff checkout changed");
+									const session = await obtain();
+									const valid = () =>
+										active() &&
+										session.current() &&
+										session.root === checkout.root &&
+										session.client === "codex";
+									if (!valid()) throw Error("Handoff checkout changed");
+									return {
+										...session,
+										current: valid,
+										confirm: async () => valid() && (await session.confirm()) && valid(),
+										withConsent: (action) => session.withConsent(() => valid() && action()),
+										...(session.tryWithConsent && {
+											tryWithConsent: <T>(action: () => T) =>
+												session.tryWithConsent?.(() => valid() && action()),
+										}),
+										reconcile: async () => valid() && (await session.reconcile()) && valid(),
+									};
+								};
+								return runAuthorizedHandoffManager(request, {
+									access,
+									nativeSessionRef: binding.sessionRef,
+								});
+							}
+						: undefined,
 			};
 		},
 	};

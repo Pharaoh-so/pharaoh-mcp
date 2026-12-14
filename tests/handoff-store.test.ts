@@ -31,7 +31,9 @@ import {
 	retireHandoff,
 	saveHandoff,
 	settleHandoffEdit,
+	withHandoffManagerState,
 } from "../project-memory/handoff-store.mjs";
+import { reconcileHandoff } from "../runtime/handoff.mjs";
 
 const scope = {
 	localInstallation: "a".repeat(64),
@@ -502,10 +504,109 @@ it("mirrors exact checkout subsets and keeps a failed retirement pending across 
 	expect(acknowledgeHandoffManifest(sibling, handoffManifest(sibling, { home }), { home })).toBe(
 		true,
 	);
-	expect(acknowledgeHandoffManifest(scope, manifest, { home })).toBe(true);
+	expect(acknowledgeHandoffManifest(scope, manifest, { home })).toBe(false);
 	expect(handoffRetirementPending(sibling, { home })).toBe(true);
 	expect(acknowledgeHandoffManifest(scope, retired, { home })).toBe(true);
 	expect(handoffRetirementPending(sibling, { home })).toBe(false);
+});
+
+it("keeps an unreadable final close pending until an exact empty acknowledgment", async () => {
+	const task = saveTask();
+	expect(retireHandoff(scope, task.pin, { home })).toEqual({ status: "retired" });
+	const manifest = handoffManifest(scope, { home });
+	expect(manifest?.taskIds).toEqual([]);
+	const publish = vi.fn(async (_manifest: NonNullable<typeof manifest>) => true);
+	chmodSync(catalogPath(), 0o644);
+	expect(await reconcileHandoff(scope, home, publish)).toBe(false);
+	expect(publish).not.toHaveBeenCalled();
+	chmodSync(catalogPath(), 0o600);
+	expect(handoffRetirementPending(scope, { home })).toBe(true);
+	expect(await reconcileHandoff(scope, home, publish)).toBe(true);
+	expect(publish.mock.calls[0]?.[0]).toEqual(manifest);
+	expect(handoffRetirementPending(scope, { home })).toBe(false);
+});
+
+it("rejects an acknowledgment that lost a race to a second closure", async () => {
+	const a = saveTask();
+	const b = saveChecked({ sessionRef: receiver, cursor: 0, checkpoint: revisionB });
+	expect(retireHandoff(scope, a.pin, { home })).toMatchObject({ status: "retired" });
+	expect(
+		await reconcileHandoff(scope, home, async () => {
+			expect(retireHandoff(scope, b.pin, { home })).toMatchObject({ status: "retired" });
+			return true;
+		}),
+	).toBe(false);
+	expect(handoffRetirementPending(scope, { home })).toBe(true);
+	expect(
+		await reconcileHandoff(scope, home, async (manifest) => manifest.taskIds.length === 0),
+	).toBe(true);
+	expect(handoffRetirementPending(scope, { home })).toBe(false);
+});
+
+it("returns only the pinned objective and next action from the current checkpoint", () => {
+	const first = saveTask();
+	const nextAction = "n".repeat(1_200);
+	saveChecked({
+		...revision(first),
+		sessionRef: sender,
+		checkpoint: {
+			authored: { task: "Adjust the fixture", nextAction, selector: "private" },
+			transcript: { cursor: "private" },
+		},
+	});
+	const result = withHandoffManagerState(
+		scope,
+		{
+			home,
+			generation: "g",
+			canOpen: true,
+			current: () => true,
+		},
+		false,
+		(_state, store) => store.objective(store.task(first.taskId)),
+	);
+	expect(result).toEqual({ task: "Adjust the fixture", nextAction: nextAction.slice(0, 1_000) });
+});
+
+it("revokes erased pins and their batch grants without shrinking the required membership", () => {
+	const first = saveTask();
+	const second = saveChecked({ sessionRef: receiver, cursor: 0, checkpoint: revisionB });
+	const options = { home, generation: "fixture", canOpen: true, current: () => true };
+	const kept = { runId: "unrelated", pins: [second.pin] };
+	withHandoffManagerState(scope, options, true, (state, store) => {
+		state.batches = [
+			{ runId: "unstarted", pins: [first.pin] },
+			{ runId: "prepared", pins: ["expired-pin"] },
+			{ runId: "started", pins: ["expired-pin", second.pin] },
+			kept,
+		];
+		state.prepared = [
+			{
+				runId: "prepared",
+				taskIds: [first.taskId],
+				dispatch: { selection: [{ pin: "expired-pin" }] },
+			},
+		];
+		state.runs.push({
+			id: "started",
+			authority: store.authority,
+			batch: "started",
+			memberCount: 2,
+			assignments: [first, second].map(({ taskId, pin }) => ({
+				id: taskId,
+				pin,
+				launchId: taskId,
+				generation: 1,
+				released: true,
+			})),
+		});
+	});
+	expect(retireHandoff(scope, first.pin, { home })).toEqual({ status: "retired" });
+	const ledger = withHandoffManagerState(scope, options, false, (state) => state);
+	expect(ledger.batches).toEqual([kept]);
+	expect(ledger.prepared).toEqual([]);
+	expect(ledger.runs).toMatchObject([{ memberCount: 2, assignments: [{ id: second.taskId }] }]);
+	expect(JSON.stringify(ledger)).not.toContain(first.pin);
 });
 
 it("empties an older aggregate ref without re-sending any old task IDs", () => {

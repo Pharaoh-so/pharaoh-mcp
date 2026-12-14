@@ -6,6 +6,8 @@ export class PilotError extends Error {
 	constructor(message: string, rejected?: boolean, status?: number);
 	readonly rejected: boolean;
 	readonly status: number | undefined;
+	readonly retryAfterMs?: number;
+	readonly mirrorFailure?: "conflict" | "full";
 }
 
 type RequestCredentials = { access_token: string; expires_at?: string; sse_url?: string };
@@ -99,10 +101,20 @@ export class HandoffAuthorityRevoked extends PilotError {
 export function requestHandoffAuthority(
 	repo: string,
 	credentials: MemoryCredentials,
-	options?: { server?: string; fetcher?: Fetcher; timeoutMs?: number; background?: boolean },
+	options?: {
+		server?: string;
+		fetcher?: Fetcher;
+		timeoutMs?: number;
+		background?: boolean;
+		home?: string;
+		rateClock?(): number;
+		canSend?(): boolean;
+	},
 ): Promise<HandoffAuthority>;
 
 type HandoffMetadataOptions = {
+	home?: string;
+	rateClock?(): number;
 	server?: string;
 	fetcher?: Fetcher;
 	timeoutMs?: number;

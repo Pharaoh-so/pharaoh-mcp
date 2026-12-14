@@ -2,7 +2,7 @@ import * as store from "../project-memory/handoff-store.mjs";
 
 const opaque = /^[a-zA-Z0-9_-]{32}$/;
 const parameters = {
-	list: ["state", "version", "cursor"],
+	list: ["state", "version", "cursor", "sourceClient"],
 	detail: ["branch", "pins", "version"],
 	select: ["pins", "version"],
 	archive: ["pins", "version"],
@@ -29,6 +29,11 @@ export function validHandoffTaskRequest(request) {
 		if (id !== undefined && (typeof id !== "string" || !opaque.test(id))) return false;
 	}
 	if (state !== undefined && !states.includes(state)) return false;
+	if (
+		request.sourceClient !== undefined &&
+		!["claude-code", "codex"].includes(request.sourceClient)
+	)
+		return false;
 	if (action === "list") return !cursor || Boolean(version);
 	if (
 		pins !== undefined &&
@@ -60,7 +65,7 @@ export function parseHandoffTaskArgs(args) {
 			const key = arg === "--confirm" ? "confirmation" : arg.slice(2);
 			if (Object.hasOwn(request, key)) return;
 			if (key === "purge") request.purge = true;
-			else if (["version", "cursor", "state", "branch", "confirmation", "until"].includes(key)) {
+			else if ([...parameters.list, "branch", "confirmation", "until"].includes(key)) {
 				const value = rest[++i];
 				if (!value) return;
 				if (key === "until") {
@@ -109,7 +114,10 @@ const unavailable = () => ({
 });
 
 /** Fresh authority per request. No network calls while the consent or catalog lock is held. */
-export async function runHandoffTasks(input, { access, current = () => true }) {
+export async function runHandoffTasks(
+	input,
+	{ access, current = () => true, managerSelection = false },
+) {
 	let committed;
 	try {
 		const request = structuredClone(input);
@@ -135,6 +143,7 @@ export async function runHandoffTasks(input, { access, current = () => true }) {
 						generation: session.generation,
 						canOpen: session.canOpen,
 						current: enabled,
+						managerSelection,
 					}),
 			);
 		const result = evaluate(request);

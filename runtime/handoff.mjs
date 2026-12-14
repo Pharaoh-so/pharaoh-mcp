@@ -11,6 +11,7 @@ import {
 	acknowledgeLegacyHandoffManifest,
 	activeHandoffTask,
 	admitHandoff,
+	advanceConflictingHandoffManifest,
 	committedHandoffEdit,
 	continueHandoff,
 	describeHandoff,
@@ -137,6 +138,105 @@ function resumeSummary(selected, totals, canOpen, requestedPin) {
 				? "Send Pharaoh handoff resume in the original checkout where you saved the task."
 				: "With Pro or an active trial, send Pharaoh handoff resume in the original checkout where you saved the task.",
 	};
+}
+
+const batchNumbers = [
+	"all",
+	"one",
+	"two",
+	"three",
+	"four",
+	"five",
+	"six",
+	"seven",
+	"eight",
+	"nine",
+	"ten",
+	"eleven",
+	"twelve",
+	"thirteen",
+	"fourteen",
+	"fifteen",
+	"sixteen",
+];
+
+// Only a complete, direct takeover request may authorize the root to manage saved work.
+// A quote, an excluded branch, or a separate instruction must never broaden the scope.
+export function handoffPromptIntent(input) {
+	if (
+		input.hook_event_name !== "UserPromptSubmit" ||
+		input.agent_id != null ||
+		input.agent_type != null ||
+		typeof input.prompt !== "string" ||
+		input.prompt.length > 512 ||
+		/[\r\n]/.test(input.prompt)
+	)
+		return;
+	const prompt = input.prompt
+		.trim()
+		.toLowerCase()
+		.replace(/[ \t]+/g, " ")
+		.replaceAll("’", "'")
+		.replace(
+			/^(?:claude (?:froze|hit its limit|ran out of credits)|i (?:hit my limit|ran out of credits) (?:in|on) claude)[.,!] /,
+			"",
+		)
+		.replace(
+			/^(?:please |i want you to |i'd like you to |i need you to )?(?:use pharaoh(?: handoff)? to )?/,
+			"",
+		)
+		.replace(/[.!]$/, "");
+	const discovery =
+		/^(?:show|list|find)(?: me)? (?:all )?(?:my )?(?:saved )?(?:work|sessions|tasks|handoffs) from (claude(?: code)?|codex)\??$/.exec(
+			prompt,
+		) ??
+		/^what (?:work|tasks|sessions) (?:can i (?:resume|continue) from|did i leave in) (claude(?: code)?|codex)\??$/.exec(
+			prompt,
+		) ??
+		/^(?:i want to )?(?:resume|continue|pick up) (?:my )?(?:work|where i left off) (?:from|in) (claude(?: code)?|codex|another agent)\??$/.exec(
+			prompt,
+		);
+	if (discovery) {
+		if (discovery[1] === "another agent") return { kind: "discover" };
+		return { kind: "discover", sourceClient: discovery[1] === "codex" ? "codex" : "claude-code" };
+	}
+	if (["plan", "read-only"].includes(input.permission_mode)) return;
+	const action =
+		/^(?:pick up|resume|continue|take over|recover|bring over) (.+?)(?: in (?:this checkout|this repo|codex))?,? (?:and(?: then)?|then) (.+)$/.exec(
+			prompt,
+		);
+	if (!action) return;
+	const goal = action[2]
+		.replace(/ without (?:me babysitting (?:it|them)|a recap|my help)$/, "")
+		.replace(/ in codex$/, "");
+	const completion =
+		/^(manage|see|run|take|carry|finish|complete) (?:them|them all|it|the work|each one)(?: (.+))?$/.exec(
+			goal,
+		);
+	if (!completion) return;
+	if (completion[2]) {
+		if (
+			!/^(?:through(?: to)? completion|to completion|until (?:they're|they are|it's|it is) (?:done|finished|complete)|through|to the finish|all the way through)$/.test(
+				completion[2],
+			)
+		)
+			return;
+	} else if (!["manage", "finish", "complete"].includes(completion[1])) return;
+	const selection = action[1].replace(/^all (?:of )?/, "").replace(/^(?:my|the) /, "");
+	const [first] = selection.split(" ");
+	const count = /^[1-9]\d?$/.test(first) ? Number(first) : batchNumbers.indexOf(first);
+	const explicit = count > 0 && count < batchNumbers.length;
+	const source = explicit
+		? selection.slice(first.length + 1).replace(/^of (?:my|the) /, "")
+		: selection;
+	if (
+		!/^(?:saved )?(?:claude(?: code)? (?:sessions|chats|tasks|handoffs)|(?:sessions|chats|tasks|handoffs) from claude(?: code)?)$/.test(
+			source,
+		)
+	)
+		return;
+	if (!explicit) return action[1].startsWith("all ") ? { kind: "manage", count: 0 } : undefined;
+	return { kind: "manage", count };
 }
 
 function command(input) {
@@ -412,16 +512,20 @@ export async function reconcileHandoff(taskScope, home, publish, afterConfirmedW
 	const legacy = legacyHandoffManifest(taskScope, { home });
 	if (
 		legacy &&
-		(!(await publish(legacy, legacyHandoffManifest, afterConfirmedWrite)) ||
+		((await publish(legacy, legacyHandoffManifest, afterConfirmedWrite)) !== true ||
 			acknowledgeLegacyHandoffManifest(taskScope, legacy, { home }) !== true)
 	)
 		return false;
-	const manifest = handoffManifest(taskScope, { home });
-	return (
-		!manifest ||
-		((await publish(manifest, handoffManifest, afterConfirmedWrite && !legacy)) &&
-			acknowledgeHandoffManifest(taskScope, manifest, { home }) === true)
-	);
+	let manifest = handoffManifest(taskScope, { home });
+	// Missing or unreadable local state is never proof of a hosted acknowledgment.
+	if (!manifest) return false;
+	let published = await publish(manifest, handoffManifest, afterConfirmedWrite && !legacy);
+	if (published === "conflict") {
+		if (!advanceConflictingHandoffManifest(taskScope, manifest, { home })) return false;
+		manifest = { ...manifest, sequence: manifest.sequence + 1 };
+		published = await publish(manifest, handoffManifest, false);
+	}
+	return published === true && acknowledgeHandoffManifest(taskScope, manifest, { home }) === true;
 }
 
 function quoted(result) {
@@ -454,7 +558,15 @@ function captureTime(milliseconds) {
 /** Keep unrelated prompts and edit events in the normal hook flow. */
 export async function runHandoff(input, options) {
 	if (input.agent_id != null || input.agent_type != null) return;
-	const request = command(input);
+	const intent = options.client === "codex" && options.directPrompt && handoffPromptIntent(input);
+	const request =
+		command(input) ??
+		(intent
+			? {
+					operation: "tasks",
+					args: { action: "list", state: "ready", sourceClient: intent.sourceClient },
+				}
+			: undefined);
 	if (request?.tokens) {
 		const { parseManagerArgs } = await import("./handoff-manager.mjs");
 		request.args = parseManagerArgs(request.tokens);
@@ -615,6 +727,8 @@ export async function runHandoff(input, options) {
 			try {
 				return await analysis.handoffAuthority(checkout.repoSlug, credentials, {
 					fetcher,
+					home,
+					canSend: () => !signal.aborted && allowed() && current(),
 					server: configuredServer,
 					background,
 					timeoutMs: Math.max(1, Math.floor(deadline - performance.now())),
@@ -628,7 +742,18 @@ export async function runHandoff(input, options) {
 				authorityRevoked = true;
 			}
 		};
-		const authority = await authorize();
+		// A native edit has only one Pre/Post pair. Retry transient access
+		// failures inside that hook, never the mutation or a denied request.
+		// A pinned prompt can race the supervisor's first session binding.
+		const retryAccess =
+			((operation === "resume" && request.pin) || automaticEdit) &&
+			(locator || hasNativeManagerSession(lookup, routeOptions));
+		const authority = retryAccess
+			? await (routes ?? (await import("./handoff-workers.mjs"))).retrySupervisorCheck(
+					authorize,
+					deadline,
+				)
+			: await authorize();
 		if (!authority || !current() || signal.aborted) return unavailable();
 		const live = await analysis.readHandoffCheckout(checkout, analyzer, signal);
 		if (
@@ -719,23 +844,31 @@ export async function runHandoff(input, options) {
 				: nativeManagerRoute(taskScope, routeOptions);
 		let route = routeForHook();
 		if (route) {
-			if (route.status === "starting" && operation === "resume" && request.pin)
-				route = await retryBusyLock(
-					deadline,
-					() => {
-						const next = routeForHook();
-						return next?.status === "starting" ? null : next;
-					},
-					2500,
-				);
-			if (
-				route?.status !== "bound" ||
-				authority.canOpen !== true ||
-				!mayEdit ||
-				!(await confirm(true, live.head)) ||
-				!protect()
-			)
+			const starting = route.status === "starting" && operation === "resume" && request.pin;
+			if ((!starting && route.status !== "bound") || authority.canOpen !== true || !mayEdit)
 				return unavailable();
+			const { retrySupervisorCheck, handoffCheckoutDigest, matchingHandoffCheckout } = await import(
+				"./handoff-workers.mjs"
+			);
+			// The supervisor authenticates thread.started while the prompt hook
+			// starts. Overlap the second live check with waiting for that exact
+			// session. Neither alone can authorize delivery or an edit.
+			const [verified, authorized] = await Promise.all([
+				starting
+					? retryBusyLock(
+							deadline,
+							() => {
+								const next = routeForHook();
+								return next?.status === "starting" ? null : next;
+							},
+							8000,
+						)
+					: route,
+				retrySupervisorCheck(() => confirm(true, live.head), deadline),
+			]);
+			if (verified?.status !== "bound" || !authorized || !stillEnabled() || !protect())
+				return unavailable();
+			route = verified;
 			const source = analysis.resolveLocalCheckout(route.origin, analyzer.reader).checkout;
 			if (
 				source?.root !== route.origin ||
@@ -755,7 +888,7 @@ export async function runHandoff(input, options) {
 				const at = analysis.readHandoffCheckout(source, analyzer, signal);
 				return (
 					stillEnabled() &&
-					sameCheckout(route.head) &&
+					sameCheckout(route.destinationHead) &&
 					at?.worktreeId === source.worktreeId &&
 					at.branch === route.originScope.branch &&
 					at.head === route.head &&
@@ -764,9 +897,6 @@ export async function runHandoff(input, options) {
 				);
 			};
 			const { recordHandoffEvent } = await import("./handoff-manager.mjs");
-			const { handoffCheckoutDigest, matchingHandoffCheckout } = await import(
-				"./handoff-workers.mjs"
-			);
 			const mutate = (callback) =>
 				retryBusyLock(
 					deadline,
@@ -843,8 +973,11 @@ export async function runHandoff(input, options) {
 					!(await matchingHandoffCheckout({
 						origin: route.origin,
 						destination: checkout.root,
-						baseline: route.originBaseline,
+						destinationIdentity: route.destinationIdentity,
+						originBaseline: route.originBaseline,
+						baseline: route.baseline ?? route.originBaseline,
 						head: route.head,
+						destinationHead: route.destinationHead,
 						branch: route.destinationBranch,
 					}))
 				)
@@ -963,6 +1096,7 @@ export async function runHandoff(input, options) {
 			stillEnabled() && sameCheckout() && sessionLocalSensitivity(binding, { home }) !== "unknown";
 		const metadataOptions = () => ({
 			server: configuredServer,
+			home,
 			canSend,
 			background,
 			timeoutMs: Math.min(500, Math.floor(deadline - performance.now() - 150)),
@@ -983,7 +1117,8 @@ export async function runHandoff(input, options) {
 					},
 				);
 				return ["mirrored", "unchanged"].includes(status) && canSend();
-			} catch {
+			} catch (error) {
+				if (error?.mirrorFailure === "conflict" && canSend()) return "conflict";
 				return false;
 			}
 		};
@@ -1021,6 +1156,14 @@ export async function runHandoff(input, options) {
 				},
 				reconcile: () => mirror({ afterConfirmedWrite: true }),
 			});
+			if (intent?.kind === "manage") {
+				if (!runtimeUuid(input.session_id)) return unavailable();
+				if (!authority.canOpen)
+					return respond({ status: "denied", message: "Trial and Pro can manage saved tasks." });
+				const { issueHandoffBatch } = await import("./handoff-manager.mjs");
+				const grant = await issueHandoffBatch(await access(), binding.sessionRef, intent.count);
+				return valid() ? respond(grant) : unavailable();
+			}
 			return respond(
 				operation === "manager"
 					? await runAuthorizedHandoffManager(request.args, {
@@ -1052,7 +1195,7 @@ export async function runHandoff(input, options) {
 					metadataOptions(),
 				);
 				if (
-					!reconciled ||
+					(!reconciled && manifest) ||
 					!canSend() ||
 					handoffRetirementPending(taskScope, { home }) ||
 					describeHandoff(taskScope, { home }).count !== local ||
@@ -1992,17 +2135,30 @@ export async function runHandoff(input, options) {
 }
 
 /** All installed surfaces use the same fresh account and checkout authority. */
-export async function runAuthorizedHandoffManager(input, { access, rootIntent }) {
+export async function runAuthorizedHandoffManager(input, { access, rootIntent, nativeSessionRef }) {
 	const request = structuredClone(input);
 	const { isDeepStrictEqual } = await import("node:util");
-	if (
-		request?.action !== "status" &&
-		(!rootIntent || !isDeepStrictEqual(await rootIntent(), request))
+	if (request?.action === "batch") {
+		// Neither the literal JSON command nor a tool argument may supply thread identity.
+		if (
+			rootIntent ||
+			typeof nativeSessionRef !== "string" ||
+			!/^[a-f0-9]{64}$/.test(nativeSessionRef)
+		)
+			return { status: "denied" };
+	} else if (
+		nativeSessionRef !== undefined ||
+		(request?.action !== "status" &&
+			(!rootIntent || !isDeepStrictEqual(await rootIntent(), request)))
 	)
 		return { status: "denied" };
 	const { runInstalledHandoffManager } = await import("./handoff-manager.mjs");
 	const { productionManagerServices } = await import("./handoff-workers.mjs");
-	return runInstalledHandoffManager(request, { access, ...productionManagerServices() });
+	return runInstalledHandoffManager(request, {
+		access,
+		...productionManagerServices(),
+		nativeSessionRef,
+	});
 }
 
 export async function runHandoffSupervisor(launchId, client, server) {

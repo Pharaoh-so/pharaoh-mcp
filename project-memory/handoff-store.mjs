@@ -1103,7 +1103,11 @@ export function legacyHandoffManifest(scope, { home = homedir() } = {}) {
 
 export function acknowledgeLegacyHandoffManifest(scope, manifest, { home = homedir() } = {}) {
 	return updateStore(scope, home, (paths, catalog) => {
-		if (manifest.installationRef !== catalog.installationRef || manifest.taskIds.length)
+		if (
+			manifest.installationRef !== catalog.installationRef ||
+			manifest.taskIds.length ||
+			manifest.sequence !== catalog.sequence + 1
+		)
 			return false;
 		catalog.legacyMirrors ??= {};
 		catalog.legacyMirrors[paths.groupDigest] = true;
@@ -1111,18 +1115,39 @@ export function acknowledgeLegacyHandoffManifest(scope, manifest, { home = homed
 	});
 }
 
+function matchesManifest(current, manifest) {
+	return Boolean(
+		current &&
+			current.installationRef === manifest?.installationRef &&
+			current.sequence === manifest.sequence &&
+			JSON.stringify(current.taskIds) === JSON.stringify(manifest.taskIds),
+	);
+}
+
+// Only a server-confirmed collision on this exact snapshot can consume a new
+// sequence. Never relabel a concurrent save, retirement, or another checkout.
+export function advanceConflictingHandoffManifest(scope, manifest, { home = homedir() } = {}) {
+	return (
+		updateStore(scope, home, (paths, catalog) => {
+			if (
+				!matchesManifest(scopedManifest(paths, catalog), manifest) ||
+				!Number.isSafeInteger(catalog.sequence + 1)
+			)
+				return false;
+			catalog.sequence++;
+			return writeCatalog(paths, catalog, false);
+		}) === true
+	);
+}
+
 /** Remember only the ack for the exact scope that published the retirement. */
 export function acknowledgeHandoffManifest(scope, manifest, { home = homedir() } = {}) {
 	return updateStore(scope, home, (paths, catalog) => {
 		const pending = catalog.pendingRetirements?.[paths.scopeDigest];
 		const current = scopedManifest(paths, catalog);
-		if (
-			pending &&
-			current?.installationRef === manifest.installationRef &&
-			current.sequence === manifest.sequence &&
-			JSON.stringify(current.taskIds) === JSON.stringify(manifest.taskIds) &&
-			pending.sequence <= manifest.sequence
-		) {
+		if (!matchesManifest(current, manifest)) return false;
+		if (pending) {
+			if (pending.group !== paths.groupDigest || pending.sequence > manifest.sequence) return false;
 			delete catalog.pendingRetirements[paths.scopeDigest];
 			return writeCatalog(paths, catalog, false);
 		}
@@ -1939,14 +1964,33 @@ function erase(paths, catalog, task, sequence) {
 		const key = readKey(paths);
 		const context = managerContext(paths);
 		const manager = JSON.parse(openPayload(key, context, catalog.manager));
+		const pins = new Set(task.revisions.map((r) => r.pin));
+		const affected = new Set();
 		if (manager.prepared)
-			manager.prepared = manager.prepared.filter(
-				(plan) =>
+			manager.prepared = manager.prepared.filter((plan) => {
+				if (
 					!plan.taskIds?.includes(task.id) &&
-					!plan.dispatch.selection.some((row) => task.revisions.some((r) => r.pin === row.pin)),
-			);
-		for (const run of manager.runs)
+					!plan.dispatch.selection.some((row) => pins.has(row.pin))
+				)
+					return true;
+				affected.add(plan.runId);
+				return false;
+			});
+		for (const run of manager.runs) {
+			if (!run.assignments.some((a) => a.id === task.id)) continue;
+			// Preserve the original membership even when the grant's pin has
+			// already fallen off the bounded revision history.
+			run.memberCount ??= run.assignments.length;
+			affected.add(run.id);
 			run.assignments = run.assignments.filter((assignment) => assignment.id !== task.id);
+		}
+		if (manager.batches)
+			manager.batches = manager.batches.filter(
+				(batch) =>
+					!affected.has(batch.runId) &&
+					!batch.taskIds?.includes(task.id) &&
+					!batch.pins.some((pin) => pins.has(pin)),
+			);
 		catalog.manager = sealPayload(key, context, JSON.stringify(manager));
 	}
 	if (task.origin) {
@@ -2202,20 +2246,29 @@ function catalogVersion(key, paths, catalog, tasks, head, generation, canOpen) {
 	);
 }
 
-export function catalogHandoff(scope, request, { home, generation, head, canOpen, current }) {
+export function catalogHandoff(
+	scope,
+	request,
+	{ home, generation, head, canOpen, current, managerSelection },
+) {
 	const response = updateStore(scope, home, (paths, catalog) => {
 		if (!current() || !generation || !head || typeof canOpen !== "boolean")
 			return { status: "unavailable" };
 		const now = Date.now();
 		const key = readKey(paths, !catalog.sequence);
+		const sourceClient = request.action === "list" ? request.sourceClient : undefined;
 		const view = () => {
-			const tasks = projected(catalog, paths, now).filter(
+			const visible = projected(catalog, paths, now).filter(
 				(task) => !task.retiredAt && !task.parkedAt,
 			);
+			// Detail and selection share the catalog version. Filter before counting or paging.
+			const version = catalogVersion(key, paths, catalog, visible, head, generation, canOpen);
+			const tasks = sourceClient
+				? visible.filter((task) => readTaskMeta(key, task).sourceClient === sourceClient)
+				: visible;
 			const counts = { ready: 0, later: 0, archived: 0, finished: 0 };
 			const states = Object.keys(counts);
 			for (const task of tasks) counts[taskState(task)]++;
-			const version = catalogVersion(key, paths, catalog, tasks, head, generation, canOpen);
 			tasks.sort(
 				(a, b) =>
 					states.indexOf(taskState(a)) - states.indexOf(taskState(b)) ||
@@ -2244,7 +2297,10 @@ export function catalogHandoff(scope, request, { home, generation, head, canOpen
 			}
 			if (!canOpen) return summary;
 			const filtered = state ? tasks.filter((task) => taskState(task) === state) : tasks;
-			const next = (task) => authTag(key, "page", version, state, task.id);
+			const next = (task) =>
+				sourceClient
+					? authTag(key, "page", version, state, sourceClient, task.id)
+					: authTag(key, "page", version, state, task.id);
 			const start = cursor ? filtered.findIndex((task) => next(task) === cursor) + 1 : 0;
 			if (cursor && !start) return stale();
 			const page = filtered.slice(start, start + 48);
@@ -2257,20 +2313,31 @@ export function catalogHandoff(scope, request, { home, generation, head, canOpen
 					tasks.find((task) => task.revisions[0].pin === pin),
 				);
 		if (!selected.length || selected.some((task) => !task)) return stale();
+		// The manager needs exact details, including finished dependencies, and
+		// validation of the open pins under the same lock and catalog version.
+		const managing = managerSelection && action === "detail";
+		if (managing && (branch || request.version !== version)) return stale();
+		if (action === "select" || managing) {
+			const open = managing ? selected.filter((task) => !task.finishedAt) : selected;
+			if (managing && open.some((task) => task.protection?.waiting))
+				return {
+					status: "blocked",
+					message: "An unresolved native task card is blocking this selection.",
+				};
+			if (open.some((task) => taskState(task) !== "ready" || busy(catalog, task))) return blocked();
+			// Validate each sealed head and any imported brief before offering commands.
+			// No checkpoint text is returned or used as a display label.
+			for (const task of open) {
+				JSON.parse(openCheckpoint(key, task, task.revisions[0]));
+				if (isImport(task)) JSON.parse(openPayload(key, importContext(task), task.imported));
+			}
+		}
 		if (action === "detail") {
 			const matches = branch ? branchTasks(selected[0], tasks, key) : selected;
 			if (matches.length > MAX_ACTIVE_TASKS) return limit();
 			return { ...summary, tasks: matches.map(summarize) };
 		}
 		if (action === "select") {
-			if (selected.some((task) => taskState(task) !== "ready" || busy(catalog, task)))
-				return blocked();
-			// Validate each sealed head and any imported brief before offering commands.
-			// No checkpoint text is returned or used as a display label.
-			for (const task of selected) {
-				JSON.parse(openCheckpoint(key, task, task.revisions[0]));
-				if (isImport(task)) JSON.parse(openPayload(key, importContext(task), task.imported));
-			}
 			return {
 				...summary,
 				tasks: selected.map((task) => ({
@@ -2407,11 +2474,13 @@ export function nativeManagerRoute(scope, { home, destination, client, sessionRe
 			origin: a.origin,
 			originScope: a.originScope,
 			originBaseline: a.originBaseline,
+			baseline: a.baseline,
 			destinationBranch: a.branch,
 			launchId: a.launchId,
 			generation: a.generation,
 			consentGeneration: a.consentGeneration,
 			head: a.head,
+			destinationHead: a.destinationHead ?? a.head,
 			destinationIdentity: a.destinationIdentity,
 		};
 	} catch (error) {
@@ -2457,7 +2526,21 @@ export function withHandoffManagerState(scope, options, write, operation) {
 		const access = {
 			authority,
 			task,
+			unfinishedPin: (pin) =>
+				scopedTasks(catalog, paths).some(
+					(item) =>
+						!item.retiredAt && !item.parkedAt && !item.finishedAt && item.revisions[0]?.pin === pin,
+				),
 			title: (item) => item && taskSummary(key, item, catalog).title,
+			objective(item) {
+				if (!item || task(item.id) !== item) return;
+				const { authored, imported } = openRevision(paths, item, item.revisions[0]).checkpoint;
+				const bounded = (text) => (typeof text === "string" ? text.slice(0, 1_000) : undefined);
+				return {
+					task: bounded(authored?.task ?? imported?.objective ?? readTaskMeta(key, item).title),
+					nextAction: bounded(authored?.nextAction ?? imported?.nextAction),
+				};
+			},
 			currentGrant: (grant) => grant.authority === authority && current(),
 			validate: (entry, grant) => {
 				const tasks = projected(catalog, paths).filter((item) => !item.retiredAt && !item.parkedAt);
@@ -2537,7 +2620,9 @@ export function withHandoffManagerState(scope, options, write, operation) {
 				item.meta = sealPayload(key, metaContext(item), JSON.stringify(meta));
 				validateAncestry(key, scopedTasks(catalog, paths), item);
 				a.originScope = structuredClone(scope);
-				a.originBaseline = a.baseline;
+				// A continued destination can contain verified edits. The source
+				// must still match the original checkout captured at first claim.
+				a.originBaseline ??= a.baseline;
 				a.priorWriter = structuredClone(writerFor(item));
 				a.consentGeneration = generation;
 				a.generation = advanceGeneration(item);
@@ -2636,7 +2721,7 @@ export function withHandoffManagerState(scope, options, write, operation) {
 					!owns(run, a) ||
 					options.reviewedSettlement?.(a, event) !== true ||
 					!a.exit ||
-					!run.paused ||
+					(!run.paused && !(run.batch && a.reviewedBatch)) ||
 					a.operations.some((op) => !op.receipt) ||
 					catalog.reservations?.some((row) => row.taskId === a.id)
 				)
