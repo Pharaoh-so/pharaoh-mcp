@@ -47,6 +47,7 @@ import {
 import {
 	bootstrapLegacyFeedSignIn,
 	type Credentials,
+	mappedRepoCount,
 	readCredentials,
 	saveAuthorizedCredentials,
 } from "./credentials.js";
@@ -378,7 +379,7 @@ async function authenticateInstall(
 			printAuthSuccess(
 				current.creds.github_login,
 				current.creds.tenant_name,
-				current.creds.repos.length,
+				mappedRepoCount(current.creds),
 			);
 			// Which repos have memory is checked in the background at the next session start.
 			return { credentials: current.creds, reused: true };
@@ -413,7 +414,7 @@ async function authenticateInstall(
 	if (token.provisional) {
 		printLines(`Pharaoh: install the GitHub App to map your repos: ${token.install_url ?? ""}`);
 	}
-	printAuthSuccess(credentials.github_login, credentials.tenant_name, credentials.repos.length);
+	printAuthSuccess(credentials.github_login, credentials.tenant_name, mappedRepoCount(credentials));
 	return { credentials, runtimeApprovals };
 }
 
