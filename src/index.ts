@@ -357,6 +357,13 @@ const LOCAL_ONLY = new Set([
 
 async function main(): Promise<void> {
 	const args = process.argv.slice(2);
+	if (args[0] === "recover-claude") {
+		const { runClaudeRecovery } = await import("./update.js");
+		process.exitCode = await runClaudeRecovery(args.slice(1), fileURLToPath(import.meta.url));
+		if (process.exitCode)
+			printLines("Pharaoh could not confirm Claude recovery for this checkout.");
+		return;
+	}
 	// .124 exits for an unknown question tool on supported Node and refuses
 	// the named command on older Node. Never fall through to bare stdio.
 	// Named commands own their option values. A stray private flag on the

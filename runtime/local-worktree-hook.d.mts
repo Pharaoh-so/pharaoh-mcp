@@ -235,8 +235,7 @@ export interface LocalWorktreeAnalysis {
 		runningLaunch: { command: string; args: string[] };
 		rejectProjectOverrides: true;
 		scope?: RuntimeScope;
-		/** Only the first scoped Claude SessionStart check may repair discovery. */
-		sessionStartEntry?: string;
+		requireCurrentFeed?: boolean;
 	}): ReadonlyArray<"claude-code" | "codex">;
 }
 
@@ -362,11 +361,19 @@ export function recordDeliveredLocalWorktreeAnswer(
 	now?: number,
 ): "recorded" | "skipped" | "unavailable";
 
+/** Only native SessionStart can await discovery repair. Registration checks stay synchronous. */
+export type ClaudeSessionRepair = (
+	entry: string,
+	scope: RuntimeScope,
+	runningLaunch: { command: string; args: string[] },
+) => Promise<void>;
+
 /** Answer one native hook event: the command's main path, with its I/O injectable for tests. */
 export function runHook(
 	client: string,
 	loadAnalysis: () => Promise<object>,
 	io?: {
+		repairClaudeDiscovery?: ClaudeSessionRepair;
 		/** Reads the native event; stdin by default. */
 		readInput?: () => Promise<unknown>;
 		/** The hook command's arguments after the script. */

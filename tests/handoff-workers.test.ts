@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	linkSync,
@@ -19,7 +20,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import {
 	firstCodexSession,
 	handoffCheckoutDigest,
@@ -157,11 +158,9 @@ it("treats an amended root as no local commit evidence but reports a real Git fa
 	).toThrow("local commit inspection failed");
 });
 
-it.each([
-	"tracked",
-	"ignored",
-])("releases a rejected %s hard link before spawn and fences a real attempt until handback", async (kind) => {
-	const { root, origin, destination, assignment } = await workerCheckout();
+async function supervisorFixture() {
+	const checkout = await workerCheckout();
+	const { root, origin, destination, assignment } = checkout;
 	const { saveHandoff } = await import("../project-memory/handoff-store.mjs");
 	const { runHandoffTasks } = await import("../runtime/handoff-tasks.mjs");
 	const { installedHandoffSupervisor, runInstalledHandoffManager } = await import(
@@ -236,6 +235,141 @@ it.each([
 	const status = () => runInstalledHandoffManager({ action: "status", runId }, deps);
 	const retry = () => runInstalledHandoffManager({ action: "retry", runId }, deps);
 
+	const executable = join(root, "claude");
+	const marker = join(root, "started");
+	writeFileSync(
+		executable,
+		`#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(marker)},"started")`,
+		{ mode: 0o700 },
+	);
+	const supervisor = (launch: string, bind?: () => void) =>
+		installedHandoffSupervisor(launch, access, {
+			authorized: (id) => id === launch,
+			verifyEvent: () => true,
+			verifyInstallation: () => ({
+				trustedCheckout: true,
+				hooksVerified: true,
+				binDirectory: root,
+				verifiedExecutable: executable,
+				bind,
+			}),
+			verifyBaseline: matchingHandoffCheckout,
+			openLaunchChannel: () => ({ environment: {}, close() {} }),
+		});
+	const settle = (action: "review" | "handback") =>
+		runInstalledHandoffManager({ action, runId, pin: task.pin }, deps);
+	const signal = new AbortController().signal;
+	const manager = { confirm, dispatch, launches, status, retry, settle };
+	return { checkout, manager, supervisor, signal, marker, executable };
+}
+
+it.each([
+	["tracked", "outside"],
+	["ignored", "outside"],
+	["tracked", "dangling"],
+	["ignored", "dangling"],
+])("blocks %s symlinks with %s targets after binding", async (kind, target) => {
+	const { checkout, manager, supervisor, signal, marker } = await supervisorFixture();
+	const { root, origin, destination } = checkout;
+	const { dispatch, launches, status, retry } = manager;
+	writeFileSync(join(origin, ".git/info/exclude"), "cache\n");
+	const cache = join(destination, "cache");
+	mkdirSync(cache);
+	// For a tracked link, change its resolution outside the tree so its own bytes stay fixed.
+	const tracked = kind === "tracked";
+	const route = tracked ? join(root, "route") : join(cache, "link");
+	if (tracked) {
+		for (const tree of [origin, destination]) {
+			symlinkSync(route, join(tree, "alias"));
+			git("-C", tree, "add", "alias");
+		}
+	}
+	const safe = join(cache, "safe");
+	writeFileSync(safe, "fixture");
+	symlinkSync(safe, route);
+	expect((await dispatch()).status).toBe("ok");
+	const bind = vi.fn(() => {
+		if (target === "dangling") rmSync(safe);
+		else {
+			rmSync(route);
+			symlinkSync(join(origin, "file"), route);
+		}
+	});
+	const launch = launches[0];
+	await expect(superviseHandoffWorker(launch, supervisor(launch, bind), signal)).rejects.toThrow(
+		"checkout",
+	);
+	expect(bind).toHaveBeenCalledOnce();
+	expect(await handoffCheckoutDigest(destination)).toBe(await handoffCheckoutDigest(origin));
+	expect(existsSync(marker)).toBe(false);
+	expect(readFileSync(join(origin, "file"), "utf8")).toBe("original");
+	expect(await status()).toMatchObject({ tasks: [{ writerReleased: true, exited: false }] });
+	rmSync(route);
+	symlinkSync(join(destination, "file"), route);
+	if (tracked && target === "outside") {
+		// Valid internal links can exceed the old first-match buffer in aggregate.
+		for (let i = 0; i < 400; i++) symlinkSync("../file", join(cache, "x".repeat(170) + "\n" + i));
+	}
+	expect((await retry()).status).toBe("ok");
+	await superviseHandoffWorker(launches[1], supervisor(launches[1]), signal);
+	expect(existsSync(marker)).toBe(true);
+});
+
+it("rejects an incomplete scan even if the hard link becomes an internal symlink", async () => {
+	const { origin, destination, assignment } = await workerCheckout();
+	const shared = join(destination, "shared");
+	writeFileSync(join(origin, ".git/info/exclude"), "shared\n");
+	linkSync(join(origin, "file"), shared);
+	// Replace the entry only once find has reported it, before the consumer sees the bytes.
+	const read = Readable.prototype.read;
+	const spy = vi.spyOn(Readable.prototype, "read");
+	onTestFinished(() => spy.mockRestore());
+	spy.mockImplementation(function (this: Readable, size) {
+		const bytes = read.call(this, size);
+		if (Buffer.isBuffer(bytes) && bytes.includes("./shared")) {
+			rmSync(shared);
+			symlinkSync("file", shared);
+		}
+		return bytes;
+	});
+	const matches = await matchingHandoffCheckout(assignment);
+	expect(realpathSync(shared)).toBe(join(destination, "file"));
+	expect(matches).toBe(false);
+});
+
+it("permits retry after the OS rejects a worker before startup", async () => {
+	const { manager, supervisor, signal, marker, executable } = await supervisorFixture();
+	const { dispatch, launches, status, retry } = manager;
+	const workerStarted = vi.fn();
+	const run = (id: string) => {
+		const service = { ...supervisor(id), workerStarted };
+		return superviseHandoffWorker(id, service, signal);
+	};
+	expect((await dispatch()).status).toBe("ok");
+	chmodSync(executable, 0o600);
+	await expect(run(launches[0])).rejects.toMatchObject({ code: "EACCES" });
+	expect(existsSync(marker)).toBe(false);
+	expect(await status()).toMatchObject({
+		tasks: [{ failure: "preflight_failed", writerReleased: true, exited: false }],
+	});
+	expect(workerStarted).not.toHaveBeenCalled();
+	chmodSync(executable, 0o700);
+	expect(await retry()).toMatchObject({ tasks: [{ phase: "reserved", writerReleased: false }] });
+	expect(launches).toHaveLength(2);
+	expect(launches[1]).not.toBe(launches[0]);
+	await run(launches[1]);
+	expect(workerStarted).toHaveBeenCalledOnce();
+	expect(existsSync(marker)).toBe(true);
+	expect(await status()).toMatchObject({ tasks: [{ exited: true, writerReleased: false }] });
+});
+
+it.each([
+	"tracked",
+	"ignored",
+])("releases a rejected %s hard link before spawn and fences a real attempt until handback", async (kind) => {
+	const { checkout, manager, supervisor, signal, marker } = await supervisorFixture();
+	const { origin, destination, assignment } = checkout;
+	const { confirm, dispatch, launches, status, retry, settle } = manager;
 	const name = kind === "tracked" ? "file" : "node_modules/.cache/ignored";
 	if (kind === "ignored") {
 		writeFileSync(join(origin, ".git/info/exclude"), "node_modules/\n");
@@ -259,32 +393,7 @@ it.each([
 	expect(launches).toEqual([]);
 	isolate();
 	expect(await dispatch()).toMatchObject({ status: "ok", tasks: [{ phase: "reserved" }] });
-	const executable = join(root, "claude");
-	const marker = join(root, "started");
-	writeFileSync(
-		executable,
-		"#!" +
-			process.execPath +
-			'\nrequire("node:fs").writeFileSync(' +
-			JSON.stringify(marker) +
-			',"started")',
-		{ mode: 0o700 },
-	);
-	const supervisor = (launch: string) =>
-		installedHandoffSupervisor(launch, access, {
-			authorized: (id) => id === launch,
-			verifyEvent: () => true,
-			verifyInstallation: () => ({
-				trustedCheckout: true,
-				hooksVerified: true,
-				binDirectory: root,
-				verifiedExecutable: executable,
-			}),
-			verifyBaseline: matchingHandoffCheckout,
-			openLaunchChannel: () => ({ environment: {}, close() {} }),
-		});
 	const rejected = supervisor(launches[0]);
-	const { signal } = new AbortController();
 	await expect(
 		superviseHandoffWorker(
 			launches[0],
@@ -372,10 +481,21 @@ it.each([
 	expect(launches).toHaveLength(2);
 	if (!deliverExit) throw Error("missing exit");
 	await deliverExit();
-	const settle = (action: "review" | "handback") =>
-		runInstalledHandoffManager({ action, runId, pin: task.pin }, deps);
 	expect((await settle("handback")).status).not.toBe("ok");
 	expect((await settle("review")).status).toBe("ok");
+	// Let the entry check pass, then edit after hashing but before the transfer.
+	const tree = kind === "tracked" ? destination : origin;
+	const changed = join(tree, "file");
+	confirm.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+		writeFileSync(changed, "changed during confirmation");
+		return true;
+	});
+	const stale = await settle("handback");
+	expect(readFileSync(changed, "utf8")).toBe("changed during confirmation");
+	expect(git("-C", tree, "rev-parse", "HEAD")).toBe(assignment.head);
+	expect(stale.status).toBe("blocked");
+	expect(await status()).toMatchObject({ tasks: [{ writerReleased: false, phase: "claimed" }] });
+	writeFileSync(changed, "original");
 	expect(await settle("handback")).toMatchObject({
 		tasks: [{ phase: "returned", writerReleased: true, exited: true }],
 	});
@@ -816,6 +936,7 @@ async function installedWorker(
 	`,
 	);
 	const moduleUrl = (name: string) => JSON.stringify(pathToFileURL(join(installed, name)).href);
+	const changed = join(dest, "edit-during-finish");
 	const runner = `
 		import {handoffReleaseHost} from ${moduleUrl("dist/local-host.js")};
 		import {createHandoffCatalogAccess} from ${moduleUrl("runtime/handoff-move-command.mjs")};
@@ -824,7 +945,15 @@ async function installedWorker(
 		import {saveHandoff} from ${moduleUrl("project-memory/handoff-store.mjs")};
 		import {readFileSync,writeFileSync} from "node:fs";
 		const client=${JSON.stringify(client)}, home=${JSON.stringify(home)};
-		const access=createHandoffCatalogAccess({...handoffReleaseHost(),client,rateClock:()=>Date.now()+Number(process.argv[2])});
+		const obtain=createHandoffCatalogAccess({...handoffReleaseHost(),client,rateClock:()=>Date.now()+Number(process.argv[2])});
+		const access=process.argv[1]!=="finish" ? obtain : async()=>{
+			const session=await obtain();
+			let checks=0;
+			return {...session,confirm:async()=>{
+				if(++checks===2) writeFileSync(${JSON.stringify(changed)},"unreviewed");
+				return session.confirm();
+			}};
+		};
 		let request;
 		const path=${JSON.stringify(join(home, "fixture-selection.json"))};
 		if(process.argv[1]==="prepare"){
@@ -835,7 +964,7 @@ async function installedWorker(
 			writeFileSync(path,JSON.stringify(request));
 		}else request=JSON.parse(readFileSync(path));
 		if(["status","pause"].includes(process.argv[1])) request={action:process.argv[1],runId:request.runId};
-		if(["review","handback"].includes(process.argv[1])) request={action:process.argv[1],runId:request.runId,pin:request.selection[0].pin};
+		if(["review","handback","finish"].includes(process.argv[1])) request={action:process.argv[1],runId:request.runId,pin:request.selection[0].pin};
 		const result=await runAuthorizedHandoffManager(request,{access,rootIntent:()=>request});
 		console.log(JSON.stringify(result));
 	`;
@@ -1001,6 +1130,15 @@ async function installedWorker(
 	if (refresh || local) {
 		expect(invoke("pause").status).toBe("ok");
 		expect(invoke("review").status).toBe("ok");
+		if (local) {
+			const head = git("-C", dest, "rev-parse", "HEAD");
+			const stale = invoke("finish");
+			expect(readFileSync(changed, "utf8")).toBe("unreviewed");
+			expect(git("-C", dest, "rev-parse", "HEAD")).toBe(head);
+			expect(stale.status).toBe("blocked");
+			expect(invoke("status").tasks).toMatchObject([{ writerReleased: false, phase: "claimed" }]);
+			rmSync(changed);
+		}
 		expect(invoke("handback")).toMatchObject({
 			status: "ok",
 			tasks: [{ writerReleased: true, phase: "returned" }],

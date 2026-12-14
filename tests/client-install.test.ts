@@ -20,6 +20,7 @@ import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { worktreeRoots } from "../project-memory/install-scope.mjs";
 import { deriveFeedCohortKey, readFeedSignInGeneration } from "../runtime/feed-identity.mjs";
+import { feedRoot, writeFeedJSON } from "../runtime/feed-io.mjs";
 import { createFeedStore } from "../runtime/feed-store.mjs";
 import * as launcher from "../runtime/launcher-v1.mjs";
 import { repairLocalWorktreeHooks, syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
@@ -33,15 +34,17 @@ import {
 	moveToLauncher,
 	preflightInstallScope,
 	recordedLocalRoots,
-	repairClaudeDiscovery,
+	recoverClaudeDiscovery,
 	resolveClaudeDispatch,
 	restartDesktop,
 	scopeInstallTargets,
 	verifiedCodingClients,
 } from "../src/client-install.js";
-import { saveAuthorizedCredentials } from "../src/credentials.js";
+import { acquireCredentialsLock, saveAuthorizedCredentials } from "../src/credentials.js";
 import { DEFAULT_MCP_URL } from "../src/helpers.js";
 import type { ClientInstallOptions, ClientTarget, LaunchConfig } from "../src/install-types.js";
+import { reconcileClaudeStartup, repairClaudeSession } from "../src/local-host.js";
+import { claudeRecoveryCommand } from "../src/update.js";
 import { fixtureCredentials, fixtureProof, server } from "./native-feed-test-support.js";
 
 vi.mock("node:fs", async (load) => ({ ...(await load<object>()) }));
@@ -1224,15 +1227,13 @@ describe("checkout-scoped installation", () => {
 		expect(preflightInstallScope([code()], options)).toEqual([]);
 	});
 
-	it("repairs legacy discovery once with a signed release and a live Claude checkout proof", async () => {
-		const { main, a, scoped, project, runtime, dispatch } = family();
+	function legacyClaude(explicit = false) {
+		const fixture = family();
+		const { main, a, scoped, runtime } = fixture;
 		const { scope } = scoped(a);
-		await saveAuthorizedCredentials(
-			fixtureCredentials(),
-			join(home, ".pharaoh", "credentials.json"),
-		);
 		const running = runtime(a);
-		running.args.splice(1, 2);
+		const serverArgv = explicit ? ["--server", server] : [];
+		running.args.splice(1, 2, ...serverArgv);
 		const { nativeFeed } = configure([localCode()], { ...scoped(a), nativeFeed: true }, running)[0];
 		const signIn = readFeedSignInGeneration({ home });
 		if (!nativeFeed || !signIn) throw new Error("Missing fixture feed");
@@ -1242,6 +1243,7 @@ describe("checkout-scoped installation", () => {
 			client: "claude-code",
 			registration: nativeFeed.registration,
 			server,
+			serverArgv,
 		});
 		if (!cohort) throw new Error("Missing fixture cohort");
 		// Recreate the path-only record and linked project entry left by .124.
@@ -1249,37 +1251,336 @@ describe("checkout-scoped installation", () => {
 		const old = readJson(code().path);
 		delete old.projects[main];
 		writeJson(code().path, old);
-		const version = "0.3.125",
+		const version = "0.3.127",
 			entry = managed(version),
 			root = dirname(managed());
 		write(managed(), "fixture launcher");
+		writeJson(join(root, "current.json"), { version });
 		write(entry, "fixture entry");
 		vi.stubGlobal(Symbol.for("pharaoh.launcher"), { version, root, path: managed() });
-		vi.stubEnv("HOME", home);
-		vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
-		const selected = vi.spyOn(launcher, "selectVersion").mockReturnValue({ entry, version });
+		vi.spyOn(launcher, "selectVersion").mockReturnValue({ entry, version });
 		const signed = vi.spyOn(launcher, "stagedReleaseVerified").mockReturnValue(true);
-		const start = () => repairClaudeDiscovery(entry, scope, running);
-		try {
-			start();
-			expect(project(main)).toBeUndefined();
-			const proof = fixtureProof(signIn, a, Date.now(), { repo: "owner/repo", epoch: 1, owner: 1 });
-			expect(createFeedStore({ home }).putAccessProof({ cohort, proof })).toBe(true);
-			signed.mockReturnValue(false);
-			start();
-			expect(project(main)).toBeUndefined();
-			signed.mockReturnValue(true);
-			start();
-			expect(dispatch(a)).toEqual(project(a).args.slice(1));
-			writeJson(code().path, old);
-			start();
-			expect(project(main)).toBeUndefined();
-		} finally {
-			selected.mockRestore();
-			signed.mockRestore();
+		// Exercise the same host adapter the native SessionStart hook loads from the build.
+		const start = () => repairClaudeSession(entry, scope, running);
+		const store = createFeedStore({ home });
+		const confirm = vi.fn(async (_root: string): Promise<boolean | undefined> => true);
+		const recover = () => recoverClaudeDiscovery(entry, a, confirm);
+		const prove = (target = cohort, epoch = 1) =>
+			expect(
+				store.putAccessProof({
+					cohort: target,
+					proof: fixtureProof(signIn, a, Date.now(), { repo: "owner/repo", epoch, owner: 1 }),
+				}),
+			).toBe(true);
+		return { ...fixture, old, signed, start, recover, prove, confirm, cohort, store, signIn };
+	}
+
+	describe("legacy Claude recovery", () => {
+		const credentialsPath = () => join(home, ".pharaoh", "credentials.json");
+		beforeEach(async () => {
+			vi.stubEnv("HOME", home);
+			vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
+			await saveAuthorizedCredentials(fixtureCredentials(), credentialsPath());
+		});
+		afterEach(() => {
+			vi.restoreAllMocks();
 			vi.unstubAllEnvs();
 			vi.unstubAllGlobals();
-		}
+		});
+		it("gives one recovery command for disconnected src/lib, never an unrelated checkout", () => {
+			const { a, main } = legacyClaude();
+			const cwd = join(a, "src/lib");
+			mkdirSync(cwd, { recursive: true });
+			const version = "0.3.127";
+			expect(claudeRecoveryCommand(version, cwd)).toBe(
+				`npx @pharaoh-so/mcp@${version} recover-claude '${a}'`,
+			);
+			expect(claudeRecoveryCommand(version, main)).toBeUndefined();
+		});
+		it("reports a partial recovery and retries only the missing subfolder setup", async () => {
+			const { a, scoped, confirm, recover, project, main } = legacyClaude();
+			const profile = join(home, ".claude", "settings.json");
+			const local = join(a, ".claude", "settings.local.json");
+			syncLocalWorktreeHooks("claude-code", managed(), {
+				...scoped(a),
+				viaLauncher: true,
+				settingsPath: local,
+			});
+			const original = fs.renameSync;
+			const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+				if (to === profile) throw new Error("interrupted");
+				original(from, to);
+			});
+			expect(await recover()).toBe("failed");
+			rename.mockRestore();
+			const committed = project(main);
+			expect(committed).toBeDefined();
+			expect(fs.existsSync(profile)).toBe(false);
+			expect(await recover()).toBe("ready");
+			expect(readJson(profile).hooks.SessionStart).toHaveLength(1);
+			expect(project(main)).toEqual(committed);
+			writeJson(profile, { disableAllHooks: true });
+			expect(await recover()).toBe("disabled");
+			expect(readJson(profile)).toEqual({ disableAllHooks: true });
+			expect(confirm).toHaveBeenCalledOnce();
+		});
+		it("enrolls the exact authenticated Claude startup and device sign-in only", () => {
+			const { a, main, scoped, runtime } = family();
+			const profile = join(home, ".claude", "settings.json");
+			vi.stubGlobal(Symbol.for("pharaoh.launcher"), { path: managed() });
+			const alias = join(home, "node-stable");
+			symlinkSync(process.execPath, alias);
+			const cwd = vi.spyOn(process, "cwd");
+			for (const root of [main, a]) {
+				const run = runtime(root);
+				run.command = alias;
+				run.args.splice(1, 2);
+				expect(configure([localCode()], scoped(root), run)[0].status).toBe("configured");
+				const settings = scoped(root);
+				const local = join(root, ".claude", "settings.local.json");
+				syncLocalWorktreeHooks("claude-code", managed(), {
+					...settings,
+					viaLauncher: true,
+					settingsPath: local,
+					node: alias,
+				});
+				cwd.mockReturnValue(root);
+				const args = run.args.slice(1);
+				const start = (client: string, creds = fixtureCredentials(), origin = server) =>
+					reconcileClaudeStartup(client, settings.scope, origin, creds, args);
+				start("codex");
+				reconcileClaudeStartup("claude-code", settings.scope, server, null, args);
+				start("claude-code", fixtureCredentials(), "https://other.example");
+				start("claude-code", fixtureCredentials("owner/repo", "different"));
+				expect(fs.existsSync(profile)).toBe(false);
+				start("claude-code");
+				expect(fs.existsSync(profile)).toBe(root === a);
+			}
+		});
+		it.each([
+			"neither",
+			"Codex",
+			"Claude",
+			"both",
+			"trailing slash",
+			"global slash",
+			"wrong spelling",
+			"edited settings",
+		])("isolates active Codex proof from Claude recovery in the same checkout (%s)", async (mode) => {
+			vi.stubEnv("CODEX_HOME", undefined);
+			const { a, main, project, dispatch, signIn, start, prove, scoped, runtime } = legacyClaude(
+				mode === "Claude" || mode === "both",
+			);
+			const global = mode === "global slash";
+			const slash = mode.endsWith("slash") || mode === "wrong spelling";
+			const serverArgv = slash
+				? ["--server", server + "/"]
+				: mode === "Codex" || mode === "both"
+					? ["--server", server]
+					: [];
+			const adapter = global ? codex() : { ...codex(), cli: "codex", version: "0.166.0" };
+			const args = [managed(), ...serverArgv, ...(global ? [] : runtime(a).args.slice(3))];
+			const { nativeFeed } = configure(
+				[adapter],
+				{ ...(global ? options : scoped(a)), nativeFeed: true },
+				{ command: process.execPath, args },
+			)[0];
+			if (!nativeFeed) throw new Error("Missing installed Codex feed");
+			const sibling = deriveFeedCohortKey({
+				checkout: a,
+				signIn,
+				client: "codex",
+				registration: nativeFeed.registration,
+				server,
+				serverArgv: mode === "wrong spelling" ? [] : serverArgv,
+			});
+			if (!sibling) throw new Error("Missing Codex fixture cohort");
+			prove(sibling);
+			await start();
+			expect(project(main)).toBeUndefined();
+			if (mode === "edited settings") {
+				const path = join(a, ".codex/config.toml");
+				write(path, readFileSync(path, "utf8").replace(managed(), managed("0.3.124")));
+			}
+			prove();
+			await start();
+			if (mode === "wrong spelling" || mode === "edited settings") {
+				expect(project(main)).toBeUndefined();
+				expect(claudeRecoveryCommand("0.3.127", a)).toBeUndefined();
+			} else expect(dispatch(a)).toEqual(project(a).args.slice(1));
+		});
+		it("repairs once on native start with signed release, live proof and a busy credential lock", async () => {
+			const { a, main, project, dispatch, old, signed, start, prove } = legacyClaude();
+			await start();
+			expect(project(main)).toBeUndefined();
+			prove();
+			signed.mockReturnValue(false);
+			await start();
+			expect(project(main)).toBeUndefined();
+			signed.mockReturnValue(true);
+			const unlock = await acquireCredentialsLock(credentialsPath());
+			setTimeout(unlock, 40);
+			await start();
+			expect(fs.existsSync(join(home, ".pharaoh", "credentials.json.lock"))).toBe(false);
+			expect(dispatch(a)).toEqual(project(a).args.slice(1));
+			writeJson(code().path, old);
+			await start();
+			expect(project(main)).toBeUndefined();
+		});
+		it("accepts a revision-only state once across competing terminals and owner exit", async () => {
+			const { store, cohort, confirm, recover, dispatch, a, project } = legacyClaude();
+			expect(store.readScopeRevision({ cohort })).toBeTruthy();
+			confirm.mockResolvedValueOnce(undefined);
+			await recover();
+			expect(dispatch(a, [])).toBeUndefined();
+			confirm.mockClear();
+			await Promise.all([recover(), recover()]);
+			expect(confirm).toHaveBeenCalledExactlyOnceWith(a);
+			expect(dispatch(a)).toEqual(project(a).args.slice(1));
+		});
+		it("reclaims an unanswered dead prompt owner", async () => {
+			const { a, confirm, recover } = legacyClaude();
+			confirm.mockImplementationOnce(async () => {
+				const dir = feedRoot({ home });
+				const file = fs
+					.readdirSync(dir)
+					.find((name) => name.startsWith("claude-recovery-") && name.endsWith(".json"));
+				if (!file) throw new Error("missing prompt claim");
+				writeFeedJSON(dir, file, { pid: 2147483647 });
+				return undefined;
+			});
+			await recover();
+			confirm.mockClear();
+			await recover();
+			expect(confirm).toHaveBeenCalledExactlyOnceWith(a);
+		});
+		it.each([
+			"sign-out",
+			"changed proof",
+			"resume",
+		])("revalidates %s after staging before replacing registration", async (cause) => {
+			const { confirm, recover, prove, cohort, project, main } = legacyClaude();
+			if (cause === "changed proof") prove();
+			const original = fs.renameSync;
+			let writes = 0,
+				staged = false;
+			const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+				if (to === code().path) {
+					if (cause === "resume" && !staged) throw new Error("interrupted");
+					writes++;
+				}
+				original(from, to);
+				if (to !== recordPath()) return;
+				if (cause === "resume" && !staged) return;
+				if (cause === "changed proof") rmSync(join(feedRoot({ home }), "proofs", cohort + ".json"));
+				else rmSync(credentialsPath());
+			});
+			await recover();
+			if (cause === "resume") {
+				staged = true;
+				await recover();
+			}
+			rename.mockRestore();
+			expect(writes).toBe(0);
+			expect(project(main)).toBeUndefined();
+			expect(confirm).toHaveBeenCalledTimes(cause === "changed proof" ? 0 : 1);
+		});
+		it("does not treat an expired or dormant proof as empty history", async () => {
+			const { recover, confirm, cohort, prove, main, project } = legacyClaude();
+			prove();
+			const dir = feedRoot({ home }),
+				name = cohort + ".json";
+			const proof = readJson(join(dir, "proofs", name));
+			writeFeedJSON(join(dir, "proofs"), name, { ...proof, expiresAt: Date.now() - 1 });
+			await recover();
+			rmSync(join(dir, "proofs", name));
+			writeFeedJSON(join(dir, "state"), name, {
+				...readJson(join(dir, "state", name)),
+				dormantHostedProof: proof,
+			});
+			await recover();
+			expect(confirm).not.toHaveBeenCalled();
+			expect(project(main)).toBeUndefined();
+		});
+		it("keeps a decline even when fresh proof arrives", async () => {
+			const { confirm, recover, prove, start, project, main } = legacyClaude();
+			confirm.mockResolvedValueOnce(false);
+			await recover();
+			prove();
+			await start();
+			await recover();
+			expect(confirm).toHaveBeenCalledOnce();
+			expect(project(main)).toBeUndefined();
+		});
+		it.each([
+			"before",
+			"after",
+			"refresh before",
+			"refresh after",
+			"first proof before",
+			"first proof after",
+			"new epoch before",
+			"new epoch after",
+		])("rechecks an interrupted repair without a second prompt (%s replacement)", async (mode) => {
+			const { recover, confirm, dispatch, a, project, prove } = legacyClaude();
+			const before = mode.endsWith("before"),
+				changed = mode.startsWith("new epoch"),
+				refresh = mode.startsWith("refresh");
+			if (refresh || changed) prove();
+			const original = fs.renameSync;
+			let replaced = false;
+			const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+				if ((before && to === code().path) || (!before && replaced && to === recordPath()))
+					throw new Error("interrupted");
+				original(from, to);
+				if (to === code().path) replaced = true;
+			});
+			await recover();
+			rename.mockRestore();
+			expect(replaced).toBe(!before);
+			expect(Object.keys(readJson(recordPath()).pending)).toHaveLength(1);
+			if (changed) {
+				prove(undefined, 2);
+				expect(claudeRecoveryCommand("0.3.127", a)).toBeUndefined();
+				expect(await recover()).toBe(false);
+				expect(confirm).not.toHaveBeenCalled();
+				return;
+			}
+			if (refresh || mode.startsWith("first proof")) prove();
+			expect(claudeRecoveryCommand("0.3.127", a)).toBeDefined();
+			await recover();
+			expect(confirm).toHaveBeenCalledTimes(refresh ? 0 : 1);
+			expect(readJson(recordPath()).pending).toEqual({});
+			expect(dispatch(a)).toEqual(project(a).args.slice(1));
+		});
+		it("blocks a replaced checkout even with a retained earlier sign-in proof", async () => {
+			const { a, recover, confirm, prove, project, main } = legacyClaude();
+			prove();
+			await saveAuthorizedCredentials(fixtureCredentials(), credentialsPath());
+			renameSync(a, a + "-old");
+			execFileSync("git", ["-C", main, "worktree", "add", "--force", "-q", "--detach", a]);
+			await recover();
+			expect(confirm).not.toHaveBeenCalled();
+			expect(project(main)).toBeUndefined();
+		});
+		it("blocks malformed empty history and rechecks evidence after the answer", async () => {
+			const { recover, confirm, project, main, store, cohort } = legacyClaude();
+			store.readScopeRevision({ cohort });
+			const dir = join(feedRoot({ home }), "state");
+			const state = readJson(join(dir, cohort + ".json"));
+			const invalidate = () => writeFeedJSON(dir, cohort + ".json", { ...state, revision: "bad" });
+			invalidate();
+			await recover();
+			expect(confirm).not.toHaveBeenCalled();
+			writeFeedJSON(dir, cohort + ".json", state);
+			confirm.mockImplementationOnce(async () => {
+				invalidate();
+				return true;
+			});
+			await recover();
+			expect(confirm).toHaveBeenCalledOnce();
+			expect(project(main)).toBeUndefined();
+		});
 	});
 
 	function interrupt(action: () => { status: string }, beforeProfile = false) {
@@ -1442,7 +1743,7 @@ describe("checkout-scoped installation", () => {
 
 	it("serializes simultaneous linked installs sharing Claude and provenance", async () => {
 		const { a, b, dispatch, scoped, runtime } = family();
-		const tsx = createRequire(import.meta.url).resolve("tsx/cli");
+		const tsx = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 		const source = pathToFileURL(join(__dirname, "../src/client-install.ts")).href;
 		const writer = join(home, "configure.mts");
 		write(
@@ -1452,9 +1753,13 @@ describe("checkout-scoped installation", () => {
 		await Promise.all(
 			[a, b].map((root) => {
 				const params = [[localCode()], runtime(root), scoped(root)];
-				return promisify(execFile)(process.execPath, [tsx, writer, JSON.stringify(params)], {
-					timeout: 15_000,
-				}).then(({ stdout }) => expect(stdout).toBe("configured"));
+				return promisify(execFile)(
+					process.execPath,
+					["--import", tsx, writer, JSON.stringify(params)],
+					{
+						timeout: 15_000,
+					},
+				).then(({ stdout }) => expect(stdout).toBe("configured"));
 			}),
 		);
 		expect(dispatch(a)).toEqual(runtime(a).args.slice(1));

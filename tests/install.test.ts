@@ -1,6 +1,7 @@
 /** Installer orchestration against real isolated client configurations. */
 import { spawn, spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
@@ -20,6 +21,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { setNativeFeedEnabled, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
+import { readFeedRegistration } from "../runtime/feed-identity.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
 import {
 	deadPharaohHooks,
@@ -1042,7 +1044,16 @@ describe("NPX developer install", () => {
 		expect(allowReadTools(home)).toBe("runtime-hooks-only");
 	});
 
-	it("keeps a Claude project override added during sign-in out of automatic analytics", async () => {
+	function registeredClaudeArgs(entry: string) {
+		const registration = readFeedRegistration({ home, client: "claude-code" });
+		expect(registration).toBeTruthy();
+		return [entry, "--feed-client", "claude-code", "--feed-registration", registration];
+	}
+
+	it.each([
+		false,
+		true,
+	])("keeps a Claude project override added during sign-in out of automatic analytics (private directory %s)", async (isPrivate) => {
 		const version = getPackageVersion();
 		const root = join(
 			realpathSync(home),
@@ -1055,6 +1066,8 @@ describe("NPX developer install", () => {
 		);
 		mkdirSync(join(root, "dist"), { recursive: true });
 		mkdirSync(join(root, "runtime"));
+		// The private directory enables feed registration independently of analytics.
+		chmodSync(join(home, ".pharaoh"), isPrivate ? 0o700 : 0o755);
 		const entry = join(root, "dist", "index.js");
 		writeFileSync(entry, "");
 		writeFileSync(join(root, "runtime", "runtime-client.mjs"), "");
@@ -1093,7 +1106,7 @@ describe("NPX developer install", () => {
 		);
 		expect(readJson(join(home, ".claude.json"))).toMatchObject({
 			projects,
-			mcpServers: { pharaoh: { args: [entry] } },
+			mcpServers: { pharaoh: { args: isPrivate ? registeredClaudeArgs(entry) : [entry] } },
 		});
 	});
 
@@ -1262,6 +1275,8 @@ describe("NPX developer install", () => {
 	it("registers the stable launcher, points it at the installed version and gives Claude Code portable hooks", async () => {
 		const root = join(home, ".pharaoh", "runtimes", "mcp");
 		const pkg = join(root, "0.3.83", "node_modules", "@pharaoh-so", "mcp");
+		// Match a private install regardless of the test runner's umask.
+		mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
 		mkdirSync(join(pkg, "dist"), { recursive: true });
 		mkdirSync(join(pkg, "runtime"));
 		writeFileSync(join(pkg, "package.json"), '{"name":"@pharaoh-so/mcp","version":"0.3.83"}');
@@ -1313,7 +1328,7 @@ describe("NPX developer install", () => {
 		// A staged update no newer than what was just installed is dropped.
 		expect(existsSync(join(root, "pending.json"))).toBe(false);
 		const claude = readJson(join(home, ".claude.json")).mcpServers.pharaoh;
-		expect(claude.args).toEqual([launcher]);
+		expect(claude.args).toEqual(registeredClaudeArgs(launcher));
 		expect(readFileSync(join(home, ".codex", "config.toml"), "utf8")).toContain(launcher);
 		const entry = join(home, ".pharaoh", "bin", "pharaoh-hook");
 		expect(readFileSync(entry, "utf8")).toBe(

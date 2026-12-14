@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
@@ -14,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as launcher from "../runtime/launcher-v1.mjs";
 import * as workerHost from "../src/local/worker-host.js";
 import {
 	ensureRuntime,
@@ -24,6 +26,8 @@ import {
 	resolveLaunchNode,
 	resolveNpmCli,
 } from "../src/runtime.js";
+import { recoveryLauncher } from "../src/update.js";
+import { getPackageVersion } from "../src/version.js";
 import { mlDsaKeys, releaseSigner, UNPINNED } from "./fixtures/release-signer.js";
 
 const VERSION = "1.2.3";
@@ -79,6 +83,101 @@ describe("managed exact-version runtime", () => {
 	let options: RuntimeOptions;
 	let installs: number;
 	let run: RuntimeRunner;
+
+	function recoveryFixture(version = getPackageVersion(), cwd?: string) {
+		const root = runtimes(home);
+		const prefix = join(root, version);
+		installedFixture(prefix, version);
+		write(
+			join(prefix, ".pharaoh-runtime.json"),
+			JSON.stringify({ package: "@pharaoh-so/mcp", version }),
+		);
+		const shipped = readFileSync(new URL("../runtime/launcher-v1.mjs", import.meta.url), "utf8");
+		const path = join(root, launcher.LAUNCHER_NAME);
+		const run = (...args: string[]) =>
+			spawnSync(process.execPath, [path, ...args], { cwd, env: { HOME: home }, encoding: "utf8" });
+		return { root, prefix, shipped, path, run, version };
+	}
+	it("refreshes the matching recovery launcher after activation elsewhere and refuses a failed refresh", async () => {
+		const { root, prefix, shipped, path, version } = recoveryFixture();
+		const source = join(prefix, "node_modules/@pharaoh-so/mcp/runtime/launcher-v1.mjs");
+		write(path, "old");
+		write(join(root, "current.json"), JSON.stringify({ version }));
+		const verified = vi.spyOn(launcher, "stagedReleaseVerified").mockReturnValue(true);
+		try {
+			write(source, "mismatch");
+			expect(await recoveryLauncher(root)).toBeUndefined();
+			expect(readFileSync(path, "utf8")).toBe("old");
+			write(source, shipped);
+			expect(await recoveryLauncher(root)).toBe(path);
+			expect(readFileSync(path, "utf8")).toBe(shipped);
+			write(join(root, "current.json"), JSON.stringify({ version: "99.0.0" }));
+			expect(await recoveryLauncher(root)).toBeUndefined();
+		} finally {
+			verified.mockRestore();
+		}
+	});
+	it.runIf(mlDsaKeys)(
+		"activates a signed recovery release only outside hooks and retries after activation elsewhere",
+		() => {
+			const cwd = join(home, "link/src/lib");
+			mkdirSync(cwd, { recursive: true });
+			const { root, prefix, shipped, path, run, version } = recoveryFixture(
+				getPackageVersion(),
+				cwd,
+			);
+			write(
+				join(prefix, "node_modules/@pharaoh-so/mcp/dist/index.js"),
+				'console.log(process.argv.slice(2).join(" "))',
+			);
+			const signer = releaseSigner(),
+				integrity = `sha512-${"A".repeat(86)}==`;
+			const lock = Buffer.from(
+				JSON.stringify({
+					lockfileVersion: 3,
+					packages: { "": {}, "node_modules/@pharaoh-so/mcp": { version, integrity } },
+				}),
+			);
+			write(join(prefix, "package-lock.json"), lock.toString());
+			write(
+				join(prefix, launcher.RELEASE_MANIFEST),
+				signer.sign({ version, integrity, lock, sourceRevision: "b".repeat(40) }).toString(),
+			);
+			write(join(prefix, ".pharaoh-verified.json"), JSON.stringify({ version }));
+			// Only the throwaway launcher trusts the fixture's test keys.
+			let source = shipped;
+			for (const alg of ["ed25519", "mlDsa65"] as const)
+				source = source.replace(launcher.PINNED_SIGNERS.release[alg][0], signer.pins[alg][0]);
+			write(path, source);
+			const checkout = join(home, "link");
+			for (const elsewhere of [false, true]) {
+				write(join(root, "current.json"), JSON.stringify({ version: "0.3.124" }));
+				write(
+					join(root, "pending.json"),
+					JSON.stringify({ version, receiptDigest: launcher.receiptDigest(root, version) }),
+				);
+				expect(run("hook", "local-worktree", "claude-code").stdout).toBe("");
+				expect(launcher.readPointer(root, "current.json")?.version).toBe("0.3.124");
+				if (elsewhere) expect(run("claude-worktree").status).toBe(0);
+				const result = run("recover-claude", version, checkout);
+				expect(result.status, result.stderr).toBe(0);
+				expect(result.stdout.trim()).toBe(`recover-claude ${version} ${checkout}`);
+				expect(launcher.readPointer(root, "current.json")?.version).toBe(version);
+			}
+		},
+	);
+	it("never imports an old or unsigned fallback for Claude recovery", () => {
+		const { root, prefix, path, shipped, run: launch } = recoveryFixture(VERSION);
+		write(join(prefix, "node_modules/@pharaoh-so/mcp/dist/index.js"), 'console.log("imported")');
+		write(join(root, "current.json"), JSON.stringify({ version: VERSION }));
+		write(path, shipped);
+		expect(launch().stdout.trim()).toBe("imported");
+		for (const version of ["1.2.4", VERSION]) {
+			const run = launch("recover-claude", version, home);
+			expect(run.stdout).toBe("");
+			expect(run.status).toBe(1);
+		}
+	});
 
 	beforeEach(() => {
 		home = mkdtempSync(join(tmpdir(), "pharaoh runtime spaces "));

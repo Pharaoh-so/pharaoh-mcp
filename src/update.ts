@@ -25,12 +25,13 @@
  *   Before keys are pinned, dependencies resolve at update time within the
  *   package's ranges, as with `install`, checked by registry signature only.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { shellWord } from "../project-memory/local.mjs";
 import { memoryHookStateForClient } from "../project-memory/preferences.mjs";
 import {
 	LAUNCHER_NAME,
@@ -49,8 +50,15 @@ import {
 	writePointer,
 } from "../runtime/launcher-v1.mjs";
 import { fetchReleaseEvidence } from "../runtime/release-evidence.mjs";
-import { CLIENT_LABELS, listClients, moveToLauncher } from "./client-install.js";
+import {
+	CLIENT_LABELS,
+	claudeRecoveryRoot,
+	listClients,
+	moveToLauncher,
+	recoverClaudeDiscovery,
+} from "./client-install.js";
 import { heldMemoryRuntimes, memoryRuntimeFor } from "./doctor.js";
+import { askYesNoInTerminal } from "./helpers.js";
 import type { ClientInstallOptions, ClientOutcome } from "./install-types.js";
 import {
 	NPM_REGISTRY,
@@ -63,7 +71,7 @@ import {
 	type VerifiedRuntimeOptions,
 	type VerifiedStage,
 } from "./runtime.js";
-import { PACKAGE_NAME } from "./version.js";
+import { getPackageVersion, launcherInfo, PACKAGE_NAME } from "./version.js";
 
 /** The only build identity an update is accepted from: the public package repo's publish workflow on main. */
 export const PUBLISHER =
@@ -684,6 +692,97 @@ function describeClients(clients: readonly ClientOutcome[] = []): string[] {
 	];
 }
 
+/** Print a version-pinned command only for the exact eligible launch directory. */
+export function claudeRecoveryCommand(version: string, cwd: string) {
+	const root = claudeRecoveryRoot(cwd);
+	if (root) return `npx ${PACKAGE_NAME}@${version} recover-claude ${shellWord(root)}`;
+}
+
+/** Require this version's launcher bytes, even after a different checkout already activated it. */
+export async function recoveryLauncher(root: string) {
+	const version = getPackageVersion();
+	const result = await withActivateLock(
+		root,
+		() => {
+			const current = readPointer(root, "current.json")?.version;
+			const pending = readPointer(root, "pending.json");
+			if (
+				typeof current !== "string" ||
+				(version !== current &&
+					(pending?.version !== version ||
+						!newerVersion(version, current) ||
+						!stagedIntact(root, pending, PINNED_SIGNERS.release)))
+			)
+				return;
+			if (!usableVersion(root, version) || !stagedReleaseVerified(root, version)) return;
+			const source = join(root, version, "node_modules", PACKAGE_NAME, "runtime", LAUNCHER_NAME);
+			const own = readFileSync(new URL("../runtime/launcher-v1.mjs", import.meta.url));
+			const matches = (path: string) =>
+				realpathSync(path) === path &&
+				lstatSync(path).isFile() &&
+				lstatSync(path).size === own.length &&
+				readFileSync(path).equals(own);
+			const path = join(root, LAUNCHER_NAME);
+			if (!matches(source) || !refreshLauncher(root, current, own) || !matches(path)) return;
+			return path;
+		},
+		{ waitMs: 500 },
+	);
+	return result.held ? result.value : undefined;
+}
+
+/** Normal launcher activation precedes any prompt. No stdio, tool or installer fallback. */
+export async function runClaudeRecovery(args: string[], entry: string): Promise<number> {
+	if (!process.stdin.isTTY || !process.stderr.isTTY || process.platform === "win32") return 1;
+	try {
+		const version = getPackageVersion();
+		const launcher = launcherInfo();
+		const root = args.at(-1);
+		if (
+			!root ||
+			args.length !== (launcher ? 2 : 1) ||
+			claudeRecoveryRoot(process.cwd(), true) !== root
+		)
+			return 1;
+		if (!launcher) {
+			const path = await recoveryLauncher(runtimesRoot(realpathSync(homedir())));
+			if (!path) return 1;
+			return (
+				spawnSync(process.execPath, [path, "recover-claude", version, root], { stdio: "inherit" })
+					.status ?? 1
+			);
+		}
+		if (launcher.version !== version || args[0] !== version) return 1;
+		const done = await recoverClaudeDiscovery(entry, root, (checkout) =>
+			askYesNoInTerminal(
+				`The old Claude setup saved only this path. Confirm this is the original checkout.\n${JSON.stringify(checkout)}\nRestore Pharaoh Local for this checkout and add Claude hooks for its subfolders? [y/N] `,
+				false,
+			),
+		);
+		if (done === "failed") {
+			process.stderr.write(
+				`Claude can connect at the checkout root. Subfolder setup failed. To retry, run\nnpx ${PACKAGE_NAME}@${version} recover-claude ${shellWord(root)}\n`,
+			);
+			return 1;
+		}
+		if (done === "disabled") {
+			process.stderr.write(
+				"Claude can connect at the checkout root. Some subfolder hooks are disabled or customized.\n",
+			);
+			return 0;
+		}
+		if (done === "ready") {
+			process.stderr.write(
+				"Claude discovery restored. Start a new Claude session in this checkout.\n",
+			);
+			return 0;
+		}
+	} catch {
+		// Keep recovery failure separate from install and proxy startup.
+	}
+	return 1;
+}
+
 /**
  * `npx @pharaoh-so/mcp@latest update [--json]`, and the child process pharaoh_update runs.
  * @param args - Arguments after `update`
@@ -691,6 +790,20 @@ function describeClients(clients: readonly ClientOutcome[] = []): string[] {
  */
 export async function runUpdateCommand(args: readonly string[]): Promise<number> {
 	const result = await runUpdate(args.includes("--from-tool") ? "tool" : "terminal");
+	if (
+		args.length === 0 &&
+		process.stdin.isTTY &&
+		process.stderr.isTTY &&
+		(result.status === "staged" || result.status === "current")
+	) {
+		const recovery = claudeRecoveryCommand(result.version, process.cwd());
+		if (recovery) {
+			process.stdout.write(
+				`${describeUpdate(result)}\nTo restore Claude in this checkout, run\n${recovery}\n`,
+			);
+			return 0;
+		}
+	}
 	process.stdout.write(
 		args.includes("--json") ? `${JSON.stringify(result)}\n` : `${describeUpdate(result)}\n`,
 	);
