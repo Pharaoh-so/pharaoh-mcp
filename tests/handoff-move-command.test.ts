@@ -329,6 +329,8 @@ it.each([429, 503])("keeps one active probe across a late HTTP %s", async (statu
 
 it("ignores a prior probe's late success after a new refusal", async () => {
 	const { pacing, clock, fetcher, request, probe } = windowFixture();
+	const initialTime = clock.now;
+	vi.spyOn(performance, "now").mockImplementation(() => clock.now - initialTime);
 	fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
 	const rejected = await Promise.allSettled([request(), request(), request()]);
 	expect(rejected.map((result) => result.status)).toEqual(Array(3).fill("rejected"));
