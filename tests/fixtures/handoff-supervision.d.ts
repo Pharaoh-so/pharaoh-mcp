@@ -1,6 +1,19 @@
 // Test doubles call the private runtime modules directly. Reuse the installed
 // request, result and storage contracts and describe only the seams exercised.
 declare module "*/runtime/handoff-workers.mjs" {
+	function supervisorInstallation(
+		launchId: string,
+		client: "codex" | "claude-code",
+		server?: string,
+	): Promise<{ access(): Promise<import("../../runtime/handoff.mjs").HandoffManagerSession> }>;
+	function prepareRegistration(
+		source: import("../../runtime/handoff.mjs").HandoffManagerSession,
+		destination: Pick<
+			import("../../runtime/handoff.mjs").HandoffManagerSession,
+			"root" | "client" | "taskScope" | "generation" | "current"
+		>,
+		assignment: Worker,
+	): Promise<() => void>;
 	type Awaitable<T> = T | Promise<T>;
 	type Worker = {
 		provider: string;
@@ -157,15 +170,27 @@ declare module "*/runtime/handoff-manager.mjs" {
 			verifyEvent(assignment: Assignment, event: Event, session: Session): boolean;
 		},
 	): Supervisor;
+	function issueHandoffBatch(
+		session: Session,
+		sessionRef: string,
+		count: number,
+	): Promise<{
+		status: string;
+		message?: string;
+		grant?: string;
+		count?: number;
+	}>;
+	type InstalledServices = Pick<Services, "access"> & {
+		preflight(
+			provider: Session["client"],
+			assignment: Pick<Assignment, "id" | "pin" | "generation"> & { destination: string },
+			session: Session,
+		): Promise<boolean>;
+		wake(runId: string, launchId: string, session: Session): Promise<void>;
+	};
 	function runInstalledHandoffManager(
-		request: Request,
-		deps: Pick<Services, "access"> & {
-			preflight(
-				provider: Session["client"],
-				assignment: Pick<Assignment, "id" | "pin" | "generation"> & { destination: string },
-				session: Session,
-			): Promise<boolean>;
-			wake(runId: string, launchId: string, session: Session): Promise<void>;
-		},
-	): Promise<Result>;
+		request: import("../../runtime/handoff.mjs").HandoffBatchRequest,
+		deps: InstalledServices & { nativeSessionRef: string },
+	): Promise<import("../../runtime/handoff.mjs").HandoffBatchResult>;
+	function runInstalledHandoffManager(request: Request, deps: InstalledServices): Promise<Result>;
 }

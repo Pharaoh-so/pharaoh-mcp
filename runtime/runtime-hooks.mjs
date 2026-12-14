@@ -89,11 +89,11 @@ const HANDOFF_HOOK_SECONDS = 9;
 const RESUME_HOOK_SECONDS = 20;
 
 // Absolute process deadlines leave time for the native client to receive the
-// result. Only an explicit resume may spend extra time analyzing saved work.
-export function handoffDeadline(input) {
+// result. Explicit resumes and managed takeover requests can spend more time checking saved work.
+export function handoffDeadline(input, batch = false) {
 	return input.hook_event_name === "UserPromptSubmit" &&
 		typeof input.prompt === "string" &&
-		/^pharaoh handoff resume(?: [\w-]{16,64}){0,2}$/i.test(input.prompt.trim())
+		(batch || /^pharaoh handoff resume(?: [\w-]{16,64}){0,2}$/i.test(input.prompt.trim()))
 		? RESUME_HOOK_SECONDS * 1000 - 1000
 		: HANDOFF_HOOK_SECONDS * 1000 - 600;
 }

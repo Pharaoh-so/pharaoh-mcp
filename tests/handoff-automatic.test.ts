@@ -435,16 +435,20 @@ function catalogFile(home: string, suffix = ".json") {
 	return join(directory, filename);
 }
 
-const roundTrips = (example: string, revise = false) =>
-	["codex", "claude-code"].map((client) => ({
-		client,
-		reader: client,
-		tier: "premium",
-		delay: 0,
-		example,
-		revise,
-	}));
-native.each([
+const roundTrips = (example: string, revise = false) => {
+	const task = { tier: "premium", delay: 0, example, revise };
+	return ["codex", "claude-code"].map((client) => ({ ...task, client, reader: client }));
+};
+native.each<{
+	client: string;
+	reader: string;
+	tier: string;
+	delay: number;
+	scenario?: "access" | "continuation";
+	example?: string;
+	fresh?: boolean;
+	revise?: boolean;
+}>([
 	...requests.flatMap((task) => roundTrips(task)),
 	...roundTrips("Fix the parser.", true),
 	{ client: "codex", reader: "claude-code", tier: "expired-trial", delay: 0, fresh: true },
@@ -453,14 +457,16 @@ native.each([
 	{ client: "claude-code", reader: "codex", tier: "trial", delay: 0 },
 	{ client: "codex", reader: "claude-code", tier: "free", delay: 1350 },
 	{ client: "claude-code", reader: "codex", tier: "trial", delay: 1350 },
-	{ client: "codex", reader: "codex", tier: "free", delay: 0, access: true },
-	{ client: "codex", reader: "codex", tier: "free", delay: 0, access: false },
+	{ client: "codex", reader: "codex", tier: "free", delay: 0, scenario: "access" },
+	{ client: "codex", reader: "codex", tier: "free", delay: 0, scenario: "continuation" },
 	{ client: "codex", reader: "codex", tier: "free", delay: 2_300 },
 ])(
 	"recovers the first interrupted $tier edit from $client in $reader with $delay ms per check (case %$)",
-	({ client, reader, tier, delay, access, fresh, example, revise }) => {
+	({ client, reader, tier, delay, scenario, fresh, example, revise }) => {
+		// Exercise refusals and offline replay on one checkout, online continuation on another.
+		const continuingTask = scenario === "continuation";
 		const home = temporaryHome();
-		const checkout = checkoutFixture(home, "linked");
+		const checkout = checkoutFixture(home, "linked", 15_000);
 		const { send, cwd, sibling, headA: captureHead } = checkout;
 		const write = (value: number) =>
 			checkout.write("target.ts", `export function target() { return ${value}; }\n`);
@@ -592,7 +598,7 @@ native.each([
 			}
 			expect(summary()).toEqual(empty);
 		}
-		if (!crossClient && !example) {
+		if (!crossClient && !example && !continuingTask) {
 			expect(summary()).toEqual(empty);
 			expect(runEdit("PostToolUse", "unmatched").context).toBe("");
 			runEdit("PreToolUse", "noop");
@@ -688,29 +694,40 @@ native.each([
 			});
 			return;
 		}
-		expect(runEdit("PostToolUse", "changed", { turn_id: "other-turn" }).context).toBe("");
-		expect(runEdit("PostToolUse", "changed", {}, 43).context).toBe("");
+		const hostedState = join(home, ".pharaoh", "fixture-handoff-hosted.json");
+		const readHosted = (): Record<string, { taskIds: string[] }> =>
+			JSON.parse(readFileSync(hostedState, "utf8"));
 		const retry = (plan: string, mode?: string) =>
 			runEdit("PostToolUse", "changed", {}, 42, plan, mode);
-		const failedConfirmation = retry("confirmation-unavailable");
-		expect(failedConfirmation).toEqual({ context: "", authorityRequests: 2 });
-		expect(retry("confirmation-revoked", "ready")).toEqual({
-			context: "",
-			authorityRequests: 2,
-			hostedRequests: [],
-		});
-		expect(summary()).toEqual(empty);
-		const unavailableMirror = retry("free", "mirror-offline");
-		expect(unavailableMirror.context).toMatch(/"status":"saved","pin":"[\w-]+"/);
-		expect(unavailableMirror.hostedRequests).toEqual(["mirror"]);
-		expect(unavailableMirror.authorityRequests).toBe(2);
-		const hostedState = join(home, ".pharaoh", "fixture-handoff-hosted.json");
-		expect(existsSync(hostedState)).toBe(false);
-		const { pin } = JSON.parse(unavailableMirror.context);
+		const saveInterrupted = () => {
+			if (continuingTask) {
+				const saved = JSON.parse(retry("free", "ready").context);
+				expect(saved.status).toBe("saved");
+				return saved.pin;
+			}
+			expect(runEdit("PostToolUse", "changed", { turn_id: "other-turn" }).context).toBe("");
+			expect(runEdit("PostToolUse", "changed", {}, 43).context).toBe("");
+			const failedConfirmation = retry("confirmation-unavailable");
+			expect(failedConfirmation).toEqual({ context: "", authorityRequests: 2 });
+			expect(retry("confirmation-revoked", "ready")).toEqual({
+				context: "",
+				authorityRequests: 2,
+				hostedRequests: [],
+			});
+			expect(summary()).toEqual(empty);
+			const unavailableMirror = retry("free", "mirror-offline");
+			expect(unavailableMirror.context).toMatch(/"status":"saved","pin":"[\w-]+"/);
+			expect(unavailableMirror.hostedRequests).toEqual(["mirror"]);
+			expect(unavailableMirror.authorityRequests).toBe(2);
+			expect(existsSync(hostedState)).toBe(false);
+			const { pin } = JSON.parse(unavailableMirror.context);
+			expect(runEdit("PostToolUse", "changed").context).toBe("");
+			expect(summary()).toEqual(localLock(1, pin));
+			return pin;
+		};
+		const pin = saveInterrupted();
 		const resumePin = `${resume} ${pin}`;
 		const openPin = () => JSON.parse(prompt(receiver, resumePin, "premium").context);
-		expect(runEdit("PostToolUse", "changed").context).toBe("");
-		expect(summary()).toEqual(localLock(1, pin));
 		event({ ...edit, hook_event_name: "Interrupt" });
 		if (delay) {
 			const fresh = prompt("fresh-premium", resume, "premium", "ready");
@@ -718,33 +735,32 @@ native.each([
 			expect(JSON.parse(fresh.context)).toMatchObject({ ...recoveredTask, pin });
 			return;
 		}
-		const replay = hosted();
-		expect(replay.hostedRequests).toEqual(["mirror", "count"]);
-		const locked = (count: number) => ({
-			...localLock(count, pin),
-			sources: { local: 1, hosted: count, overlap: 1 },
-		});
-		expect(JSON.parse(replay.context)).toEqual(locked(1));
-		const readHosted = (): Record<string, { taskIds: string[] }> =>
-			JSON.parse(readFileSync(hostedState, "utf8"));
-		const recorded = readHosted();
-		expect(Object.values(recorded)).toEqual([
-			{ sequence: 1, taskIds: [expect.stringMatching(/^[\w-]{32}$/)] },
-		]);
-		const otherInstallation = "z".repeat(32);
-		writeFileSync(
-			hostedState,
-			JSON.stringify({
-				...recorded,
-				[otherInstallation]: { sequence: 1, taskIds: ["y".repeat(32)] },
-			}),
-		);
-		const combined = hosted();
-		expect(combined.hostedRequests).toContain("count");
-		expect(JSON.parse(combined.context)).toEqual(locked(2));
-		writeFileSync(hostedState, JSON.stringify(recorded));
 		enableSibling();
-		if (access) {
+		if (!continuingTask) {
+			const replay = hosted();
+			expect(replay.hostedRequests).toEqual(["mirror", "count"]);
+			const locked = (count: number) => ({
+				...localLock(count, pin),
+				sources: { local: 1, hosted: count, overlap: 1 },
+			});
+			expect(JSON.parse(replay.context)).toEqual(locked(1));
+			const recorded = readHosted();
+			expect(Object.values(recorded)).toEqual([
+				{ sequence: 1, taskIds: [expect.stringMatching(/^[\w-]{32}$/)] },
+			]);
+			const otherInstallation = "z".repeat(32);
+			writeFileSync(
+				hostedState,
+				JSON.stringify({
+					...recorded,
+					[otherInstallation]: { sequence: 1, taskIds: ["y".repeat(32)] },
+				}),
+			);
+			const combined = hosted();
+			expect(combined.hostedRequests).toContain("count");
+			expect(JSON.parse(combined.context)).toEqual(locked(2));
+			writeFileSync(hostedState, JSON.stringify(recorded));
+
 			for (const plan of ["free", "expired-trial", "trial", "premium"]) {
 				const canOpen = plan === "premium" || plan === "trial";
 				const remote = atSibling(resume, "ready", plan);
@@ -764,13 +780,13 @@ native.each([
 		const siblingSaved = JSON.parse(atSibling(siblingTask, "mirror-offline").context);
 		expect(siblingSaved).toMatchObject({ status: "saved", taskId: expect.any(String) });
 		expect(JSON.parse(atSibling("Pharaoh handoff off").context)).toEqual({ status: "disabled" });
-		const afterOff = hosted();
-		expect(afterOff.hostedRequests).toEqual(["mirror", "count"]);
-		expect(JSON.parse(afterOff.context)).toMatchObject(localLock(1, pin));
-		const hostedIds = Object.values(readHosted()).flatMap((manifest) => manifest.taskIds);
-		expect(hostedIds).not.toContain(siblingSaved.taskId);
+		if (!continuingTask) {
+			const afterOff = hosted();
+			expect(afterOff.hostedRequests).toEqual(["mirror", "count"]);
+			expect(JSON.parse(afterOff.context)).toMatchObject(localLock(1, pin));
+			const hostedIds = Object.values(readHosted()).flatMap((manifest) => manifest.taskIds);
+			expect(hostedIds).not.toContain(siblingSaved.taskId);
 
-		if (access) {
 			const preferenceFile = join(memoryClientRoot(home), "hook-preferences-v1.json");
 			for (const preference of [{ memory: false }, { capture: false }]) {
 				writeFileSync(
@@ -835,8 +851,6 @@ native.each([
 			"fingerprint",
 		])
 			expect(context).not.toContain(excluded);
-		// After the refusal cases, the original task must still open intact.
-		if (access) return;
 		const withdrawal = prompt(
 			receiver,
 			`Pharaoh handoff withdraw ${opened.pin}`,
@@ -845,25 +859,28 @@ native.each([
 		);
 		expect(JSON.parse(withdrawal.context).status).toBe("retired");
 		expect(openPin()).toMatchObject({ status: "retired", count: 0 });
-		const staleHosted = hosted("mirror-offline");
-		expect(staleHosted.hostedRequests).toEqual(["mirror", "count"]);
-		expect(staleHosted.hostedCount).toBe(1);
-		expect(JSON.parse(staleHosted.context)).toEqual(empty);
-		const recoveredHosted = hosted();
-		expect(JSON.parse(recoveredHosted.context)).toMatchObject({
-			status: "missing",
-			count: 0,
-			sources: { local: 0, hosted: 0, overlap: 0 },
-		});
-		expect(Object.values(readHosted())).toEqual([{ sequence: 3, taskIds: [] }]);
-		expect(runEdit("PostToolUse", "changed").context).toBe("");
-		expect(summary()).toEqual(empty);
+		if (!continuingTask) {
+			const staleHosted = hosted("mirror-offline");
+			expect(staleHosted.hostedRequests).toEqual(["mirror", "count"]);
+			expect(staleHosted.hostedCount).toBe(1);
+			expect(JSON.parse(staleHosted.context)).toEqual(empty);
+			const recoveredHosted = hosted();
+			expect(JSON.parse(recoveredHosted.context)).toMatchObject({
+				status: "missing",
+				count: 0,
+				sources: { local: 0, hosted: 0, overlap: 0 },
+			});
+			expect(Object.values(readHosted())).toEqual([{ sequence: 3, taskIds: [] }]);
+			expect(runEdit("PostToolUse", "changed").context).toBe("");
+			expect(summary()).toEqual(empty);
+		} else expect(JSON.parse(hosted().context)).toMatchObject({ status: "missing", count: 0 });
 		// A replay can receive a new grant epoch for the same native turn. Its durable origin stays retired.
 		event({ ...edit, hook_event_name: "UserPromptSubmit", prompt: objective });
 		runEdit("PreToolUse", "replayed-turn");
 		write(3);
 		expect(runEdit("PostToolUse", "replayed-turn").context).toBe("");
 		expect(summary()).toEqual(empty);
+		if (!continuingTask) return;
 		prompt(sender, `${objective}\nNext action: Run the focused test.`);
 		const routes = ["app/(admin)/page.tsx", "app/users/[id]/page.tsx"];
 		for (const path of routes) mkdirSync(dirname(join(cwd, path)), { recursive: true });
@@ -1007,7 +1024,7 @@ native(
 	"saves twice to each selected automatic task across fresh client sessions",
 	() => {
 		const home = temporaryHome();
-		const { cwd, send, write } = checkoutFixture(home, "linked");
+		const { cwd, send, write } = checkoutFixture(home, "linked", 15_000);
 		let value = 1;
 		let serial = 0;
 		function turn(session: string, client: string, prompt: string, tier?: string) {
@@ -1245,7 +1262,11 @@ native(
 	"lists ten interrupted edits, prepares 2, 5 and 8, and permits Free removal through real adapters",
 	async () => {
 		const home = temporaryHome();
-		const { cwd, analyzer, launcher, send, git, write } = checkoutFixture(home, "caller");
+		const { cwd, analyzer, launcher, send, git, write, rateClock } = checkoutFixture(
+			home,
+			"caller",
+			15_000,
+		);
 		let serial = 0;
 		const query = (args: string, plan: string) => {
 			const response = send(
@@ -1338,6 +1359,7 @@ native(
 		};
 		const deps = {
 			analysis: { ...worktreeHookAnalysis, installedLocalAnalyzer: () => analyzer },
+			rateClock,
 			home,
 			cwd,
 			entry: launcher,

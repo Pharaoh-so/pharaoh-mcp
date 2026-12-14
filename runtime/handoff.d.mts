@@ -94,6 +94,51 @@ export function runHandoff(
 	options: NativeTurn,
 ): Promise<string | undefined>;
 
+export function handoffPromptIntent(
+	input: Record<string, unknown>,
+):
+	| { kind: "discover"; sourceClient?: "claude-code" | "codex" }
+	| { kind: "manage"; count: number }
+	| undefined;
+export interface HandoffBatchRequest {
+	action: "batch";
+	grant: string;
+	op: "start" | "wait" | "review" | "finish" | "continue";
+	pin?: string;
+	snapshot?: string;
+	verdict?: "pass" | "retry";
+	check?: string;
+}
+export interface HandoffBatchResult {
+	status: HandoffManagerResult["status"];
+	grant?: string;
+	count?: number;
+	message?: string;
+	runId?: string;
+	paused?: boolean;
+	complete?: boolean;
+	syncPending?: boolean;
+	tasks?: Array<{
+		title: string;
+		taskId: string;
+		pin: string;
+		destination?: string;
+		objective?: string;
+		phase: string;
+		opened: boolean;
+		exited?: boolean;
+		progressAt?: number;
+		failure?: string;
+		failedPrerequisite?: string;
+		unresolvedOperations?: number;
+		writerReleased: boolean;
+		terminal: boolean;
+		snapshot?: string;
+		verdict?: "pass" | "retry";
+		check?: string;
+	}>;
+}
+
 export type HandoffManagerRequest =
 	| {
 			action: "prepare";
@@ -174,12 +219,20 @@ export type HandoffManagerSession = import("./handoff-tasks.mjs").HandoffCatalog
 	root: string;
 	client: "codex" | "claude-code";
 	server?: string;
+	mirrorFailure?(): string | undefined;
+	projectLocal?: boolean;
+	nativeReady?: boolean;
+	tryWithConsent?<T>(action: () => T): T | false | undefined | null;
 };
 export interface HandoffManagerServices {
 	access: () => Promise<HandoffManagerSession>;
 	/** Independently verified root-user action. Never derive this from model-generated tool arguments. */
 	rootIntent: () => HandoffManagerRequest | undefined | Promise<HandoffManagerRequest | undefined>;
 }
+export function runAuthorizedHandoffManager(
+	request: HandoffBatchRequest,
+	services: Pick<HandoffManagerServices, "access"> & { nativeSessionRef: string },
+): Promise<HandoffBatchResult>;
 export function runAuthorizedHandoffManager(
 	request: HandoffManagerRequest,
 	services: HandoffManagerServices,
