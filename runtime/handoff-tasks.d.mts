@@ -1,0 +1,98 @@
+import type { HandoffScope } from "../project-memory/handoff-store.mjs";
+
+export type HandoffTaskState = "ready" | "later" | "archived" | "finished";
+
+export interface HandoffTaskRequest {
+	action:
+		| "list"
+		| "detail"
+		| "select"
+		| "archive"
+		| "restore"
+		| "snooze"
+		| "pin"
+		| "unpin"
+		| "delete";
+	/** Exact current checkpoint pins. Never resolved to later heads. */
+	pins?: string[];
+	/** Epoch milliseconds. */
+	until?: number;
+	/** The current head pin of the exact subtree requested for detail. */
+	branch?: string;
+	state?: HandoffTaskState;
+	sourceClient?: "claude-code" | "codex";
+	version?: string;
+	cursor?: string;
+	purge?: true;
+	confirmation?: string;
+}
+
+export interface HandoffTaskSummary {
+	taskId: string;
+	pin: string;
+	title: string;
+	state: HandoffTaskState;
+	pinned: boolean;
+	updatedAt: number;
+	logicalId?: string;
+	parentId?: string;
+	groupId?: string;
+	interruptionId?: string;
+	blockedBy: string[];
+	reason?: string;
+	/** The catalog lists this task as ready with only a dependency warning. */
+	dependencyOnly?: true;
+	until?: number;
+	nextAction?: string;
+	/** Only on successful selection. Execution is a separate user action. */
+	command?: string;
+	sourceClient?: "codex" | "claude-code";
+	verification?: "Verified live" | "Awaiting verification";
+	result?: {
+		summary: string;
+		reference?: string;
+		stage?: "local_commit" | "merged" | "published" | "live_verified";
+	};
+}
+
+export function handoffResultSummary(
+	result: NonNullable<HandoffTaskSummary["result"]>,
+): NonNullable<HandoffTaskSummary["result"]>;
+export function handoffVerification(
+	task: Pick<HandoffTaskSummary, "state" | "result">,
+): HandoffTaskSummary["verification"];
+
+export interface HandoffTaskResult {
+	status: "ok" | "confirm" | "denied" | "stale" | "blocked" | "limit" | "invalid" | "unavailable";
+	message?: string;
+	migrationRequired?: true;
+	counts?: Record<HandoffTaskState, number>;
+	canOpen?: boolean;
+	tasks?: HandoffTaskSummary[];
+	confirmation?: string;
+	version?: string;
+	nextCursor?: string;
+}
+
+export interface HandoffCatalogSession {
+	home: string;
+	taskScope: HandoffScope;
+	generation: string;
+	head: string;
+	canOpen: boolean;
+	current(): boolean;
+	confirm(): Promise<boolean>;
+	withConsent<T>(action: () => T): T | false | undefined;
+	reconcile(): Promise<boolean>;
+}
+
+export function validHandoffTaskRequest(request: unknown): request is HandoffTaskRequest;
+export function parseHandoffTaskArgs(args: string[]): HandoffTaskRequest | undefined;
+export function runHandoffTasks(
+	request: HandoffTaskRequest,
+	deps: {
+		access: () => Promise<HandoffCatalogSession>;
+		current?: () => boolean;
+		managerSelection?: boolean;
+	},
+): Promise<HandoffTaskResult>;

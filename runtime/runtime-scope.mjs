@@ -8,6 +8,15 @@ import { isAbsolute, join, resolve } from "node:path";
 // The bundled feed hook loads this module on every boundary; child_process loads on first use.
 const builtin = createRequire(import.meta.url);
 
+// Hook and supervisor processes load the same composition root from this install.
+export function localEntryUrl() {
+	return new URL("../dist/index.js", import.meta.url);
+}
+
+export function localHostUrl() {
+	return new URL("../dist/local-host.js", import.meta.url);
+}
+
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 
 export function runtimeProfilePath(client, options = {}) {

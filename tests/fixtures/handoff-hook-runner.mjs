@@ -10,6 +10,7 @@ import {
 	requestHandoffCount,
 	requestHandoffMirror,
 } from "../../project-memory/memory-api.mjs";
+import { handoffPromptIntent } from "../../runtime/handoff.mjs";
 import {
 	handleLocalWorktreeHook,
 	runHook,
@@ -29,6 +30,7 @@ const {
 	actor,
 	hostedMode,
 	authorityDelay,
+	rateTime,
 	designCue,
 	quota,
 	proxyRoot,
@@ -42,10 +44,13 @@ assert(analyzer, "Use an installed pinned analyzer or the source-built analyzer 
 globalThis[Symbol.for("pharaoh.launcher")] = { path: launcher };
 let authorityRequests = 0;
 const expectedPriority =
-	input.hook_event_name === "UserPromptSubmit" && /^\s*pharaoh handoff\b/i.test(input.prompt)
+	input.hook_event_name === "UserPromptSubmit" &&
+	(/^\s*pharaoh handoff\b/i.test(input.prompt) ||
+		(client === "codex" && handoffPromptIntent(input)))
 		? undefined
 		: "background";
 const hostedRequests = [];
+const rateClock = rateTime === undefined ? undefined : () => rateTime;
 let hostedCount;
 let callerSnapshotTime;
 let deliveryRace;
@@ -143,6 +148,10 @@ const loadAnalysis = async () => ({
 		}
 		const evidence = await worktreeHookAnalysis.resumeHandoffEvidence(...args);
 		deliveryRace = ["expired-analysis", "superseded-analysis"].includes(plan);
+		if (plan === "commit-after-analysis")
+			execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "Advance fixture HEAD"], {
+				cwd: input.cwd,
+			});
 		if (plan === "fixture-timestamp-analysis")
 			return { ...evidence, capturedAt: Date.UTC(2030, 0, 1) };
 		callerSnapshotTime = evidence.capturedAt;
@@ -172,6 +181,7 @@ const loadAnalysis = async () => ({
 		? (repo, scope, manifest, credentials, options) =>
 				requestHandoffMirror(repo, scope, manifest, credentials, {
 					...options,
+					rateClock,
 					fetcher: hostedFetch("mirror"),
 				})
 		: undefined,
@@ -179,13 +189,14 @@ const loadAnalysis = async () => ({
 		? (repo, scope, taskIds, credentials, options) =>
 				requestHandoffCount(repo, scope, taskIds, credentials, {
 					...options,
+					rateClock,
 					fetcher: hostedFetch("count"),
 				})
 		: undefined,
 	handoffAuthority(repo, credentials, options) {
 		assert.equal(typeof options.fetcher, "function");
 		const fetcher = quota ? handoffFetch : options.fetcher;
-		return requestHandoffAuthority(repo, credentials, { ...options, fetcher });
+		return requestHandoffAuthority(repo, credentials, { ...options, fetcher, rateClock });
 	},
 });
 

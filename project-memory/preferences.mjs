@@ -18,12 +18,15 @@ import {
 	readActiveMemoryClients,
 	readHookPreferences,
 	readHookSettings,
+	readMemoryActivations,
 } from "./client-settings.mjs";
 import {
+	hasCodexMemoryEntries,
 	hasUserHooks,
 	portableHookHome,
 	portableHookReady,
 	portableUserHook,
+	repairUserHooks,
 } from "./hook-config.mjs";
 import { memoryInstallScope, memoryScopeKey, memorySettingsPath } from "./install-scope.mjs";
 import { ANCHORED_MEMORY_FILE, atomicWrite, shellWord, withLocalStateLock } from "./local.mjs";
@@ -243,14 +246,26 @@ export function memoryHookStateForClient(
 			(!Array.isArray(groups) || groups.some((group) => !Array.isArray(group?.hooks)))
 		)
 			return "unknown";
-		const reminder = { hooks: { UserPromptSubmit: groups } };
-		if (!hasUserHooks(reminder, client, scope)) return "absent";
-		const digest = readActiveMemoryClients(home, scope)[client];
+		let digest;
+		if (client === "codex") {
+			const { local, global } = readMemoryActivations(home, scope);
+			digest = (scope?.kind === "local" ? local : global).codex;
+			if (!hasCodexMemoryEntries(config))
+				return digest || config.disableAllHooks === true ? "unknown" : "absent";
+		} else {
+			const reminder = { hooks: { UserPromptSubmit: groups } };
+			if (!hasUserHooks(reminder, client, scope)) return "absent";
+			digest = readActiveMemoryClients(home, scope)[client];
+		}
 		if (!digest) return "unknown";
 		const runtime = join(realpathSync(memoryClientRoot(home)), digest);
 		privateMemoryPath(runtime, true);
 		const hook = join(runtime, "pharaoh-memory-hook.mjs");
 		privateMemoryPath(hook, false);
+		if (client === "codex") {
+			repairUserHooks(config, client, { home, scope, from: hook, to: hook });
+			return "installed";
+		}
 		const invocation = [hook, client, "--user"].map(shellWord).join(" ");
 		// A portable entry runs the active digest's hook through this machine's entry, when it is in place.
 		const portable =

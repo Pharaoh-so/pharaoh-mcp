@@ -20,6 +20,20 @@ type MemoryHookChoices = {
 	removeUnentitled?: boolean;
 };
 
+/** Managed Global registration to check again before publishing a stable Codex command. */
+export type CodexMemoryLaunch = {
+	node: string;
+	launcher: string;
+	entry: string;
+	/** Re-read the active release and its signed evidence at every publication check. */
+	selectVersion: (
+		root: string,
+		options: { log: false },
+	) => { version: string; entry: string } | null;
+	stagedReleaseVerified: (root: string, version: string) => boolean;
+	registered: (version: string) => boolean;
+};
+
 type MemoryHookSetup = {
 	credentials?: MemoryCredentials;
 	home?: string;
@@ -30,6 +44,7 @@ type MemoryHookSetup = {
 	scope?: MemoryInstallScope;
 	/** Write Claude Code's Global hooks as portable entries; install sets it once its probe passed. */
 	portable?: boolean;
+	codexLaunch?: CodexMemoryLaunch;
 };
 
 export function chooseMemoryHooks(options: {

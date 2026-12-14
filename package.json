@@ -1,7 +1,7 @@
 {
 	"name": "@pharaoh-so/mcp",
 	"mcpName": "so.pharaoh/pharaoh",
-	"version": "0.3.118",
+	"version": "0.3.128",
 	"description": "Pharaoh developer install for Claude Code, Codex, Claude Desktop and Cursor: architecture tools and shell queries.",
 	"type": "module",
 	"main": "dist/index.js",
@@ -10,7 +10,7 @@
 		"pharaoh-mcp": "./dist/index.js"
 	},
 	"scripts": {
-		"build": "node scripts/bundle-native-feed.mjs --check && tsc && node scripts/stamp-build.mjs",
+		"build": "node scripts/bundle-native-feed.mjs --check && node scripts/bundle-handoff-app.mjs --check && tsc && node scripts/stamp-build.mjs",
 		"typecheck": "tsc --noEmit",
 		"test": "vitest run",
 		"lint": "biome check src/"
@@ -27,6 +27,7 @@
 		".mcp.json",
 		"inspect-tools.json",
 		"trace-app.html",
+		"handoff-app.html",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE"

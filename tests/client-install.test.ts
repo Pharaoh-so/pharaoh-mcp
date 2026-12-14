@@ -1,18 +1,27 @@
 /** Installation fixtures use private homes and fake CLIs, never the operator's settings. */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { parse as parseToml } from "smol-toml";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { worktreeRoots } from "../project-memory/install-scope.mjs";
+import { deriveFeedCohortKey, readFeedSignInGeneration } from "../runtime/feed-identity.mjs";
+import { createFeedStore } from "../runtime/feed-store.mjs";
+import * as launcher from "../runtime/launcher-v1.mjs";
 import { repairLocalWorktreeHooks, syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
 import {
 	cleanupManagedClients,
@@ -24,12 +33,18 @@ import {
 	moveToLauncher,
 	preflightInstallScope,
 	recordedLocalRoots,
+	repairClaudeDiscovery,
+	resolveClaudeDispatch,
 	restartDesktop,
 	scopeInstallTargets,
 	verifiedCodingClients,
 } from "../src/client-install.js";
+import { saveAuthorizedCredentials } from "../src/credentials.js";
 import { DEFAULT_MCP_URL } from "../src/helpers.js";
 import type { ClientInstallOptions, ClientTarget, LaunchConfig } from "../src/install-types.js";
+import { fixtureCredentials, fixtureProof, server } from "./native-feed-test-support.js";
+
+vi.mock("node:fs", async (load) => ({ ...(await load<object>()) }));
 
 let home: string;
 let launch: LaunchConfig;
@@ -906,6 +921,546 @@ describe("checkout-scoped installation", () => {
 		return { ...code(), cli: "claude" };
 	}
 
+	it("keeps a plain Claude project receipt for cleanup without enrolling a checkout", () => {
+		const root = join(home, "project");
+		mkdirSync(root);
+		const scoped = { ...options, scope: { kind: "local" as const, root } };
+		const standalone = { command: process.execPath, args: [managed()] };
+		expect(configure([localCode()], scoped, standalone)[0].status).toBe("configured");
+		expect(readJson(code().path).projects[root].mcpServers.pharaoh).toEqual(standalone);
+		expect(recordedLocalRoots(options)).toEqual([root]);
+		expect(readJson(join(home, ".pharaoh", "client-installations.json")).claude).toBeUndefined();
+		expect(verifiedCodingClients(scoped)).toEqual([]);
+		expect(cleanupManagedClients(scoped)[0].status).toBe("configured");
+		expect(readJson(code().path).projects[root].mcpServers.pharaoh).toBeUndefined();
+		expect(configure([localCode()], scoped, standalone)[0].status).toBe("configured");
+		expect(verifiedCodingClients(local(root))).toEqual([]);
+	});
+
+	it("never falls back to a plain registration for missing, malformed or nested Git paths", () => {
+		const root = join(home, "project");
+		const setup = (path: string) =>
+			configure(
+				[localCode()],
+				{ ...options, scope: { kind: "local", root: path } },
+				{ command: process.execPath, args: [managed()] },
+			)[0].status;
+		expect(setup(root)).toBe("failed");
+		write(join(root, ".git"), "gitdir: missing\n");
+		expect(setup(root)).toBe("failed");
+		const nested = join(root, "nested");
+		mkdirSync(nested);
+		expect(setup(nested)).toBe("failed");
+		const repo = join(home, "repo");
+		local(repo);
+		mkdirSync(join(repo, "nested"));
+		expect(setup(join(repo, "nested"))).toBe("failed");
+		expect(recordedLocalRoots(options)).toEqual([]);
+	});
+
+	function family(bare = false) {
+		let main = join(home, "main");
+		local(main);
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", main, ...args], { stdio: "pipe" });
+		git(
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"--allow-empty",
+			"-qm",
+			"fixture",
+		);
+		if (bare) {
+			const parent = join(home, "repo.git");
+			git("clone", "--bare", "-q", main, parent);
+			main = parent;
+		}
+		const a = join(home, "link one"),
+			b = join(home, "link two");
+		for (const root of [a, b]) git("worktree", "add", "-q", "--detach", root);
+		const scoped = (root: string) => ({ ...options, scope: { kind: "local" as const, root } });
+		const runtime = (root: string) => ({
+			command: process.execPath,
+			args: [
+				managed(),
+				"--server",
+				root === a ? "https://a.example" : "https://b.example",
+				"--install-scope",
+				"local",
+				"--install-root",
+				root,
+			],
+		});
+		const setup = (root: string, nativeFeed = false) =>
+			configure([localCode()], { ...scoped(root), nativeFeed }, runtime(root))[0];
+		const project = (root: string) => readJson(code().path).projects[root]?.mcpServers?.pharaoh;
+		const dispatch = (cwd: string, args = project(main).args.slice(1)) =>
+			resolveClaudeDispatch(args, managed(), cwd, options);
+		const cleanup = (root: string) =>
+			cleanupManagedClients({ ...scoped(root), client: "claude-code" })[0];
+		return { main, a, b, git, scoped, runtime, setup, project, dispatch, cleanup };
+	}
+
+	const recordPath = () => join(home, ".pharaoh", "client-installations.json");
+	function legacyRecord() {
+		const data = readJson(recordPath());
+		delete data.claude;
+		for (const key of Object.keys(data.registrations)) delete data.registrations[key].checkoutId;
+		writeJson(recordPath(), data);
+		return data;
+	}
+
+	it("normalizes Git for Windows porcelain before matching main and linked roots", () => {
+		const raw = "worktree C:/repo\0HEAD abc\0\0worktree C:/link one\0detached\0\0";
+		expect(worktreeRoots(raw, win32).roots).toEqual(["C:\\repo", "C:\\link one"]);
+		expect(() => worktreeRoots(raw.replace("link one", "other/../link one"), win32)).toThrow();
+	});
+
+	it("uses a bare parent for discovery only and preserves a prior linked registration", () => {
+		const { main, a, b, setup, project, dispatch, scoped, runtime, cleanup } = family(true);
+		expect(setup(a).status).toBe("configured");
+		legacyRecord();
+		const doc = readJson(code().path);
+		doc.projects[main] = { allowedTools: ["Read"] };
+		writeJson(code().path, doc);
+		expect(setup(b).status).toBe("configured");
+		expect(project(a)).toEqual(runtime(a));
+		expect(dispatch(a)).toBeUndefined();
+		expect(setup(a).status).toBe("configured");
+		for (const root of [a, b]) {
+			expect(dispatch(root)).toEqual(runtime(root).args.slice(1));
+			expect(verifiedCodingClients(scoped(root))).toEqual(["claude-code"]);
+		}
+		expect(setup(main).status).toBe("failed");
+		expect(dispatch(main)).toBeUndefined();
+		expect(verifiedCodingClients(scoped(main))).toEqual([]);
+		expect(recordedLocalRoots(options)).not.toContain(main);
+		cleanup(a);
+		expect(dispatch(b)).toBeDefined();
+		cleanup(b);
+		expect(project(main)).toBeUndefined();
+		expect(readJson(code().path).projects[main].allowedTools).toEqual(["Read"]);
+	});
+
+	it("discovers linked Claude from a nested alias without enrolling main or a Codex-only sibling", () => {
+		const { main, a, b, setup, project, scoped, dispatch, cleanup, runtime } = family();
+		expect(setup(a, true).nativeFeed).toBeDefined();
+		const args = project(main).args.slice(1);
+		expect(args).toEqual(["claude-worktree", "--pharaoh-claude-generation", expect.any(String)]);
+		const nested = join(a, "nested");
+		mkdirSync(nested);
+		const alias = join(home, "alias");
+		symlinkSync(nested, alias, "junction");
+		expect(dispatch(alias)).toEqual(project(a).args.slice(1));
+		expect(dispatch(a)).toContain("--feed-registration");
+		expect(dispatch(main)).toBeUndefined();
+		expect(freshRuntimeClients([localCode()], scoped(main))).toEqual(["claude-code"]);
+		expect(verifiedCodingClients(scoped(main))).toEqual([]);
+		expect(
+			configure([{ ...codex(), cli: "codex", version: "0.166.0" }], scoped(b), runtime(b))[0]
+				.status,
+		).toBe("configured");
+		expect(dispatch(b)).toBeUndefined();
+		expect(setup(b).status).toBe("configured");
+		expect(dispatch(b)).toEqual(runtime(b).args.slice(1));
+		expect(dispatch(b)).not.toContain("--feed-registration");
+		expect(preflightInstallScope([code()], options)[0].recovery).toContain(a);
+		expect(cleanup(a).status).toBe("configured");
+		expect(dispatch(a)).toBeUndefined();
+		expect(dispatch(b)).toContain("https://b.example");
+		expect(cleanup(b).status).toBe("configured");
+		expect(project(main)).toBeUndefined();
+		expect(setup(a).status).toBe("configured");
+		expect(dispatch(a, args)).toBeUndefined();
+	});
+
+	it.each([
+		true,
+		false,
+	])("restores exactly the selected main launch after the last link (main first %s)", (mainFirst) => {
+		const { main, a, b, setup, project, scoped, dispatch, cleanup, runtime } = family();
+		writeJson(code().path, { projects: { [main]: { allowedTools: ["Read"] } } });
+		for (const root of mainFirst ? [main, a, b] : [a, b, main])
+			expect(setup(root).status).toBe("configured");
+		expect(setup(main).status).toBe("already-configured");
+		for (const root of [main, a, b]) {
+			expect(dispatch(root)).toEqual(runtime(root).args.slice(1));
+			expect(
+				verifiedCodingClients({
+					...scoped(root),
+					runningLaunch: runtime(root),
+					requireExactArgs: true,
+				}),
+			).toEqual(["claude-code"]);
+		}
+		cleanup(b);
+		expect(dispatch(main)).toBeDefined();
+		cleanup(a);
+		expect(project(main)).toEqual(runtime(main));
+		expect(readJson(code().path).projects[main].allowedTools).toEqual(["Read"]);
+		expect(verifiedCodingClients(scoped(main))).toEqual(["claude-code"]);
+		setup(a);
+		cleanup(main);
+		expect(dispatch(main)).toBeUndefined();
+		expect(dispatch(a)).toBeDefined();
+		cleanup(a);
+		expect(project(main)).toBeUndefined();
+	});
+
+	it("revokes a removed linked checkout during logout without losing the selected main launch", () => {
+		const { main, a, git, setup, scoped, project, runtime } = family();
+		setup(main);
+		setup(a);
+		git("worktree", "remove", a);
+		expect(recordedLocalRoots(options)).toContain(a);
+		expect(cleanupManagedClients(scoped(a))[0].status).toBe("configured");
+		expect(project(main)).toEqual(runtime(main));
+		expect(project(a)).toBeUndefined();
+		expect(verifiedCodingClients(scoped(main))).toEqual(["claude-code"]);
+	});
+
+	it("requires explicit main setup for a path-only receipt, even at the same replaced path", () => {
+		const { main, a, setup, scoped, project, dispatch } = family();
+		setup(main);
+		const legacy = legacyRecord();
+		renameSync(main, `${main}-old`);
+		mkdirSync(main);
+		renameSync(join(`${main}-old`, ".git"), join(main, ".git"));
+		const before = readFileSync(code().path, "utf8");
+		expect(preflightInstallScope([localCode()], scoped(a))[0].recovery).toContain(main);
+		expect(freshRuntimeClients([localCode()], scoped(a))).toEqual([]);
+		expect(setup(a).status).toBe("ambiguous");
+		expect(readFileSync(code().path, "utf8")).toBe(before);
+		expect(readJson(recordPath())).toEqual(legacy);
+		expect(project(a)).toBeUndefined();
+		setup(main);
+		setup(a);
+		expect(dispatch(main)).toBeDefined();
+		expect(dispatch(a)).toBeDefined();
+	});
+
+	it("denies edited, disabled, copied or deleted Claude discovery and changed member receipts", () => {
+		const { main, a, b, setup, scoped, project, dispatch, cleanup } = family();
+		setup(a);
+		const saved = readJson(code().path);
+		const args = project(main).args.slice(1);
+		for (const key of [a, main]) {
+			const doc = structuredClone(saved);
+			doc.projects[key].disabledMcpServers = ["pharaoh"];
+			writeJson(code().path, doc);
+			expect(dispatch(a, args)).toBeUndefined();
+			expect(verifiedCodingClients(scoped(a))).toEqual([]);
+			if (key === main)
+				expect(preflightInstallScope([localCode()], scoped(b))[0].detail).toContain("disabled");
+			delete doc.projects[key].disabledMcpServers;
+			doc.projects[key].mcpServers.pharaoh = { command: "custom" };
+			writeJson(code().path, doc);
+			expect(dispatch(a, args)).toBeUndefined();
+			expect(setup(a).status).toMatch(/ambiguous|preserved-custom/);
+			expect(readJson(code().path)).toEqual(doc);
+			delete doc.projects[key].mcpServers.pharaoh;
+			writeJson(code().path, doc);
+			expect(dispatch(a, args)).toBeUndefined();
+		}
+		const profile = join(home, "other-profile");
+		writeJson(join(profile, ".claude.json"), saved);
+		expect(
+			resolveClaudeDispatch(args, managed(), a, { home, env: { CLAUDE_CONFIG_DIR: profile } }),
+		).toBeUndefined();
+		writeJson(code().path, saved);
+		expect(resolveClaudeDispatch(args, managed("1.0.0"), a, options)).toBeUndefined();
+		expect(dispatch(a)).toBeDefined();
+		const file = join(home, ".pharaoh", "client-installations.json");
+		const data = readJson(file);
+		const receipt = Object.keys(data.registrations)[0];
+		delete data.registrations[receipt];
+		writeJson(file, data);
+		expect(dispatch(a)).toBeUndefined();
+		expect(verifiedCodingClients(scoped(a))).toEqual([]);
+		cleanup(a);
+		expect(project(main)).toBeUndefined();
+	});
+
+	it("rejects replacement of a selected link and keeps separate Git directories ordinary", () => {
+		const { a, git, setup, dispatch, project, runtime } = family();
+		setup(a);
+		git("worktree", "move", a, `${a}-old`);
+		git("worktree", "add", "-q", "--detach", a);
+		expect(dispatch(a)).toBeUndefined();
+		expect(dispatch(`${a}-old`)).toBeUndefined();
+		const root = join(home, "separate");
+		git("init", "--quiet", "--separate-git-dir", join(home, "metadata"), root);
+		expect(setup(root).status).toBe("configured");
+		expect(project(root)).toEqual(runtime(root));
+	});
+
+	it("denies direct proxy verification when a link becomes an ordinary repository", () => {
+		const { a, git, setup, project, runtime, scoped } = family();
+		setup(a);
+		const verify = () =>
+			verifiedCodingClients({ ...scoped(a), runningLaunch: runtime(a), requireExactArgs: true });
+		expect(verify()).toEqual(["claude-code"]);
+		git("worktree", "move", a, `${a}-old`);
+		local(a);
+		expect(project(a)).toEqual(runtime(a));
+		expect(verify()).toEqual([]);
+	});
+
+	it.each([
+		false,
+		true,
+	])("removes an exact deleted main registration on logout (legacy %s)", (legacy) => {
+		const { main, setup, project, cleanup } = family();
+		setup(main);
+		if (legacy) legacyRecord();
+		rmSync(main, { recursive: true });
+		expect(cleanup(main).status).toBe("configured");
+		expect(project(main)).toBeUndefined();
+		expect(preflightInstallScope([code()], options)).toEqual([]);
+	});
+
+	it("repairs legacy discovery once with a signed release and a live Claude checkout proof", async () => {
+		const { main, a, scoped, project, runtime, dispatch } = family();
+		const { scope } = scoped(a);
+		await saveAuthorizedCredentials(
+			fixtureCredentials(),
+			join(home, ".pharaoh", "credentials.json"),
+		);
+		const running = runtime(a);
+		running.args.splice(1, 2);
+		const { nativeFeed } = configure([localCode()], { ...scoped(a), nativeFeed: true }, running)[0];
+		const signIn = readFeedSignInGeneration({ home });
+		if (!nativeFeed || !signIn) throw new Error("Missing fixture feed");
+		const cohort = deriveFeedCohortKey({
+			checkout: a,
+			signIn,
+			client: "claude-code",
+			registration: nativeFeed.registration,
+			server,
+		});
+		if (!cohort) throw new Error("Missing fixture cohort");
+		// Recreate the path-only record and linked project entry left by .124.
+		legacyRecord();
+		const old = readJson(code().path);
+		delete old.projects[main];
+		writeJson(code().path, old);
+		const version = "0.3.125",
+			entry = managed(version),
+			root = dirname(managed());
+		write(managed(), "fixture launcher");
+		write(entry, "fixture entry");
+		vi.stubGlobal(Symbol.for("pharaoh.launcher"), { version, root, path: managed() });
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
+		const selected = vi.spyOn(launcher, "selectVersion").mockReturnValue({ entry, version });
+		const signed = vi.spyOn(launcher, "stagedReleaseVerified").mockReturnValue(true);
+		const start = () => repairClaudeDiscovery(entry, scope, running);
+		try {
+			start();
+			expect(project(main)).toBeUndefined();
+			const proof = fixtureProof(signIn, a, Date.now(), { repo: "owner/repo", epoch: 1, owner: 1 });
+			expect(createFeedStore({ home }).putAccessProof({ cohort, proof })).toBe(true);
+			signed.mockReturnValue(false);
+			start();
+			expect(project(main)).toBeUndefined();
+			signed.mockReturnValue(true);
+			start();
+			expect(dispatch(a)).toEqual(project(a).args.slice(1));
+			writeJson(code().path, old);
+			start();
+			expect(project(main)).toBeUndefined();
+		} finally {
+			selected.mockRestore();
+			signed.mockRestore();
+			vi.unstubAllEnvs();
+			vi.unstubAllGlobals();
+		}
+	});
+
+	function interrupt(action: () => { status: string }, beforeProfile = false) {
+		const original = fs.renameSync;
+		const rename = vi.spyOn(fs, "renameSync");
+		let writes = 0;
+		rename.mockImplementation((from, to) => {
+			if (beforeProfile ? to === code().path : to === recordPath() && ++writes === 2)
+				throw new Error("interrupted");
+			original(from, to);
+		});
+		try {
+			expect(action().status).toBe("failed");
+		} finally {
+			rename.mockRestore();
+		}
+	}
+
+	it.each([
+		true,
+		false,
+	])("keeps unrelated Claude edits on install retry (before profile %s)", (before) => {
+		const { main, a, b, setup, dispatch } = family();
+		writeJson(code().path, { projects: { [main]: {} } });
+		interrupt(() => setup(a), before);
+		const doc = readJson(code().path);
+		doc.projects[main].allowedTools = ["Read"];
+		writeJson(code().path, { ...doc, theme: "dark" });
+		if (!before) expect(dispatch(a)).toBeUndefined();
+		expect(setup(a).status).toBe("configured");
+		expect(setup(b).status).toBe("configured");
+		expect(dispatch(a)).toBeDefined();
+		expect(readJson(code().path)).toMatchObject({
+			theme: "dark",
+			projects: { [main]: { allowedTools: ["Read"] } },
+		});
+	});
+
+	it.each([true, false])("finishes deleted link cleanup on retry (before profile %s)", (before) => {
+		const { main, a, b, git, setup, cleanup, project, runtime, dispatch } = family();
+		setup(main);
+		setup(a);
+		git("worktree", "remove", a);
+		interrupt(() => cleanup(a), before);
+		writeJson(code().path, { ...readJson(code().path), theme: "dark" });
+		expect(cleanup(a).status).toBe("configured");
+		expect(readJson(recordPath()).pending).toEqual({});
+		expect(project(main)).toEqual(runtime(main));
+		expect(project(a)).toBeUndefined();
+		expect(readJson(code().path).theme).toBe("dark");
+		expect(setup(b).status).toBe("configured");
+		expect(dispatch(b)).toBeDefined();
+	});
+
+	it("finishes a written registration when a sibling retries after an unrelated edit", () => {
+		const { a, b, setup, dispatch } = family();
+		interrupt(() => setup(a));
+		writeJson(code().path, { ...readJson(code().path), theme: "light" });
+		expect(setup(b).status).toBe("configured");
+		expect(dispatch(a)).toBeDefined();
+		expect(dispatch(b)).toBeDefined();
+		expect(readJson(recordPath()).pending).toEqual({});
+	});
+
+	it("refuses to restore a replaced main during deleted link cleanup retry", () => {
+		const { main, a, git, setup, cleanup, project } = family();
+		setup(main);
+		setup(a);
+		git("worktree", "remove", a);
+		interrupt(() => cleanup(a), true);
+		renameSync(main, `${main}-old`);
+		local(main);
+		expect(cleanup(a).status).toBe("failed");
+		expect(project(main).args[1]).toBe("claude-worktree");
+	});
+
+	it.each([
+		"explicit migration",
+		"post-write recovery",
+	])("gives each Claude checkout its own Git timeout during %s", (phase) => {
+		const { main, a, b, setup, scoped, runtime, project } = family();
+		for (const root of [main, a, b]) expect(setup(root).status).toBe("configured");
+		const next = runtime(a);
+		next.args[0] = managed("1.0.1");
+		const reinstall = () => configure([localCode()], scoped(a), next)[0];
+		if (phase === "post-write recovery") {
+			interrupt(reinstall);
+			expect(project(main).args[0]).toBe(next.args[0]);
+		}
+		// The real helper checks the clock twice for main and three times for a link.
+		// At 450 ms per check even the two members rechecked on retry take 2,250 ms.
+		let elapsed = 0;
+		vi.stubGlobal("performance", { now: () => (elapsed += 450) });
+		try {
+			const outcome = reinstall();
+			expect(outcome.status, outcome.detail).toBe("configured");
+		} finally {
+			vi.unstubAllGlobals();
+		}
+		expect(readJson(recordPath()).pending).toEqual({});
+		const args = project(main).args.slice(1);
+		expect(resolveClaudeDispatch(args, next.args[0], b, options)).toEqual(runtime(b).args.slice(1));
+	});
+
+	it.each([
+		"Node",
+		"pinned entry",
+	])("migrates the shared %s without changing member servers, scopes or feeds", (changed) => {
+		const { main, a, b, scoped, runtime, project, cleanup } = family();
+		const oldNode = join(home, "previous", "node");
+		const command = changed === "Node" ? oldNode : process.execPath;
+		write(oldNode, "old executable");
+		for (const root of [main, a, b]) {
+			const old = { command, args: [managed("1.0.0"), ...runtime(root).args.slice(1)] };
+			expect(
+				configure([localCode()], { ...scoped(root), nativeFeed: root === b }, old)[0].status,
+			).toBe("configured");
+		}
+		const previous = project(main).args.slice(1);
+		const bArgs = project(b).args.slice(1);
+		const entry = managed(changed === "Node" ? "1.0.0" : "1.0.1");
+		const next = (root: string) => ({
+			command: process.execPath,
+			args: [entry, ...(root === b ? bArgs : runtime(root).args.slice(1))],
+		});
+		rmSync(oldNode);
+		const reinstall = () => configure([localCode()], scoped(a), next(a))[0];
+		const disabled = readJson(code().path);
+		disabled.projects[b].disabledMcpServers = ["pharaoh"];
+		writeJson(code().path, disabled);
+		expect(reinstall().status).toBe("failed");
+		expect(readJson(code().path)).toEqual(disabled);
+		delete disabled.projects[b].disabledMcpServers;
+		writeJson(code().path, disabled);
+		interrupt(reinstall);
+		const doc = readJson(code().path);
+		doc.projects[b].mcpServers.pharaoh.args[2] = "https://custom.example";
+		writeJson(code().path, doc);
+		expect(reinstall().status).toBe("failed");
+		expect(readJson(code().path)).toEqual(doc);
+		doc.projects[b].mcpServers.pharaoh = next(b);
+		writeJson(code().path, { ...doc, theme: "light" });
+		expect(reinstall().status).toBe("configured");
+		const args = project(main).args.slice(1);
+		expect(args).not.toEqual(previous);
+		for (const root of [main, a, b]) {
+			expect(resolveClaudeDispatch(args, entry, root, options)).toEqual(next(root).args.slice(1));
+			expect(
+				verifiedCodingClients({
+					...scoped(root),
+					runningLaunch: next(root),
+					requireExactArgs: true,
+				}),
+			).toEqual(["claude-code"]);
+		}
+		cleanup(a);
+		cleanup(b);
+		expect(project(main)).toEqual(next(main));
+	});
+
+	it("serializes simultaneous linked installs sharing Claude and provenance", async () => {
+		const { a, b, dispatch, scoped, runtime } = family();
+		const tsx = createRequire(import.meta.url).resolve("tsx/cli");
+		const source = pathToFileURL(join(__dirname, "../src/client-install.ts")).href;
+		const writer = join(home, "configure.mts");
+		write(
+			writer,
+			`import {configureClients} from ${JSON.stringify(source)};process.stdout.write(configureClients(...JSON.parse(process.argv[2]))[0].status)`,
+		);
+		await Promise.all(
+			[a, b].map((root) => {
+				const params = [[localCode()], runtime(root), scoped(root)];
+				return promisify(execFile)(process.execPath, [tsx, writer, JSON.stringify(params)], {
+					timeout: 15_000,
+				}).then(({ stdout }) => expect(stdout).toBe("configured"));
+			}),
+		);
+		expect(dispatch(a)).toEqual(runtime(a).args.slice(1));
+		expect(dispatch(b)).toEqual(runtime(b).args.slice(1));
+	}, 20_000);
+
 	it("writes only the selected Claude project and preserves unrelated user and project fields", () => {
 		const root = join(home, "Mixed Case Project");
 		const scoped = local(root);
@@ -1048,6 +1603,8 @@ describe("checkout-scoped installation", () => {
 		syncLocalWorktreeHooks("codex", hook, registration);
 		const installed = readJson(path);
 		syncLocalWorktreeHooks("codex", null, registration);
+		installed.hooks.Stop.unshift({ hooks: [{ type: "command", command: "user-before" }] });
+		installed.hooks.PostToolUse.push({ hooks: [{ type: "command", command: "user-after" }] });
 		const legacy = JSON.parse(
 			JSON.stringify(installed, (key, value) => (key === "timeout" ? 3 : value)),
 		);
@@ -1065,7 +1622,18 @@ describe("checkout-scoped installation", () => {
 			}
 			write(config, config === user ? "" : original);
 		}
-		for (const client of verify()) repairLocalWorktreeHooks(client, hook, registration);
+		for (let start = 0; start < 2; start++) {
+			for (const client of verify()) repairLocalWorktreeHooks(client, hook, registration);
+			expect(readJson(path)).toEqual({
+				...legacy,
+				hooks: {
+					...legacy.hooks,
+					PreCompact: installed.hooks.PreCompact,
+					PostCompact: installed.hooks.PostCompact,
+				},
+			});
+		}
+		syncLocalWorktreeHooks("codex", hook, registration);
 		expect(readJson(path)).toEqual(installed);
 	});
 

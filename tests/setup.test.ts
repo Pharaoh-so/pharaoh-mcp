@@ -136,6 +136,26 @@ describe("SC-2: package launch metadata is pinned to the running version", () =>
 		expect(result.stdout).toContain("Project instruction marker: unknown");
 		expect(result.stdout).toContain("Pharaoh hooks that can't run (claude-code): 4;");
 		expect(result.stdout).toContain("Pharaoh hooks that can't run (codex): none.");
+		expect(result.stdout).toContain("Handoff");
+		// Doctor can run against an older client pin without inspecting its version.
+		expect(result.stdout).toContain("on by default starting in 0.3.115");
+		expect(result.stdout).toContain("In 0.3.112 to 0.3.114, send this once per checkout");
+		expect(result.stdout).toContain("after a verified edit");
+		expect(result.stdout).toContain("Free");
+		expect(result.stdout).toContain("free trial or Pro");
+		expect(result.stdout).toContain("fresh Claude Code or Codex chat");
+		expect(result.stdout).toContain("same checkout and branch");
+		expect(result.stdout).not.toContain("same client");
+		expect(result.stdout.split("\n")).toEqual(
+			expect.arrayContaining([
+				"Pharaoh handoff setup",
+				"Pharaoh handoff resume",
+				"npx @pharaoh-so/mcp@latest handoff export --help",
+				"npx @pharaoh-so/mcp@latest handoff import --help",
+				"https://pharaoh.so/docs/use-pharaoh/handoff",
+			]),
+		);
+		expect(result.stdout).not.toContain(home);
 		expect(result.stdout).not.toContain("SENTINEL");
 		expect(readFileSync(settings, "utf8")).toBe(JSON.stringify({ hooks: { Stop: [{ hooks }] } }));
 		expect(readFileSync(credentials, "utf8")).toBe("PRIVATE-CREDENTIAL-SENTINEL");

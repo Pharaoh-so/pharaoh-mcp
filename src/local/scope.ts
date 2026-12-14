@@ -330,6 +330,45 @@ export function fingerprintLocalSources(
 	return fingerprints;
 }
 
+/** Read a bounded project batch under the same native identity and file checks as snapshots.
+ * Keep both the Git blob name (detect local edits) and SHA-256 (compare actual saved bytes).
+ */
+export function fingerprintProjectBatch(
+	checkout: VerifiedCheckout,
+	reader: string,
+	paths: readonly string[],
+	algorithm: "sha1" | "sha256",
+	deadline: number,
+): Map<string, { digest: string; blob: string } | null> | undefined {
+	if (performance.now() >= deadline) return;
+	const entries = confinedMetadata(
+		reader,
+		checkout.root,
+		`${checkout.device} ${checkout.inode}`,
+		paths,
+		deadline,
+		MAX_CONFINED_METADATA,
+		1,
+	);
+	if (!entries) return;
+	const result = new Map<string, { digest: string; blob: string } | null>();
+	for (const [path, { status, bytes }] of entries) {
+		result.set(
+			path,
+			status === 1
+				? null
+				: {
+						digest: createHash("sha256").update(bytes).digest("hex"),
+						blob: createHash(algorithm)
+							.update(`blob ${bytes.length}\0`)
+							.update(bytes)
+							.digest("hex"),
+					},
+		);
+	}
+	return result;
+}
+
 interface RepoSettings {
 	worktreeConfig: boolean;
 	repoSlug: string | null;
@@ -778,6 +817,11 @@ interface CheckoutInventory {
 	indexEntries: ReadonlyMap<string, string>;
 }
 
+interface ProjectWalk {
+	deferDependencies: boolean;
+	verifyIgnored: string[];
+}
+
 function underSkippedDirectory(path: string, skipped: ReadonlySet<string>): boolean {
 	for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
 		if (skipped.has(path.slice(0, end))) return true;
@@ -795,6 +839,7 @@ function projectedInventory(
 	deadline: number,
 	runGit: (args: readonly string[], input?: Buffer) => ReturnType<typeof windowsGit>,
 	savedNames: boolean,
+	project?: ProjectWalk,
 ): CheckoutInventory | undefined {
 	const gitDir = join(scratch, "git");
 	const worktree = join(scratch, "worktree");
@@ -838,6 +883,26 @@ function projectedInventory(
 	if (listing.error || listing.status !== 0) return;
 	const tracked = trackedPaths(listing.stdout, true);
 	if (!tracked) return;
+	if (project) {
+		// The projection has an unborn HEAD. All index entries must appear in
+		// its staged diff except intent-to-add, which ls-files reports as empty blobs.
+		const staged = runGit([
+			...flags,
+			"diff",
+			"--cached",
+			"--ita-invisible-in-index",
+			"--name-only",
+			"--no-renames",
+			"--no-ext-diff",
+			"--no-textconv",
+			"-z",
+		]);
+		if (staged.error || staged.status !== 0) return;
+		const names = staged.stdout.split("\0");
+		if (names.pop() !== "" || names.length !== tracked.entries.size) return;
+		for (const name of names) if (!tracked.entries.has(name)) return;
+	}
+	const deferred = project?.verifyIgnored ?? [];
 	const key = (path: string) => (settings.ignoreCase ? path.toLowerCase() : path);
 	const skipped = new Set(
 		paths.filter((path) => path.endsWith("/")).map((path) => key(path.slice(0, -1))),
@@ -859,9 +924,12 @@ function projectedInventory(
 		? trackedFiles.filter((path) => underSkippedDirectory(key(path), skipped)).sort()
 		: [];
 	const untracked = untrackedPaths(observed, tracked, settings.ignoreCase);
-	if (!untracked.length)
+	if (!untracked.length && !deferred.length)
 		return { paths: presentTracked.sort(), omitted, indexEntries: tracked.entries };
 	const directories = new Set(untracked.map((path) => dirname(join(worktree, ...path.split("/")))));
+	// Probe the directory itself in the projection. A trailing slash also
+	// matches "node_modules/*", which can explicitly include an individual file.
+	for (const directory of deferred) directories.add(join(worktree, directory));
 	for (const path of directories) {
 		if (performance.now() >= deadline) return;
 		mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -872,7 +940,7 @@ function projectedInventory(
 		mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
 		write(target, metadata.bytes);
 	}
-	const input = Buffer.from(`${untracked.join("\0")}\0`);
+	const input = Buffer.from(`${[...untracked, ...deferred].join("\0")}\0`);
 	const ignored = runGit([...flags, "check-ignore", "--no-index", "-z", "--stdin"], input);
 	if (
 		ignored.error ||
@@ -881,6 +949,7 @@ function projectedInventory(
 	)
 		return;
 	const excluded = new Set(ignored.stdout.split("\0"));
+	if (deferred.some((path) => !excluded.has(path))) return;
 	return {
 		paths: [...presentTracked, ...untracked.filter((path) => !excluded.has(path))].sort(),
 		omitted,
@@ -893,6 +962,7 @@ function posixInventoryNames(
 	layout: GitLayout,
 	deadline: number,
 	savedNames: boolean,
+	project?: ProjectWalk,
 ): string[] | undefined {
 	const paths: string[] = [];
 	let entries = 0;
@@ -915,6 +985,7 @@ function posixInventoryNames(
 		if (!prefix && identity !== layout.rootIdentity) return;
 		if (prefix && lstatSync(join(path, ".git"), { throwIfNoEntry: false })) {
 			if (savedNames && !remember(`${prefix}/`)) return;
+			project?.verifyIgnored.push(prefix);
 			continue;
 		}
 		const directory = opendirSync(path);
@@ -931,6 +1002,11 @@ function posixInventoryNames(
 				)
 					return;
 				if (entry.isDirectory()) {
+					if (project?.deferDependencies && name === "node_modules") {
+						if (!remember(`${relative}/`)) return;
+						project.verifyIgnored.push(relative);
+						continue;
+					}
 					if (
 						savedNames ||
 						(!name.startsWith(".") &&
@@ -938,6 +1014,9 @@ function posixInventoryNames(
 							!/[-_]dist$/.test(name))
 					)
 						directories.push(relative);
+				} else if (project && name === ".gitignore" && !entry.isFile()) {
+					// Git does not read a symlink as ignore rules, but can list it as untracked.
+					return;
 				} else if (
 					entry.isFile() ||
 					(name !== ".gitignore" && (savedNames || entry.isSymbolicLink()))
@@ -958,6 +1037,7 @@ function posixInventory(
 	reader: string,
 	deadline: number,
 	savedNames: boolean,
+	project?: ProjectWalk,
 ): CheckoutInventory | undefined {
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable) return;
@@ -991,7 +1071,7 @@ function posixInventory(
 			exclude.status > 1
 		)
 			return;
-		const paths = posixInventoryNames(layout, deadline, savedNames);
+		const paths = posixInventoryNames(layout, deadline, savedNames, project);
 		if (!paths) return;
 		const ignoreNames = paths.filter((path) => basename(path) === ".gitignore");
 		const ignores = confinedMetadata(
@@ -1014,6 +1094,7 @@ function posixInventory(
 			deadline,
 			(args, input) => posixGit(executable, privateRoot, args, MAX_GIT_INVENTORY, deadline, input),
 			savedNames,
+			project,
 		);
 	} catch {
 		// Never recover from an unverified metadata projection by pointing Git at the checkout.
@@ -1416,4 +1497,22 @@ export function listSavedCheckoutPaths(
 	return process.platform === "win32"
 		? windowsInventory(checkout, reader, deadline, true)
 		: posixInventory(checkout, reader, deadline, true);
+}
+
+/** Project proofs cover every tracked path even in an ignored directory.
+ * Fall back to the full walk if a dependency directory could hide an untracked file.
+ */
+export function listProjectCheckoutPaths(
+	checkout: VerifiedCheckout,
+	reader: string,
+	deadline: number,
+) {
+	if (process.platform === "win32" || performance.now() >= deadline) return;
+	const walk: ProjectWalk = { deferDependencies: true, verifyIgnored: [] };
+	const inventory = posixInventory(checkout, reader, deadline, true, walk);
+	if (!walk.verifyIgnored.length || (inventory && !inventory.omitted.length)) return inventory;
+	return posixInventory(checkout, reader, deadline, true, {
+		deferDependencies: false,
+		verifyIgnored: [],
+	});
 }

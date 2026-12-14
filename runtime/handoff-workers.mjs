@@ -1,0 +1,1071 @@
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
+import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { memoryClientRoot } from "../project-memory/client-settings.mjs";
+import {
+	handoffDraftCipher,
+	nativeManagerRoute,
+	withHandoffManagerState,
+} from "../project-memory/handoff-store.mjs";
+import {
+	conversationMemoryBinding,
+	git,
+	gitRaw,
+	visibleGitIndex,
+	withLocalStateLock,
+} from "../project-memory/local.mjs";
+
+import { localEntryUrl, localHostUrl } from "./runtime-scope.mjs";
+
+const releaseHost = () => import(localHostUrl().href);
+const nativeId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Consume exactly the first record, then discard all remaining provider output.
+export function firstCodexSession(stdout, timeout = 15000) {
+	return new Promise((resolve, reject) => {
+		const prefix = Buffer.alloc(4096);
+		let done = false;
+		let used = 0;
+		const finish = (id) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			stdout.off("data", read);
+			stdout.off("end", failed);
+			stdout.off("close", failed);
+			prefix.fill(0);
+			stdout.resume();
+			if (id) resolve(id);
+			else reject(new Error("unverified native startup"));
+		};
+		const failed = () => finish();
+		const read = (chunk) => {
+			const end = chunk.indexOf(10);
+			const count = end < 0 ? chunk.length : end;
+			if (used + count > prefix.length) return failed();
+			chunk.copy(prefix, used, 0, count);
+			used += count;
+			if (end < 0) return;
+			try {
+				const line = prefix.toString("utf8", 0, used);
+				const event = JSON.parse(line);
+				if (
+					event?.type === "thread.started" &&
+					!line.includes("\\") &&
+					line.match(/"(?:type|thread_id)"\s*:/g)?.length === 2 &&
+					typeof event.thread_id === "string" &&
+					event.thread_id.length === 36 &&
+					nativeId.test(event.thread_id)
+				)
+					return finish(event.thread_id);
+			} catch {}
+			failed();
+		};
+		const timer = setTimeout(failed, timeout);
+		stdout.on("data", read);
+		stdout.once("end", failed);
+		stdout.once("close", failed);
+		stdout.once("error", failed);
+	});
+}
+
+export function workerCommand(provider, pin, sessionId = randomUUID()) {
+	if (typeof pin !== "string" || pin.length !== 32 || /[^A-Za-z0-9_-]/.test(pin))
+		throw new Error("invalid revision pin");
+	const prompt = `Pharaoh handoff resume ${pin}`;
+	switch (provider) {
+		case "claude":
+			if (!nativeId.test(sessionId)) throw new Error("invalid native session");
+			return { file: provider, args: ["--session-id", sessionId, "-p", prompt] };
+		case "codex":
+			return { file: provider, args: ["exec", "--json", prompt] };
+		default:
+			throw new Error("unsupported native client");
+	}
+}
+
+// Runs in the independent supervisor. All evidence comes from installation
+// services. Neither worker output nor a request can attest to trust or exit.
+export async function superviseHandoffWorker(launchId, service, signal) {
+	const assignment = await service.claim(launchId);
+	if (!assignment) return;
+	let attempted = false;
+	try {
+		return await runClaimedWorker(assignment, service, signal, () => {
+			attempted = true;
+		});
+	} catch (error) {
+		// Only this supervisor can distinguish an admission that never reached
+		// spawn from one where a child might already have made changes.
+		await service.recordFailure(assignment, !attempted);
+		throw error;
+	}
+}
+
+async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
+	const { provider, pin, destination } = assignment;
+	const sessionId = provider === "claude" ? randomUUID() : undefined;
+	const { file, args } = workerCommand(provider, pin, sessionId);
+	const cwd = await realpath(destination);
+	const installation = await service.verifyInstallation(assignment, cwd);
+	if (
+		cwd !== destination ||
+		installation?.trustedCheckout !== true ||
+		installation.hooksVerified !== true ||
+		!isAbsolute(installation.binDirectory) ||
+		(await service.verifyBaseline(assignment)) !== true
+	) {
+		throw new Error("worker preflight denied");
+	}
+	// The installation verifier identifies the trusted provider binary.
+	if (!(await matchingHandoffCheckout(assignment))) throw new Error("isolated checkout mismatch");
+	const executable = await realpath(`${installation.binDirectory}/${file}`);
+	if (
+		executable !== installation.verifiedExecutable ||
+		executable.startsWith(cwd + sep) ||
+		executable.startsWith(assignment.origin + sep)
+	)
+		throw new Error("unverified native client");
+	const channel = await service.openLaunchChannel(assignment);
+	try {
+		if (
+			!channel?.environment ||
+			typeof channel.environment !== "object" ||
+			Array.isArray(channel.environment)
+		)
+			throw new Error("missing verified launch environment");
+		if (
+			(await service.admitSpawn(
+				assignment,
+				sessionId && conversationMemoryBinding("claude-code", sessionId).sessionRef,
+			)) !== true
+		)
+			return;
+		// An obsolete preflight must never replace a later launch's locator.
+		// Only the winner of the durable admission may publish the binding.
+		await installation.bind?.();
+		// Recheck both independently pinned trees after the last asynchronous gate.
+		if (!(await matchingHandoffCheckout(assignment))) throw new Error("isolated checkout mismatch");
+		signal.throwIfAborted();
+		if (assignment.destinationIdentity && directoryIdentity(cwd) !== assignment.destinationIdentity)
+			throw new Error("assigned checkout replaced");
+		attemptingSpawn();
+		const child = spawn(executable, args, {
+			cwd,
+			shell: false,
+			signal,
+			env: channel.environment,
+			stdio: ["ignore", provider === "codex" ? "pipe" : "ignore", "ignore"],
+		});
+		const observedExit = new Promise((resolve, reject) => {
+			// Stop only this live ChildProcess. Descendants remain uncovered.
+			let killTimer;
+			const finishStop = () => {
+				killTimer = setTimeout(() => child.kill("SIGKILL"), 5000);
+				killTimer.unref();
+			};
+			signal.addEventListener("abort", finishStop, { once: true });
+			if (signal.aborted) finishStop();
+			child.once("error", (error) => {
+				// Aborting requests SIGTERM. An observed exit proves this child stopped.
+				if (error.name !== "AbortError") reject(error);
+			});
+			child.once("exit", (code, exitSignal) => {
+				signal.removeEventListener("abort", finishStop);
+				clearTimeout(killTimer);
+				resolve({ code, exitSignal });
+			});
+		});
+		const identify =
+			provider === "codex"
+				? firstCodexSession(child.stdout).then(async (id) => {
+						if (
+							(await service.expectSession(
+								assignment,
+								conversationMemoryBinding("codex", id).sessionRef,
+							)) !== true
+						)
+							throw new Error("native session mismatch");
+					})
+				: Promise.resolve();
+		let failed = false;
+		const checked = identify
+			.then(() => service.workerStarted?.())
+			.catch(() => {
+				failed = true;
+				child.kill("SIGKILL");
+			});
+		const [result] = await Promise.all([observedExit, checked]);
+		child.stdout?.destroy();
+		await service.recordExit(assignment, result, { coverage: "partial" });
+		if (failed) throw new Error("unverified native startup");
+	} finally {
+		await channel.close();
+	}
+}
+
+const findFiles = promisify(execFile);
+
+// Git omits ignored files, but a worker can still edit them. The native physical
+// walk checks link counts in one process, without reading ignored contents or
+// sending a dependency tree across the Node boundary. Stop on the first match.
+async function checkIndependentFiles(root) {
+	let result;
+	try {
+		result = await findFiles(
+			"/usr/bin/find",
+			["-P", ".", "-type", "f", "-links", "+1", "-print", "-quit"],
+			{
+				cwd: root,
+				env: { LC_ALL: "C" },
+				maxBuffer: 65536,
+				timeout: 15000,
+				killSignal: "SIGKILL",
+			},
+		);
+	} catch {
+		throw new Error("checkout isolation unavailable");
+	}
+	if (result.stdout.length) throw new Error("shared checkout file");
+}
+
+// A repository-relative digest keeps file names and working bytes out of the
+// manager ledger. Compare the raw index too: equal working files can conceal
+// different staged edits. Reject unsupported index states and special files.
+export async function handoffCheckoutDigest(root, independent = false) {
+	if ((await realpath(root)) !== root || git(root, "rev-parse", "--show-toplevel") !== root)
+		throw new Error("checkout unavailable");
+	const head = git(root, "rev-parse", "--verify", "HEAD");
+	const index = gitRaw(root, 8 << 20, "ls-files", "--stage", "-z");
+	if (index && !(await visibleGitIndex(root))) throw new Error("hidden index entries");
+	const others = gitRaw(root, 8 << 20, "ls-files", "--others", "--exclude-standard", "-z");
+	if (index.includes("\uFFFD") || others.includes("\uFFFD"))
+		throw new Error("unsupported checkout path");
+	const paths = others.split("\0").filter(Boolean);
+	for (const row of index.split("\0").filter(Boolean)) {
+		const match = /^(?:100644|100755|120000) [0-9a-f]+ 0\t([\s\S]+)$/.exec(row);
+		if (!match) throw new Error("unsupported index entry");
+		paths.push(match[1]);
+	}
+	const digest = createHash("sha256");
+	digest.update(JSON.stringify([head, index]));
+	let total = 0;
+	for (const name of paths.sort()) {
+		if (
+			isAbsolute(name) ||
+			name.split("/").some((part) => !part || [".", "..", ".git"].includes(part))
+		)
+			throw new Error("unsafe checkout path");
+		const path = join(root, name);
+		let parent = dirname(path);
+		while (parent !== root) {
+			const stat = await lstat(parent).catch(missingFile);
+			if (stat && !stat.isDirectory()) throw new Error("unsafe checkout parent");
+			parent = dirname(parent);
+		}
+		const stat = await lstat(path).catch(missingFile);
+		let content = null;
+		if (stat?.isSymbolicLink())
+			content = (await readlink(path, { encoding: "buffer" })).toString("base64");
+		else if (stat) {
+			total += stat.size;
+			if (!stat.isFile() || stat.size > 64 * 1024 * 1024 || total > 512 * 1024 * 1024)
+				throw new Error("checkout exceeds verification limits");
+			const file = await open(
+				path,
+				constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+			);
+			try {
+				const opened = await file.stat();
+				// Any additional hard link can give an in-place edit a second target.
+				if (independent && opened.nlink !== 1) throw new Error("shared checkout file");
+				if (opened.ino !== stat.ino || opened.dev !== stat.dev || opened.size !== stat.size)
+					throw new Error("checkout changed");
+				const hash = createHash("sha256");
+				let count = 0;
+				for await (const bytes of file.createReadStream({ autoClose: false })) {
+					count += bytes.length;
+					if (count > stat.size) throw new Error("checkout changed");
+					hash.update(bytes);
+				}
+				if (count !== stat.size || (await file.stat()).ctimeMs !== stat.ctimeMs)
+					throw new Error("checkout changed");
+				content = hash.digest("hex");
+			} finally {
+				await file.close();
+			}
+		}
+		digest.update(JSON.stringify([name, stat?.mode ?? null, content]));
+	}
+	if (independent) await checkIndependentFiles(root);
+	return digest.digest("hex");
+}
+
+function missingFile(error) {
+	if (error.code !== "ENOENT") throw error;
+	return null;
+}
+
+function directoryIdentity(path) {
+	if (realpathSync(path) !== path) return;
+	const info = statSync(path, { bigint: true });
+	if (info.isDirectory()) return info.dev + ":" + info.ino;
+}
+
+export function assignedCheckout(a) {
+	try {
+		return Boolean(
+			a.destinationIdentity &&
+				directoryIdentity(a.destination) === a.destinationIdentity &&
+				realpathSync(a.origin) === a.origin &&
+				(!a.originIdentity || directoryIdentity(a.origin) === a.originIdentity) &&
+				git(a.destination, "rev-parse", "--show-toplevel") === a.destination &&
+				git(a.destination, "rev-parse", "--abbrev-ref", "HEAD") === a.branch &&
+				git(a.origin, "rev-parse", "--path-format=absolute", "--git-common-dir") ===
+					git(a.destination, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+		);
+	} catch {
+		return false;
+	}
+}
+
+// Only attest to a bounded UTF-8 blob changed since the assigned baseline.
+// Missing evidence leaves the closed task pending external verification.
+export function observedLocalCommit(a, reviewedHead) {
+	try {
+		if (!a.observedFiles?.length) return;
+		if (!assignedCheckout(a)) throw new Error("assigned checkout unavailable");
+		const tip = git(a.destination, "rev-parse", "--verify", "HEAD");
+		if (tip !== reviewedHead) throw new Error("reviewed head changed");
+		if (!Number.isSafeInteger(a.spawnedAt)) return;
+		const reflog = git(
+			a.destination,
+			"reflog",
+			"show",
+			"-1",
+			"--date=unix",
+			"--format=%H%x00%gD%x00%gs",
+			"HEAD",
+		).split("\0");
+		const timestamp = /^HEAD@\{(\d+)\}$/.exec(reflog[1])?.[1];
+		if (
+			reflog[0] !== tip ||
+			!timestamp ||
+			Number(timestamp) < Math.floor(a.spawnedAt / 1000) ||
+			!/^commit(?: \(.*?\))?: /.test(reflog[2])
+		)
+			return;
+		// An earlier attempt's reviewed commit is the next worker's starting
+		// point, never proof of new work by the next worker.
+		const start = a.destinationHead ?? a.head;
+		if (tip === start) return;
+		try {
+			git(a.destination, "merge-base", "--is-ancestor", start, tip);
+		} catch (error) {
+			// --is-ancestor exits 1 for a valid negative, including a rewritten root.
+			if (error.status === 1 && !error.signal && !error.code) return;
+			throw error;
+		}
+		for (const [path, digest] of a.observedFiles) {
+			if (
+				!/^[a-f0-9]{64}$/.test(digest) ||
+				path.includes(":") ||
+				isAbsolute(path) ||
+				path.split("/").some((part) => !part || part === "." || part === "..")
+			)
+				continue;
+			if (
+				!git(
+					a.destination,
+					"diff",
+					"--no-ext-diff",
+					"--no-textconv",
+					"--name-only",
+					start,
+					tip,
+					"--",
+					":(literal)" + path,
+				)
+			)
+				continue;
+			const entry = git(a.destination, "ls-tree", tip, "--", ":(literal)" + path);
+			const blob = /^100(?:644|755) blob ([0-9a-f]{40,64})\t/.exec(entry)?.[1];
+			if (!blob) continue;
+			const contents = gitRaw(a.destination, 1000000, "cat-file", "blob", blob);
+			if (
+				!contents.includes("\uFFFD") &&
+				createHash("sha256").update(contents).digest("hex") === digest
+			)
+				return tip;
+		}
+	} catch {
+		// Throw before the manager transaction commits. Never include paths or git output.
+		throw new Error("local commit inspection failed");
+	}
+}
+
+export async function matchingHandoffCheckout({
+	origin,
+	destination,
+	destinationIdentity,
+	baseline,
+	originBaseline,
+	branch,
+	head,
+	destinationHead,
+}) {
+	if (destinationIdentity && directoryIdentity(destination) !== destinationIdentity) return false;
+	if (
+		!baseline ||
+		!origin ||
+		origin === destination ||
+		destination.startsWith(origin + sep) ||
+		origin.startsWith(destination + sep) ||
+		(await realpath(origin)) !== origin
+	)
+		return false;
+	if (
+		!head ||
+		git(origin, "rev-parse", "--verify", "HEAD") !== head ||
+		git(destination, "rev-parse", "--verify", "HEAD") !== (destinationHead ?? head) ||
+		git(destination, "rev-parse", "--abbrev-ref", "HEAD") !== branch
+	)
+		return false;
+	const common = (root) => git(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
+	if ((await realpath(common(origin))) !== (await realpath(common(destination)))) return false;
+	try {
+		const [source, target] = await Promise.all([
+			handoffCheckoutDigest(origin),
+			handoffCheckoutDigest(destination, true),
+		]);
+		return source === (originBaseline ?? baseline) && target === baseline;
+	} catch (error) {
+		if (error.message === "shared checkout file") return false;
+		throw error;
+	}
+}
+
+function nativeEnvironment() {
+	return {
+		HOME: homedir(),
+		PATH: [dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
+		LANG: "en_US.UTF-8",
+	};
+}
+
+export function standaloneCodexExecutable(home, platform = process.platform, arch = process.arch) {
+	const root = join(home, ".codex/packages/standalone/releases");
+	const command = join(home, ".local/bin/codex");
+	try {
+		if (!isAbsolute(home) || realpathSync(home) !== home) return;
+		const executable = realpathSync(command);
+		const release = dirname(dirname(executable));
+		const target =
+			/^(\d+\.\d+\.\d+)-(aarch64|x86_64)-(apple-darwin|unknown-linux-(?:gnu|musl))$/.exec(
+				release.split(sep).at(-1),
+			);
+		if (
+			dirname(release) !== root ||
+			!target ||
+			target[2] !== { arm64: "aarch64", x64: "x86_64" }[arch] ||
+			(platform !== "darwin" && platform !== "linux") ||
+			(target[3] === "apple-darwin") !== (platform === "darwin") ||
+			executable !== join(release, "bin", "codex")
+		)
+			return;
+		const info = statSync(executable);
+		if (
+			!info.isFile() ||
+			!(info.mode & 0o111) ||
+			info.mode & 0o022 ||
+			![0, process.getuid?.()].includes(info.uid)
+		)
+			return;
+		for (let path = dirname(executable); path !== home; path = dirname(path)) {
+			const parent = statSync(path);
+			if (parent.mode & 0o022 || ![0, process.getuid?.()].includes(parent.uid)) return;
+		}
+		return { binDirectory: dirname(command), verifiedExecutable: executable };
+	} catch {}
+}
+
+function nativeExecutable(client) {
+	const home = homedir();
+	const nodeBin = dirname(process.execPath);
+	if (client === "codex") {
+		const standalone = standaloneCodexExecutable(home);
+		if (standalone) return standalone;
+	}
+	const candidates =
+		client === "codex"
+			? [
+					[
+						"/Applications/Codex.app/Contents/Resources/codex",
+						"/Applications/Codex.app/Contents/Resources/codex",
+					],
+					[
+						join(nodeBin, "codex"),
+						join(dirname(nodeBin), "lib/node_modules/@openai/codex/bin/codex.js"),
+					],
+				]
+			: [[join(home, ".local/bin/claude"), join(home, ".local/share/claude/versions")]];
+	for (const [command, expected] of candidates) {
+		try {
+			const executable = realpathSync(command);
+			if (
+				client === "claude-code"
+					? dirname(executable) !== expected ||
+						!/^\d+\.\d+\.\d+$/.test(executable.split(sep).at(-1))
+					: executable !== expected
+			)
+				continue;
+			const stat = statSync(executable);
+			if (
+				!stat.isFile() ||
+				!(stat.mode & 0o111) ||
+				stat.mode & 0o022 ||
+				![0, process.getuid?.()].includes(stat.uid)
+			)
+				continue;
+			return { binDirectory: dirname(command), verifiedExecutable: executable };
+		} catch {}
+	}
+}
+
+const receiptLimit = 8192;
+function journal(home) {
+	return join(memoryClientRoot(home), "handoff-v1");
+}
+
+function scopedRecord(session, kind, reference) {
+	return {
+		binding: "worker-" + kind + "-v1",
+		group: session.generation,
+		ref: reference,
+		// An exit is needed until reconciliation even after a prolonged outage.
+		// The launch and both generations, not a wall-clock lease, bound its use.
+		expiresAt: Number.MAX_SAFE_INTEGER,
+	};
+}
+
+function exitName(a) {
+	return "exit-" + createHash("sha256").update(a.launchId).digest("hex") + ".json";
+}
+
+// This capture is local only. The original supervisor observes the ChildProcess
+// directly. A network failure must not destroy the only evidence that it exited.
+async function retainExit(session, a, result) {
+	const { writeRuntimeJSON } = await import("./runtime-storage.mjs");
+	const cipher = handoffDraftCipher(session.taskScope, { home: session.home });
+	if (!cipher || a.consentGeneration !== session.generation)
+		throw new Error("exit storage unavailable");
+	const event = {
+		kind: "exit",
+		launchId: a.launchId,
+		generation: a.generation,
+		taskId: a.id,
+		destination: a.destination,
+		code: result.code,
+		signal: result.exitSignal,
+		observedAt: Date.now(),
+	};
+	const name = exitName(a);
+	writeRuntimeJSON(
+		journal(session.home),
+		name,
+		cipher.seal(scopedRecord(session, "exit", a.launchId), event),
+		receiptLimit,
+	);
+	return join(journal(session.home), name);
+}
+
+function pendingFile(path) {
+	try {
+		return lstatSync(path).isFile();
+	} catch (error) {
+		return Boolean(missingFile(error));
+	}
+}
+
+// Only the same authenticated account, installation, checkout and consent
+// generation can replay an observed exit. No worker text enters these events.
+export async function reconcilePendingExits(session, recordHandoffEvent) {
+	if (!session?.home || !session.taskScope || !session.generation || !session.withConsent) return;
+	const directory = journal(session.home);
+	const { readRuntimeJSON } = await import("./runtime-storage.mjs");
+	const pending = [];
+	function candidates(state, store) {
+		return state.runs
+			.filter((run) => run.authority === store.authority)
+			.flatMap((run) => run.assignments)
+			.filter(
+				(a) =>
+					a.spawnAdmitted &&
+					a.consentGeneration === session.generation &&
+					pendingFile(join(directory, exitName(a))),
+			);
+	}
+	const check = (write, inspect) =>
+		session.withConsent(() =>
+			withHandoffManagerState(
+				session.taskScope,
+				{
+					...session,
+					verifyEvent: (a, e) => e.kind === "exit" && a.launchId === e.launchId,
+				},
+				write,
+				(state, store) => inspect(candidates(state, store), state, store),
+			),
+		);
+	if (!check(false, (rows) => rows.length)) return;
+	if (!session.current() || !(await session.confirm()) || !session.current())
+		throw new Error("supervisor authority expired");
+	const cipher = handoffDraftCipher(session.taskScope, { home: session.home });
+	if (!cipher) throw new Error("exit storage unavailable");
+	const committed = check(true, (rows, state, store) => {
+		for (const a of rows) {
+			const path = join(directory, exitName(a));
+			const sealed = readRuntimeJSON(path, receiptLimit);
+			if (!sealed && !pendingFile(path)) continue;
+			const event = cipher.open(scopedRecord(session, "exit", a.launchId), sealed);
+			if (
+				event?.kind !== "exit" ||
+				event.launchId !== a.launchId ||
+				event.generation !== a.generation ||
+				event.taskId !== a.id ||
+				event.destination !== a.destination
+			)
+				throw new Error("invalid exit evidence");
+			if (!a.exit && !a.released) recordHandoffEvent(state, store, event);
+			pending.push(path);
+		}
+		return true;
+	});
+	if (committed) for (const path of pending) rmSync(path, { force: true });
+}
+
+function samePrincipal(left, right) {
+	return ["actorId", "tenantId", "installationId", "githubRepoId", "repoAccessEpoch", "repo"].every(
+		(key) => right[key] === left[key],
+	);
+}
+
+// Retry only the authority read itself. A negative answer, changed
+// identity or rejected registration is final. Never replay a ledger write.
+export async function retrySupervisorCheck(probe, deadline = performance.now() + 7500) {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await probe();
+		} catch (error) {
+			const transient =
+				error?.status === 429 ||
+				(error?.status >= 500 && error?.status < 600) ||
+				(error?.status == null && error?.rejected === false);
+			if (!transient || attempt >= 2) throw error;
+			const delayMs = Math.max(
+				Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 0,
+				(error.status === 429 ? 1000 : 120) * (attempt + 1) + Math.floor(Math.random() * 80),
+			);
+			if (performance.now() + delayMs >= deadline) throw error;
+			await delay(delayMs);
+			if (performance.now() >= deadline) throw error;
+		}
+	}
+}
+
+function recoverableAccess(obtain, original) {
+	let active = original;
+	return async () => {
+		if (active.current()) return active;
+		const fresh = await retrySupervisorCheck(obtain);
+		if (
+			fresh.home !== original.home ||
+			fresh.root !== original.root ||
+			fresh.client !== original.client ||
+			fresh.server !== original.server ||
+			fresh.generation !== original.generation ||
+			fresh.head !== original.head ||
+			!fresh.current() ||
+			fresh.canOpen !== true ||
+			!samePrincipal(original.taskScope, fresh.taskScope) ||
+			!["localInstallation", "checkout", "branch"].every(
+				(key) => fresh.taskScope[key] === original.taskScope[key],
+			)
+		)
+			throw new Error("supervisor authority changed");
+		active = fresh;
+		return fresh;
+	};
+}
+
+function registrationFile(destination) {
+	return "route-" + createHash("sha256").update(destination).digest("hex") + ".json";
+}
+
+// A private locator lets a checkout with its own registration find the origin's
+// ledger. It is never authority. The real native assignment must match below.
+export async function managerRouteHint(home, destination) {
+	const path = join(journal(home), registrationFile(destination));
+	try {
+		if (!lstatSync(path).isFile()) throw new Error("invalid manager binding");
+	} catch (error) {
+		if (error.code === "ENOENT") return;
+		throw error;
+	}
+	const { readRuntimeJSON } = await import("./runtime-storage.mjs");
+	const hint = readRuntimeJSON(path, receiptLimit);
+	if (
+		!hint ||
+		!/^[a-f0-9]{64}$/.test(hint.installation) ||
+		!nativeId.test(hint.launchId) ||
+		typeof hint.sealed !== "string"
+	)
+		throw new Error("invalid manager binding");
+	return hint;
+}
+
+function originRoute(scope, options, hint) {
+	return nativeManagerRoute({ ...scope, localInstallation: hint.installation }, options);
+}
+
+export function verifiedManagerRoute(scope, options, hint, generation) {
+	if (!hint) return nativeManagerRoute(scope, options);
+	const cipher = handoffDraftCipher(scope, { home: options.home });
+	const link = cipher?.open(
+		scopedRecord({ generation }, "destination", hint.launchId),
+		hint.sealed,
+	);
+	if (
+		!link ||
+		link.installation !== hint.installation ||
+		link.client !== options.client ||
+		link.destination !== options.destination
+	)
+		return { status: "denied" };
+	const route = originRoute(scope, options, hint);
+	if (route?.status !== "bound") return route ?? { status: "denied" };
+	if (
+		route.launchId !== hint.launchId ||
+		link.installation !== route.originScope.localInstallation ||
+		link.consent !== route.consentGeneration ||
+		link.assignment !== route.generation
+	)
+		return { status: "denied" };
+	return route;
+}
+
+// A later claim may already own this checkout when release cleanup runs.
+// Never unlink its locator, even when it uses the same origin registration.
+export async function clearReleasedBindings(session, run) {
+	if (!session?.home || !session.taskScope || !Array.isArray(run?.assignments)) return;
+	const directory = journal(session.home);
+	const { readRuntimeJSON } = await import("./runtime-storage.mjs");
+	for (const a of run.assignments) {
+		if (!a.released || !a.destination || !a.launchId) continue;
+		const name = registrationFile(a.destination);
+		const path = join(directory, name);
+		if (!pendingFile(path)) continue;
+		withLocalStateLock(directory, name, () => {
+			if (!pendingFile(path)) return;
+			const locator = readRuntimeJSON(path, receiptLimit);
+			if (
+				locator?.installation === session.taskScope.localInstallation &&
+				locator.launchId === a.launchId
+			)
+				rmSync(path, { force: true });
+		});
+	}
+}
+
+export async function prepareRegistration(source, destination, assignment) {
+	const home = source.home;
+	const scope = destination.taskScope;
+	const name = registrationFile(destination.root);
+	const directory = journal(home);
+	const { readRuntimeJSON, writeRuntimeJSON } = await import("./runtime-storage.mjs");
+	const cipher = handoffDraftCipher(scope, { home, create: true });
+	if (!cipher) throw new Error("destination binding unavailable");
+	const installation = source.taskScope.localInstallation;
+	const sealed = cipher.seal(scopedRecord(destination, "destination", assignment.launchId), {
+		installation,
+		consent: source.generation,
+		assignment: assignment.generation,
+		client: destination.client,
+		destination: destination.root,
+	});
+	const bind = (publish) => {
+		const bound = withLocalStateLock(directory, name, () => {
+			const path = join(directory, name);
+			if (pendingFile(path)) {
+				const previous = readRuntimeJSON(path, receiptLimit);
+				// Authenticate the old locator under this exact destination and
+				// account before considering it stale. Installation paths can be
+				// shared across sign-ins, while the catalog keys are never shared.
+				// A reviewed writer may have committed in a detached checkout.
+				// Only its exact, durably released launch may use the prior branch
+				// scope. Keep the live account, checkout and consent unchanged.
+				const retired = assignment.retiredRoute;
+				if (
+					retired &&
+					(previous?.launchId !== retired.launchId || previous.installation !== installation)
+				)
+					throw new Error("destination already assigned");
+				const previousCipher = retired
+					? handoffDraftCipher({ ...scope, branch: retired.branch }, { home })
+					: cipher;
+				const link =
+					previous &&
+					previousCipher?.open(
+						scopedRecord(destination, "destination", previous.launchId),
+						previous.sealed,
+					);
+				if (
+					!link ||
+					(retired &&
+						(link.assignment !== retired.generation || link.client !== destination.client)) ||
+					link.installation !== previous.installation ||
+					link.destination !== destination.root ||
+					(previous.installation === installation && link.consent !== source.generation) ||
+					(previous.installation !== installation &&
+						originRoute(
+							scope,
+							{ home, destination: destination.root, client: destination.client, sessionRef: "" },
+							previous,
+						))
+				)
+					throw new Error("destination already assigned");
+			}
+			if (!source.current() || !destination.current()) return false;
+			if (publish)
+				writeRuntimeJSON(
+					directory,
+					name,
+					{ installation, launchId: assignment.launchId, sealed },
+					receiptLimit,
+				);
+			return true;
+		});
+		if (!bound) throw new Error("destination binding unavailable");
+	};
+	// Reject conflicts before admission and check the same binding again
+	// under the locator lock at publication.
+	bind(false);
+	return () => bind(true);
+}
+
+function projectRegistration(session) {
+	return (
+		session.hookSettingsPath ===
+		join(
+			session.root,
+			session.client === "codex" ? ".codex/hooks.json" : ".claude/settings.local.json",
+		)
+	);
+}
+
+async function verifiedNativeInstallation(assignment, source, bind = false) {
+	const client = assignment.provider === "claude" ? "claude-code" : assignment.provider;
+	if (
+		source.home !== homedir() ||
+		(source.server && new URL(source.server).origin !== source.server)
+	)
+		return;
+	// Dispatch uses the registered native profile. An alternate configuration
+	// directory could change both checkout trust and client permissions.
+	const configured = client === "codex" ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR;
+	if (configured && configured !== join(source.home, client === "codex" ? ".codex" : ".claude"))
+		return;
+	const executable = nativeExecutable(client);
+	if (
+		!["codex", "claude-code"].includes(source.client) ||
+		!executable ||
+		source.root !== assignment.origin ||
+		!source.current()
+	)
+		return;
+	const { handoffReleaseHost, trustedHandoffProject, trustedHandoffDestination } =
+		await releaseHost();
+	if (
+		!assignedCheckout(assignment) ||
+		!trustedHandoffProject(client, assignment.destination, source.home)
+	)
+		return;
+	const host = handoffReleaseHost();
+	const { createHandoffCatalogAccess } = await host.loadCatalog();
+	const obtainDestination = createHandoffCatalogAccess({
+		...host,
+		cwd: assignment.destination,
+		managedDestination: true,
+		background: bind,
+		env: nativeEnvironment(),
+		client,
+		server: source.server,
+	});
+	// The supervisor can wait through one shared rate window before spawn.
+	// Share the deadline across both checks and leave room for admission.
+	const deadline = bind ? performance.now() + 65_000 : undefined;
+	const destination = await retrySupervisorCheck(obtainDestination, deadline);
+	const routed = destination.taskScope.localInstallation !== source.taskScope.localInstallation;
+	if (
+		!samePrincipal(source.taskScope, destination.taskScope) ||
+		(routed &&
+			(!projectRegistration(source) || !projectRegistration(destination) || !source.nativeReady))
+	)
+		return;
+	if (
+		!destination.nativeReady ||
+		(client === "codex" && typeof destination.hookSettingsPath !== "string") ||
+		!destination.canOpen ||
+		destination.head !== (assignment.destinationHead ?? assignment.head) ||
+		destination.root !== assignment.destination ||
+		destination.taskScope.checkout === source.taskScope.checkout ||
+		!destination.current() ||
+		!(await retrySupervisorCheck(() => destination.confirm(), deadline)) ||
+		!trustedHandoffDestination(
+			client,
+			assignment.destination,
+			source.home,
+			destination.hookSettingsPath,
+		) ||
+		!source.current()
+	)
+		return;
+	return {
+		...executable,
+		trustedCheckout: true,
+		hooksVerified: true,
+		...(routed && bind && { bind: await prepareRegistration(source, destination, assignment) }),
+	};
+}
+
+export function productionManagerServices() {
+	return {
+		trusted: async (path, session, provider = "codex") => {
+			const { trustedHandoffProject } = await releaseHost();
+			return session.home === homedir() && trustedHandoffProject(provider, path, session.home);
+		},
+		preflight: async (provider, assignment, session) => {
+			try {
+				return Boolean(await verifiedNativeInstallation({ ...assignment, provider }, session));
+			} catch {
+				return false;
+			}
+		},
+		wake: wakeHandoffSupervisor,
+	};
+}
+
+export async function supervisorInstallation(launchId, client, server) {
+	if (!["codex", "claude-code"].includes(client)) throw new Error("missing installed client");
+	// A selector only locates the grant. The signed-in release rechecks the exact
+	// registration, origin consent and epoch before each ledger transaction.
+	if (server && new URL(server).origin !== server) throw new Error("invalid server origin");
+	const { handoffReleaseHost } = await releaseHost();
+	const host = handoffReleaseHost();
+	const { createHandoffCatalogAccess } = await host.loadCatalog();
+	const obtain = createHandoffCatalogAccess({
+		...host,
+		client,
+		server,
+		background: true,
+		env: nativeEnvironment(),
+	});
+	// Reuse the verified checkout identity within this one launch. Each store
+	// transaction still confirms the current account and locks the live consent.
+	const session = await retrySupervisorCheck(obtain, performance.now() + 65_000);
+	const access = recoverableAccess(obtain, session);
+	const adapter = {
+		wake: wakeHandoffSupervisor,
+		authorized: (id, session) =>
+			id === launchId &&
+			session.client === client &&
+			session.root === process.cwd() &&
+			session.current(),
+		verifyEvent: (a, e) => e.kind === "exit" && a.launchId === launchId,
+		verifyInstallation: async (a) => verifiedNativeInstallation(a, await access(), true),
+		verifyBaseline: matchingHandoffCheckout,
+		openLaunchChannel: () => ({ environment: nativeEnvironment(), close() {} }),
+	};
+	return {
+		access,
+		adapter,
+		withExitJournal(service) {
+			return {
+				...service,
+				async recordExit(assignment, result, coverage) {
+					const path = await retainExit(session, assignment, result);
+					const observed = await service.recordExit(assignment, result, coverage);
+					rmSync(path, { force: true });
+					return observed;
+				},
+			};
+		},
+	};
+}
+
+// Wake an installation-owned supervisor independently of the short-lived CLI.
+// Losing the spawn acknowledgement is harmless: only the store claim may win.
+export async function wakeHandoffSupervisor(_runId, launchId, source) {
+	if (typeof launchId !== "string" || !/^[a-f0-9-]{36}$/.test(launchId))
+		throw new Error("invalid launch handle");
+	const modulePath = fileURLToPath(localEntryUrl());
+	const child = spawn(
+		process.execPath,
+		[
+			modulePath,
+			"handoff",
+			"--supervise",
+			launchId,
+			...(source ? [source.client, ...(source.server ? [source.server] : [])] : []),
+		],
+		{
+			cwd: source?.root ?? dirname(modulePath),
+			env: nativeEnvironment(),
+			shell: false,
+			detached: true,
+			stdio: "ignore",
+		},
+	);
+	await new Promise((resolve, reject) => {
+		child.once("error", reject);
+		child.once("spawn", resolve);
+	});
+	child.unref();
+}
+
+export async function monitorHandoffWorker(launchId, service) {
+	const controller = new AbortController();
+	let pending = false;
+	const check = async () => {
+		if (pending || controller.signal.aborted) return;
+		pending = true;
+		try {
+			if ((await service.continueSupervision(launchId)) !== true) controller.abort();
+		} catch {
+			controller.abort();
+		} finally {
+			pending = false;
+		}
+	};
+	let interval;
+	try {
+		await superviseHandoffWorker(
+			launchId,
+			{
+				...service,
+				workerStarted() {
+					interval = setInterval(check, 1500);
+				},
+			},
+			controller.signal,
+		);
+	} finally {
+		clearInterval(interval);
+	}
+}

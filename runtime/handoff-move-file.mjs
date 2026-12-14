@@ -40,7 +40,7 @@ function boundedRead(fd, limit) {
 
 // Node lacks linkat/openat. In the short-lived worker the kernel pins "." to the
 // selected directory. A rename cannot redirect a relative read, link or cleanup.
-function directoryAction({ chain, name, action, previous, contents, expiresAt }) {
+function directoryAction({ chain, name, action, previous, contents, expiresAt, ownerOnly }) {
 	check(name === basename(name) && name !== "." && name !== ".." && name.length);
 	const checkLocation = () => {
 		let here = ".";
@@ -59,14 +59,19 @@ function directoryAction({ chain, name, action, previous, contents, expiresAt })
 	const named = lstatSync(name, { ...stats, throwIfNoEntry: false });
 	if (action === "read" || action === "check") {
 		check(named?.isFile() && named.nlink === 1n && named.size > 0n && named.size <= MAX_FILE);
+		const privateInput = (stat) =>
+			!ownerOnly || (stat.uid === BigInt(process.geteuid()) && (stat.mode & 0o077n) === 0n);
+		check(privateInput(named));
 		if (action === "check") {
 			check(revision(named) === previous);
 			return {};
 		}
 		const fd = openSync(name, nofollow | constants.O_RDONLY);
 		try {
-			check(revision(named) === revision(fstatSync(fd, stats)));
+			const opened = fstatSync(fd, stats);
+			check(privateInput(opened) && revision(named) === revision(opened));
 			const bytes = boundedRead(fd, MAX_FILE);
+			check(privateInput(fstatSync(fd, stats)));
 			check(
 				BigInt(bytes.length) === named.size && revision(named) === revision(lstatSync(name, stats)),
 			);
@@ -110,6 +115,7 @@ function directoryAction({ chain, name, action, previous, contents, expiresAt })
 			closeSync(fd);
 		}
 	}
+	if (ownerOnly) fsyncSync(3);
 	return {};
 }
 
@@ -122,7 +128,7 @@ if (import.meta.main) {
 	}
 }
 
-export function selectMoveFile(path, root) {
+export function selectMoveFile(path, root, ownerOnly = false) {
 	check(
 		typeof path === "string" &&
 			path.trim() &&
@@ -167,7 +173,7 @@ export function selectMoveFile(path, root) {
 				cwd: parent,
 				env: {},
 				stdio: ["pipe", "ignore", "ignore", held.at(-1), "pipe"],
-				input: JSON.stringify({ action, chain, name: basename(path), ...extra }),
+				input: JSON.stringify({ action, chain, ownerOnly, name: basename(path), ...extra }),
 				timeout: 5000,
 				maxBuffer: 40 * 1024,
 			});

@@ -16,7 +16,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { retireHandoff, saveHandoff } from "../project-memory/handoff-store.mjs";
+import {
+	continueHandoff,
+	openHandoff,
+	retireHandoff,
+	saveHandoff,
+} from "../project-memory/handoff-store.mjs";
 import { type MoveOperator, runHandoffMove } from "../runtime/handoff-move.mjs";
 import type { MoveSession } from "../runtime/handoff-move-command.mjs";
 
@@ -115,6 +120,63 @@ beforeEach(() => {
 	pin = saved.pin;
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+const unavailable = ["actor", "generation", "head", "consent", "offline"];
+const statuses = {
+	...Object.fromEntries(unavailable.map((name) => [name, "unavailable"])),
+	success: "recovered",
+	cancel: "cancelled",
+	proof: "recovery-stale",
+	missing: "proof-unavailable",
+	sibling: "recovery-stale",
+	terminal: "terminal-required",
+};
+it.each(Object.entries(statuses))("reviews a stopped writer (%s)", async (test, expected) => {
+	const checkpoint = { baseline, automatic: true, authored: { task: "Private task detail" } };
+	const input = { sessionRef: "2".repeat(64), cursor: 0, checkpoint };
+	const seed = saveHandoff(scope, input, { home });
+	if (seed.status !== "saved") throw new Error("Fixture seed");
+	const holder = "f".repeat(64);
+
+	const claim = { sessionRef: holder, explicit: true, pin: seed.pin, turnRef: "e".repeat(64) };
+	const selected = continueHandoff(scope, claim, { home });
+	if (selected.status !== "continued") throw new Error("Fixture claim");
+	const edits = { digest: "d".repeat(64), paths: 2, changes: [] };
+	session.editProof = () => (test === "missing" ? undefined : edits);
+	if (test === "offline") access = vi.fn().mockRejectedValue(new Error("Private diagnostic"));
+	const approveRecovery = vi.fn(async () => {
+		if (test === "actor") session.taskScope.actorId = 2;
+		if (test === "generation") session.generation = "revoked";
+		if (test === "head") session.identity = () => ({ ...identity, head: "c".repeat(40), root });
+		if (test === "proof") edits.digest = "1".repeat(64);
+		if (test === "consent") session.current = () => false;
+
+		if (test === "sibling") {
+			const other = { ...scope, checkout: "made-up-other" };
+			expect(saveHandoff(other, input, { home }).status).toBe("saved");
+		}
+		return test !== "cancel";
+	});
+
+	const { pin, taskId } = seed;
+	const before = openHandoff(scope, { home, pin });
+	const terminal = { ...operator, approveRecovery, available: test !== "terminal" };
+	const result = await runHandoffMove({ operation: "recover", pin, operator: terminal, access });
+	const denied = ["terminal", "missing", "offline"].includes(test);
+	expect(approveRecovery).toHaveBeenCalledTimes(denied ? 0 : 1);
+	const output = JSON.stringify([notice.mock.calls, approveRecovery.mock.calls]);
+	for (const hidden of [holder, selected.writerRef, "Private task detail", "Private diagnostic"])
+		expect(output).not.toContain(hidden);
+	if (test === "success") {
+		if (result.status !== "recovered") throw new Error("No recovery receipt");
+		expect(result.pin).not.toBe(pin);
+		expect(output).toContain(`Pharaoh handoff resume ${result.pin}`);
+		expect(openHandoff(scope, { home, pin: result.pin })).toMatchObject({ taskId });
+	} else {
+		expect(result.status).toBe(expected);
+		expect(openHandoff(scope, { home, pin })).toEqual(before);
+	}
+});
 
 it("signs only the exact reviewed bytes, publishes exclusively at 0600 and verifies twice to import", async () => {
 	expect(await move("export")).toEqual({ status: "exported" });
@@ -410,6 +472,8 @@ it("drives every terminal field and both case-sensitive confirmations on a simul
 		"export",
 		"EXPORT",
 		"IMPORT",
+		"yes",
+		"STOPPED",
 	];
 	const writes: Buffer[] = [];
 	const fd = 773;
@@ -459,11 +523,17 @@ it("drives every terminal field and both case-sensitive confirmations on a simul
 		expect(await terminal.approve("export", reviewed)).toBe(false);
 		expect(await terminal.approve("export", reviewed)).toBe(true);
 		expect(await terminal.approve("import", reviewed)).toBe(true);
+		const summary = { pin, repo: scope.repo, head: identity.head, branch: scope.branch };
+		expect(await terminal.approveRecovery?.(summary)).toBe(false);
+		expect(await terminal.approveRecovery?.(summary)).toBe(true);
 		terminal.close?.();
 		expect(close).toHaveBeenCalledExactlyOnceWith(fd);
 		expect(replies).toEqual([]);
 		expect(writes.filter((bytes) => bytes.equals(reviewed))).toHaveLength(3);
 		const shown = Buffer.concat(writes).toString();
+		expect(shown).toContain(pin);
+		expect(shown).toContain("STOPPED");
+		expect(shown).toContain("commands");
 		expect(shown).toContain("even after the one-hour receipt expires");
 		expect(shown).toContain("same authorized person can reuse");
 		expect(shown).toContain("Other files may have changes");

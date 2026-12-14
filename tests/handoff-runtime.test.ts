@@ -24,14 +24,20 @@ import {
 import {
 	activeHandoffTask,
 	describeHandoff,
+	handoffManifest,
 	importHandoff,
 	openHandoff,
+	saveHandoff,
 } from "../project-memory/handoff-store.mjs";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { handoffMoveConsent, runHandoff } from "../runtime/handoff.mjs";
+import { runHandoffMove } from "../runtime/handoff-move.mjs";
+import { createHandoffMoveAccess } from "../runtime/handoff-move-command.mjs";
 import { pendingHandoffTurn } from "../runtime/handoff-pending.mjs";
+import { readProjectEditProof } from "../src/handoff-project-edits.js";
 import { captureHandoffEvidence, type HandoffEvidence } from "../src/local/handoff-evidence.js";
 import { resolveLocalCheckout } from "../src/local/scope.js";
+import { worktreeHookAnalysis } from "../src/local-host.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
 const authority = {
@@ -196,7 +202,9 @@ it("stops a busy draft at expiry or revocation", async () => {
 
 function guardFixture() {
 	const home = temporaryHome();
-	const requests = vi.fn(async () => authority);
+	const requests = vi.fn(
+		async (): Promise<Parameters<typeof handoffMoveConsent>[0]["authority"]> => authority,
+	);
 	const checkout = {
 		root: home,
 		repoSlug: "fixture/project",
@@ -750,6 +758,149 @@ async function nativeImport(session: string) {
 	return { fixture, home, taskScope, capture, save, open, repo: checkout.repoSlug };
 }
 
+async function recoveryFixture(kind: "clean" | "local" | "import") {
+	const setup = await nativeImport("startup");
+	const { fixture, home, taskScope, capture, save, repo } = setup;
+	const { cwd, analyzer, launcher: entry, command } = fixture;
+	const sibling = kind === "clean" ? undefined : fixture.seedCheckpoint();
+	const baseline = await capture();
+	if (!sibling) expect(baseline.dirty).toEqual([]);
+
+	const authored = { task: "Review the made-up caller." };
+	const checkpoint = { automatic: true, baseline, authored };
+	const input = { sessionRef: "a".repeat(64), cursor: 0, checkpoint };
+	const seed =
+		kind === "import"
+			? save(reviewedImport(repo, baseline, "unknown"))
+			: saveHandoff(taskScope, input, { home });
+	if (seed.status !== "saved" || !baseline.head) throw new Error("Missing fixture");
+	const { pin, taskId } = seed;
+	const body = `resume ${pin}`;
+	const plan = kind === "import" ? "trial" : "premium";
+	expect(command("stopped", body, plan)).toMatchObject({ status: "opened", pin });
+	const actor = { ...authority, canOpen: !sibling };
+	const requests: object[] = [];
+
+	const runtime = { home, cwd, entry, viaLauncher: true, env: {}, client: "codex" };
+	const analysis = { ...worktreeHookAnalysis, installedLocalAnalyzer: () => analyzer };
+	const access = createHandoffMoveAccess({
+		...runtime,
+		analysis,
+		readProjectEditProof,
+		fetcher: async (_url, init) => {
+			requests.push(JSON.parse(String(init?.body)));
+			return Response.json(actor);
+		},
+	});
+	const approveRecovery = vi.fn(async () => true);
+	const operator = { approveRecovery, edit: vi.fn(), approve: vi.fn() };
+	const recover = () => runHandoffMove({ operation: "recover", pin, access, operator });
+	const task = { ...seed, body, plan, head: baseline.head };
+	return { ...setup, task, sibling, actor, requests, approveRecovery, recover };
+}
+
+nativeTest.each(["tracked edit", "branch switch", "HEAD race"])(
+	"protects a clean local recovery against %s",
+	async (scenario) => {
+		const { fixture, open, home, task, approveRecovery, recover } = await recoveryFixture("clean");
+		const { head, pin } = task;
+		const { command, git, write, prompt } = fixture;
+		const before = open(pin);
+		if (scenario === "tracked edit") {
+			write("caller.ts", "export function seededCaller() { return 4; }\n");
+			expect((await recover()).status).toBe("edits-mismatch");
+			expect(approveRecovery).not.toHaveBeenCalled();
+			expect(open(pin)).toEqual(before);
+			return;
+		}
+		if (scenario === "branch switch") {
+			const drafts = () =>
+				readdirSync(memoryClientRoot(home)).filter((name) => name.startsWith("handoff-turn-v2-"));
+			const count = drafts().length;
+			git("switch", "-qc", "other-branch");
+			prompt("other-chat", "Fix the parser.", "premium");
+			expect(drafts().length).toBeGreaterThan(count);
+			git("switch", "-q", "main");
+		}
+		const result = await recover();
+		if (result.status !== "recovered") throw new Error(`Recovery failed: ${result.status}`);
+		const next = open(result.pin);
+		const resume = `resume ${result.pin}`;
+		if (scenario === "HEAD race") {
+			const receipt = command("new-chat", resume, "commit-after-analysis");
+			expect(git("rev-parse", "HEAD")).not.toBe(head);
+			expect(receipt.status).not.toBe("opened");
+			expect(open(result.pin)).toEqual(next);
+		} else {
+			expect(command("bare", "resume", "premium").status).not.toBe("opened");
+			expect(command("new-chat", resume, "premium").status).toBe("opened");
+		}
+	},
+	30000,
+);
+
+nativeTest.each([true, false])(
+	"guides only an eligible stopped writer recovery and saves the next native edit (import %s)",
+	async (imported) => {
+		const context = await recoveryFixture(imported ? "import" : "local");
+		const { fixture, open, repo, sibling, requests, approveRecovery, recover } = context;
+		const { taskId, pin, plan, body } = context.task;
+		const { command, claude, write, cwd, lastTurn, git } = fixture;
+
+		const denied = [
+			["free", 42],
+			[plan, 43],
+		] as const;
+		for (const [tier, actor] of denied) {
+			const reply = JSON.stringify(command("denied", body, tier, actor));
+			expect(reply).not.toContain("handoff recover");
+			expect(reply).not.toContain("amber");
+		}
+		const loser = "contender";
+		const blocked = command(loser, body, plan, 42, "claude-code");
+		const deniedTurn = lastTurn();
+		expect(blocked.message).toContain(`pharaoh-mcp handoff recover ${pin}`);
+		if (imported) expect(Object.keys(blocked).sort()).toEqual(["message", "pin", "status"]);
+		else expect(blocked.readOnly).toBe(true);
+
+		expect((await recover()).status).toBe("unavailable");
+		expect(approveRecovery).not.toHaveBeenCalled();
+		context.actor.canOpen = true;
+		approveRecovery.mockImplementationOnce(async () => {
+			if (imported) git("add", "target.ts");
+			else write("extra.ts", "// Made-up change");
+			return true;
+		});
+		expect((await recover()).status).toBe(imported ? "edits-mismatch" : "recovery-stale");
+		if (imported) git("restore", "--staged", "target.ts");
+		else rmSync(join(cwd, "extra.ts"));
+		const result = await recover();
+		expect(requests).toEqual(Array(5).fill({ repo }));
+		if (result.status !== "recovered") throw new Error(`Recovery failed: ${result.status}`);
+
+		const event = { hook_event_name: "UserPromptSubmit", session_id: loser, prompt_id: deniedTurn };
+		const redelivery = { ...event, prompt: `Pharaoh handoff ${body}` };
+		const replay = () => JSON.parse(claude(redelivery, plan).context);
+		expect(replay().status).not.toBe("opened");
+		const resume = `resume ${result.pin}`;
+		expect(command("stopped", resume, plan).status).not.toBe("opened");
+
+		const opened = command(loser, resume, plan, 42, "claude-code");
+		expect(opened).toMatchObject({ status: "opened", taskId, pin: result.pin });
+		const call = claudeEdit(join(cwd, "target.ts"), "next-edit", "return 2", "return 7");
+		const edit = { session_id: loser, prompt_id: lastTurn(), ...call };
+		claude({ ...edit, hook_event_name: "PreToolUse" }, plan);
+		write("target.ts", "export function target() { return 7; }\n");
+		const next = JSON.parse(claude(completedEdit(edit), plan).context);
+		expect(next.status).toBe("saved");
+		expect(open(next.pin)).toMatchObject({ taskId, currentPin: next.pin });
+		expect(next.pin).not.toBe(result.pin);
+		expect(open(sibling.pin)).toMatchObject({ taskId: sibling.taskId, currentPin: sibling.pin });
+		expect(replay().status).not.toBe("opened");
+	},
+	30000,
+);
+
 nativeTest(
 	"delivers the reviewed import in both native clients and advances only its claimed task",
 	async () => {
@@ -796,7 +947,7 @@ nativeTest(
 			expect(result).not.toContain(task.task);
 			if (client === "codex")
 				expect(command("new-codex", `done ${selected.pin}`)).toEqual({
-					status: "retired",
+					status: "finished",
 				});
 		}
 		const headB = commitCaller();
@@ -831,9 +982,15 @@ nativeTest(
 		});
 		expect(command("old-pin", `resume ${moved.pin}`, "premium")).toEqual(retry);
 		expect(command("retire-import", `done ${advanced.pin}`)).toEqual({ status: "stale" });
-		expect(command("new-claude-code", `done ${advanced.pin}`, "free", 42, "claude-code")).toEqual({
-			status: "retired",
-		});
+		for (const _attempt of [1, 2]) {
+			expect(command("new-claude-code", `done ${advanced.pin}`, "free", 42, "claude-code")).toEqual(
+				{ status: "finished" },
+			);
+		}
+		expect(command("retire-import", `withdraw ${advanced.pin}`)).toEqual({ status: "stale" });
+		expect(
+			command("new-claude-code", `withdraw ${advanced.pin}`, "free", 42, "claude-code"),
+		).toEqual({ status: "retired" });
 		expect(describeHandoff(taskScope, { home })).toMatchObject({
 			count: 1,
 			pin: first.pin,
@@ -906,7 +1063,7 @@ nativeTest(
 			if (mode === "new-head-after-analysis") {
 				const rival = command("locked", "resume");
 				expect(rival.pin).not.toBe(refreshed.pin);
-				expect(command("locked", `done ${rival.pin}`)).toEqual({ status: "retired" });
+				expect(command("locked", `withdraw ${rival.pin}`)).toEqual({ status: "retired" });
 			}
 			expect(JSON.parse(refusal.context), mode).toEqual(retry);
 		}
@@ -996,7 +1153,7 @@ nativeTest(
 		});
 		expect(compacted).not.toContain(summary);
 		expect(sender.send("StopFailure", {}, "revoked").authorityRequests).toBe(0);
-		const retired = command("compacted", `done ${other.taskId}`);
+		const retired = command("compacted", `withdraw ${other.taskId}`);
 		expect(retired.status).toBe("retired");
 		expect(command("locked", `resume ${JSON.parse(compacted).pin}`)).toEqual({
 			status: "retired",
@@ -1459,3 +1616,983 @@ it("saves both native posts when the second file lands during the first file's e
 	expect(tasks).toHaveLength(1);
 	expect(tasks[0].revisions).toHaveLength(3);
 });
+
+it("guards task disclosure and destructive confirmation across entitlement and consent changes", async () => {
+	const { move, prompt, protect, requests, baseline, identity } = guardFixture();
+	const access = await handoffMoveConsent(move);
+	assert.isDefined(access);
+	const free = { ...authority, canOpen: false };
+	expect(await handoffMoveConsent({ ...move, authority: free })).toBeUndefined();
+	const task = importHandoff(
+		access.taskScope,
+		reviewedImport(move.checkout.repoSlug, baseline, "unknown"),
+		{ home: move.home },
+	);
+	if (task.status !== "saved") throw new Error("Expected private import");
+	const catalog = join(
+		memoryClientRoot(move.home),
+		"handoff-v1",
+		access.taskScope.localInstallation + ".json",
+	);
+	const initial = readFileSync(catalog, "utf8");
+	const list = async () => JSON.parse(await prompt("tasks"));
+	const page = await list();
+	expect(page.tasks[0].sourceClient).toBeUndefined();
+	expect(
+		JSON.parse(await prompt("tasks select --version " + page.version + " -- " + task.pin)).tasks[0]
+			.command,
+	).toBe("Pharaoh handoff resume " + task.pin);
+	expect(readFileSync(catalog, "utf8")).toBe(initial);
+	expect(JSON.parse(initial).tasks[0].writer).toBeUndefined();
+	protect.mockReturnValueOnce(false);
+	expect((await list()).status).toBe("unavailable");
+	requests.mockResolvedValueOnce(authority).mockResolvedValueOnce(free);
+	expect((await list()).tasks).toBeUndefined();
+	requests
+		.mockImplementationOnce(async () => authority)
+		.mockImplementationOnce(async () => {
+			identity.head = "d".repeat(40);
+			return authority;
+		});
+	expect((await list()).status).toBe("unavailable");
+	identity.head = baseline.head;
+	const remove = "tasks delete --version " + page.version;
+	const preview = JSON.parse(await prompt(remove + " -- " + task.pin));
+	expect(preview.status).toBe("confirm");
+	await prompt("off");
+	await prompt("setup");
+	await prompt("consent");
+	const reply = await prompt(remove + " --confirm " + preview.confirmation + " -- " + task.pin);
+	expect(JSON.parse(reply).status).toBe("stale");
+	expect(readFileSync(catalog, "utf8")).toBe(initial);
+});
+
+it("uses an explicit checkpoint after the previous automatic grant expires", async () => {
+	const { options, turn, baseline } = guardFixture();
+	const sessionRef = options.binding.sessionRef;
+	await turn(sessionRef, fixtureObjective);
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		vi.setSystemTime(options.expiresAt + 1);
+		const analysis = { ...options.analysis, captureHandoffEvidence: async () => baseline };
+		const expired = await runHandoff(
+			{
+				hook_event_name: "PostToolUse",
+				tool_name: "apply_patch",
+				tool_use_id: "expired-call",
+				tool_response: { success: true },
+			},
+			{ ...options, analysis, automaticEdit: true, eligibleCheckpoint: true },
+		);
+		expect(expired).toBeUndefined();
+		const fresh = {
+			...options,
+			analysis,
+			turnRef: "new-turn",
+			nativeTurn: "new-turn",
+			epoch: "new-epoch",
+			expiresAt: Date.now() + 60_000,
+		};
+		const reply = await runHandoff(
+			{ hook_event_name: "UserPromptSubmit", prompt: "Pharaoh handoff " + checkpoint },
+			fresh,
+		);
+		expect(JSON.parse(reply ?? "null")).toMatchObject({ status: "saved" });
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+async function savedCatalogFixture() {
+	const fixture = guardFixture();
+	const { prompt, turn, options, edit } = fixture;
+	await turn(options.binding.sessionRef, fixtureObjective);
+	const save = async (file: string) => {
+		const work = edit(file);
+		await work.pre();
+		const task = JSON.parse((await work.post()) ?? "null");
+		expect(task.status).toBe("saved");
+		return task.pin as string;
+	};
+	const ask = async (command: string) => JSON.parse(await prompt(command));
+	return { ...fixture, save, ask, pin: await save("parcel.ts") };
+}
+
+it("makes archived withdrawal irreversible through the native prompt", async () => {
+	const { ask, save, pin: prior, catalog } = await savedCatalogFixture();
+	const pin = await save("shipment.ts");
+	const change = async (action: string) =>
+		ask(`tasks ${action} --version ${(await ask("tasks")).version} -- ${pin}`);
+	expect((await change("archive")).counts.archived).toBe(1);
+	expect((await ask("withdraw " + prior)).status).toBe("stale");
+	expect((await ask("withdraw " + catalog().tasks[0].id)).status).toBe("retired");
+	expect((await change("restore")).status).toBe("stale");
+	expect((await ask("resume " + pin)).status).toBe("retired");
+	expect(catalog().tasks[0].revisions).toEqual([{ pin }, { pin: prior }]);
+});
+
+it("follows a provider-bound cursor through the native task prompt", async () => {
+	const { ask, baseline, options, pin, turn } = await savedCatalogFixture();
+	options.analysis.captureHandoffEvidence = async () => baseline;
+	for (let i = 1; i <= 48; i++) {
+		const ref = i.toString(16).padStart(64, "0");
+		const saved = await turn(ref, "Pharaoh handoff " + checkpoint);
+		expect(JSON.parse(saved ?? "null").status).toBe("saved");
+		if (i % 12 !== 0) continue;
+		const { version, tasks } = await ask("tasks list --state ready");
+		const pins = tasks.map((task: { pin: string }) => task.pin).join(" ");
+		expect((await ask(`tasks archive --version ${version} -- ${pins}`)).status).toBe("ok");
+	}
+	const list = "tasks list --sourceClient codex --state archived";
+	const { version, nextCursor, tasks } = await ask(list);
+	expect(tasks).toHaveLength(48);
+	const page = `--version ${version} --cursor ${nextCursor}`;
+	expect((await ask(`tasks list --state archived ${page}`)).status).toBe("stale");
+	const next = await ask(`${list} ${page}`);
+	expect(next.tasks).toMatchObject([{ pin, sourceClient: "codex" }]);
+	expect(next.nextCursor).toBeUndefined();
+});
+
+it("counts other checkouts when the only local task is snoozed", async () => {
+	const { ask, options, move, pin } = await savedCatalogFixture();
+	const access = await handoffMoveConsent(move);
+	assert.isDefined(access);
+	const { taskScope } = access;
+	const other = { ...taskScope, checkout: "second-checkout" };
+	const { home } = move;
+	expect(
+		saveHandoff(
+			other,
+			{ sessionRef: "7".repeat(64), cursor: 0, checkpoint: { madeUp: true } },
+			{ home },
+		).status,
+	).toBe("saved");
+	const {
+		version,
+		tasks: [{ taskId }],
+	} = await ask("tasks");
+	const snooze = `tasks snooze --version ${version} --until ${Date.now() + 86400000} -- ${pin}`;
+	expect((await ask(snooze)).counts.later).toBe(1);
+	const ids = new Set(
+		[taskScope, other].flatMap((scope) => handoffManifest(scope, { home })?.taskIds ?? []),
+	);
+	const count = vi.fn(async (_repo: string, _scope: unknown, local: string[]) => ({
+		count: ids.size,
+		overlap: local.filter((id) => ids.has(id)).length,
+	}));
+	Object.assign(options.analysis, {
+		handoffCount: count,
+		handoffMirror: async () => ({ status: "mirrored" }),
+	});
+	const reply = await ask("resume");
+	expect(reply).toMatchObject({
+		status: "missing",
+		count: 1,
+		sources: { local: 0, hosted: 2, overlap: 1 },
+	});
+	expect(reply.message).toContain("original checkout");
+	expect(count.mock.calls[0][2]).toEqual([taskId]);
+});
+
+it("keeps native manager status passive and rejects an unbound dispatch request", async () => {
+	const { prompt, options, turn } = guardFixture();
+	await prompt("setup");
+	await prompt("consent");
+	// Existing automatic capture establishes a real installation catalog.
+	await turn(options.binding.sessionRef, fixtureObjective);
+	expect(JSON.parse(await prompt("manager status"))).toEqual({ status: "ok", runs: [] });
+	expect(JSON.parse(await prompt("manager dispatch missing-selection")).status).toBe("unavailable");
+});
+
+it.each([
+	"handback",
+	"finish",
+	"unverified edit",
+	"ambiguous",
+	"batch pass",
+	"batch retry",
+	"batch retry commit",
+	"batch retry commit local",
+] as const)("routes a supervised first native prompt and next edit to one of ten origin tasks through %s", async (scenario) => {
+	const action = scenario === "handback" || scenario === "ambiguous" ? "handback" : "finish";
+	const { execFileSync } = await import("node:child_process");
+	const { realpathSync, renameSync } = await import("node:fs");
+	const { saveHandoff } = await import("../project-memory/handoff-store.mjs");
+	const { conversationMemoryBinding } = await import("../project-memory/local.mjs");
+	const { runHandoffTasks } = await import("../runtime/handoff-tasks.mjs");
+	const { installedHandoffSupervisor, runInstalledHandoffManager, issueHandoffBatch } =
+		await import("../runtime/handoff-manager.mjs");
+	const { superviseHandoffWorker, prepareRegistration } = await import(
+		"../runtime/handoff-workers.mjs"
+	);
+	const { options, move } = guardFixture();
+	const home = realpathSync(move.home);
+	const root = join(home, "fictional-origin");
+	const destination = join(home, "fictional-isolate");
+	const git = (...argv: string[]) =>
+		execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...argv], { encoding: "utf8" });
+	git("init", "--quiet", "-b", "main", root);
+	writeFileSync(join(root, "widget.ts"), "export const widget = 1;\n");
+	const commitWidget = (cwd: string, message: string) => {
+		git("-C", cwd, "add", "widget.ts");
+		git(
+			"-C",
+			cwd,
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"-c",
+			"commit.gpgsign=false",
+			"commit",
+			"-qm",
+			message,
+		);
+	};
+	commitWidget(root, "fictional baseline");
+	git("-C", root, "worktree", "add", "--quiet", "--detach", destination);
+	const head = git("-C", root, "rev-parse", "HEAD").trim();
+	const source = { ...move.checkout, root };
+	const target = { ...source, root: destination, worktreeId: "fictional-receiver" };
+	const routed = scenario === "batch retry commit local";
+	const scope = (root: string) => (routed ? { kind: "local" as const, root } : move.scope);
+	const consent = await handoffMoveConsent({ ...move, scope: scope(root), checkout: source });
+	assert.isDefined(consent);
+	const session = {
+		...consent,
+		client: options.client,
+		home,
+		root,
+		head,
+		canOpen: true,
+		confirm: async () => true,
+		reconcile: async () => true,
+	};
+	const access = async () => session;
+	const saveWidget = (
+		scope: typeof session.taskScope,
+		objective: string,
+		sessionRef: string,
+		sourceClient?: "codex" | "claude-code",
+		eventId?: string,
+	) => {
+		const baseline = { worktreeId: source.worktreeId, branch: "main", head };
+		const task = saveHandoff(
+			scope,
+			{
+				sessionRef,
+				cursor: 0,
+				checkpoint: { objective, baseline },
+				...(sourceClient && { sourceClient }),
+				...(eventId && { eventId }),
+			},
+			{ home },
+		);
+		if (task.status !== "saved") throw new Error("fixture save failed");
+		return task;
+	};
+	const tasks = Array.from({ length: 10 }, (_, i) => {
+		const ref = createHash("sha256")
+			.update("fictional " + i)
+			.digest("hex");
+		const client = i === 3 ? "claude-code" : "codex";
+		return saveWidget(consent.taskScope, "Fictional widget " + i, ref, client, ref);
+	});
+	const { version } = await runHandoffTasks({ action: "list" }, { access });
+	assert.isDefined(version);
+	const selected = tasks[3];
+	const noLaunch = { access, wake: vi.fn(), preflight: vi.fn(async () => false) };
+	const prepare = {
+		action: "prepare" as const,
+		version,
+		provider: "codex" as const,
+		pins: [tasks[1].pin, tasks[2].pin],
+	};
+	const checkoutHook = join(root, ".git/hooks/post-checkout");
+	writeFileSync(checkoutHook, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+	expect(await runInstalledHandoffManager(prepare, noLaunch)).toMatchObject({
+		status: "blocked",
+		message: expect.stringMatching(/checkout hooks/),
+	});
+	rmSync(checkoutHook);
+	const planned = await runInstalledHandoffManager(prepare, noLaunch);
+	expect(planned).toMatchObject({ status: "ok", planned: [{ role: "codex" }, { role: "codex" }] });
+	expect((await runInstalledHandoffManager(prepare, noLaunch)).runId).toBe(planned.runId);
+	assert.isDefined(planned.planned);
+	assert.isDefined(planned.runId);
+	if (scenario === "handback") {
+		const scope = { kind: "local" as const, root };
+		const entry = join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
+		const local = { ...move, checkout: source, home, scope, entry };
+		const grant = await handoffMoveConsent(local);
+		assert.isDefined(grant);
+		const localDeps = { ...noLaunch, access: async () => ({ ...session, ...grant }) };
+		const saved = saveWidget(grant.taskScope, "Fictional project-local change", "d".repeat(64));
+		const list = await runHandoffTasks({ action: "list" }, localDeps);
+		assert.isDefined(list.version);
+		const plan = await runInstalledHandoffManager(
+			{ ...prepare, pins: [saved.pin], version: list.version },
+			localDeps,
+		);
+		assert.isDefined(plan.runId);
+		const prompt = plan.message?.match(/Pharaoh handoff manager start [\w-]{36}/)?.[0];
+		assert.isDefined(prompt);
+		expect(prompt).toBe("Pharaoh handoff manager start " + plan.runId);
+		for (const input of [prompt, prompt.replace(" start ", " retry ")]) {
+			const reply = await runHandoff(
+				{ hook_event_name: "UserPromptSubmit", prompt: input },
+				{
+					...options,
+					...local,
+					deadline: performance.now() + 15000,
+					analysis: {
+						...options.analysis,
+						readHandoffCheckout: () => ({
+							worktreeId: source.worktreeId,
+							head,
+							branch: "main",
+							gaps: [],
+						}),
+					},
+				},
+			);
+			assert.isDefined(reply);
+			const result = JSON.parse(reply);
+			expect(result.status).toBe("terminal_required");
+			expect(result.message.split("\n").at(-1)).toBe(
+				'node "$HOME/.pharaoh/runtimes/mcp/launcher-v1.mjs" handoff manager --client codex ' +
+					input.slice("Pharaoh handoff manager ".length),
+			);
+		}
+		expect(noLaunch.preflight).not.toHaveBeenCalled();
+		expect(noLaunch.wake).not.toHaveBeenCalled();
+		expect(
+			(await runInstalledHandoffManager({ action: "start", runId: plan.runId }, localDeps)).status,
+		).toBe("unavailable");
+		expect(noLaunch.preflight).toHaveBeenCalled();
+	}
+	expect(planned.planned[0].destination).not.toBe(planned.planned[1].destination);
+	for (const leaf of planned.planned) {
+		assert.isDefined(leaf.destination);
+		expect(git("-C", leaf.destination, "rev-parse", "HEAD").trim()).toBe(head);
+	}
+	expect(
+		(await runInstalledHandoffManager({ action: "start", runId: planned.runId }, noLaunch)).status,
+	).toBe("unavailable");
+	expect(noLaunch.wake).not.toHaveBeenCalled();
+	writeFileSync(join(root, "unknown.txt"), "fictional untracked change");
+	expect(
+		(await runInstalledHandoffManager({ ...prepare, pins: [tasks[9].pin] }, noLaunch)).status,
+	).toBe("blocked");
+	rmSync(join(root, "unknown.txt"));
+	const request = {
+		action: "dispatch" as const,
+		runId: String(randomUUID()),
+		provider: "codex" as const,
+		version,
+		selection: [{ pin: selected.pin, destination }],
+	};
+	const waiting = scenario === "finish";
+	if (waiting) {
+		const second = planned.planned[0].destination;
+		assert.isDefined(second);
+		request.selection.push({ pin: tasks[1].pin, destination: second });
+		Object.assign(request, { afterCommit: [{ child: 2, prerequisite: 1 }] });
+	}
+	const launches: string[] = [];
+	let launch = "";
+	const deps = {
+		access,
+		preflight: async () => true,
+		wake: async (_: string, id: string) => {
+			launch = id;
+			launches.push(id);
+		},
+	};
+	const isBatch = scenario.startsWith("batch");
+	const nativeSessionRef = "9".repeat(64);
+	const unregistered = planned.planned[0].destination;
+	assert.isDefined(unregistered);
+	let allowExtra = false;
+	const manager = {
+		...deps,
+		nativeSessionRef,
+		preflight: async (_provider: string, a: { destination: string }) =>
+			a.destination !== unregistered || allowExtra,
+	};
+	let token = "";
+	const batchCall = (
+		op: "start" | "wait" | "review" | "finish" | "continue",
+		fields: { pin?: string; snapshot?: string; check?: string; verdict?: "pass" | "retry" } = {},
+	) => runInstalledHandoffManager({ action: "batch", op, grant: token, ...fields }, manager);
+	if (isBatch) {
+		for (const dir of [root, destination])
+			writeFileSync(join(dir, "marker.txt"), "prepared source");
+		Object.assign(session, { nativeReady: true });
+		expect(
+			(await issueHandoffBatch({ ...session, canOpen: false }, nativeSessionRef, 1)).status,
+		).toBe("denied");
+		expect((await issueHandoffBatch(session, nativeSessionRef, 10)).grant).toBeUndefined();
+		const lease = await issueHandoffBatch(session, nativeSessionRef, 1);
+		assert.isDefined(lease.grant);
+		token = lease.grant;
+		expect(lease.message).toContain("pharaoh_handoff_batch");
+		expect((await issueHandoffBatch(session, nativeSessionRef, 1)).grant).toBe(token);
+		manager.nativeSessionRef = "8".repeat(64);
+		expect((await batchCall("start")).status).toBe("denied");
+		manager.nativeSessionRef = nativeSessionRef;
+		Object.assign(session, { nativeReady: false });
+		expect((await batchCall("start")).status).toBe("terminal_required");
+		expect(launches).toHaveLength(0);
+		Object.assign(session, { nativeReady: true });
+		if (scenario === "batch pass")
+			writeFileSync(join(unregistered, "marker.txt"), "prepared source");
+		const started = await batchCall("start");
+		expect(started).toMatchObject({ status: "ok", tasks: [{ pin: selected.pin, destination }] });
+		assert.isDefined(started.runId);
+		request.runId = started.runId;
+	} else expect((await runInstalledHandoffManager(request, deps)).status).toBe("ok");
+	expect(launches).toHaveLength(1);
+	const executable = join(home, "codex");
+	const registrationFor = async (worker: import("../runtime/handoff-workers.mjs").Worker) => {
+		if (!routed) return;
+		const branch = "detached@" + git("-C", destination, "rev-parse", "HEAD").trim();
+		const grant = await handoffMoveConsent({
+			...move,
+			scope: scope(destination),
+			checkout: target,
+			branch,
+		});
+		assert.isDefined(grant);
+		expect(grant.taskScope.localInstallation).not.toBe(session.taskScope.localInstallation);
+		return prepareRegistration(
+			session,
+			{ ...grant, root: destination, client: options.client },
+			worker,
+		);
+	};
+	const supervisorFor = (id: string, close: () => void | Promise<void> = () => {}) =>
+		installedHandoffSupervisor(id, access, {
+			authorized: () => true,
+			verifyEvent: (_: unknown, e: { kind: string }) => e.kind === "exit",
+			verifyInstallation: async (worker) => ({
+				bind: await registrationFor(worker),
+				trustedCheckout: true,
+				hooksVerified: true,
+				binDirectory: home,
+				verifiedExecutable: executable,
+			}),
+			verifyBaseline: () => true,
+			openLaunchChannel: () => ({ environment: {}, close }),
+		});
+	const nativeWorker = () => {
+		const thread = randomUUID();
+		writeFileSync(
+			executable,
+			`#!${process.execPath}\nprocess.stdout.write(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(thread)}})+"\\n");setTimeout(()=>{},15000);`,
+			{ mode: 0o700 },
+		);
+		return { thread, supervisor: supervisorFor(launch) };
+	};
+	const { thread, supervisor } = nativeWorker();
+	const controller = new AbortController();
+	const child = superviseHandoffWorker(launch, supervisor, controller.signal);
+	const binding = conversationMemoryBinding("codex", thread);
+	assert.isDefined(binding);
+	const hook = {
+		...options,
+		home,
+		binding,
+		checkout: target,
+		scope: scope(destination),
+		analyzer: { root: home, entry: join(home, "fixture-analyzer"), reader: "fixture" },
+		deadline: performance.now() + 15000,
+		analysis: {
+			...options.analysis,
+			resolveLocalCheckout: (cwd: string) => ({ checkout: cwd === root ? source : target }),
+			readHandoffCheckout: (checkout: typeof target) => ({
+				worktreeId: checkout.worktreeId,
+				branch: checkout.root === root ? "main" : null,
+				gaps: [],
+				head,
+			}),
+		},
+		editFingerprints: () =>
+			[
+				[
+					"widget.ts",
+					createHash("sha256")
+						.update(readFileSync(join(destination, "widget.ts")))
+						.digest("hex"),
+				],
+			] as const,
+	};
+	const prompt = {
+		hook_event_name: "UserPromptSubmit",
+		prompt: `Pharaoh handoff resume ${selected.pin}`,
+	};
+	try {
+		await vi.waitFor(
+			async () =>
+				expect(JSON.parse((await runHandoff(prompt, hook)) ?? "null")?.pin).toBe(selected.pin),
+			{ timeout: 5000, interval: 30 },
+		);
+		expect(await runHandoff({ ...prompt, agent_type: "explorer" }, hook)).toBeUndefined();
+		expect(
+			JSON.parse(
+				(await runHandoff(prompt, {
+					...hook,
+					binding: { ...binding, sessionRef: "a".repeat(64) },
+				})) ?? "null",
+			)?.status,
+		).toBe("unavailable");
+		const edit = { ...hook, automaticEdit: true, eligibleCheckpoint: true };
+		const tool = { tool_name: "apply_patch", tool_use_id: "fictional-edit" };
+		const status = () =>
+			runInstalledHandoffManager({ action: "status", runId: request.runId }, deps);
+		const inspect = async () => (await status()).tasks?.[0];
+		if (scenario === "handback") {
+			for (const [i, outcome] of [
+				{ hook_event_name: "PostToolUse", tool_response: { success: true } },
+				{ hook_event_name: "PostToolUse", tool_response: { success: false } },
+				{ hook_event_name: "PostToolUseFailure" },
+			].entries()) {
+				const noop = { ...tool, tool_use_id: "unchanged-" + i };
+				await runHandoff({ ...noop, hook_event_name: "PreToolUse" }, edit);
+				expect(await inspect()).toMatchObject({ unresolvedOperations: 1 });
+				await runHandoff({ ...noop, ...outcome }, edit);
+				expect(await inspect()).toMatchObject({ unresolvedOperations: 0, pin: selected.pin });
+			}
+		}
+
+		await runHandoff({ ...tool, hook_event_name: "PreToolUse" }, edit);
+		writeFileSync(join(destination, "widget.ts"), "export const widget = 2;\n");
+		const post = { ...tool, hook_event_name: "PostToolUse", tool_response: { success: true } };
+		await runHandoff(post, edit);
+		const result = await status();
+		assert.isDefined(result.tasks);
+		let pin = result.tasks[0].pin;
+		expect(pin).not.toBe(selected.pin);
+		expect(openHandoff(consent.taskScope, { home, pin })).toMatchObject({
+			taskId: selected.taskId,
+			sessionRef: binding.sessionRef,
+			checkpoint: { observedChanges: [{ path: "widget.ts", change: "modified" }] },
+		});
+		await runHandoff(post, edit);
+		expect((await inspect())?.pin).toBe(pin);
+		// A distinct verified edit advances the same original writer again.
+		const nextCall = { ...tool, tool_use_id: "another-fictional-edit" };
+		await runHandoff({ ...nextCall, hook_event_name: "PreToolUse" }, edit);
+		writeFileSync(join(destination, "widget.ts"), "export const widget = 3;\n");
+		await runHandoff({ ...post, ...nextCall }, edit);
+		const advanced = (await inspect())?.pin;
+		assert.isDefined(advanced);
+		expect(advanced).not.toBe(pin);
+		expect(openHandoff(consent.taskScope, { home, pin: advanced })).toMatchObject({
+			taskId: selected.taskId,
+			sessionRef: binding.sessionRef,
+		});
+		pin = advanced;
+		expect(
+			JSON.parse(
+				(await runHandoff(prompt, { ...hook, scope: scope(root), checkout: source })) ?? "null",
+			)?.status,
+		).toBe("unavailable");
+		for (const task of tasks.filter((t) => t !== selected))
+			expect(openHandoff(consent.taskScope, { home, pin: task.pin })).toMatchObject({
+				taskId: task.taskId,
+				currentPin: task.pin,
+			});
+		expect(git("-C", root, "status", "--porcelain").trim()).toBe(isBatch ? "?? marker.txt" : "");
+		expect(git("-C", destination, "status", "--porcelain")).toContain("widget.ts");
+		if (scenario === "ambiguous") {
+			const last = { ...tool, tool_use_id: "partial-write" };
+			await runHandoff({ ...last, hook_event_name: "PreToolUse" }, edit);
+			writeFileSync(join(destination, "widget.ts"), "export const widget = 4;\n");
+			await runHandoff({ ...last, hook_event_name: "PostToolUseFailure" }, edit);
+			expect(await inspect()).toMatchObject({
+				pin,
+				unresolvedOperations: 1,
+				writerReleased: false,
+			});
+		}
+		await runHandoff({ hook_event_name: "Interrupt" }, hook);
+		if (isBatch) {
+			controller.abort();
+			await child;
+			if (scenario.startsWith("batch retry commit"))
+				commitWidget(destination, "Fictional first attempt");
+			const reviewedHead = git("-C", destination, "rev-parse", "HEAD").trim();
+			const reconnect = await batchCall("start");
+			expect(reconnect).toMatchObject({
+				paused: false,
+				tasks: [{ pin, opened: true, exited: true, writerReleased: false }],
+			});
+			expect(launches).toHaveLength(1);
+			const snapshot = reconnect.tasks?.[0].snapshot;
+			assert.isDefined(snapshot);
+			const fields = { pin, snapshot };
+			const review = {
+				...fields,
+				check: "Inspected widget and ran the fictional widget tests",
+				verdict: scenario.startsWith("batch retry") ? ("retry" as const) : ("pass" as const),
+			};
+			expect((await batchCall("finish", fields)).status).not.toBe("ok");
+			const widget = join(destination, "widget.ts");
+			const bytes = readFileSync(widget);
+			writeFileSync(widget, "stale");
+			expect((await batchCall("review", review)).status).not.toBe("ok");
+			writeFileSync(widget, bytes);
+			expect((await batchCall("review", review)).status).toBe("ok");
+			if (scenario.startsWith("batch retry")) {
+				expect((await batchCall("finish", fields)).status).not.toBe("ok");
+				expect(await batchCall("continue", fields)).toMatchObject({
+					status: "ok",
+					tasks: [{ pin, phase: "reserved", destination, opened: false }],
+				});
+				expect(launches).toHaveLength(2);
+				expect(new Set(launches).size).toBe(2);
+				expect(readFileSync(widget)).toEqual(bytes);
+				if (scenario.startsWith("batch retry commit")) expect(reviewedHead).not.toBe(head);
+				const second = nativeWorker();
+				const nextBinding = conversationMemoryBinding("codex", second.thread);
+				assert.isDefined(nextBinding);
+				const retryController = new AbortController();
+				const retryChild = superviseHandoffWorker(
+					launch,
+					second.supervisor,
+					retryController.signal,
+				);
+				const resumed = {
+					...hook,
+					binding: nextBinding,
+					deadline: performance.now() + 15000,
+					analysis: {
+						...hook.analysis,
+						readHandoffCheckout: (checkout: typeof target) => ({
+							...hook.analysis.readHandoffCheckout(checkout),
+							head: git("-C", checkout.root, "rev-parse", "HEAD").trim(),
+						}),
+					},
+				};
+				try {
+					await vi.waitFor(
+						async () => {
+							const packet = await runHandoff(
+								{ ...prompt, prompt: "Pharaoh handoff resume " + pin },
+								resumed,
+							);
+							expect(JSON.parse(packet ?? "null")).toMatchObject({
+								status: "available",
+								taskId: selected.taskId,
+								pin,
+								checkpoint: { observedChanges: [{ path: "widget.ts", change: "modified" }] },
+							});
+						},
+						{ timeout: 5000, interval: 30 },
+					);
+					expect(await inspect()).toMatchObject({ pin, opened: true, exited: false });
+					expect(git("-C", root, "rev-parse", "HEAD").trim()).toBe(head);
+					expect(git("-C", destination, "rev-parse", "HEAD").trim()).toBe(reviewedHead);
+					expect(readFileSync(widget)).toEqual(bytes);
+				} finally {
+					retryController.abort();
+					await retryChild;
+				}
+				return;
+			}
+			writeFileSync(widget, "second mutation");
+			expect((await batchCall("finish", fields)).status).not.toBe("ok");
+			writeFileSync(widget, bytes);
+			expect((await batchCall("review", review)).status).toBe("ok");
+			session.reconcile = async () => {
+				throw new Error("acknowledgment lost");
+			};
+			expect(await batchCall("finish", fields)).toMatchObject({
+				status: "ok",
+				complete: false,
+				syncPending: true,
+				tasks: [{ writerReleased: true }],
+			});
+			session.reconcile = async () => false;
+			expect(await batchCall("wait")).toMatchObject({ complete: false, syncPending: true });
+			session.reconcile = async () => true;
+			expect(await batchCall("wait")).toMatchObject({ complete: true, syncPending: false });
+			expect(await batchCall("finish", fields)).toMatchObject({ complete: true });
+			expect(launches).toHaveLength(1);
+			const another = saveWidget(
+				consent.taskScope,
+				"Second fictional change",
+				"e".repeat(64),
+				"claude-code",
+				"7".repeat(64),
+			);
+			const fresh = await issueHandoffBatch(session, nativeSessionRef, 1);
+			assert.isDefined(fresh.grant);
+			expect(fresh.grant).not.toBe(token);
+			expect(await batchCall("start")).toMatchObject({ complete: true, runId: request.runId });
+			token = fresh.grant;
+			allowExtra = true;
+			const next = await batchCall("start");
+			expect(next).toMatchObject({
+				status: "ok",
+				complete: false,
+				tasks: [{ pin: another.pin, destination: unregistered }],
+			});
+			expect(next.runId).not.toBe(request.runId);
+			const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
+			const { claimHandoffWorker, recordHandoffSupervisorFailure } = await import(
+				"../runtime/handoff-manager.mjs"
+			);
+			for (let attempt = 0; attempt < 3; attempt++) {
+				withHandoffManagerState(consent.taskScope, session, true, (state, catalog) => {
+					expect(claimHandoffWorker(state, catalog, launch)).toBeDefined();
+					recordHandoffSupervisorFailure(state, catalog, launch);
+				});
+				const observed = await batchCall("wait");
+				if (attempt === 2)
+					expect(observed).toMatchObject({
+						status: "blocked",
+						complete: false,
+						message: expect.stringMatching(/registration/i),
+						tasks: [
+							{
+								terminal: true,
+								writerReleased: true,
+								phase: "cancelled",
+								failure: "startup_retries_exhausted",
+							},
+						],
+					});
+				else expect(observed.tasks?.[0].phase).toBe("reserved");
+			}
+			expect(await batchCall("wait")).toMatchObject({ status: "blocked", complete: false });
+			expect(launches).toHaveLength(4);
+			return;
+		}
+		expect(await status()).toMatchObject({
+			paused: true,
+			tasks: [
+				{ failure: "native_interruption" },
+				...(waiting ? [{ phase: "reserved", writerReleased: false }] : []),
+			],
+		});
+		controller.abort();
+		await child;
+		expect(
+			(await runInstalledHandoffManager({ action: "handback", runId: request.runId, pin }, deps))
+				.status,
+		).not.toBe("ok");
+		if (action === "finish") {
+			if (scenario === "unverified edit")
+				writeFileSync(join(destination, "widget.ts"), "export const widget = 99;\n");
+			commitWidget(destination, "fictional observed edit");
+		}
+		expect(
+			(await runInstalledHandoffManager({ action: "review", runId: request.runId, pin }, deps))
+				.status,
+		).toBe("ok");
+
+		if (scenario === "ambiguous") {
+			const confirm = { action: "handback", runId: request.runId, pin } as const;
+			expect(
+				(await runInstalledHandoffManager({ ...confirm, action: "finish" }, deps)).status,
+			).not.toBe("ok");
+			writeFileSync(join(destination, "widget.ts"), "export const widget = 5;\n");
+			expect((await runInstalledHandoffManager(confirm, deps)).status).not.toBe("ok");
+			expect(await inspect()).toMatchObject({
+				pin,
+				unresolvedOperations: 1,
+				writerReleased: false,
+			});
+			const reviewed = await runInstalledHandoffManager({ ...confirm, action: "review" }, deps);
+			expect(reviewed.message).toContain("widget.ts");
+		}
+		renameSync(destination, destination + "-original");
+		mkdirSync(destination);
+		try {
+			expect(
+				await runInstalledHandoffManager({ action, runId: request.runId, pin }, deps),
+			).toMatchObject({ status: "blocked" });
+		} finally {
+			rmSync(destination, { recursive: true });
+			renameSync(destination + "-original", destination);
+		}
+		const outcome =
+			action === "handback"
+				? { phase: "returned", pin, unresolvedOperations: 0 }
+				: {
+						phase: "awaiting_result",
+						pin,
+						external:
+							scenario === "unverified edit"
+								? { stage: "finished" }
+								: {
+										stage: "local_commit",
+										reference: git("-C", destination, "rev-parse", "HEAD").trim(),
+									},
+					};
+		for (const command of [action, action, "status"] as const) {
+			expect(
+				await runInstalledHandoffManager(
+					command === "status"
+						? { action: command, runId: request.runId }
+						: { action: command, runId: request.runId, pin },
+					deps,
+				),
+			).toMatchObject({
+				tasks: [outcome, ...(waiting ? [{ phase: "reserved", writerReleased: false }] : [])],
+			});
+		}
+		if (action === "finish") {
+			const detail = await runHandoffTasks({ action: "detail", pins: [pin] }, { access });
+			assert.isDefined(detail.tasks);
+			expect(detail.tasks).toMatchObject([
+				{ state: "finished", groupId: expect.stringMatching(/^[\w-]{32}$/) },
+			]);
+			if (scenario === "unverified edit") expect(detail.tasks[0].result).toBeUndefined();
+			else expect(detail.tasks[0].result).toMatchObject({ stage: "local_commit" });
+			for (const selection of [
+				{ selectionMode: "all" as const },
+				{ selectionMode: "selected" as const, pins: [pin] },
+			]) {
+				const scoped = await runInstalledHandoffManager(
+					{ action: "status", runId: request.runId, ...selection },
+					deps,
+				);
+				expect(scoped.tasks?.map((row) => row.taskId)).toEqual([
+					selected.taskId,
+					...(waiting && selection.selectionMode === "all" ? [tasks[1].taskId] : []),
+				]);
+			}
+			expect(
+				(
+					await runInstalledHandoffManager(
+						{
+							action: "status",
+							runId: request.runId,
+							selectionMode: "selected",
+							pins: [tasks[9].pin],
+						},
+						deps,
+					)
+				).status,
+			).toBe("unavailable");
+		}
+		if (waiting) {
+			expect(launches).toHaveLength(1);
+			const recovery = await runInstalledHandoffManager(
+				{ action: "recover", runId: request.runId },
+				deps,
+			);
+			expect(recovery).toMatchObject({
+				paused: false,
+				tasks: [outcome, { taskId: tasks[1].taskId, unresolvedDependencies: [] }],
+			});
+			expect(launches).toHaveLength(2);
+			expect(launches[1]).not.toBe(launches[0]);
+			const marker = join(home, "dependent-request.json");
+			writeFileSync(
+				executable,
+				`#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)));console.log(JSON.stringify({type:"thread.started",thread_id:${JSON.stringify(randomUUID())}}));setTimeout(()=>{},750);`,
+				{ mode: 0o700 },
+			);
+			const successor = supervisorFor(launches[1], async () => {});
+			await superviseHandoffWorker(launches[1], successor, new AbortController().signal);
+			expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual([
+				"exec",
+				"--json",
+				"Pharaoh handoff resume " + tasks[1].pin,
+			]);
+		}
+		if (scenario === "handback") {
+			const currentList = await runHandoffTasks({ action: "list" }, { access });
+			assert.isDefined(currentList.version);
+			const tree = { ...prepare, version: currentList.version, parents: [{ child: 2, parent: 1 }] };
+			const preparedTree = await runInstalledHandoffManager(tree, deps);
+			assert.isDefined(preparedTree.runId);
+			expect(preparedTree.message).toContain("child of selection 1");
+			const assigned = await runInstalledHandoffManager(
+				{ action: "start", runId: preparedTree.runId },
+				deps,
+			);
+			assert.isDefined(assigned.tasks);
+			expect(assigned.tasks).toMatchObject([
+				{ taskId: tasks[1].taskId, groupId: expect.stringMatching(/^[\w-]{32}$/) },
+				{ taskId: tasks[2].taskId, parentId: tasks[1].taskId, groupId: assigned.tasks[0].groupId },
+			]);
+			const subtree = await runHandoffTasks({ action: "detail", branch: tasks[1].pin }, { access });
+			assert.isDefined(subtree.tasks);
+			expect(subtree.tasks.map((row) => row.taskId)).toEqual([tasks[1].taskId, tasks[2].taskId]);
+			const interrupted = await runHandoffTasks({ action: "detail", pins: [pin] }, { access });
+			assert.isDefined(interrupted.tasks);
+			expect(interrupted.tasks[0].interruptionId).toMatch(/^[\w-]{32}$/);
+			expect(subtree.tasks.every((row: { interruptionId?: string }) => !row.interruptionId)).toBe(
+				true,
+			);
+		}
+	} finally {
+		controller.abort();
+		await child;
+	}
+});
+
+it("routes sixteen native prepare selections to the terminal before any checkout effects", async () => {
+	const { ask, requests, move, options, catalog } = await savedCatalogFixture();
+	const consent = await handoffMoveConsent(move);
+	assert.isDefined(consent);
+	for (let n = 1; n < 16; n++) {
+		const sessionRef = createHash("sha256")
+			.update("made-up task " + n)
+			.digest("hex");
+		expect(
+			saveHandoff(
+				consent.taskScope,
+				{ sessionRef, cursor: 0, checkpoint: { madeUp: n } },
+				{ home: move.home },
+			).status,
+		).toBe("saved");
+	}
+	const { version, tasks } = await ask("tasks");
+	const pins = tasks.map((row: { pin: string }) => row.pin);
+	expect(pins).toHaveLength(16);
+	const prepare = `prepare claude-code ${version} ${pins.join(" ")} --parent 16 2 --after-commit 3 2`;
+	const before = catalog();
+	requests.mockClear().mockImplementation(async () => {
+		await delay(250);
+		return authority;
+	});
+	options.deadline = performance.now() + 8400;
+	const result = await ask("manager " + prepare);
+	expect(result.status).toBe("terminal_required");
+	expect(result.message.split("\n").at(-1)).toBe(
+		"pharaoh-mcp handoff manager --client codex " + prepare,
+	);
+	expect(requests).toHaveBeenCalledTimes(2);
+	expect(performance.now()).toBeLessThan(options.deadline);
+	expect(catalog()).toEqual(before);
+	expect(existsSync(join(move.home, ".pharaoh", "worktrees"))).toBe(false);
+	requests.mockResolvedValueOnce(authority).mockResolvedValueOnce({ ...authority, canOpen: false });
+	expect(await ask("manager " + prepare)).toEqual({ status: "denied" });
+	requests.mockResolvedValue(authority);
+	const launcher = join(move.home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
+	const input = {
+		hook_event_name: "UserPromptSubmit",
+		prompt: "Pharaoh handoff manager " + prepare,
+	};
+	const installed = await runHandoff(input, { ...options, entry: launcher });
+	assert.isDefined(installed);
+	expect(JSON.parse(installed).message.split("\n").at(-1)).toBe(
+		'node "$HOME/.pharaoh/runtimes/mcp/launcher-v1.mjs" handoff manager --client codex ' + prepare,
+	);
+	expect(
+		await runHandoff(
+			{
+				hook_event_name: "UserPromptSubmit",
+				agent_id: "child",
+				prompt: "Pharaoh handoff manager " + prepare,
+			},
+			options,
+		),
+	).toBeUndefined();
+}, 15000);

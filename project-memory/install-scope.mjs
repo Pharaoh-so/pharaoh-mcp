@@ -11,8 +11,9 @@ import {
 	realpathSync,
 	writeFileSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import paths, { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { git } from "./local.mjs";
+
 export { memoryActivePath } from "./client-settings.mjs";
 
 let processScope;
@@ -56,7 +57,9 @@ export function memoryScopeMatches(cwd, scope = processScope) {
 	}
 }
 
-function scopeGit(root, ...args) {
+function scopeGitRaw(root, deadline, ...args) {
+	const timeout = Math.min(2_000, Math.floor(deadline - performance.now()));
+	if (timeout < 1) throw new Error("Git checkout verification timed out.");
 	return execFileSync(
 		"git",
 		[
@@ -79,11 +82,112 @@ function scopeGit(root, ...args) {
 				GIT_ALLOW_PROTOCOL: "",
 			},
 			encoding: "utf8",
-			timeout: 2_000,
-			maxBuffer: 16_384,
+			timeout,
+			killSignal: "SIGKILL",
+			maxBuffer: args[0] === "worktree" ? 262_144 : 16_384,
 			stdio: ["ignore", "pipe", "ignore"],
 		},
-	).trim();
+	);
+}
+
+function scopeGit(root, ...args) {
+	return scopeGitRaw(root, Infinity, ...args).trim();
+}
+
+function directoryIdentity(path) {
+	const stat = lstatSync(path, { bigint: true });
+	if (!stat.isDirectory()) throw new Error("Invalid Git checkout directory.");
+	return `${stat.dev} ${stat.ino}`;
+}
+
+function checkoutLayout(cwd, deadline) {
+	const paths = scopeGitRaw(
+		cwd,
+		deadline,
+		"rev-parse",
+		"--path-format=absolute",
+		"--show-toplevel",
+		"--absolute-git-dir",
+		"--git-common-dir",
+	)
+		.replace(/\n$/, "")
+		.split("\n");
+	if (paths.length !== 3 || paths.some((path) => !isAbsolute(path) || /[\r\ufffd]/.test(path)))
+		throw new Error("Git did not identify one checkout.");
+	const [root, git, common] = paths.map((path) => realpathSync(path));
+	const location = relative(root, realpathSync(cwd));
+	if (location === ".." || location.startsWith(`..${sep}`) || isAbsolute(location))
+		throw new Error("Git checkout does not contain the working directory.");
+	const marker = lstatSync(join(root, ".git"));
+	if (!marker.isDirectory() && !marker.isFile()) throw new Error("Invalid Git checkout marker.");
+	const directories = [root, git, common];
+	const identities = directories.map(directoryIdentity);
+	const id = createHash("sha256")
+		.update(JSON.stringify([...directories, ...identities]))
+		.digest("hex");
+	return { root, git, common, id };
+}
+
+/** Git for Windows emits forward slashes even when Node uses native separators. */
+export function worktreeRoots(raw, platform = paths) {
+	if (!raw.endsWith("\0\0")) throw new Error("Incomplete Git worktree list.");
+	let bare = false;
+	const roots = raw
+		.slice(0, -2)
+		.split("\0\0")
+		.map((record, index) => {
+			const [field, ...attributes] = record.split("\0");
+			const path = field.slice("worktree ".length);
+			const native = platform.normalize(path);
+			if (
+				!field.startsWith("worktree ") ||
+				!platform.isAbsolute(path) ||
+				native !== path.replaceAll("/", platform.sep)
+			)
+				throw new Error("Invalid Git worktree list.");
+			if (attributes.includes("bare")) {
+				if (index !== 0) throw new Error("Invalid bare worktree.");
+				bare = true;
+			}
+			return native;
+		});
+	return { roots, bare };
+}
+
+/** Claude looks up a linked checkout at its main checkout's project key. */
+export function installCheckout(cwd, deadline = performance.now() + 2_000) {
+	const selected = checkoutLayout(cwd, deadline);
+	const raw = scopeGitRaw(selected.root, deadline, "worktree", "list", "--porcelain", "-z");
+	const { roots, bare } = worktreeRoots(raw);
+	const { root, common, git, id } = selected;
+	// With --separate-git-dir, Git may list the metadata directory itself as the
+	// first worktree. Only the ordinary checkout can prove that mapping directly.
+	if (git === common && (roots[0] === common || join(roots[0], ".git") === common)) roots[0] = root;
+	if (!roots.includes(root) || new Set(roots).size !== roots.length)
+		throw new Error("Ambiguous Git worktree membership.");
+	if (bare) {
+		// A bare common directory is a discovery key only. It cannot pass checkoutLayout.
+		if (
+			roots[0] !== common ||
+			root === common ||
+			dirname(git) !== join(common, "worktrees") ||
+			scopeGitRaw(common, deadline, "rev-parse", "--is-bare-repository").trim() !== "true"
+		)
+			throw new Error("Invalid bare worktree parent.");
+		const mainId = createHash("sha256")
+			.update(JSON.stringify(["bare", common, directoryIdentity(common)]))
+			.digest("hex");
+		return { root, id, main: common, mainId };
+	}
+	const main = roots[0] === root ? selected : checkoutLayout(roots[0], deadline);
+	if (
+		main.root !== roots[0] ||
+		main.common !== common ||
+		main.git !== common ||
+		(root !== main.root && dirname(git) !== join(common, "worktrees"))
+	)
+		throw new Error("Git worktrees do not share a main checkout.");
+	return { root, id, main: main.root, mainId: main.id };
 }
 
 /**

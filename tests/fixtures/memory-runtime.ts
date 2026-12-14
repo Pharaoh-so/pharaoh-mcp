@@ -54,7 +54,7 @@ export function handoffFixtureAnalyzer() {
 	return { analyzer, proxyRoot };
 }
 
-function buildHookHost(home: string) {
+export function buildHookHost(home: string) {
 	const source = fileURLToPath(new URL("../../", import.meta.url));
 	const installed = join(home, "hook-fixture");
 	const dist = join(installed, "dist");

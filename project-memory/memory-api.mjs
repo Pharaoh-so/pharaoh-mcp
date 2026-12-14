@@ -1,6 +1,13 @@
 import { basename, dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { diagnosticEventForEgress, memoryEgressDecision, REPO } from "./local.mjs";
+import { memoryClientRoot } from "./client-settings.mjs";
+import {
+	diagnosticEventForEgress,
+	memoryEgressDecision,
+	REPO,
+	updateLocalState,
+} from "./local.mjs";
 
 export const PROJECT_MEMORY_ORIGIN = "https://mcp.pharaoh.so";
 const READY_TIMEOUT_MS = 1_200;
@@ -147,6 +154,9 @@ export async function requestHandoffAuthority(
 		fetcher = pharaohFetch,
 		timeoutMs = REQUEST_TIMEOUT_MS,
 		background,
+		home,
+		canSend,
+		rateClock,
 	} = {},
 ) {
 	const origin = authenticatedHandoffOrigin(repo, credentials, server);
@@ -159,6 +169,7 @@ export async function requestHandoffAuthority(
 		timeoutMs,
 		origin,
 		background,
+		{ home, canSend, rateClock },
 	);
 	if (!response.ok) throw await refusal(response, operation);
 	const result = await responseJson(response).catch(() => null);
@@ -219,6 +230,8 @@ async function requestHandoffMetadata(
 		timeoutMs = READY_TIMEOUT_MS,
 		canSend,
 		background,
+		home,
+		rateClock,
 	} = {},
 ) {
 	const scope = handoffScope(authority);
@@ -236,6 +249,7 @@ async function requestHandoffMetadata(
 		timeoutMs,
 		origin,
 		background,
+		{ home, canSend, rateClock },
 	);
 	if (!response.ok) throw await refusal(response, operation);
 	return responseJson(response);
@@ -454,6 +468,40 @@ function diagnosticsForEgress(payload, privacy) {
 	return events.length ? { ...payload, events } : null;
 }
 
+// Hooks, supervisors and foreground commands run in separate processes. Count
+// real HTTP sends under a short installation lock, including repeated access
+// checks and mirror retries. Store only timestamps, never repo or account data.
+// Host limits per minute are 120 / 60 (address, all / background) and
+// 100 / 50 (tenant). Leave headroom and protect the last 12 explicit requests.
+const WINDOW_MS = 60_000;
+function handoffDelay({ home, rateClock }, background) {
+	const now = rateClock?.() ?? Date.now();
+	return updateLocalState(memoryClientRoot(home), "request-window.json", (before) => {
+		const recent = (values = []) => values.filter((at) => at > now - WINDOW_MS);
+		const all = recent(before?.all);
+		const automatic = recent(before?.automatic);
+		const state = { all, automatic };
+		const next = (calls, max) =>
+			calls.length < max ? 0 : calls[calls.length - max] + WINDOW_MS - now;
+		const wait = Math.max(next(all, background ? 84 : 96), background ? next(automatic, 48) : 0);
+		if (!wait) {
+			all.push(now);
+			if (background) automatic.push(now);
+		}
+		return { state, context: wait };
+	});
+}
+
+async function paceHandoff(pacing, background, deadline, wait) {
+	for (let attempt = 0; wait; attempt++) {
+		if (attempt >= 4 || performance.now() + wait >= deadline)
+			throw Object.assign(new PilotError(REFUSALS.get(429)[0], true, 429), { retryAfterMs: wait });
+		await delay(wait);
+		if (performance.now() >= deadline) throw new PilotError(UNAVAILABLE);
+		wait = handoffDelay(pacing, background) ?? 15;
+	}
+}
+
 async function send(
 	fetcher,
 	operation,
@@ -462,7 +510,20 @@ async function send(
 	timeoutMs,
 	origin = PROJECT_MEMORY_ORIGIN,
 	background = false,
+	pacing,
 ) {
+	let remaining = Math.min(REQUEST_TIMEOUT_MS, Math.max(1, timeoutMs));
+	if (pacing?.home) {
+		const deadline = performance.now() + remaining;
+		const wait = handoffDelay(pacing, background) ?? 15;
+		if (wait) {
+			await paceHandoff(pacing, background, deadline, wait);
+			if (pacing.canSend && !pacing.canSend())
+				throw new PilotError("Handoff no longer has a current scope.", true);
+		}
+		remaining = Math.floor(deadline - performance.now());
+		if (remaining < 1) throw new PilotError(UNAVAILABLE);
+	}
 	try {
 		return await fetcher(`${origin}/api/project-memory/${operation}`, {
 			method: "POST",
@@ -473,7 +534,7 @@ async function send(
 				...(background === true && { "X-Pharaoh-Handoff-Priority": "background" }),
 			},
 			body: JSON.stringify(payload),
-			signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, Math.max(1, timeoutMs))),
+			signal: AbortSignal.timeout(remaining),
 		});
 	} catch {
 		throw new PilotError(
@@ -485,6 +546,28 @@ async function send(
 }
 
 async function refusal(response, operation) {
+	if (operation === "handoff/mirror" && response.status === 409) {
+		const body = await responseJson(response).catch(() => null);
+		const error = new PilotError(UNAVAILABLE, true, 409);
+		// No server text crosses into task results. Only a confirmed sequence
+		// conflict authorizes a client to advance the exact current manifest.
+		if (body?.error === "full" || body?.error === "conflict") error.mirrorFailure = body.error;
+		return error;
+	}
+	if (operation.startsWith("handoff/") && (response.status === 429 || response.status >= 500)) {
+		await response.body?.cancel();
+		const error = new PilotError(
+			REFUSALS.get(response.status)?.[0] ?? UNAVAILABLE,
+			response.status === 429,
+			response.status,
+		);
+		const delay = response.headers.get("retry-after");
+		if (delay) {
+			const ms = /^\d+$/.test(delay) ? Number(delay) * 1000 : Date.parse(delay) - Date.now();
+			if (Number.isSafeInteger(ms) && ms >= 0) error.retryAfterMs = ms;
+		}
+		return error;
+	}
 	if (response.status === 403) {
 		// The repo's plan keeps memories without giving them back: show Pharaoh's one line.
 		const body = await responseJson(response).catch(() => null);

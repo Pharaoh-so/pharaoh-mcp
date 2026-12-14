@@ -89,11 +89,11 @@ const HANDOFF_HOOK_SECONDS = 9;
 const RESUME_HOOK_SECONDS = 20;
 
 // Absolute process deadlines leave time for the native client to receive the
-// result. Only an explicit resume may spend extra time analyzing saved work.
-export function handoffDeadline(input) {
+// result. Explicit resumes and managed takeover requests can spend more time checking saved work.
+export function handoffDeadline(input, batch = false) {
 	return input.hook_event_name === "UserPromptSubmit" &&
 		typeof input.prompt === "string" &&
-		/^pharaoh handoff resume(?: [\w-]{16,64}){0,2}$/i.test(input.prompt.trim())
+		(batch || /^pharaoh handoff resume(?: [\w-]{16,64}){0,2}$/i.test(input.prompt.trim()))
 		? RESUME_HOOK_SECONDS * 1000 - 1000
 		: HANDOFF_HOOK_SECONDS * 1000 - 600;
 }
@@ -665,7 +665,16 @@ export function repairLocalWorktreeHooks(client, hookPath, options = {}) {
 	const path = runtimeSettingsPath(client, options);
 	const old = readHookSettings(client, path, undefined, true);
 	const expected = expectedWorktreeHandlers(client, hookPath, options);
-	upgradeWorktreeHooks(client, path, old, hookPath, options, expected);
+	upgradeWorktreeHooks(
+		client,
+		path,
+		old,
+		hookPath,
+		options,
+		expected,
+		old.config.hooks,
+		client === "codex",
+	);
 }
 
 function upgradeWorktreeHooks(
@@ -675,12 +684,16 @@ function upgradeWorktreeHooks(
 	hookPath,
 	options,
 	expected,
-	installed = old.config.hooks,
+	installed,
+	preserveTimeouts = false,
 ) {
 	const { config, exists, identity } = old;
-	if (config.disableAllHooks === true) return;
-	const hooks = repairHandoffTimeouts(installed, client, expected);
-	const prompt = factoryGroup(hooks.UserPromptSubmit, expected, undefined, RESUME_HOOK_SECONDS);
+	if (!installed || config.disableAllHooks === true) return;
+	// Codex reviews each occupied slot, including its timeout. Only reinstall migrates it.
+	const hooks = preserveTimeouts ? installed : repairHandoffTimeouts(installed, client, expected);
+	const prompt =
+		factoryGroup(hooks.UserPromptSubmit, expected, undefined, RESUME_HOOK_SECONDS) ??
+		(preserveTimeouts && factoryGroup(hooks.UserPromptSubmit, expected, undefined, 3));
 	if (!prompt || !worktreeRegistered(config, expected, client, options)) {
 		// A customized or partial install can still have untouched slots. Only
 		// migrate those timeouts. Do not add a handler, quota adapter or receipt.
@@ -759,10 +772,21 @@ function registeredWorktreeHandler(config, expected, event, matcher) {
 		.find((entry) => matchesHandler(entry, expected));
 }
 
-function worktreeRegistered(config, expected, client, { event, taskCard }) {
+function worktreeRegistered(config, expected, client, { event, taskCard, managedDestination }) {
 	if (config.disableAllHooks === true) return false;
 	const has = (event, matcher) =>
 		Boolean(registeredWorktreeHandler(config, expected, event, matcher));
+	if (
+		managedDestination &&
+		![
+			["SessionStart"],
+			["SessionEnd"],
+			["PreToolUse", LOCAL_MCP_TOOLS],
+			...(client === "claude-code" ? [["CwdChanged"]] : []),
+			...handoffSlots(client),
+		].every(([event, matcher]) => has(event, matcher))
+	)
+		return false;
 	return (
 		[
 			"UserPromptSubmit",

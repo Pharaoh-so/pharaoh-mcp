@@ -344,3 +344,18 @@ describe("native feed proxy lifecycle", () => {
 		expect(records()).toEqual([]);
 	});
 });
+
+it("binds Handoff only to the initialized Codex checkout and current sign-in, independently of preview", async () => {
+	const value = runtime();
+	value.start();
+	expect(value.codexCheckout()).toBeUndefined();
+	value.connect({ name: "codex-mcp-client", version: "0.177.1" });
+	expect(value.codexCheckout()).toBe(checkout);
+	await saveAuthorizedCredentials(
+		{ ...CREDENTIALS, access_token: "fictional-replacement", refresh_token: "fictional-refresh" },
+		credentialsPath,
+	);
+	expect(value.codexCheckout()).toBeUndefined();
+	value.close();
+	expect(value.codexCheckout()).toBeUndefined();
+});

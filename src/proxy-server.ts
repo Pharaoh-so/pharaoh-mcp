@@ -22,9 +22,11 @@
  *   swaps happen internally via callbacks; the main loop does NOT re-await.
  */
 
-import { lstatSync, realpathSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -55,8 +57,17 @@ import {
 	readFeedRegistration,
 	readFeedSignInGeneration,
 } from "../runtime/feed-identity.mjs";
+import {
+	feedHash,
+	feedLock,
+	privateFeedPath,
+	readFeedJSON,
+	removeFeedFile,
+	retryFeedLock,
+	writeFeedJSON,
+} from "../runtime/feed-io.mjs";
 import { createFeedStore } from "../runtime/feed-store.mjs";
-import { LAUNCHER_NAME, selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
+import { selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { recordRuntimeReceipt, runtimeRequestMetadata } from "../runtime/runtime-client.mjs";
 import { RUNTIME_TOOL_NAMES, sanitizeRuntimeResult } from "../runtime/runtime-native.mjs";
@@ -68,18 +79,20 @@ import {
 	type DownstreamClient,
 } from "./backend.js";
 import { loadBundledCatalog } from "./catalog.js";
-import { verifiedCodingClients } from "./client-install.js";
+import { verifiedCodingClients, verifiedRepairLauncher } from "./client-install.js";
 import { type Credentials, readCredentials } from "./credentials.js";
 import { createGateway, type DeviceFlowGateway } from "./gateway.js";
+import { HandoffConnection, type HandoffHost, reservedHandoff } from "./handoff-tools.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
 import type { InstallScope } from "./install-types.js";
 import { type LocalBlastRuntime, type LocalDelivery, localRefusal } from "./local/contracts.js";
 import { selectBlastRoute } from "./local/dispatch.js";
 import { createLocalBlastRuntime } from "./local/runtime.js";
-import { localHost } from "./local-host.js";
+import { handoffHost, localHost } from "./local-host.js";
 import { NATIVE_SHARE_TOOL, type NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { sameCredentialSnapshot } from "./refresh.js";
+import { resolveLaunchNode } from "./runtime.js";
 import { registerTraceResource } from "./trace-resource.js";
 import { getPackageVersion, launcherInfo } from "./version.js";
 
@@ -100,28 +113,16 @@ function verifiedRepairClients(
 	projectRoot: string,
 	identified?: MemoryHookClient,
 ) {
-	const launcher = launcherInfo();
-	if (!launcher || server !== PROJECT_MEMORY_ORIGIN) return [];
-	const root = join(realpathSync(home), ".pharaoh", "runtimes", "mcp");
-	if (launcher.root !== root || launcher.path !== join(root, LAUNCHER_NAME)) return [];
-	const selected = selectVersion(root, { log: false });
-	if (
-		!selected ||
-		selected.entry !== entry ||
-		selected.version !== launcher.version ||
-		realpathSync(entry) !== entry ||
-		realpathSync(launcher.path) !== launcher.path ||
-		!lstatSync(launcher.path).isFile() ||
-		!stagedReleaseVerified(root, selected.version)
-	)
-		return [];
+	if (server !== PROJECT_MEMORY_ORIGIN) return [];
+	const launcher = verifiedRepairLauncher(home, entry);
+	if (!launcher) return [];
 	const registration = {
 		home,
 		scope,
 		projectRoot,
 		rejectProjectOverrides: true,
 		requireWorktreeHooks: true,
-		requiredProxy: { server, minimumVersion: selected.version },
+		requiredProxy: { server, minimumVersion: launcher.version },
 	};
 	const command = process.execPath;
 	const runningLaunch = { command, args: [launcher.path, ...args] };
@@ -239,6 +240,90 @@ async function repairFeedAccess(
 	);
 }
 
+/** Only a verified repair can ask the prompt to wait. Each proxy retires just its own entry. */
+function signalRepair(
+	home: string,
+	root: string,
+	repo: string,
+	creds: Credentials,
+	deadline: number,
+) {
+	const version = launcherInfo()?.version;
+	if (!version || performance.now() >= deadline) return;
+	const parent = join(home, ".pharaoh");
+	const directory = join(parent, "project-memory-client");
+	const key = [root, repo.toLowerCase(), version, creds.access_token, creds.project_memory];
+	const prefix = `repair-${feedHash(JSON.stringify(key))}`;
+	const name = `${prefix}.json`;
+	const path = join(directory, name);
+	const lock = `${name}.lock`;
+	const generation = randomBytes(32).toString("hex");
+	const expiresAt = Date.now() + Math.floor(deadline - performance.now());
+	const owner = { generation, pid: process.pid, expiresAt };
+	const marker = (id: string) => `${prefix}.${id}.json`;
+	const file = join(directory, marker(generation));
+	const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
+	let rootStat: Stats | undefined;
+	let owned: Stats | undefined;
+	const checkDirectory = () => {
+		privatePath(parent, true);
+		const current = privatePath(directory, true);
+		if (rootStat && !same(rootStat, current)) throw new Error("Memory directory changed.");
+		rootStat = current;
+	};
+	const removeMarker = (target: string, expected: Stats) => {
+		checkDirectory();
+		const current = privateFeedPath(target, false, true);
+		if (current && same(expected, current) && expected.ctimeMs === current.ctimeMs)
+			removeFeedFile(target);
+	};
+	// Only registration and best-effort pruning share a lock. A stale index alone cannot delay a prompt.
+	const updateIndex = (register: boolean) => {
+		checkDirectory();
+		const saved = readFeedJSON(path, 4096);
+		if (!register && (!Array.isArray(saved) || !saved.includes(generation))) return;
+		const ids = Array.isArray(saved) && saved.length <= 32 ? saved : [];
+		const now = Date.now();
+		const remaining = ids.filter((id) => {
+			if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) return false;
+			const target = join(directory, marker(id));
+			const stat = lstatSync(target, { throwIfNoEntry: false });
+			if (!stat?.isFile()) return false;
+			const entry = readFeedJSON(target, 256) as typeof owner | null;
+			if (entry?.generation !== id || !Number.isSafeInteger(entry.expiresAt)) return false;
+			if (entry.expiresAt > now) return entry.expiresAt <= now + 3000;
+			removeMarker(target, stat);
+			return false;
+		});
+		checkDirectory();
+		if (register && remaining.length < 32 && performance.now() < deadline) {
+			if (lstatSync(file, { throwIfNoEntry: false })) return;
+			writeFeedJSON(directory, marker(generation), owner, 256);
+			owned = privatePath(file);
+			remaining.push(generation);
+		}
+		if (remaining.length) writeFeedJSON(directory, name, remaining, 4096);
+		else removeFeedFile(path);
+	};
+	const retire = () => {
+		if (!owned) return;
+		try {
+			removeMarker(file, owned);
+			feedLock(directory, () => updateIndex(false), lock);
+		} catch {
+			// ALLOWED-CATCH: a revoked or expired marker no longer needs cleanup.
+		}
+	};
+	try {
+		checkDirectory();
+		retryFeedLock(directory, () => updateIndex(true), lock, Date.now);
+		return retire;
+	} catch {
+		// ALLOWED-CATCH: optional signaling cannot prevent the verified repair.
+		retire();
+	}
+}
+
 /** One operation per proxy. Superseded requests can neither commit nor permit fresh enrollment. */
 export function managedMemoryRepair(launch: MemoryLaunch) {
 	const { scope, feedClient } = launch;
@@ -250,26 +335,47 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 	let credentials: Credentials | null = null;
 	let identified: MemoryHookClient | undefined;
 	let canEnroll: ((client: string, root?: string) => boolean) | undefined;
+	let endSignal: (() => void) | undefined;
+	const clearSignal = () => {
+		endSignal?.();
+		endSignal = undefined;
+	};
 	return {
 		get credentials() {
 			return credentials;
 		},
-		options: { scope, home, packageRoot },
-		identify(client: MemoryHookClient) {
+		get options() {
+			const launcher = launcherInfo();
+			const codexLaunch =
+				feedClient === "codex" && scope?.kind !== "local" && launcher
+					? {
+							node: resolveLaunchNode(),
+							launcher: launcher.path,
+							entry: launch.entry,
+							selectVersion,
+							stagedReleaseVerified,
+							registered: () => canEnroll?.("codex") === true,
+						}
+					: undefined;
+			return { scope, home, packageRoot, codexLaunch };
+		},
+		identify(client: MemoryHookClient, installing?: Promise<void>) {
 			if (closed || feedClient || identified) return;
 			identified = client;
-			if (credentials) void this.run(credentials);
+			if (credentials) return this.run(credentials, installing);
 		},
 		canEnroll: (client: string, root?: string) => canEnroll?.(client, root) === true,
 		close() {
 			closed = true;
 			canEnroll = undefined;
+			clearSignal();
 		},
-		async run(next: Credentials | null) {
+		async run(next: Credentials | null, installing?: Promise<void>) {
 			if (closed) return false;
 			const operation = ++generation;
 			credentials = next;
 			canEnroll = undefined;
+			clearSignal();
 			if (!next?.access_token) return false;
 			if (!feedClient && !identified) return true; // Wait for the MCP client identity.
 			// A partial hint refresh can change eligibility without rotating either token.
@@ -288,6 +394,10 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 			};
 			const current = () => savedCredentials() !== null;
 			try {
+				if (installing) {
+					await installing;
+					if (!current()) return false;
+				}
 				let projectRoot: string | undefined;
 				const absent = await repairInstalledMemoryRuntimes(next, {
 					scope,
@@ -300,8 +410,11 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 						projectRoot = root;
 						return verifiedRepairClients(launch, home, root, identified);
 					},
-					feedAccess: (repo, deadline) =>
-						repairFeedAccess(next, repo, deadline, { launch, home, projectRoot, current }),
+					feedAccess: (repo, deadline) => {
+						if (projectRoot && current())
+							endSignal = signalRepair(home, projectRoot, repo, next, deadline);
+						return repairFeedAccess(next, repo, deadline, { launch, home, projectRoot, current });
+					},
 				});
 				if (!current()) return false;
 				if (!feedClient) return true;
@@ -316,12 +429,15 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 			} catch {
 				// ALLOWED-CATCH: a failed optional repair leaves local hooks alone and hosted MCP available.
 				return false;
+			} finally {
+				if (operation === generation) clearSignal();
 			}
 		},
 	};
 }
 
 type MemoryRepair = ReturnType<typeof managedMemoryRepair>;
+type InstallSkills = (current: () => boolean) => Promise<void>;
 
 const MEMORY_OPERATIONS = new Map<string, "recall" | "expand" | "capture" | "feedback">([
 	["pharaoh_memory_recall", "recall"],
@@ -353,9 +469,9 @@ const LOCAL_READINESS: Tool = {
 	},
 };
 
-function writeLocalStdioReply(message: JSONRPCMessage): Promise<void> {
+function writeLocalStdioReply(output: Writable, message: JSONRPCMessage): Promise<void> {
 	return new Promise((resolve, reject) => {
-		process.stdout.write(serializeMessage(message), (error) => (error ? reject(error) : resolve()));
+		output.write(serializeMessage(message), (error) => (error ? reject(error) : resolve()));
 	});
 }
 
@@ -418,6 +534,8 @@ function deferHostedBackend(backend: Backend): Backend {
 
 	const deferred: Backend = {
 		name: "sse",
+		matchesCredentials: (credentials) =>
+			!stopped && backend.matchesCredentials?.(credentials) === true,
 		async listTools(options) {
 			try {
 				await ensureStarted();
@@ -490,10 +608,11 @@ function createCatalogDiscovery(
 ) {
 	let generation = 0;
 	let sequence = 0;
+	let first = true;
 	let refresh: AbortController | undefined;
 	let recovered: { tools: Tool[]; id: number; expires: number } | undefined;
 
-	async function discoverTools(signal: AbortSignal): Promise<Tool[]> {
+	async function discoverTools(signal: AbortSignal, localFirst: boolean): Promise<Tool[]> {
 		signal.throwIfAborted();
 		const handoff = recovered;
 		recovered = undefined;
@@ -505,7 +624,13 @@ function createCatalogDiscovery(
 		}
 
 		const owner = generation;
-		const tools = await listWithinDeadline(list, signal, CATALOG_DISCOVERY_MS);
+		// The bundled schema already accepts a local claim. A feed relist
+		// during recovery must not start another foreground hosted request.
+		const immediate = localFirst && (first || refresh !== undefined);
+		first = false;
+		const tools = immediate
+			? undefined
+			: await listWithinDeadline(list, signal, CATALOG_DISCOVERY_MS);
 		signal.throwIfAborted();
 		const bundled = loadBundledCatalog().tools;
 		if (tools && tools !== bundled) return tools;
@@ -580,6 +705,7 @@ function createCatalogDiscovery(
 		discoverTools,
 		reset() {
 			generation++;
+			first = true;
 			recovered = undefined;
 			refresh?.abort();
 			refresh = undefined;
@@ -602,6 +728,14 @@ export class ProxyServer {
 	private downstream: DownstreamClient | null = null;
 	/** The backend sign-in whose memory hint decides startup hooks. */
 	private memoryCredentials: Credentials | null = null;
+	private repairing?: Promise<boolean>;
+	private installing?: Promise<void>;
+	private installDue = false;
+	private idleInstall?: ReturnType<typeof setTimeout>;
+	private startupRequests = new Set<RequestId>();
+	private feedConnected = false;
+	private listedWithoutFeed = false;
+	private pendingSignIn?: Credentials;
 	/** Lines for the user after hooks were turned on, carried by the next answered tool call. */
 	private memoryNotice: string[] = [];
 	private memoryMigrationNoticed = false;
@@ -619,6 +753,7 @@ export class ProxyServer {
 	private transportClosed: Promise<void>;
 	private transportClosedResolve!: () => void;
 	private readonly deferHosted: boolean;
+	private readonly handoff: HandoffConnection;
 
 	constructor(
 		initialBackend: Backend,
@@ -629,6 +764,9 @@ export class ProxyServer {
 		private readonly nativeFeed?: NativeFeedRuntime,
 		private readonly designServer = "https://mcp.pharaoh.so",
 		private readonly memoryRepair?: MemoryRepair,
+		handoff?: HandoffHost,
+		credentials?: Credentials,
+		private readonly startup?: { credentials: Credentials; install: InstallSkills },
 	) {
 		this.deferHosted =
 			localBlast?.invocation.kind === "checkout" || localBlast?.canDeferHostedStartup?.() === true;
@@ -647,15 +785,16 @@ export class ProxyServer {
 		this.transportClosed = new Promise<void>((resolve) => {
 			this.transportClosedResolve = resolve;
 		});
+		this.handoff = new HandoffConnection(this.server, () => this.backend, handoff, credentials);
 		this.registerHandlers();
-		registerTraceResource(this.server);
+		registerTraceResource(this.server, () => this.handoff.available());
 		this.server.oninitialized = () => {
-			if (this.clientInitialized) return;
+			if (this.clientInitialized || this.stopping) return;
 			this.clientInitialized = true;
 			if (this.memoryRepair) this.memoryCredentials = this.memoryRepair.credentials;
 			const info = this.server.getClientVersion();
 			this.ensureHooks(info);
-			if (this.managedHookClients)
+			if (!this.startup && this.managedHookClients)
 				this.nativeFeed?.refreshHooks(info, this.managedHookClients, this.installScope);
 			const downstream: DownstreamClient = {
 				client: { name: info?.name, version: info?.version },
@@ -666,7 +805,7 @@ export class ProxyServer {
 			this.downstream = downstream;
 			if (this.transport instanceof StdioServerTransport) {
 				this.localBlast?.connect?.(info?.name);
-				this.nativeFeed?.connect(info);
+				this.connectFeed();
 			}
 			this.clientCapabilities = this.server.getClientCapabilities() ?? {};
 			const next = this.backend.withClientCapabilities?.(this.clientCapabilities) ?? this.backend;
@@ -679,7 +818,7 @@ export class ProxyServer {
 			}
 			// Warm startup happens before the frontend initializes. Replace that
 			// conservative connection only when real UI support is negotiated.
-			this.capabilityUpdate = this.setBackend(next).catch((error) => {
+			this.capabilityUpdate = this.replaceBackend(next, true).catch((error) => {
 				if (error instanceof TokenExpiredError || error instanceof TenantSuspendedError)
 					throw error;
 				// UI negotiation is optional: keep the already-started plain-text
@@ -729,12 +868,20 @@ export class ProxyServer {
 	private registerHandlers(): void {
 		this.server.setRequestHandler(ListToolsRequestSchema, async (_req, extra) => {
 			extra.signal.throwIfAborted();
+			this.trackStartupReply(extra.requestId, extra.signal);
 			const catalog =
 				this.backend.name === "auth-required"
 					? await this.backend.listTools({ signal: extra.signal })
-					: await this.catalogDiscovery.discoverTools(extra.signal);
+					: await this.catalogDiscovery.discoverTools(
+							extra.signal,
+							!!this.startup &&
+								nativeMemoryClient(this.downstream?.client) === "codex" &&
+								this.localBlast?.canCheckReadiness?.() === true,
+						);
 			// Only the installed transport can read a checkout. Drop any legacy hosted placeholder.
-			const tools = catalog.filter((tool) => tool.name !== "design_context");
+			const tools = catalog.filter(
+				(tool) => tool.name !== "design_context" && !reservedHandoff(tool.name),
+			);
 			const { DESIGN_CONTEXT_TOOL, localDesignCheckout } = await import("./design-evaluate.js");
 			try {
 				const { checkout } = localDesignCheckout();
@@ -744,14 +891,20 @@ export class ProxyServer {
 				// ALLOWED-CATCH: absence of a verified checkout removes this optional local capability.
 			}
 			if (this.nativeFeed?.available()) tools.push(NATIVE_SHARE_TOOL);
+			else if (this.startup && this.nativeFeed) this.listedWithoutFeed = true;
+			tools.push(...(await this.handoff.tools(extra.signal)));
 			return {
 				tools: this.localBlast?.canCheckReadiness?.() ? [...tools, LOCAL_READINESS] : tools,
 			};
 		});
 		this.server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
 			extra.signal.throwIfAborted();
+			this.trackStartupReply(extra.requestId, extra.signal);
 			const { name } = req.params;
 			let args = req.params.arguments ?? {};
+			// Never submit private operations to hosted handlers or their sign-in replay.
+			if (reservedHandoff(name) || Object.hasOwn(args, "handoff"))
+				return this.handoff.call(name, args, extra.signal, req.params._meta?.threadId);
 			if (name === "design_context") {
 				const { agentDesignContext, localDesignCheckout, readDesignContext } = await import(
 					"./design-evaluate.js"
@@ -911,9 +1064,79 @@ export class ProxyServer {
 	 * memory-hint.ts stored a newer hint. Installs for an already-identified client.
 	 */
 	async setMemoryCredentials(creds: Credentials | null): Promise<void> {
+		if (this.stopping) return;
 		this.memoryCredentials = creds;
-		if (this.memoryRepair && !(await this.memoryRepair.run(creds))) return;
+		// A client may have cached the list announced during recovery, before credential handback.
+		const notification =
+			this.handoff.adopt(creds) && this.clientInitialized && this.server.sendToolListChanged();
+		// Claim this generation before awaiting a write that a newer hint could overtake.
+		const repair =
+			this.memoryRepair && this.finishRepair(this.memoryRepair.run(creds, this.installing));
+		if (notification) await notification;
+		if (repair) return repair;
 		if (this.clientInitialized) this.ensureHooks(this.server.getClientVersion());
+	}
+
+	/** Only the latest operation owns enrollment, feed activation and the settings handoff. */
+	private async finishRepair(operation: Promise<boolean>): Promise<void> {
+		this.repairing = operation;
+		const repaired = await operation;
+		if (this.stopping || this.repairing !== operation) return;
+		this.repairing = undefined;
+		if (this.clientInitialized) {
+			if (repaired) this.ensureHooks(this.server.getClientVersion());
+			this.connectFeed();
+		}
+		if (this.installDue) this.installOnce();
+	}
+
+	private connectFeed(): void {
+		const feed = this.nativeFeed;
+		if (!feed || !(this.transport instanceof StdioServerTransport)) return;
+		// A sibling may refresh the memory hint. The feed checks its own sign-in and registration.
+		if (this.startup && this.repairing) return;
+		if (this.feedConnected && !this.pendingSignIn) return;
+		if (this.pendingSignIn && sameCredentialSnapshot(this.memoryCredentials, this.pendingSignIn)) {
+			feed.adoptCredentials(this.pendingSignIn);
+			this.pendingSignIn = undefined;
+		}
+		if (!this.feedConnected) {
+			const info = this.server.getClientVersion();
+			// Feed maintenance edits the same settings snapshot as the signed repair.
+			// Let the repair finish checking that snapshot before starting another writer.
+			if (this.startup && this.managedHookClients)
+				feed.refreshHooks(info, this.managedHookClients, this.installScope);
+			feed.connect(info);
+			this.feedConnected = true;
+		}
+		if (this.listedWithoutFeed && feed.available()) {
+			this.listedWithoutFeed = false;
+			void this.server.sendToolListChanged().catch(() => {
+				// ALLOWED-CATCH: the client can close between activation and notification.
+			});
+		}
+	}
+
+	private trackStartupReply(id: RequestId, signal: AbortSignal): void {
+		if (!this.startup || this.installDue) return;
+		this.startupRequests.add(id);
+		signal.addEventListener("abort", () => this.startupRequests.delete(id), { once: true });
+	}
+
+	/** Claim the writer synchronously. Identity or a new hint can arrive during an import. */
+	private installOnce(): void {
+		const startup = this.startup;
+		if (!startup || this.stopping || this.installing) return;
+		clearTimeout(this.idleInstall);
+		this.startupRequests.clear();
+		this.installDue = true;
+		if (!this.started || this.repairing) return;
+		const current = () => !this.stopping;
+		this.installing = Promise.resolve()
+			.then(() => (current() ? startup.install(current) : undefined))
+			.catch(() => {
+				// ALLOWED-CATCH: optional installation must release queued repair even on failure.
+			});
 	}
 
 	/** Never prompts and never writes to stdout, which carries MCP. */
@@ -941,8 +1164,9 @@ export class ProxyServer {
 		}
 		// The MCP identity can arrive before device sign-in finishes.
 		const repair = this.memoryRepair;
-		if (client) repair?.identify(client);
-		if (!this.memoryCredentials) return;
+		const identified = client && repair?.identify(client, this.installing);
+		if (identified) void this.finishRepair(identified);
+		if (!this.memoryCredentials || this.repairing) return;
 		let lines: string[] = [];
 		try {
 			const onlyIfAbsent =
@@ -995,10 +1219,7 @@ export class ProxyServer {
 		});
 	}
 
-	private wireLocalDelivery(
-		transport: Transport,
-		writeLocal?: (message: JSONRPCMessage) => Promise<void>,
-	): void {
+	private wireLocalDelivery(transport: Transport, output?: Writable): void {
 		const write = transport.send.bind(transport);
 		transport.send = async (message, options) => {
 			const isReply = "result" in message || "error" in message;
@@ -1007,9 +1228,10 @@ export class ProxyServer {
 				typeof id === "string" || typeof id === "number" ? this.takeLocalDelivery(id) : undefined;
 			let written = false;
 			try {
-				if (settle && writeLocal) await writeLocal(message);
+				if (settle && output) await writeLocalStdioReply(output, message);
 				else await write(message, options);
 				written = "result" in message;
+				if (id !== undefined && id !== null && this.startupRequests.delete(id)) this.installOnce();
 			} finally {
 				if (settle) {
 					const completion = settle(written);
@@ -1024,31 +1246,49 @@ export class ProxyServer {
 		};
 	}
 
-	private watchTransport(): void {
+	private closeStartup(): void {
+		if (this.stopping) return;
+		this.stopping = true;
+		this.handoff.adopt();
+		clearTimeout(this.idleInstall);
+		this.startupRequests.clear();
+		this.memoryRepair?.close();
+		this.catalogDiscovery.reset();
+		this.nativeFeed?.close();
+		this.localBlast?.disconnect?.();
+	}
+
+	/** Start the backend before opening stdio to client requests. */
+	async start(): Promise<void> {
+		await this.connectTransport();
+	}
+
+	private async connectTransport(provided?: Transport): Promise<void> {
+		if (this.started) return;
 		// Use the protocol-level hook so the SDK transport chain remains intact.
 		this.server.onclose = () => {
-			this.memoryRepair?.close();
-			this.catalogDiscovery.reset();
-			this.nativeFeed?.close();
-			this.localBlast?.disconnect?.();
+			this.closeStartup();
 			for (const id of this.localDeliveries.keys()) void this.takeLocalDelivery(id)?.(false);
 			this.transportClosedResolve();
 		};
-		this.started = true;
-	}
-
-	/**
-	 * Start the backend (if it has a start hook) and connect stdio. Idempotent.
-	 * Tests inject an alternate transport via startWithTransport().
-	 */
-	async start(): Promise<void> {
-		if (this.started) return;
-		if (this.backend.start) await this.backend.start();
-		this.transport = new StdioServerTransport();
-		this.nativeFeed?.start();
-		this.wireLocalDelivery(this.transport, writeLocalStdioReply);
-		await this.server.connect(this.transport);
-		this.watchTransport();
+		try {
+			if (this.backend.start) await this.backend.start();
+			if (this.stopping) return;
+			this.transport = provided ?? new StdioServerTransport();
+			if (!provided) this.nativeFeed?.start();
+			this.wireLocalDelivery(this.transport, provided ? undefined : process.stdout);
+			await this.server.connect(this.transport);
+			if (this.stopping) return;
+			this.started = true;
+			if (this.startup) {
+				this.idleInstall = setTimeout(() => this.installOnce(), CATALOG_DISCOVERY_MS);
+				this.idleInstall.unref();
+				void this.setMemoryCredentials(this.startup.credentials);
+			}
+		} catch (error) {
+			this.closeStartup();
+			throw error;
+		}
 	}
 
 	/**
@@ -1057,12 +1297,7 @@ export class ProxyServer {
 	 * @returns When the proxy is ready to accept client requests.
 	 */
 	async startWithTransport(transport: Transport): Promise<void> {
-		if (this.started) return;
-		if (this.backend.start) await this.backend.start();
-		this.transport = transport;
-		this.wireLocalDelivery(transport);
-		await this.server.connect(transport);
-		this.watchTransport();
+		await this.connectTransport(transport);
 	}
 
 	/**
@@ -1110,6 +1345,10 @@ export class ProxyServer {
 	 * to whichever backend is current at dispatch time.
 	 */
 	async setBackend(next: Backend): Promise<void> {
+		return this.replaceBackend(next, false);
+	}
+
+	private async replaceBackend(next: Backend, negotiating: boolean): Promise<void> {
 		next = next.withClientCapabilities?.(this.clientCapabilities) ?? next;
 		if (this.deferHosted) next = deferHostedBackend(next);
 		const prev = this.backend;
@@ -1120,12 +1359,14 @@ export class ProxyServer {
 		// race window where an in-flight request could arrive between the
 		// reference swap and a slow SSE handshake.
 		if (next.start) await next.start();
-		if (this.stopping) {
+		if (this.stopping || (negotiating && this.backend !== prev)) {
 			await next.stop?.();
 			return;
 		}
 		if (this.backend !== next) this.catalogDiscovery.reset();
 		this.backend = next;
+		// Only a capability upgrade of this exact session keeps its authenticated binding.
+		if (!negotiating) this.handoff.adopt();
 		// Read the client after start: it may have initialized during the await.
 		if (this.downstream) next.identifyClient?.(this.downstream);
 		this.capabilityUpdate = Promise.resolve();
@@ -1148,10 +1389,7 @@ export class ProxyServer {
 	}
 
 	async stop(): Promise<void> {
-		this.stopping = true;
-		this.catalogDiscovery.reset();
-		this.nativeFeed?.close();
-		this.localBlast?.disconnect?.();
+		this.closeStartup();
 		if (this.backend.stop) {
 			await this.backend.stop().catch((err) => {
 				const msg = err instanceof Error ? err.message : String(err);
@@ -1172,7 +1410,8 @@ export class ProxyServer {
 
 	/** Publish a new feed sign-in only after its authenticated backend has been adopted. */
 	setNativeFeedCredentials(credentials: Credentials): void {
-		this.nativeFeed?.adoptCredentials(credentials);
+		if (this.startup && this.feedConnected) this.pendingSignIn = credentials;
+		else this.nativeFeed?.adoptCredentials(credentials);
 	}
 }
 
@@ -1221,6 +1460,7 @@ export async function startInAuthRequiredMode(
 		opts.nativeFeed,
 		server,
 		opts.memoryRepair,
+		handoffHost(opts.scope, opts.nativeFeed),
 	);
 	await proxy.start();
 	return { proxy, gateway };
@@ -1235,6 +1475,7 @@ export async function startInSseMode(
 	scope?: InstallScope,
 	nativeFeed?: NativeFeedRuntime,
 	memoryRepair?: MemoryRepair,
+	install?: InstallSkills,
 ): Promise<ProxyServer> {
 	const host = localHost(scope);
 	const proxy = new ProxyServer(
@@ -1246,6 +1487,9 @@ export async function startInSseMode(
 		nativeFeed,
 		new URL(creds.sse_url).origin,
 		memoryRepair,
+		handoffHost(scope, nativeFeed),
+		creds,
+		install && { credentials: creds, install },
 	);
 	await proxy.start();
 	return proxy;

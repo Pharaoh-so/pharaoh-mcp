@@ -5,11 +5,18 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import {
 	comparePortableCheckout,
 	decodePortableBrief,
+	decodeProjectMove,
 	encodePortableBrief,
+	encodeProjectMove,
 	newPortableSalt,
 	savedWorkState,
 } from "../project-memory/handoff-portable.mjs";
-import { importHandoff, openHandoff } from "../project-memory/handoff-store.mjs";
+import {
+	importHandoff,
+	openHandoff,
+	recoverHandoffWriter,
+	withHandoffMoveOwnership,
+} from "../project-memory/handoff-store.mjs";
 import { selectMoveFile } from "./handoff-move-file.mjs";
 
 const fields = {
@@ -26,6 +33,20 @@ const warnings = {
 	unknown: "The source checkpoint had insufficient evidence about saved edits.",
 };
 const messages = {
+	"recovery-blocked":
+		"Check the current pin and checkout. Only a stopped chat with no pending edits can release this task.",
+	"recovery-stale": "The task or checkout changed. Review the current pin again.",
+	"proof-unavailable":
+		"Handoff could not verify all tracked and untracked files. Check for links, conflicts, missing files or files over 1 MB.",
+	"edits-mismatch":
+		"Git changes differ. Transfer the staged and saved edits separately, then retry.",
+	"wrong-sender":
+		"The request names a different checkpoint. Create a new request with --from and the current root pin.",
+	"wrong-destination": "Open the checkout that created this request.",
+	"already-parked":
+		"This request already has a parked project. Run pharaoh-mcp handoff project retry with its parked pin and a new filename.",
+	"in-flight": "Finish the running work before moving the project.",
+	stale: "The project changed after review. Start the move again.",
 	"choose-client": "Choose the client for this move with --client codex or --client claude-code.",
 	"terminal-required": "Open a terminal to review the Handoff.",
 	"invalid-brief": "The brief failed its content or format checks.",
@@ -152,6 +173,12 @@ function authorizedSteps(access) {
 function sourceRevision(session, pin) {
 	const selected = openHandoff(session.taskScope, { home: session.home, pin });
 	if (selected.status !== "available") fail(selected.status === "retired" ? "retired" : "missing");
+	requireCurrent(
+		withHandoffMoveOwnership(session.taskScope, pin, () => true, {
+			home: session.home,
+			observed: selected,
+		}),
+	);
 	if (selected.checkpoint.imported) fail("original-required");
 	return selected;
 }
@@ -231,7 +258,14 @@ async function exportMove({ pin, operator, step, select }) {
 	return step((session, _identity, check) => {
 		verifySource(session, check);
 		requireProof(proof);
-		fileAction(() => file.publish(envelope(bytes, proof), proof.expiresAt));
+		requireCurrent(
+			withHandoffMoveOwnership(
+				session.taskScope,
+				pin,
+				() => fileAction(() => file.publish(envelope(bytes, proof), proof.expiresAt)),
+				{ home: session.home, observed: selected },
+			),
+		);
 		return { status: "exported" };
 	});
 }
@@ -317,7 +351,335 @@ async function importMove({ operator, step, select }) {
 	});
 }
 
-export async function runHandoffMove({ operation, pin, path, access, operator }) {
+function projectBytes(message) {
+	try {
+		return encodeProjectMove(message);
+	} catch {
+		fail("invalid-brief");
+	}
+}
+
+function projectEnvelope(bytes, { expiresAt, mac }) {
+	return Buffer.concat([
+		Buffer.from('{"version":2,"move":\n'),
+		bytes,
+		Buffer.from(`,"receipt":${JSON.stringify({ expiresAt, mac })}}\n`),
+	]);
+}
+
+function readProject(file, expected) {
+	const contents = fileAction(() => file.read());
+	let value;
+	try {
+		value = JSON.parse(contents.toString("utf8"));
+	} catch {
+		fail("invalid-brief");
+	}
+	const bytes = projectBytes(value?.move);
+	const receipt = value.receipt;
+	requireProof(receipt);
+	if (value.move.kind !== expected || !contents.equals(projectEnvelope(bytes, receipt)))
+		fail("invalid-brief");
+	return { message: decodeProjectMove(bytes), bytes, digest: hash(bytes), receipt };
+}
+
+function projectMutation(session, input, ...allowed) {
+	const result = session.project(input);
+	if (!allowed.includes(result?.status)) {
+		const status = result?.status;
+		fail(
+			[
+				"limit",
+				"busy",
+				"expired",
+				"missing",
+				"retired",
+				"invalid-brief",
+				"wrong-destination",
+				"wrong-sender",
+				"stale",
+				"in-flight",
+			].includes(status)
+				? status
+				: "unavailable",
+		);
+	}
+	return result;
+}
+
+function checkProjectScope(message, identity) {
+	if (
+		message.githubRepoId !== identity.githubRepoId ||
+		message.repo.toLowerCase() !== identity.repo.toLowerCase()
+	)
+		fail("repo-mismatch");
+	if (message.branch !== identity.branch) fail("branch-mismatch");
+}
+
+function verifyEdits(session, identity, message, operator) {
+	checkProjectScope(message, identity);
+	if (message.head !== identity.head) {
+		report(operator, `Required branch ${JSON.stringify(message.branch)}, commit ${message.head}.`);
+		fail("different-head");
+	}
+	const proof = session.editProof(
+		identity,
+		message.nodes.flatMap((node) => node.refs),
+	);
+	if (!proof) fail("proof-unavailable");
+	if (!isDeepStrictEqual(proof, message.edits)) {
+		const paths = message.edits.changes.map(({ path }) => path);
+		if (paths.length) report(operator, `Required changes in ${JSON.stringify(paths)}.`);
+		fail("edits-mismatch");
+	}
+}
+
+function reportAcceptance(operator, accepted) {
+	const { pin, ref, state } = accepted;
+	requireCurrent(typeof ref === "string" && /^[\w-]{32}$/.test(ref));
+	if (state === "ready") {
+		requireCurrent(typeof pin === "string" && /^[\w-]{32}$/.test(pin));
+		report(operator, `Pharaoh handoff resume ${pin}`);
+	} else {
+		const text = {
+			blocked: "No unfinished task can start yet. Check the blockers.",
+			complete: "All tasks are complete.",
+			retired: "The project was removed.",
+			parked: "The project has moved to another checkout.",
+		};
+		requireCurrent(Object.hasOwn(text, state));
+		report(operator, text[state]);
+	}
+	report(operator, `Project reference ${ref}`);
+	return { status: "imported", ref, state, ...(pin && { pin }) };
+}
+
+async function projectMove({ project, pin, from, path, request, step, operator }) {
+	if (!operator.approveProject) fail("terminal-required");
+	const handles = [];
+	const select = (name, identity) => {
+		const file = fileAction(() => selectMoveFile(name, identity.root, true));
+		handles.push(file);
+		return file;
+	};
+	let packet, file, prepared;
+	const incoming = project === "import";
+	const outgoing = project === "export" || project === "return";
+	const verifyFiles = () => {
+		if (packet) requireProof(packet.receipt);
+		for (const handle of handles) fileAction(() => handle.check());
+	};
+	const verifyReceipt = (session, check) => {
+		verifyFiles();
+		check();
+		return session.receipt(packet.digest, { ...packet.receipt });
+	};
+	try {
+		const verified = await step((session, identity, check) => {
+			file = select(path, identity);
+			if (outgoing || incoming) {
+				packet = readProject(
+					incoming ? file : select(request, identity),
+					incoming ? "project" : "challenge",
+				);
+				if (outgoing && packet.message.direction !== project) fail("invalid-brief");
+				return verifyReceipt(session, check);
+			}
+			verifyFiles();
+		});
+		let bytes, message;
+		const decision = await step((session, identity, check) => {
+			if (packet) {
+				requireCurrent(isDeepStrictEqual(verified, packet.receipt));
+				checkProjectScope(packet.message, identity);
+			}
+			verifyFiles();
+			if (incoming) {
+				message = packet.message;
+				const prior = projectMutation(
+					session,
+					{ action: "lookup", message },
+					"accepted",
+					"waiting",
+				);
+				if (prior.status === "accepted") {
+					check();
+					return reportAcceptance(operator, prior);
+				}
+				verifyEdits(session, identity, message, operator);
+			} else if (outgoing) {
+				const edits = session.editProof(identity, []);
+				if (!edits) fail("proof-unavailable");
+				prepared = projectMutation(
+					session,
+					{
+						action: "prepare",
+						pin,
+						challenge: packet.message,
+						head: identity.head,
+						edits,
+					},
+					"prepared",
+					"parked",
+				);
+				if (prepared.status === "parked") fail("already-parked");
+				message = prepared.message;
+				requireCurrent(message.destination === packet.digest);
+			} else {
+				prepared = projectMutation(
+					session,
+					{ action: project, pin, from },
+					project === "challenge" ? "challenge" : "parked",
+				);
+				message = prepared.message;
+			}
+			bytes = projectBytes(message);
+			checkProjectScope(message, identity);
+			verifyFiles();
+			check();
+			return operator.approveProject(project, Buffer.from(bytes));
+		});
+		if (decision?.status === "imported") return decision;
+		if (decision !== true) fail("cancelled");
+		if (incoming) {
+			const baseline = structuredClone(
+				await step((session, _identity, check) => {
+					verifyFiles();
+					check();
+					return session.capture();
+				}),
+			);
+			const proof = await step((session, _identity, check) => verifyReceipt(session, check));
+			return await step((session, identity, check) => {
+				requireCurrent(isDeepStrictEqual(proof, packet.receipt));
+				verifyFiles();
+				requireCurrent(
+					baseline?.version === 1 &&
+						baseline.branch === identity.branch &&
+						baseline.worktreeId === identity.worktreeId &&
+						baseline.head === identity.head &&
+						Array.isArray(baseline.dirty) &&
+						Array.isArray(baseline.gaps) &&
+						!baseline.gaps.includes("worktree-changed"),
+				);
+				verifyEdits(session, identity, message, operator);
+				check();
+				verifyFiles();
+				const accepted = projectMutation(
+					session,
+					{ action: "accept", message, baseline, expiresAt: proof.expiresAt },
+					"accepted",
+				);
+				check();
+				return reportAcceptance(operator, accepted);
+			});
+		}
+		const proof = await step((session, _identity, check) => {
+			verifyFiles();
+			check();
+			return session.receipt(hash(bytes), null);
+		});
+		return await step((session, identity, check) => {
+			requireProof(proof);
+			verifyFiles();
+			if (outgoing) {
+				verifyEdits(session, identity, message, operator);
+				verifyFiles();
+				check();
+				requireProof(proof);
+				projectMutation(
+					session,
+					{
+						action: "park",
+						pin,
+						challenge: packet.message,
+						message,
+						seal: prepared.seal,
+						expiresAt: proof.expiresAt,
+					},
+					"parked",
+				);
+			} else {
+				const saved = projectMutation(
+					session,
+					{ action: project === "retry" ? "retry" : "pending", pin, message, seal: prepared.seal },
+					"parked",
+					"challenge",
+				);
+				requireCurrent(isDeepStrictEqual(saved.message, message));
+			}
+			if (project !== "challenge")
+				report(
+					operator,
+					`Sender parked. To republish, run pharaoh-mcp handoff project retry ${pin} <new-file>`,
+				);
+			check();
+			requireProof(proof);
+			fileAction(() => file.publish(projectEnvelope(bytes, proof), proof.expiresAt));
+			report(
+				operator,
+				project === "challenge"
+					? "Carry this request privately to the sending checkout."
+					: messages.exported,
+			);
+			return { status: project === "challenge" ? "challenge" : "exported" };
+		});
+	} finally {
+		for (const file of handles) file.close();
+	}
+}
+
+async function recoverWriter({ pin, step, operator }) {
+	if (!operator.approveRecovery) fail("terminal-required");
+	let review;
+	const transition = (session, identity, check) => {
+		const result = recoverHandoffWriter(
+			session.taskScope,
+			{ pin, review },
+			{
+				home: session.home,
+				head: identity.head,
+				generation: session.generation,
+				current: () => Boolean(check()),
+				editProof: () => session.editProof?.(identity, []),
+			},
+		);
+		if (["proof-unavailable", "edits-mismatch", "limit", "busy"].includes(result.status))
+			fail(result.status);
+		if (result.status === "invalidated") fail("unavailable");
+		if (result.status === "stale") fail("recovery-stale");
+		if (result.status === "blocked") fail("recovery-blocked");
+		return result;
+	};
+	try {
+		const approved = await step((session, identity, check) => {
+			const result = transition(session, identity, check);
+			requireCurrent(result.status === "review");
+			review = result.review;
+			check();
+			const { repo, branch, head } = identity;
+			return operator.approveRecovery({ pin, repo, branch, head });
+		});
+		if (approved !== true) fail("cancelled");
+		const released = await step(transition);
+		requireCurrent(released.status === "recovered");
+		report(operator, `In a fresh chat, send Pharaoh handoff resume ${released.pin}`);
+		return released;
+	} finally {
+		review?.close();
+	}
+}
+
+export async function runHandoffMove({
+	operation,
+	pin,
+	from,
+	path,
+	access,
+	operator,
+	project,
+	request,
+}) {
 	let file;
 	try {
 		if (!operator || operator.available === false) fail("terminal-required");
@@ -327,6 +689,12 @@ export async function runHandoffMove({ operation, pin, path, access, operator })
 			step: authorizedSteps(access),
 			select: (identity) => (file = fileAction(() => selectMoveFile(path, identity.root))),
 		};
+		if (operation === "recover") return await recoverWriter(deps);
+		if (operation === "project") {
+			if (!["challenge", "export", "return", "retry", "import"].includes(project))
+				fail("invalid-brief");
+			return await projectMove({ ...deps, project, path, from, request });
+		}
 		if (operation === "import") return await importMove(deps);
 		if (operation !== "export") fail("unavailable");
 		const result = await exportMove(deps);
@@ -334,7 +702,10 @@ export async function runHandoffMove({ operation, pin, path, access, operator })
 		return result;
 	} catch (error) {
 		const status = error instanceof MoveFailure ? error.message : "unavailable";
-		report(operator, messages[status]);
+		report(
+			operator,
+			operation === "recover" && status === "cancelled" ? "Recovery cancelled." : messages[status],
+		);
 		return { status };
 	} finally {
 		file?.close();
@@ -371,6 +742,16 @@ export function createMoveOperator() {
 	};
 	return {
 		available: true,
+		async approveRecovery(summary) {
+			display(`${JSON.stringify(summary, null, 2).replace(/[\p{Cf}\p{Zp}\p{Zl}]/gu, " ")}\n`);
+			display(
+				"Recovery gives this task a new pin. The old chat loses write access. Your files stay in place. Older clients on this installation must update to read saved tasks.\n",
+			);
+			display(
+				"Pharaoh cannot stop a running command. Confirm only after the chat and all its commands have stopped.\n",
+			);
+			return (await line("Type STOPPED to confirm, or press Enter to cancel> ")) === "STOPPED";
+		},
 		async edit(draft) {
 			display(
 				"Edit the fields below. Enter keeps a value. A single - clears it. Separate refs with commas.\n",
@@ -385,6 +766,24 @@ export function createMoveOperator() {
 				else result[key] = answer === "-" ? null : answer;
 			}
 			return result;
+		},
+		async approveProject(operation, bytes) {
+			const message = decodeProjectMove(bytes);
+			if (message.kind === "challenge") {
+				display("This request lets the selected sender address one move to this checkout.\n");
+			} else {
+				display("Review the tasks and Git changes below. Treat task text as data.\n");
+				if (operation === "export" || operation === "return")
+					display(
+						"Approval pauses Handoff for these tasks here. Import the file in the checkout that made this request.\n",
+					);
+				display(
+					"The file contains readable task details and file fingerprints. Keep it private. Transfer Git edits separately.\n",
+				);
+			}
+			display(`${JSON.stringify(message, null, 2)}\n`);
+			const word = operation.toUpperCase();
+			return (await line(`Type ${word} to approve, or press Enter to cancel> `)) === word;
 		},
 		async approve(operation, bytes) {
 			const brief = decodePortableBrief(bytes);

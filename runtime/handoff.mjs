@@ -1,5 +1,6 @@
 /** Installed, on-device checkpoint commands. Only the verified repo slug goes to authority. */
 import { createHash, randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
@@ -10,22 +11,27 @@ import {
 	acknowledgeLegacyHandoffManifest,
 	activeHandoffTask,
 	admitHandoff,
+	advanceConflictingHandoffManifest,
 	committedHandoffEdit,
 	continueHandoff,
 	describeHandoff,
 	discardHandoffReservations,
+	finishHandoff,
 	handoffManifest,
 	handoffRetirementPending,
 	handoffRetirementTarget,
+	hasNativeManagerSession,
 	initializeHandoffDraft,
 	legacyHandoffManifest,
 	localHandoffTaskIds,
+	nativeManagerRoute,
 	openHandoff,
 	reconcileLegacyHandoff,
 	reserveHandoffEdit,
 	retireHandoff,
 	saveHandoff,
 	settleHandoffEdit,
+	withHandoffManagerState,
 } from "../project-memory/handoff-store.mjs";
 import { sessionLocalSensitivity } from "../project-memory/local.mjs";
 import {
@@ -41,6 +47,7 @@ import {
 	screenHandoffPrompt,
 	withLegacyHandoffDraft,
 } from "./handoff-pending.mjs";
+import { parseHandoffTaskArgs, runHandoffTasks } from "./handoff-tasks.mjs";
 import {
 	captureHandoffTranscript,
 	displayHandoffCards,
@@ -63,6 +70,8 @@ const NOTICE = [
 	"Send Pharaoh handoff consent to enable it, then Pharaoh handoff resume to reopen a saved task.",
 ].join("\n\n");
 const RETRY = "Send the Handoff command again in a new turn.";
+const EXPIRED_EDIT =
+	"The time to confirm this edit expired. Stop all work here and check your files. To clear all pending drafts in this checkout, send Pharaoh handoff off. Then send Pharaoh handoff setup.";
 const RESTATE =
 	"Handoff didn't save this request. Restate the task in plain language without private details, then make a verified edit.";
 const SETUP =
@@ -133,10 +142,126 @@ function resumeSummary(selected, totals, canOpen, requestedPin) {
 	};
 }
 
+const batchNumbers = [
+	"all",
+	"one",
+	"two",
+	"three",
+	"four",
+	"five",
+	"six",
+	"seven",
+	"eight",
+	"nine",
+	"ten",
+	"eleven",
+	"twelve",
+	"thirteen",
+	"fourteen",
+	"fifteen",
+	"sixteen",
+];
+
+// Only a complete, direct takeover request may authorize the root to manage saved work.
+// A quote, an excluded branch, or a separate instruction must never broaden the scope.
+export function handoffPromptIntent(input) {
+	if (
+		input.hook_event_name !== "UserPromptSubmit" ||
+		input.agent_id != null ||
+		input.agent_type != null ||
+		typeof input.prompt !== "string" ||
+		input.prompt.length > 512 ||
+		/[\r\n]/.test(input.prompt)
+	)
+		return;
+	const prompt = input.prompt
+		.trim()
+		.toLowerCase()
+		.replace(/[ \t]+/g, " ")
+		.replaceAll("’", "'")
+		.replace(
+			/^(?:claude (?:froze|hit its limit|ran out of credits)|i (?:hit my limit|ran out of credits) (?:in|on) claude)[.,!] /,
+			"",
+		)
+		.replace(
+			/^(?:please |i want you to |i'd like you to |i need you to )?(?:use pharaoh(?: handoff)? to )?/,
+			"",
+		)
+		.replace(/[.!]$/, "");
+	const discovery =
+		/^(?:show|list|find)(?: me)? (?:all )?(?:my )?(?:saved )?(?:work|sessions|tasks|handoffs) from (claude(?: code)?|codex)\??$/.exec(
+			prompt,
+		) ??
+		/^what (?:work|tasks|sessions) (?:can i (?:resume|continue) from|did i leave in) (claude(?: code)?|codex)\??$/.exec(
+			prompt,
+		) ??
+		/^(?:i want to )?(?:resume|continue|pick up) (?:my )?(?:work|where i left off) (?:from|in) (claude(?: code)?|codex|another agent)\??$/.exec(
+			prompt,
+		);
+	if (discovery) {
+		if (discovery[1] === "another agent") return { kind: "discover" };
+		return { kind: "discover", sourceClient: discovery[1] === "codex" ? "codex" : "claude-code" };
+	}
+	if (["plan", "read-only"].includes(input.permission_mode)) return;
+	const action =
+		/^(?:pick up|resume|continue|take over|recover|bring over) (.+?)(?: in (?:this checkout|this repo|codex))?,? (?:and(?: then)?|then) (.+)$/.exec(
+			prompt,
+		);
+	if (!action) return;
+	const goal = action[2]
+		.replace(/ without (?:me babysitting (?:it|them)|a recap|my help)$/, "")
+		.replace(/ in codex$/, "");
+	const completion =
+		/^(manage|see|run|take|carry|finish|complete) (?:them|them all|it|the work|each one)(?: (.+))?$/.exec(
+			goal,
+		);
+	if (!completion) return;
+	if (completion[2]) {
+		if (
+			!/^(?:through(?: to)? completion|to completion|until (?:they're|they are|it's|it is) (?:done|finished|complete)|through|to the finish|all the way through)$/.test(
+				completion[2],
+			)
+		)
+			return;
+	} else if (!["manage", "finish", "complete"].includes(completion[1])) return;
+	const selection = action[1].replace(/^all (?:of )?/, "").replace(/^(?:my|the) /, "");
+	const [first] = selection.split(" ");
+	const count = /^[1-9]\d?$/.test(first) ? Number(first) : batchNumbers.indexOf(first);
+	const explicit = count > 0 && count < batchNumbers.length;
+	const source = explicit
+		? selection.slice(first.length + 1).replace(/^of (?:my|the) /, "")
+		: selection;
+	if (
+		!/^(?:saved )?(?:claude(?: code)? (?:sessions|chats|tasks|handoffs)|(?:sessions|chats|tasks|handoffs) from claude(?: code)?)$/.test(
+			source,
+		)
+	)
+		return;
+	if (!explicit) return action[1].startsWith("all ") ? { kind: "manage", count: 0 } : undefined;
+	return { kind: "manage", count };
+}
+
 function command(input) {
 	if (input.hook_event_name !== "UserPromptSubmit" || typeof input.prompt !== "string") return;
 	const prompt = input.prompt.trim();
 	if (!/^pharaoh handoff\b/i.test(prompt)) return;
+	const manager = /^pharaoh handoff manager(?:[ ]+([^\r\n]+)|\r?\n([^\r\n]+))?$/i.exec(prompt);
+	if (manager) {
+		try {
+			return manager[2]
+				? { operation: "manager", args: JSON.parse(manager[2]) }
+				: { operation: "manager", tokens: manager[1]?.split(/ +/) ?? ["status"] };
+		} catch {
+			return { syntax: "Send Pharaoh handoff manager status." };
+		}
+	}
+	const tasks = /^pharaoh handoff tasks(?: +([A-Za-z0-9_ -]+))?$/i.exec(prompt);
+	if (tasks) {
+		const args = parseHandoffTaskArgs(tasks[1]?.split(/ +/) ?? []);
+		return args
+			? { operation: "tasks", args }
+			: { syntax: "Send Pharaoh handoff tasks to review saved tasks." };
+	}
 	const handback = /^pharaoh handoff resume ([\w-]{32}) ([\w-]{32})$/i.exec(prompt);
 	if (handback) return { operation: "resume", pin: handback[1], handbackRef: handback[2] };
 	const match = /^pharaoh handoff ([\w-]+)(?: ([\w-]{32}))?(?:\r?\n([\s\S]+))?$/i.exec(prompt);
@@ -151,6 +276,13 @@ function command(input) {
 			return match && !pin && !body
 				? request
 				: { syntax: `Send Pharaoh handoff ${operation} on its own.` };
+		case "child":
+			return pin && body
+				? request
+				: {
+						syntax:
+							"Send Pharaoh handoff child PARENT_PIN and put the new coding task on the next line.",
+					};
 		case "checkpoint":
 			return match && body ? request : { syntax: CHECKPOINT };
 		case "resume":
@@ -250,8 +382,8 @@ function enabled(choice, owner, generation) {
 }
 
 // Only null means lock contention. Refusals, invalidation and storage errors are final.
-async function retryBusyLock(deadline, attempt) {
-	const until = Math.min(deadline, performance.now() + 500);
+async function retryBusyLock(deadline, attempt, budgetMs = 500) {
+	const until = Math.min(deadline, performance.now() + budgetMs);
 	while (performance.now() < until) {
 		const result = attempt();
 		if (result !== null) return result;
@@ -312,7 +444,7 @@ export function handoffSessionNotice({ client, home, scope, entry, origin, check
 	const localInstallation = installationFor(entry, origin, scope);
 	const saved = choiceAt(home, localInstallation, checkout.worktreeId).read();
 	if (saved !== undefined && !activeChoice(saved)) return;
-	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume.";
+	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume. Send Pharaoh handoff tasks to choose saved work. Update every client before saving or organizing tasks. Older versions cannot read the new format.";
 }
 
 function scopeFor(authority, localInstallation, checkout, branch) {
@@ -331,7 +463,12 @@ function scopeFor(authority, localInstallation, checkout, branch) {
 }
 
 /** Bind a reviewed move to this managed checkout and its live Premium owner. */
-export async function handoffMoveConsent({
+export async function handoffMoveConsent(options) {
+	if (options.authority?.canOpen !== true) return;
+	return handoffCatalogConsent(options);
+}
+
+export async function handoffCatalogConsent({
 	home,
 	client,
 	entry,
@@ -342,7 +479,7 @@ export async function handoffMoveConsent({
 	branch,
 	current: verified,
 }) {
-	if (authority?.canOpen !== true || !checkout?.worktreeId || !branch) return;
+	if (typeof authority?.canOpen !== "boolean" || !checkout?.worktreeId || !branch) return;
 	const localInstallation = installationFor(entry, origin, scope);
 	const choice = choiceAt(home, localInstallation, checkout.worktreeId);
 	const owner = consentOwner(authority);
@@ -363,10 +500,34 @@ export async function handoffMoveConsent({
 		taskScope: scopeFor(authority, localInstallation, checkout, branch),
 		generation,
 		current,
+		tryWithConsent(action) {
+			return choice.update(() => (current() ? action() : undefined));
+		},
 		withConsent(action) {
 			return choice.update(() => (current() ? action() : undefined)) ?? undefined;
 		},
 	};
+}
+
+/** Retry exactly the committed membership, including an empty last checkout. */
+export async function reconcileHandoff(taskScope, home, publish, afterConfirmedWrite = false) {
+	const legacy = legacyHandoffManifest(taskScope, { home });
+	if (
+		legacy &&
+		((await publish(legacy, legacyHandoffManifest, afterConfirmedWrite)) !== true ||
+			acknowledgeLegacyHandoffManifest(taskScope, legacy, { home }) !== true)
+	)
+		return false;
+	let manifest = handoffManifest(taskScope, { home });
+	// Missing or unreadable local state is never proof of a hosted acknowledgment.
+	if (!manifest) return false;
+	let published = await publish(manifest, handoffManifest, afterConfirmedWrite && !legacy);
+	if (published === "conflict") {
+		if (!advanceConflictingHandoffManifest(taskScope, manifest, { home })) return false;
+		manifest = { ...manifest, sequence: manifest.sequence + 1 };
+		published = await publish(manifest, handoffManifest, false);
+	}
+	return published === true && acknowledgeHandoffManifest(taskScope, manifest, { home }) === true;
 }
 
 function quoted(result) {
@@ -398,7 +559,21 @@ function captureTime(milliseconds) {
 
 /** Keep unrelated prompts and edit events in the normal hook flow. */
 export async function runHandoff(input, options) {
-	const request = command(input);
+	if (input.agent_id != null || input.agent_type != null) return;
+	const intent = options.client === "codex" && options.directPrompt && handoffPromptIntent(input);
+	const request =
+		command(input) ??
+		(intent
+			? {
+					operation: "tasks",
+					args: { action: "list", state: "ready", sourceClient: intent.sourceClient },
+				}
+			: undefined);
+	if (request?.tokens) {
+		const { parseManagerArgs } = await import("./handoff-manager.mjs");
+		request.args = parseManagerArgs(request.tokens);
+		if (!request.args) request.syntax = "Send Pharaoh handoff manager status.";
+	}
 	const {
 		client,
 		home,
@@ -425,13 +600,32 @@ export async function runHandoff(input, options) {
 		epoch,
 		expiresAt,
 	} = options;
+	// Fingerprints cover only local source files. Bind the exact ordered patch
+	// and its working directory, including endpoints outside that set.
+	const patchDigest =
+		automaticEdit && client === "codex" && typeof input.tool_input?.command === "string"
+			? digest([input.cwd, input.tool_input.command])
+			: undefined;
 	if (request?.syntax) {
 		return quoted({
 			status: "unavailable",
 			message: checkout && binding && current() ? request.syntax : RETRY,
 		});
 	}
-	const screened = screenHandoffPrompt(automaticPrompt, input.prompt);
+	const interruption = ["StopFailure", "Interrupt"].includes(input.hook_event_name);
+	const child = request?.operation === "child";
+	const screened = child
+		? screenHandoffPrompt(request.body)
+		: screenHandoffPrompt(automaticPrompt, input.prompt);
+	if (
+		child &&
+		(!options.directPrompt ||
+			input.agent_id != null ||
+			input.agent_type != null ||
+			["plan", "read-only"].includes(input.permission_mode) ||
+			!screened?.task)
+	)
+		return quoted({ status: "invalid_checkpoint", message: RESTATE });
 	const continuation = isHandoffContinuation(automaticPrompt, input.prompt);
 	if (
 		!request &&
@@ -440,6 +634,7 @@ export async function runHandoff(input, options) {
 		!continuation &&
 		!automaticEdit &&
 		!eligibleTaskCard &&
+		!interruption &&
 		!quota
 	)
 		return;
@@ -462,6 +657,16 @@ export async function runHandoff(input, options) {
 		const origin = new URL(configuredServer ?? PROJECT_MEMORY_ORIGIN).origin;
 		if (new URL(credentials?.sse_url).origin !== origin) return unavailable();
 		const localInstallation = installationFor(entry, origin, scope);
+		const routes = scope?.kind === "local" ? await import("./handoff-workers.mjs") : undefined;
+		const locator = await routes?.managerRouteHint(home, checkout.root);
+		const lookup = locator?.installation ?? localInstallation;
+		const routeOptions = {
+			home,
+			destination: checkout.root,
+			client,
+			sessionRef: binding.sessionRef,
+		};
+		if (interruption && !hasNativeManagerSession(lookup, routeOptions)) return;
 		const choice = choiceAt(home, localInstallation, checkout.worktreeId);
 		const saved = choice.read();
 		const operation = request?.operation;
@@ -503,8 +708,10 @@ export async function runHandoff(input, options) {
 		const firstUse =
 			saved === undefined &&
 			mayEdit &&
-			((!request && screened) ||
+			(((!request || child) && screened) ||
 				operation === "resume" ||
+				operation === "tasks" ||
+				operation === "manager" ||
 				(operation === "checkpoint" && !request.pin && authoredTask(request.body)));
 		if (!firstUse && !activeChoice(saved) && operation !== "setup" && operation !== "consent")
 			return respond({ status: "consent_required", message: SETUP });
@@ -528,6 +735,8 @@ export async function runHandoff(input, options) {
 			try {
 				return await analysis.handoffAuthority(checkout.repoSlug, credentials, {
 					fetcher,
+					home,
+					canSend: () => !signal.aborted && allowed() && current(),
 					server: configuredServer,
 					background,
 					timeoutMs: Math.max(1, Math.floor(deadline - performance.now())),
@@ -541,12 +750,35 @@ export async function runHandoff(input, options) {
 				authorityRevoked = true;
 			}
 		};
-		const authority = await authorize();
+		// A native edit has only one Pre/Post pair. Retry transient access
+		// failures inside that hook, never the mutation or a denied request.
+		// A pinned prompt can race the supervisor's first session binding.
+		const retryAccess =
+			((operation === "resume" && request.pin) || automaticEdit) &&
+			(locator || hasNativeManagerSession(lookup, routeOptions));
+		const authority = retryAccess
+			? await (routes ?? (await import("./handoff-workers.mjs"))).retrySupervisorCheck(
+					authorize,
+					deadline,
+				)
+			: await authorize();
 		if (!authority || !current() || signal.aborted) return unavailable();
 		const live = await analysis.readHandoffCheckout(checkout, analyzer, signal);
-		if (!live?.branch || live.worktreeId !== checkout.worktreeId || !current() || signal.aborted)
+		if (
+			!live ||
+			(!live.branch && !FULL_HEAD.test(live.head)) ||
+			live.worktreeId !== checkout.worktreeId ||
+			!current() ||
+			signal.aborted
+		)
 			return unavailable();
-		const taskScope = scopeFor(authority, localInstallation, checkout, live.branch);
+		const branchScope = live.branch ?? `detached@${live.head}`;
+		const taskScope = scopeFor(authority, localInstallation, checkout, branchScope);
+		if (
+			!live.branch &&
+			!nativeManagerRoute({ ...taskScope, localInstallation: lookup }, routeOptions)
+		)
+			return unavailable();
 		const turnRef = digest([binding.sessionRef, options.turnRef]);
 		const sameCheckout = (expectedHead) => {
 			const identity = analysis.readHandoffCheckout(checkout, analyzer, signal);
@@ -602,7 +834,7 @@ export async function runHandoff(input, options) {
 			if (!stillEnabled()) return false;
 			const latest = await authorize();
 			if (!latest || (premium && latest.canOpen !== true) || !stillEnabled()) return false;
-			const scopeNow = scopeFor(latest, localInstallation, checkout, live.branch);
+			const scopeNow = scopeFor(latest, localInstallation, checkout, branchScope);
 			if (quoted(taskScope) !== quoted(scopeNow)) return false;
 			const identity = await analysis.readHandoffCheckout(checkout, analyzer, signal);
 			return (
@@ -612,6 +844,254 @@ export async function runHandoff(input, options) {
 				stillEnabled()
 			);
 		};
+		// A managed destination is fenced even when the prompt, session or checkout
+		// does not match. Nothing there may fall through to ordinary writer selection.
+		const routeForHook = () =>
+			locator
+				? routes.verifiedManagerRoute(taskScope, routeOptions, locator, record?.generation)
+				: nativeManagerRoute(taskScope, routeOptions);
+		let route = routeForHook();
+		if (route) {
+			const starting = route.status === "starting" && operation === "resume" && request.pin;
+			if ((!starting && route.status !== "bound") || authority.canOpen !== true || !mayEdit)
+				return unavailable();
+			const { retrySupervisorCheck, handoffCheckoutDigest, matchingHandoffCheckout } = await import(
+				"./handoff-workers.mjs"
+			);
+			// The supervisor authenticates thread.started while the prompt hook
+			// starts. Overlap the second live check with waiting for that exact
+			// session. Neither alone can authorize delivery or an edit.
+			const [verified, authorized] = await Promise.all([
+				starting
+					? retryBusyLock(
+							deadline,
+							() => {
+								const next = routeForHook();
+								return next?.status === "starting" ? null : next;
+							},
+							8000,
+						)
+					: route,
+				retrySupervisorCheck(() => confirm(true, live.head), deadline),
+			]);
+			if (verified?.status !== "bound" || !authorized || !stillEnabled() || !protect())
+				return unavailable();
+			route = verified;
+			const source = analysis.resolveLocalCheckout(route.origin, analyzer.reader).checkout;
+			if (
+				source?.root !== route.origin ||
+				source.worktreeId !== route.originScope.checkout ||
+				source.repoSlug !== checkout.repoSlug
+			)
+				return unavailable();
+			if (
+				locator &&
+				installationFor(entry, origin, { kind: "local", root: source.root }) !==
+					route.originScope.localInstallation
+			)
+				return unavailable();
+			const originChoice = choiceAt(home, route.originScope.localInstallation, source.worktreeId);
+			const currentManaged = () => {
+				const dest = statSync(checkout.root, { bigint: true });
+				const at = analysis.readHandoffCheckout(source, analyzer, signal);
+				return (
+					stillEnabled() &&
+					sameCheckout(route.destinationHead) &&
+					at?.worktreeId === source.worktreeId &&
+					at.branch === route.originScope.branch &&
+					at.head === route.head &&
+					`${dest.dev}:${dest.ino}` === route.destinationIdentity &&
+					enabled(originChoice, owner, route.consentGeneration)
+				);
+			};
+			const { recordHandoffEvent } = await import("./handoff-manager.mjs");
+			const mutate = (callback) =>
+				retryBusyLock(
+					deadline,
+					() => {
+						try {
+							return originChoice.update(
+								() =>
+									currentManaged() &&
+									withHandoffManagerState(
+										route.originScope,
+										{
+											home,
+											generation: route.consentGeneration,
+											canOpen: true,
+											current: currentManaged,
+											verifyEvent: (a, e) =>
+												a.expectedSession === binding.sessionRef &&
+												e.session === binding.sessionRef &&
+												a.destination === checkout.root &&
+												a.generation === route.generation &&
+												a.launchId === route.launchId &&
+												a.consentGeneration === route.consentGeneration &&
+												a.provider === (client === "claude-code" ? "claude" : client),
+										},
+										true,
+										(state, store) => {
+											const run = state.runs.find((r) =>
+												r.assignments.some((a) => a.launchId === route.launchId),
+											);
+											const a = run?.assignments.find((a) => a.launchId === route.launchId);
+											if (
+												!a ||
+												(a.exit &&
+													!["PostToolUse", "PostToolUseFailure"].includes(input.hook_event_name)) ||
+												a.released ||
+												!currentManaged()
+											)
+												throw new Error("managed writer unavailable");
+											const event = (kind, detail = {}) => ({
+												kind,
+												launchId: a.launchId,
+												taskId: a.id,
+												generation: a.generation,
+												destination: checkout.root,
+												session: binding.sessionRef,
+												pin: a.pin,
+												observedAt: Date.now(),
+												...detail,
+											});
+											const apply = (kind, detail) =>
+												recordHandoffEvent(state, store, event(kind, detail));
+											return callback({ a, run, store, apply, event });
+										},
+									),
+							);
+						} catch (error) {
+							if (error.code === "HANDOFF_STORE_BUSY") return null;
+							throw error;
+						}
+					},
+					2500,
+				);
+			if (interruption) {
+				await mutate(({ apply }) =>
+					apply("provider_failure", {
+						reason:
+							input.hook_event_name === "Interrupt" ? "native_interruption" : "native_stop_failure",
+					}),
+				);
+				return;
+			}
+			if (operation === "resume" && request.pin) {
+				if (
+					!(await matchingHandoffCheckout({
+						origin: route.origin,
+						destination: checkout.root,
+						destinationIdentity: route.destinationIdentity,
+						originBaseline: route.originBaseline,
+						baseline: route.baseline ?? route.originBaseline,
+						head: route.head,
+						destinationHead: route.destinationHead,
+						branch: route.destinationBranch,
+					}))
+				)
+					return unavailable();
+				const packet = await mutate(({ a, run, store, apply, event }) => {
+					if (request.pin !== a.pin) throw new Error("wrong managed pin");
+					apply("bind");
+					const opened = store.openOrigin(run, a, event("opened"));
+					apply("opened");
+					return opened;
+				});
+				return packet && currentManaged()
+					? respond({ status: "available", ...packet })
+					: unavailable();
+			}
+			const call = automaticEdit && nativeIdentifier(input.tool_use_id);
+			if (
+				!call ||
+				!options.turnRef ||
+				!["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(input.hook_event_name)
+			)
+				return unavailable();
+			const operationId = digest([
+				route.launchId,
+				binding.sessionRef,
+				options.turnRef,
+				call,
+				input.tool_name,
+			]);
+			const isPost = input.hook_event_name !== "PreToolUse";
+			const failed =
+				input.hook_event_name === "PostToolUseFailure" ||
+				input.tool_response?.success === false ||
+				input.tool_response?.is_error === true ||
+				input.tool_response?.isError === true;
+			if (isPost && !failed && (!eligibleCheckpoint || !input.tool_response)) return;
+			// Failed native calls carry the original input paths, not a success receipt.
+			const fingerprints = editFingerprints(isPost && !failed);
+			if (!fingerprints?.length) return;
+			const [originBaseline, baseline] = await Promise.all([
+				handoffCheckoutDigest(source.root),
+				handoffCheckoutDigest(checkout.root),
+			]);
+			if (originBaseline !== route.originBaseline) return unavailable();
+			await mutate(({ a, apply }) => {
+				const op = a.operations.find((row) => row.id === operationId);
+				if (!isPost) {
+					if (op) return;
+					if (baseline !== a.baseline) throw new Error("managed checkout changed");
+					apply("admit", { operationId, digest: digest(fingerprints) });
+					Object.assign(a.operations.at(-1), { before: fingerprints, patchDigest });
+					return;
+				}
+				if (
+					!op ||
+					op.receipt ||
+					op.patchDigest !== patchDigest ||
+					op.before?.length !== fingerprints.length ||
+					op.before.some(([path], i) => path !== fingerprints[i][0])
+				)
+					return;
+				const changes = observedChanges(op.before, fingerprints);
+				// No edit means no new pin. Bind the receipt to the same operation, paths,
+				// file fingerprints and checkout (including its Git index).
+				if (!changes.length) {
+					if (baseline === op.baseline && digest(fingerprints) === op.digest) {
+						apply("settle", {
+							operationId,
+							digest: op.digest,
+							noChange: true,
+							afterBaseline: baseline,
+							receipt: digest(["unchanged", operationId, baseline, op.digest]),
+						});
+						delete op.before;
+					}
+					return;
+				}
+				// A failed tool can leave partial writes. Retain its fence until explicit review.
+				if (failed) return;
+				const opened = openHandoff(route.originScope, { home, pin: a.currentPin });
+				if (
+					opened.status !== "available" ||
+					opened.taskId !== a.id ||
+					opened.writerSession !== binding.sessionRef
+				)
+					throw new Error("origin writer changed");
+				apply("settle", {
+					operationId,
+					digest: op.digest,
+					turnRef,
+					receipt: digest([operationId, fingerprints]),
+					afterBaseline: baseline,
+					checkpoint: {
+						...opened.checkpoint,
+						observedChanges: changes,
+						managedWorktree: { worktreeId: checkout.worktreeId, head: live.head, digest: baseline },
+					},
+				});
+				a.observedFiles = fingerprints.filter(([path]) =>
+					changes.some((change) => change.path === path),
+				);
+				delete op.before;
+			});
+			return;
+		}
+		if (interruption) return;
 		if (adviceOnly) {
 			// The hook can be reading its first-prompt cue in parallel. Confirm at delivery.
 			await options.promptReady;
@@ -625,6 +1105,7 @@ export async function runHandoff(input, options) {
 			stillEnabled() && sameCheckout() && sessionLocalSensitivity(binding, { home }) !== "unknown";
 		const metadataOptions = () => ({
 			server: configuredServer,
+			home,
 			canSend,
 			background,
 			timeoutMs: Math.min(500, Math.floor(deadline - performance.now() - 150)),
@@ -645,26 +1126,62 @@ export async function runHandoff(input, options) {
 					},
 				);
 				return ["mirrored", "unchanged"].includes(status) && canSend();
-			} catch {
+			} catch (error) {
+				if (error?.mirrorFailure === "conflict" && canSend()) return "conflict";
 				return false;
 			}
 		};
 		const mirror = async ({ afterConfirmedWrite = false } = {}) => {
 			if (!analysis.handoffMirror || !canSend()) return false;
-			const legacy = legacyHandoffManifest(taskScope, { home });
-			if (
-				legacy &&
-				(!(await publish(legacy, legacyHandoffManifest, afterConfirmedWrite)) ||
-					acknowledgeLegacyHandoffManifest(taskScope, legacy, { home }) !== true)
-			)
-				return false;
-			const manifest = handoffManifest(taskScope, { home });
-			return (
-				!manifest ||
-				((await publish(manifest, handoffManifest, afterConfirmedWrite && !legacy)) &&
-					acknowledgeHandoffManifest(taskScope, manifest, { home }) === true)
-			);
+			return reconcileHandoff(taskScope, home, publish, afterConfirmedWrite);
 		};
+		if (operation === "tasks" || operation === "manager") {
+			if (!mayEdit || !live.head || !protect()) return unavailable();
+			const valid = () => stillEnabled() && sameCheckout(live.head);
+			const access = async () => ({
+				projectLocal: scope?.kind === "local",
+				nativePrompt:
+					entry === join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs")
+						? "launcher"
+						: "direct",
+				root: checkout.root,
+				client,
+				server: configuredServer,
+				home,
+				taskScope,
+				generation: record.generation,
+				head: live.head,
+				canOpen: authority.canOpen,
+				current: valid,
+				withConsent: (action) => choice.update(() => valid() && action()),
+				confirm: async () => {
+					const latest = await authorize();
+					return (
+						latest?.canOpen === authority.canOpen &&
+						quoted(scopeFor(latest, localInstallation, checkout, branchScope)) ===
+							quoted(taskScope) &&
+						valid()
+					);
+				},
+				reconcile: () => mirror({ afterConfirmedWrite: true }),
+			});
+			if (intent?.kind === "manage") {
+				if (!runtimeUuid(input.session_id)) return unavailable();
+				if (!authority.canOpen)
+					return respond({ status: "denied", message: "Trial and Pro can manage saved tasks." });
+				const { issueHandoffBatch } = await import("./handoff-manager.mjs");
+				const grant = await issueHandoffBatch(await access(), binding.sessionRef, intent.count);
+				return valid() ? respond(grant) : unavailable();
+			}
+			return respond(
+				operation === "manager"
+					? await runAuthorizedHandoffManager(request.args, {
+							access,
+							rootIntent: () => (valid() && mayEdit && protect() ? request.args : undefined),
+						})
+					: await runHandoffTasks(request.args, { access }),
+			);
+		}
 		const counts = async (local, reconciled) => {
 			if (
 				!analysis.handoffCount ||
@@ -673,9 +1190,11 @@ export async function runHandoff(input, options) {
 				!(await confirm())
 			)
 				return { count: local };
-			const ids = localHandoffTaskIds(taskScope, { home });
-			if (ids.length !== local) return { count: local };
+			// Subtract every committed local ID from the hosted union, even when
+			// snooze or projected aging hides that task from the visible local count.
 			const manifest = handoffManifest(taskScope, { home });
+			const ids = localHandoffTaskIds(taskScope, { home });
+			if (ids.length < local) return { count: local };
 			try {
 				const { count: hosted, overlap } = await analysis.handoffCount(
 					checkout.repoSlug,
@@ -685,9 +1204,10 @@ export async function runHandoff(input, options) {
 					metadataOptions(),
 				);
 				if (
-					!reconciled ||
+					(!reconciled && manifest) ||
 					!canSend() ||
 					handoffRetirementPending(taskScope, { home }) ||
+					describeHandoff(taskScope, { home }).count !== local ||
 					quoted(handoffManifest(taskScope, { home })) !== quoted(manifest)
 				)
 					return { count: local };
@@ -735,6 +1255,7 @@ export async function runHandoff(input, options) {
 				sessionRef: binding.sessionRef,
 				grantRef,
 				goalRef: authored?.goalRef,
+				parentPin: child ? request.pin : undefined,
 			};
 			return (
 				stillEnabled() &&
@@ -838,8 +1359,9 @@ export async function runHandoff(input, options) {
 			if (opened.status !== "available") return respond({ status: opened.status });
 			const { authored, baseline, transcript, nativeCards, nativeCardGap, imported } =
 				opened.checkpoint;
-			if (imported && !request.pin)
-				return stillEnabled() && sameCheckout()
+			const requiredHead = opened.recovered ? baseline.head : imported ? live.head : undefined;
+			if ((imported || opened.recovered) && !request.pin)
+				return stillEnabled() && sameCheckout(requiredHead)
 					? respond({
 							status: "pin_required",
 							pin: opened.pin,
@@ -855,7 +1377,7 @@ export async function runHandoff(input, options) {
 				authored?.selector,
 				signal,
 				async () => {
-					confirmed = await confirm(true, imported ? live.head : undefined);
+					confirmed = await confirm(true, requiredHead);
 					return confirmed;
 				},
 			);
@@ -863,17 +1385,17 @@ export async function runHandoff(input, options) {
 				!confirmed ||
 				evidence?.gaps?.includes("worktree-changed") ||
 				!stillEnabled() ||
-				!sameCheckout(imported ? live.head : undefined)
+				!sameCheckout(requiredHead)
 			)
 				return unavailable();
 			// The native hook invokes this after its final grant check, in the same
 			// synchronous delivery as the confirmed response.
 			const deliver = () => {
-				if (!stillEnabled() || !sameCheckout(imported ? live.head : undefined))
-					return unavailable();
+				if (!stillEnabled() || !sameCheckout(requiredHead)) return unavailable();
 				// Retirement or invalidation can race the analyzer. Recheck the exact revision before delivery.
 				const selection = () => ({
 					pin: opened.pin,
+					head: live.head,
 					observed: { taskId: opened.taskId, writerRef: opened.writerRef },
 					explicit: Boolean(request.pin),
 					handbackRef: request.handbackRef,
@@ -890,10 +1412,10 @@ export async function runHandoff(input, options) {
 								...claimOptions,
 								installDraft: (expected) =>
 									stillEnabled() &&
-									sameCheckout(imported ? live.head : undefined) &&
+									sameCheckout(requiredHead) &&
 									install(expected) &&
 									stillEnabled() &&
-									sameCheckout(imported ? live.head : undefined),
+									sameCheckout(requiredHead),
 							},
 							{ home },
 						),
@@ -902,6 +1424,7 @@ export async function runHandoff(input, options) {
 				let commitComparison;
 				let status;
 				let disposition;
+				const recover = `Another chat holds this task. Wait for that chat and all its commands to stop. Then open a terminal in this checkout and run the command below.\npharaoh-mcp handoff recover ${opened.pin}`;
 				if (imported) {
 					if (
 						!mayEdit ||
@@ -930,6 +1453,16 @@ export async function runHandoff(input, options) {
 						sameCheckout(live.head) &&
 						stillEnabled();
 					const result = choice.update(() => claimWithDraft({ claimImport }));
+					if (result?.reason === "compacted" && stillEnabled() && sameCheckout(live.head))
+						return respond({ status: "unavailable", pin: opened.pin, message: EXPIRED_EDIT });
+					if (
+						result?.status === "assigned" &&
+						result.recoverable &&
+						baseline.head === live.head &&
+						stillEnabled() &&
+						sameCheckout(live.head)
+					)
+						return respond({ status: "unavailable", pin: opened.pin, message: recover });
 					if (result?.status !== "continued") return unavailable();
 					status = "available";
 					if (result.handbackRef)
@@ -962,10 +1495,14 @@ export async function runHandoff(input, options) {
 							...(result.receipt && { receipt: result.receipt, boundClient: result.client }),
 							message:
 								claim === "assigned"
-									? "Another session holds this checkpoint."
-									: result.receipt
-										? "Check the session that started this edit. Its completion receipt is still unresolved."
-										: "Review this checkpoint in the original client session. The legacy draft has no verifiable completion receipt for this head.",
+									? result.recoverable && baseline.head === live.head && sameCheckout(live.head)
+										? recover
+										: "Another session holds this checkpoint."
+									: result.reason === "compacted"
+										? EXPIRED_EDIT
+										: result.receipt
+											? "Check the session that started this edit. Its completion receipt is still unresolved."
+											: "Review this checkpoint in the original client session. The legacy draft has no verifiable completion receipt for this head.",
 						};
 					if (request.handbackRef && !writable) return unavailable();
 					if (!writable) disposition = { readOnly: true };
@@ -1039,20 +1576,22 @@ export async function runHandoff(input, options) {
 		if (operation === "done" || operation === "withdraw") {
 			const observed = handoffRetirementTarget(taskScope, request.pin, { home });
 			if (!(await confirm())) return unavailable();
-			const retired = choice.update(
+			const endTask = operation === "done" ? finishHandoff : retireHandoff;
+			const outcome = choice.update(
 				() =>
 					stillEnabled() &&
 					sameCheckout() &&
-					retireHandoff(taskScope, request.pin, {
+					endTask(taskScope, request.pin, {
 						home,
 						observed: observed ?? {},
 						sessionRef: binding.sessionRef,
 					}),
 			);
-			if (!retired) return unavailable();
-			if (retired.status === "retired") await mirror({ afterConfirmedWrite: true });
+			if (!outcome) return unavailable();
+			if (["retired", "finished"].includes(outcome.status))
+				await mirror({ afterConfirmedWrite: true });
 			if (authorityRevoked) return unavailable();
-			return respond(retired);
+			return respond(outcome);
 		}
 		let active =
 			!request || request.pin
@@ -1108,6 +1647,24 @@ export async function runHandoff(input, options) {
 			);
 			if (savedCard?.status === "saved") await mirror({ afterConfirmedWrite: true });
 			return;
+		}
+		if (child) {
+			// The user chose an exact parent. Never infer ancestry from a title, transcript or timing.
+			if (!protect() || !(await confirm(false, live.head))) return unavailable();
+			const objective = { ...screened, goalRef: digest(["child", request.pin, screened.goalRef]) };
+			const enrolled = await retryBusyLock(deadline, () => startDraft(objective, undefined));
+			return respond(
+				enrolled
+					? {
+							status: "pending",
+							message: "The first verified edit will save a child of the selected task.",
+						}
+					: {
+							status: "unavailable",
+							message:
+								"Check the parent in Pharaoh handoff tasks. Use its current pin and a fresh turn.",
+						},
+			);
 		}
 		if (screened) {
 			withLegacyHandoffDraft(
@@ -1211,21 +1768,26 @@ export async function runHandoff(input, options) {
 						() =>
 							stillEnabled() &&
 							sameCheckout() &&
-							pending.observe(call, before, input.tool_name, ({ origin, expected }) =>
-								reserveHandoffEdit(
-									taskScope,
-									{
-										id: receiptId,
-										expiresAt: pendingEdit.expiresAt,
-										origin,
-										expected,
-										turnRef,
-										sessionRef: binding.sessionRef,
-										client,
-										grantRef,
-									},
-									{ home },
-								),
+							pending.observe(
+								call,
+								before,
+								{ tool: input.tool_name, patchDigest },
+								({ origin, expected }) =>
+									reserveHandoffEdit(
+										taskScope,
+										{
+											id: receiptId,
+											patchDigest,
+											expiresAt: pendingEdit.expiresAt,
+											origin,
+											expected,
+											turnRef,
+											sessionRef: binding.sessionRef,
+											client,
+											grantRef,
+										},
+										{ home },
+									),
 							),
 					);
 					if (admission !== true)
@@ -1261,6 +1823,8 @@ export async function runHandoff(input, options) {
 		if (pendingEdit) {
 			let receipt = pendingEdit.edits.find((edit) => edit.call === call);
 			if (!receipt || receipt.conflicted || (editFailure && receipt.after)) return;
+			const samePatch = receipt.patchDigest === patchDigest;
+			if (!samePatch && receipt.patchDigest !== undefined) return;
 			// The catalog write may have committed just before the draft acknowledgment was lost.
 			if (receipt.after) {
 				const committed = committedHandoffEdit(taskScope, receiptId, binding.sessionRef, turnRef, {
@@ -1277,6 +1841,9 @@ export async function runHandoff(input, options) {
 					return quoted({ status: "saved", pin: committed.committedPin });
 				}
 			}
+			// A pre-upgrade receipt without a digest can acknowledge an already
+			// committed pin above, but cannot prove a new patch save or no-op.
+			if (!samePatch) return;
 			const consumeReceipt = () => {
 				// Settle the exact admission before removing the draft's evidence. A late
 				// successful callback cannot save against a consumed reservation.
@@ -1285,6 +1852,7 @@ export async function runHandoff(input, options) {
 						taskScope,
 						{
 							id: receiptId,
+							patchDigest,
 							grantRef,
 							sessionRef: binding.sessionRef,
 							turnRef,
@@ -1295,18 +1863,27 @@ export async function runHandoff(input, options) {
 				)
 					pending.stale(call);
 			};
-			if (editFailure) {
-				if (receipt.tool !== input.tool_name) return;
-				// Claude reports failures without a response. Verify the actual callback
-				// paths as well as the bytes, so a different target cannot release this edit.
+			if (
+				!quota &&
+				(editFailure ||
+					input.tool_response?.success === false ||
+					input.tool_response?.is_error === true ||
+					input.tool_response?.isError === true)
+			) {
+				if (receipt.after || receipt.tool !== input.tool_name) return;
+				// Verify the callback's own input. Reading just the reserved paths
+				// would let a failure for a different file consume this admission.
 				const current = editFingerprints(false);
 				if (
-					current &&
-					JSON.stringify(current) === JSON.stringify(receipt.before) &&
-					stillEnabled() &&
-					sameCheckout()
+					!current ||
+					current.length !== receipt.before.length ||
+					current.some(([path], index) => path !== receipt.before[index][0]) ||
+					!stillEnabled() ||
+					!sameCheckout()
 				)
-					consumeReceipt();
+					return;
+				if (JSON.stringify(current) === JSON.stringify(receipt.before)) consumeReceipt();
+				else if (!editFailure) pending.conflict(call);
 				return;
 			}
 			// An ambiguous callback fences replay but cannot certify settlement.
@@ -1314,17 +1891,9 @@ export async function runHandoff(input, options) {
 				!quota &&
 				(!eligibleCheckpoint ||
 					(receipt.tool !== undefined && receipt.tool !== input.tool_name) ||
-					!input.tool_response ||
-					input.tool_response.success === false)
+					!input.tool_response)
 			) {
-				const nativeFailure =
-					receipt.tool === input.tool_name &&
-					(input.tool_response?.success === false ||
-						input.tool_response?.is_error === true ||
-						input.tool_response?.isError === true);
-				const current = nativeFailure && pendingFingerprints(receipt.before.map(([path]) => path));
-				if (current && JSON.stringify(current) === JSON.stringify(receipt.before)) consumeReceipt();
-				else pending.conflict(call);
+				pending.conflict(call);
 				return;
 			}
 			// A sibling callback can promote every receipt while this callback is reading evidence.
@@ -1395,7 +1964,7 @@ export async function runHandoff(input, options) {
 		const prior = draft && !draft.expected ? undefined : active;
 		if (!request && !draft && !prior) return;
 		if (request?.pin && active?.taskId !== request.pin) return respond({ status: "missing" });
-		const { goalRef, ...fields } =
+		const { goalRef, parentTaskId, ...fields } =
 			(request
 				? authoredTask(request.body)
 				: (draft?.authored ??
@@ -1475,11 +2044,13 @@ export async function runHandoff(input, options) {
 								observedChanges: changes ?? prior?.checkpoint.observedChanges,
 							}),
 						};
-			const storeCheckpoint = () =>
-				saveHandoff(
+			const storeCheckpoint = () => {
+				const result = saveHandoff(
 					taskScope,
 					{
-						...(draft && { receiptId, grantRef }),
+						...(draft && { receiptId, grantRef, parentTaskId, patchDigest }),
+						sourceClient: client,
+						progress: Boolean(changes?.length),
 						...(prior && {
 							taskId: prior.taskId,
 							expectedPin: draft?.expected?.pin ?? prior.pin,
@@ -1513,6 +2084,27 @@ export async function runHandoff(input, options) {
 					},
 					{ home },
 				);
+				// A matched, verified edit that hit storage limits is settled, but never saved.
+				// Keep its grant available for a new edit without carrying this admission forward.
+				if (
+					draft &&
+					result.status === "limit" &&
+					settleHandoffEdit(
+						taskScope,
+						{
+							id: receiptId,
+							patchDigest,
+							grantRef,
+							sessionRef: binding.sessionRef,
+							turnRef,
+							writerRef: draft.expected?.writerRef,
+						},
+						{ home },
+					).status === "settled"
+				)
+					return { ...result, settled: true };
+				return result;
+			};
 			const save = draft ? storeCheckpoint : () => saveBoundary(prior, storeCheckpoint);
 			const savedRevision = choice.update(
 				() =>
@@ -1566,4 +2158,43 @@ export async function runHandoff(input, options) {
 		// A failed optional save never interrupts a tool or exposes private failure details.
 		return unavailable();
 	}
+}
+
+/** All installed surfaces use the same fresh account and checkout authority. */
+export async function runAuthorizedHandoffManager(input, { access, rootIntent, nativeSessionRef }) {
+	const request = structuredClone(input);
+	const { isDeepStrictEqual } = await import("node:util");
+	if (request?.action === "batch") {
+		// Neither the literal JSON command nor a tool argument may supply thread identity.
+		if (
+			rootIntent ||
+			typeof nativeSessionRef !== "string" ||
+			!/^[a-f0-9]{64}$/.test(nativeSessionRef)
+		)
+			return { status: "denied" };
+	} else if (
+		nativeSessionRef !== undefined ||
+		(request?.action !== "status" &&
+			(!rootIntent || !isDeepStrictEqual(await rootIntent(), request)))
+	)
+		return { status: "denied" };
+	const { runInstalledHandoffManager } = await import("./handoff-manager.mjs");
+	const { productionManagerServices } = await import("./handoff-workers.mjs");
+	return runInstalledHandoffManager(request, {
+		access,
+		...productionManagerServices(),
+		nativeSessionRef,
+	});
+}
+
+export async function runHandoffSupervisor(launchId, client, server) {
+	const { installedHandoffSupervisor } = await import("./handoff-manager.mjs");
+	const { supervisorInstallation, monitorHandoffWorker } = await import("./handoff-workers.mjs");
+	const { access, adapter, withExitJournal } = await supervisorInstallation(
+		launchId,
+		client,
+		server,
+	);
+	const service = installedHandoffSupervisor(launchId, access, adapter);
+	await monitorHandoffWorker(launchId, withExitJournal(service));
 }

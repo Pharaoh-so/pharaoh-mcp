@@ -24,7 +24,9 @@ import { pharaohFetch, pharaohHop } from "../runtime/pharaoh-tls.mjs";
 import type { RuntimeRequestMetadata } from "../runtime/runtime-client.mjs";
 import { RUNTIME_META } from "../runtime/runtime-native.mjs";
 import { loadBundledCatalog } from "./catalog.js";
+import type { Credentials } from "./credentials.js";
 import type { DeviceFlowGateway } from "./gateway.js";
+import { supportsApps } from "./handoff-resource.js";
 import type { InstructionState, ManagedBlockState } from "./install-skills.js";
 import { classifySSEError, TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { TRACE_MIME_TYPE } from "./trace-resource.js";
@@ -65,6 +67,8 @@ type RequestOptions = {
 /** The contract ProxyServer uses to delegate tool handling. */
 export interface Backend {
 	readonly name: "auth-required" | "sse";
+	/** Check an authenticated handback without exposing credentials to callers. */
+	matchesCredentials?(creds: Credentials): boolean;
 	listTools(options?: RequestOptions): Promise<Tool[]>;
 	callTool(
 		name: string,
@@ -212,6 +216,10 @@ export class SseProxyBackend implements Backend {
 	private client: Client | null = null;
 	private transport: SSEClientTransport | null = null;
 	private stopped = false;
+
+	matchesCredentials(creds: Credentials): boolean {
+		return !this.stopped && this.sseUrl === creds.sse_url && this.token === creds.access_token;
+	}
 	private reconnectPromise: Promise<void> | null = null;
 	private readonly clientCapabilities: ClientCapabilities;
 	private downstream: DownstreamClient | null = null;
@@ -229,13 +237,9 @@ export class SseProxyBackend implements Backend {
 	) {
 		// The proxy can deliver only this static UI extension. Advertising other
 		// capabilities (sampling, elicitation, etc.) would promise unsupported RPCs.
-		const ui = capabilities.extensions?.["io.modelcontextprotocol/ui"] as
-			| { mimeTypes?: unknown }
-			| undefined;
-		this.clientCapabilities =
-			Array.isArray(ui?.mimeTypes) && ui.mimeTypes.includes(TRACE_MIME_TYPE)
-				? { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [TRACE_MIME_TYPE] } } }
-				: {};
+		this.clientCapabilities = supportsApps(capabilities)
+			? { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [TRACE_MIME_TYPE] } } }
+			: {};
 	}
 
 	identifyClient(downstream: DownstreamClient): void {
