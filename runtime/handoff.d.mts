@@ -78,6 +78,7 @@ interface NativeTurn extends NativeCheckout {
 	automaticPrompt?: string;
 	directPrompt?: boolean;
 	automaticEdit?: boolean;
+	managedEdit?(admitted: boolean): void;
 	quota?: boolean;
 	editFingerprints?(successful: boolean): Fingerprints;
 	pendingFingerprints?(paths: readonly string[]): Fingerprints;
@@ -110,7 +111,8 @@ export interface HandoffBatchRequest {
 	check?: string;
 }
 export interface HandoffBatchResult {
-	status: HandoffManagerResult["status"];
+	status: HandoffManagerResult["status"] | "waiting";
+	retryAfterMs?: number;
 	grant?: string;
 	count?: number;
 	message?: string;
@@ -131,6 +133,7 @@ export interface HandoffBatchResult {
 		failure?: string;
 		failedPrerequisite?: string;
 		unresolvedOperations?: number;
+		reviewableEdit?: boolean;
 		writerReleased: boolean;
 		terminal: boolean;
 		snapshot?: string;
@@ -222,6 +225,7 @@ export type HandoffManagerSession = import("./handoff-tasks.mjs").HandoffCatalog
 	mirrorFailure?(): string | undefined;
 	projectLocal?: boolean;
 	nativeReady?: boolean;
+	pendingSignIn?(): string | undefined;
 	tryWithConsent?<T>(action: () => T): T | false | undefined | null;
 };
 export interface HandoffManagerServices {
@@ -231,7 +235,11 @@ export interface HandoffManagerServices {
 }
 export function runAuthorizedHandoffManager(
 	request: HandoffBatchRequest,
-	services: Pick<HandoffManagerServices, "access"> & { nativeSessionRef: string },
+	services: Pick<HandoffManagerServices, "access"> & {
+		nativeSessionRef: string;
+		current?(): boolean;
+		home?: string;
+	},
 ): Promise<HandoffBatchResult>;
 export function runAuthorizedHandoffManager(
 	request: HandoffManagerRequest,

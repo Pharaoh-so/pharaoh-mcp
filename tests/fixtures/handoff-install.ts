@@ -66,17 +66,20 @@ export function checkoutFixture(home: string, mode: "linked" | "caller", turnSpa
 	const defaults = { client: "codex", actor: 42, plan: "free", launcher };
 	// Compress the inter-turn pauses of long sessions without advancing a
 	// single hook's deadline, ownership clock, or the interval between edits.
-	let rateTime = Date.now();
+	let rateOffset = 0;
 	const turns = new Set<string>();
-	const rateClock = turnSpacingMs ? () => rateTime : undefined;
+	const rateClock = turnSpacingMs ? () => Date.now() + rateOffset : undefined;
+	const nextTurn = () => {
+		rateOffset += turnSpacingMs;
+	};
 	const send = (input: object, options: object) => {
 		const event = input as Record<string, unknown>;
 		if (turnSpacingMs && event.hook_event_name === "UserPromptSubmit") {
 			const turn = JSON.stringify([event.session_id, event.turn_id ?? event.prompt]);
-			if (!turns.has(turn)) rateTime += turnSpacingMs;
+			if (!turns.has(turn)) nextTurn();
 			turns.add(turn);
 		}
-		return run({ ...defaults, ...options, rateTime: rateClock?.(), input: { cwd, ...input } });
+		return run({ ...defaults, ...options, rateOffset, input: { cwd, ...input } });
 	};
-	return { analyzer, launcher, sibling, cwd, git, write, headA, send, rateClock };
+	return { analyzer, launcher, sibling, cwd, git, write, headA, send, rateClock, nextTurn };
 }

@@ -473,18 +473,25 @@ function expectSingleSave(catalog: ReturnType<typeof hookCheckout>["catalog"]) {
 }
 
 native.each([
-	["Please avoid saving this conversation.", false],
-	["Do not save this conversation.", false],
-	["Avoid saving this field in the database.", true],
-	["", true],
+	["Debug the parser. Please avoid saving this conversation.", false],
+	["Debug the parser. Do not save this conversation.", false],
+	["Debug the parser. Avoid saving this field in the database.", true],
+	["Debug the parser.", true],
+	["Build a parser. Stop saving this conversation.", false],
+	[
+		"Build a parser. Stop saving the field in the database, and do not save anything from this turn.",
+		false,
+	],
+	["Build a parser. Stop saving this field in the database.", true],
+	["Build a parser. Do not stop saving this conversation.", true],
+	["Build a parser.", true],
 ] as const)(
 	"screens the entire automatic prompt before drafting (%s)",
-	(suffix, capture) => {
+	(prompt, capture) => {
 		const { home, session, write, catalog: readCatalog } = hookCheckout();
 		const identity = { session_id: "privacy-fixture", turn_id: "privacy-turn" };
 		const event = session(identity, { plan: "trial", hostedMode: "ready" });
 		const drafts = () => memoryFiles(home);
-		const prompt = `Debug the parser. ${suffix}`.trim();
 		const started = event(submission(prompt));
 		const before = drafts();
 		const edit = patchCall("privacy-edit");
@@ -503,7 +510,7 @@ native.each([
 			expect(catalog.tasks[0].revisions).toHaveLength(1);
 			expect(reply(post).status).toBe("saved");
 		} else {
-			expect(screen("Debug the parser.", prompt)).toBeUndefined();
+			expect(screen(prompt.split(".")[0] + ".", prompt)).toBeUndefined();
 			expect(post.context).toBe("");
 			for (const result of [started, pre, post])
 				expect(result.hostedRequests).not.toContain("mirror");
@@ -1495,10 +1502,8 @@ native(
 native(
 	"lists ten interrupted edits, prepares 2, 5 and 8, and permits Free removal through real adapters",
 	async () => {
-		const { home, cwd, analyzer, launcher, session, git, write, rateClock } = hookCheckout(
-			"caller",
-			15_000,
-		);
+		const { home, cwd, analyzer, launcher, session, git, write, rateClock, nextTurn } =
+			hookCheckout("caller", 20_000);
 		let serial = 0;
 		const query = (args: string, plan: string) => {
 			const reader = session(
@@ -1567,8 +1572,14 @@ native(
 			viaLauncher: true,
 			fetcher,
 		};
-		const access = createHandoffCatalogAccess(deps);
+		const obtain = createHandoffCatalogAccess(deps);
+		// CLI and picker actions consume the same window as native prompt turns.
+		const access = () => {
+			nextTurn();
+			return obtain();
+		};
 		const cli = async (args: string[]) => {
+			nextTurn();
 			const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 			try {
 				const status = await runHandoffTaskCommand(["--client", "codex", ...args], deps);

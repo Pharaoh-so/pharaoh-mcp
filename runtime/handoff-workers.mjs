@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync, rmSync, statSync } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
@@ -6,7 +6,6 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import {
 	handoffDraftCipher,
@@ -20,6 +19,11 @@ import {
 	visibleGitIndex,
 	withLocalStateLock,
 } from "../project-memory/local.mjs";
+import {
+	handoffWindowDelay,
+	releaseHandoffLaunch,
+	reserveHandoffLaunch,
+} from "../project-memory/memory-api.mjs";
 
 import { localEntryUrl, localHostUrl } from "./runtime-scope.mjs";
 
@@ -95,20 +99,16 @@ export function workerCommand(provider, pin, sessionId = randomUUID()) {
 export async function superviseHandoffWorker(launchId, service, signal) {
 	const assignment = await service.claim(launchId);
 	if (!assignment) return;
-	let attempted = false;
+	const launch = { beforeSpawn: true };
 	try {
-		return await runClaimedWorker(assignment, service, signal, () => {
-			attempted = true;
-		});
+		return await runClaimedWorker(assignment, service, signal, launch);
 	} catch (error) {
-		// Only this supervisor can distinguish an admission that never reached
-		// spawn from one where a child might already have made changes.
-		await service.recordFailure(assignment, !attempted);
+		await service.recordFailure(assignment, launch.beforeSpawn, error);
 		throw error;
 	}
 }
 
-async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
+async function runClaimedWorker(assignment, service, signal, launch) {
 	const { provider, pin, destination } = assignment;
 	const sessionId = provider === "claude" ? randomUUID() : undefined;
 	const { file, args } = workerCommand(provider, pin, sessionId);
@@ -155,13 +155,22 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 		signal.throwIfAborted();
 		if (assignment.destinationIdentity && directoryIdentity(cwd) !== assignment.destinationIdentity)
 			throw new Error("assigned checkout replaced");
-		attemptingSpawn();
 		const child = spawn(executable, args, {
 			cwd,
 			shell: false,
 			signal,
 			env: channel.environment,
 			stdio: ["ignore", provider === "codex" ? "pipe" : "ignore", "ignore"],
+		});
+		// A synchronous refusal never returned a child. Once spawn returns, keep
+		// the writer reserved unless the OS positively rejects this launch.
+		launch.beforeSpawn = false;
+		let spawned = false;
+		const started = new Promise((resolve) => {
+			child.once("spawn", () => {
+				spawned = true;
+				resolve();
+			});
 		});
 		const observedExit = new Promise((resolve, reject) => {
 			// Stop only this live ChildProcess. Descendants remain uncovered.
@@ -174,7 +183,13 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 			if (signal.aborted) finishStop();
 			child.once("error", (error) => {
 				// Aborting requests SIGTERM. An observed exit proves this child stopped.
-				if (error.name !== "AbortError") reject(error);
+				if (error.name === "AbortError") return;
+				if (!spawned && child.pid === undefined && error.syscall === `spawn ${executable}`) {
+					launch.beforeSpawn = true;
+					signal.removeEventListener("abort", finishStop);
+					clearTimeout(killTimer);
+				}
+				reject(error);
 			});
 			child.once("exit", (code, exitSignal) => {
 				signal.removeEventListener("abort", finishStop);
@@ -182,21 +197,17 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 				resolve({ code, exitSignal });
 			});
 		});
-		const identify =
-			provider === "codex"
-				? firstCodexSession(child.stdout).then(async (id) => {
-						if (
-							(await service.expectSession(
-								assignment,
-								conversationMemoryBinding("codex", id).sessionRef,
-							)) !== true
-						)
-							throw new Error("native session mismatch");
-					})
-				: Promise.resolve();
 		let failed = false;
-		const checked = identify
-			.then(() => service.workerStarted?.())
+		const checked = started
+			.then(async () => {
+				if (provider === "codex") {
+					const id = await firstCodexSession(child.stdout);
+					const session = conversationMemoryBinding("codex", id).sessionRef;
+					if ((await service.expectSession(assignment, session)) !== true)
+						throw new Error("native session mismatch");
+				}
+				await service.workerStarted?.();
+			})
 			.catch(() => {
 				failed = true;
 				child.kill("SIGKILL");
@@ -210,35 +221,128 @@ async function runClaimedWorker(assignment, service, signal, attemptingSpawn) {
 	}
 }
 
-const findFiles = promisify(execFile);
-
-// Git omits ignored files, but a worker can still edit them. The native physical
-// walk checks link counts in one process, without reading ignored contents or
-// sending a dependency tree across the Node boundary. Stop on the first match.
-async function checkIndependentFiles(root) {
-	let result;
+// Walk physical entries, including ignored files. Only symlinks get a NUL
+// terminator. A hard link prints a final newline-terminated path and stops
+// the scan. Reject that tail even if the path has since been replaced.
+async function* checkoutLinks(root) {
+	const scan = spawn(
+		"/usr/bin/find",
+		["-P", ".", "-type", "l", "-print0", "-o", "-type", "f", "-links", "+1", "-print", "-quit"],
+		{
+			cwd: root,
+			env: { LC_ALL: "C" },
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 15000,
+			killSignal: "SIGKILL",
+		},
+	);
+	const completed = new Promise((resolve) => {
+		scan.once("error", () => resolve(false));
+		scan.once("close", (code) => resolve(code === 0));
+	});
+	let tail = Buffer.alloc(0);
 	try {
-		result = await findFiles(
-			"/usr/bin/find",
-			["-P", ".", "-type", "f", "-links", "+1", "-print", "-quit"],
-			{
-				cwd: root,
-				env: { LC_ALL: "C" },
-				maxBuffer: 65536,
-				timeout: 15000,
-				killSignal: "SIGKILL",
-			},
-		);
-	} catch {
+		for await (const chunk of scan.stdout) {
+			const bytes = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+			let start = 0;
+			for (let end = bytes.indexOf(0); end !== -1; end = bytes.indexOf(0, start)) {
+				yield bytes.subarray(start, end);
+				start = end + 1;
+			}
+			tail = bytes.subarray(start);
+		}
+		if (!(await completed)) throw new Error("checkout isolation unavailable");
+		if (tail.length) throw new Error("shared checkout file");
+	} finally {
+		if (scan.exitCode === null) scan.kill("SIGKILL");
+		await completed;
+	}
+}
+
+async function checkIndependentFiles(root) {
+	const directory = Buffer.from(root);
+	const prefix = Buffer.from(root + sep);
+	try {
+		for await (const name of checkoutLinks(root)) {
+			const path = Buffer.concat([prefix, name]);
+			if (!(await lstat(path)).isSymbolicLink()) throw new Error("shared checkout file");
+			const target = await realpath(path, { encoding: "buffer" }).catch(() => null);
+			if (
+				!target ||
+				!(target.equals(directory) || target.subarray(0, prefix.length).equals(prefix))
+			)
+				throw new Error("shared checkout file");
+		}
+	} catch (error) {
+		if (error.message === "shared checkout file") throw error;
 		throw new Error("checkout isolation unavailable");
 	}
-	if (result.stdout.length) throw new Error("shared checkout file");
+}
+
+// A dropped receipt is reviewable only for a single exact, unambiguous
+// tracked-file replacement. No shell, fuzzy matches, file operations, or
+// ignored changes. Other edits continue to require their native receipt.
+function noIgnoredFiles(root) {
+	return (
+		gitRaw(root, 8 << 20, "ls-files", "--others", "--ignored", "--exclude-standard", "-z") === ""
+	);
+}
+
+export async function expectedManagedEdit(root, cwd, command, before) {
+	if (cwd !== root || before.length !== 1 || command.length > 262144 || command.includes("\r"))
+		return;
+	const [name, hash] = before[0];
+	if (
+		!/^[\w./-]+$/.test(name) ||
+		name.split("/").some((s) => !s || [".", "..", ".git"].includes(s))
+	)
+		return;
+	const lines = command.replace(/\n$/, "").split("\n");
+	if (
+		lines.shift() !== "*** Begin Patch" ||
+		lines.shift() !== "*** Update File: " + name ||
+		lines.shift() !== "@@" ||
+		lines.pop() !== "*** End Patch" ||
+		lines.some((line) => !/^[ +-]/.test(line))
+	)
+		return;
+	const old = lines
+		.filter((s) => !s.startsWith("+"))
+		.map((s) => s.slice(1) + "\n")
+		.join("");
+	const next = lines
+		.filter((s) => !s.startsWith("-"))
+		.map((s) => s.slice(1) + "\n")
+		.join("");
+	if (
+		!old ||
+		!next ||
+		old === next ||
+		!noIgnoredFiles(root) ||
+		gitRaw(root, 4096, "ls-files", "--stage", "-z", "--", name).split("\t")[1] !== name + "\0"
+	)
+		return;
+	const path = join(root, name);
+	if ((await realpath(path)) !== path) return;
+	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const file = await handle.stat();
+		if (!file.isFile() || file.nlink !== 1 || file.size > 1048576) return;
+		const body = await handle.readFile("utf8");
+		const sha = (text) => createHash("sha256").update(text).digest("hex");
+		if (sha(body) !== hash || body.includes("\0") || body.includes("\r")) return;
+		const first = body.indexOf(old);
+		if (first < 0 || (first && body[first - 1] !== "\n") || first !== body.lastIndexOf(old)) return;
+		return sha(body.slice(0, first) + next + body.slice(first + old.length));
+	} finally {
+		await handle.close();
+	}
 }
 
 // A repository-relative digest keeps file names and working bytes out of the
 // manager ledger. Compare the raw index too: equal working files can conceal
 // different staged edits. Reject unsupported index states and special files.
-export async function handoffCheckoutDigest(root, independent = false) {
+export async function handoffCheckoutDigest(root, independent = false, edit) {
 	if ((await realpath(root)) !== root || git(root, "rev-parse", "--show-toplevel") !== root)
 		throw new Error("checkout unavailable");
 	const head = git(root, "rev-parse", "--verify", "HEAD");
@@ -248,6 +352,8 @@ export async function handoffCheckoutDigest(root, independent = false) {
 	if (index.includes("\uFFFD") || others.includes("\uFFFD"))
 		throw new Error("unsupported checkout path");
 	const paths = others.split("\0").filter(Boolean);
+	if (edit && (!noIgnoredFiles(root) || !index.includes("\t" + edit.before[0][0] + "\0")))
+		throw new Error("incomplete edit evidence");
 	for (const row of index.split("\0").filter(Boolean)) {
 		const match = /^(?:100644|100755|120000) [0-9a-f]+ 0\t([\s\S]+)$/.exec(row);
 		if (!match) throw new Error("unsupported index entry");
@@ -300,6 +406,10 @@ export async function handoffCheckoutDigest(root, independent = false) {
 			} finally {
 				await file.close();
 			}
+		}
+		if (edit && name === edit.before[0][0]) {
+			if (!stat?.isFile() || content !== edit.expectedEdit) throw new Error("unverified edit");
+			content = edit.before[0][1];
 		}
 		digest.update(JSON.stringify([name, stat?.mode ?? null, content]));
 	}
@@ -658,16 +768,21 @@ function samePrincipal(left, right) {
 
 // Retry only the authority read itself. A negative answer, changed
 // identity or rejected registration is final. Never replay a ledger write.
+export function transientHandoffError(error) {
+	return (
+		error?.status === 429 ||
+		(error?.status >= 500 && error?.status < 600) ||
+		(error?.status == null && error?.rejected === false) ||
+		error?.code === "HANDOFF_STORE_BUSY"
+	);
+}
+
 export async function retrySupervisorCheck(probe, deadline = performance.now() + 7500) {
 	for (let attempt = 0; ; attempt++) {
 		try {
 			return await probe();
 		} catch (error) {
-			const transient =
-				error?.status === 429 ||
-				(error?.status >= 500 && error?.status < 600) ||
-				(error?.status == null && error?.rejected === false);
-			if (!transient || attempt >= 2) throw error;
+			if (!transientHandoffError(error) || attempt >= 2) throw error;
 			const delayMs = Math.max(
 				Number.isFinite(error.retryAfterMs) ? error.retryAfterMs : 0,
 				(error.status === 429 ? 1000 : 120) * (attempt + 1) + Math.floor(Math.random() * 80),
@@ -869,7 +984,7 @@ function projectRegistration(session) {
 	);
 }
 
-async function verifiedNativeInstallation(assignment, source, bind = false) {
+async function verifiedNativeInstallation(assignment, source, bind = false, preflight) {
 	const client = assignment.provider === "claude" ? "claude-code" : assignment.provider;
 	if (
 		source.home !== homedir() ||
@@ -903,6 +1018,8 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 		cwd: assignment.destination,
 		managedDestination: true,
 		background: bind,
+		launchId: bind ? assignment.launchId : undefined,
+		preflight,
 		env: nativeEnvironment(),
 		client,
 		server: source.server,
@@ -910,7 +1027,10 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 	// The supervisor can wait through one shared rate window before spawn.
 	// Share the deadline across both checks and leave room for admission.
 	const deadline = bind ? performance.now() + 65_000 : undefined;
-	const destination = await retrySupervisorCheck(obtainDestination, deadline);
+	// Retry a congested batch as a group. Independent retries here could
+	// turn a single shared 503 into one new request per checkout.
+	const check = (read) => (preflight ? read() : retrySupervisorCheck(read, deadline));
+	const destination = await check(obtainDestination);
 	const routed = destination.taskScope.localInstallation !== source.taskScope.localInstallation;
 	if (
 		!samePrincipal(source.taskScope, destination.taskScope) ||
@@ -926,7 +1046,7 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 		destination.root !== assignment.destination ||
 		destination.taskScope.checkout === source.taskScope.checkout ||
 		!destination.current() ||
-		!(await retrySupervisorCheck(() => destination.confirm(), deadline)) ||
+		(await check(() => destination.confirm())) !== true ||
 		!trustedHandoffDestination(
 			client,
 			assignment.destination,
@@ -936,6 +1056,17 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 		!source.current()
 	)
 		return;
+	preflight?.guards?.push(
+		() =>
+			destination.current() &&
+			assignedCheckout(assignment) &&
+			trustedHandoffDestination(
+				client,
+				assignment.destination,
+				source.home,
+				destination.hookSettingsPath,
+			),
+	);
 	return {
 		...executable,
 		trustedCheckout: true,
@@ -944,16 +1075,29 @@ async function verifiedNativeInstallation(assignment, source, bind = false) {
 	};
 }
 
-export function productionManagerServices() {
+// Source + claim, destination + confirmation, admission, session binding,
+// prompt, one edit pair and exit cost 13. Leave room for four checks or
+// transport retries. Subsequent edits renew the same bounded allowance.
+export const handoffLaunchCost = 17;
+
+export function productionManagerServices(home = homedir()) {
 	return {
+		window: {
+			delay: (count, background) => handoffWindowDelay({ home }, count, background),
+			wait: delay,
+			reserve: (launchId) => reserveHandoffLaunch({ home }, launchId, handoffLaunchCost),
+		},
 		trusted: async (path, session, provider = "codex") => {
 			const { trustedHandoffProject } = await releaseHost();
 			return session.home === homedir() && trustedHandoffProject(provider, path, session.home);
 		},
-		preflight: async (provider, assignment, session) => {
+		preflight: async (provider, assignment, session, group) => {
 			try {
-				return Boolean(await verifiedNativeInstallation({ ...assignment, provider }, session));
-			} catch {
+				return Boolean(
+					await verifiedNativeInstallation({ ...assignment, provider }, session, false, group),
+				);
+			} catch (error) {
+				if (transientHandoffError(error) || error?.name === "HandoffAuthorityRevoked") throw error;
 				return false;
 			}
 		},
@@ -974,6 +1118,7 @@ export async function supervisorInstallation(launchId, client, server) {
 		client,
 		server,
 		background: true,
+		launchId,
 		env: nativeEnvironment(),
 	});
 	// Reuse the verified checkout identity within this one launch. Each store
@@ -996,12 +1141,38 @@ export async function supervisorInstallation(launchId, client, server) {
 		access,
 		adapter,
 		withExitJournal(service) {
+			let claimed;
+			const renew = (count) => {
+				if (!claimed?.paced) return true;
+				return reserveHandoffLaunch({ home: session.home }, launchId, count);
+			};
 			return {
 				...service,
+				async claim(id) {
+					claimed = await service.claim(id);
+					return claimed;
+				},
+				async admitSpawn(assignment, sessionRef) {
+					// Admission and binding still need their own confirmed writes,
+					// followed by the worker's first hook and one edit pair.
+					if (!renew(11)) throw Object.assign(new Error("worker funding delayed"), { status: 429 });
+					return service.admitSpawn(assignment, sessionRef);
+				},
+				continueSupervision(id) {
+					renew(3);
+					return service.continueSupervision(id);
+				},
+				async recordFailure(assignment, beforeSpawn, error) {
+					await service.recordFailure(assignment, beforeSpawn, error);
+					if (beforeSpawn && assignment?.paced)
+						releaseHandoffLaunch({ home: session.home }, launchId);
+				},
 				async recordExit(assignment, result, coverage) {
 					const path = await retainExit(session, assignment, result);
+					renew(1);
 					const observed = await service.recordExit(assignment, result, coverage);
 					rmSync(path, { force: true });
+					releaseHandoffLaunch({ home: session.home }, launchId);
 					return observed;
 				},
 			};

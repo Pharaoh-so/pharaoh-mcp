@@ -1,12 +1,18 @@
 /** Native scope needs a harmless attachment proof and an exact, later local call. */
+import * as child from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
 import {
 	chmodSync,
+	existsSync,
 	type FSWatcher,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	watch,
@@ -14,7 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	assertMemoryActivationCompatible,
 	memoryActivePath,
@@ -47,14 +53,22 @@ import {
 	verifiedSessionRuntime,
 	verifyRuntimeSession,
 } from "../runtime/local-worktree-hook.mjs";
-import { handoffDeadline } from "../runtime/runtime-hooks.mjs";
+import { handoffDeadline, syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
 import { runtimeLock } from "../runtime/runtime-storage.mjs";
+import { configureClients } from "../src/client-install.js";
 import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
+import * as local from "../src/local/scope.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
-import { activate, claudeHookFixture, memoryRuntime } from "./fixtures/memory-runtime.js";
+import {
+	activate,
+	claudeHookFixture,
+	handoffFixtureAnalyzer,
+	memoryRuntime,
+} from "./fixtures/memory-runtime.js";
 import { fixtureCredentials } from "./native-feed-test-support.js";
 
+vi.mock("node:child_process", async (load) => ({ ...(await load<object>()) }));
 vi.mock("node:fs", async (load) => ({ ...(await load<object>()), watch: vi.fn() }));
 
 const START = Date.now();
@@ -100,6 +114,529 @@ const otherServers = (source: string) => [
 	{ name: "other", source },
 ];
 type HookOptions = Parameters<typeof handleLocalWorktreeHook>[1];
+
+describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
+	const client = "claude-code";
+	let home: string;
+	beforeEach(() => {
+		home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-links-")));
+		vi.stubGlobal(Symbol.for("pharaoh.launcher"), { path: launch });
+	});
+	afterEach(() => {
+		setMemoryInstallScope();
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+		rmSync(home, { recursive: true, force: true });
+	});
+	const variants = [false, true];
+	const git = (root: string, ...args: string[]) =>
+		execFileSync("git", ["-C", root, ...args], {
+			encoding: "utf8",
+			stdio: "pipe",
+			env: { HOME: home, PATH: process.env.PATH },
+		}).trim();
+	function commit(root: string, contents: string) {
+		writeFileSync(join(root, "sample.ts"), contents);
+		git(root, "add", "sample.ts");
+		const identity = ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"];
+		git(root, ...identity, "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
+		return git(root, "rev-parse", "HEAD");
+	}
+	function worktrees(main: string, bare: boolean, ...roots: string[]) {
+		git(main, "symbolic-ref", "HEAD", "refs/heads/main");
+		const base = commit(main, "main");
+		const parent = bare ? join(main, "parent.git") : main;
+		if (bare) {
+			git(main, "clone", "--bare", "-q", main, parent);
+			git(parent, "remote", "set-url", "origin", "https://github.com/example/work.git");
+		}
+		for (const root of roots) {
+			git(parent, "worktree", "add", "-q", "--detach", root);
+			mkdirSync(join(root, "src/lib"), { recursive: true });
+		}
+		return { parent, base };
+	}
+	function family(bare = false) {
+		const [a, b, other] = ["one", "two", "other"].map((name) => join(home, name));
+		const primary = join(home, "main");
+		git(home, "init", "-q", primary);
+		const { parent: main } = worktrees(primary, bare, a, b, other);
+		const dir = join(home, "custom");
+		mkdirSync(dir);
+		const env = { CLAUDE_CONFIG_DIR: dir };
+		const profile = join(dir, "settings.json");
+		const local = (root: string) => join(root, ".claude/settings.local.json");
+		const sync = (root: string, remove = false, node = process.execPath) =>
+			syncLocalWorktreeHooks(client, remove ? null : launch, {
+				home,
+				env,
+				scope: { kind: "local", root },
+				viaLauncher: true,
+				node,
+			});
+		const cwd = vi.spyOn(process, "cwd");
+		const handle = vi.fn();
+		const verify = vi.fn(() => [client]);
+		const repaired = vi.fn();
+		const repairClaudeDiscovery = async () => {
+			await Promise.resolve();
+			repaired();
+		};
+		async function invoke(argv: string[], start: string, current = start, payload: object = {}) {
+			cwd.mockReturnValue(current);
+			handle.mockClear();
+			const readInput = vi.fn(async () => ({
+				...turn,
+				cwd: current,
+				hook_event_name: "SessionStart",
+				...payload,
+			}));
+			const output = await runHook(
+				client,
+				async () => ({
+					verifiedCodingClients: verify,
+					installedLocalAnalyzer: handle,
+					resolveLocalCheckout: () => ({ kind: "unavailable" }),
+				}),
+				{
+					argv,
+					home,
+					repairClaudeDiscovery,
+					env: { ...env, CLAUDE_PROJECT_DIR: start },
+					readInput,
+				},
+			);
+			return [
+				readInput.mock.calls.length,
+				handle.mock.calls.length,
+				handle.mock.calls.length ? undefined : output,
+			];
+		}
+		const native = (root: string) => [
+			client,
+			"--pharaoh-local-worktree-v1",
+			"--install-scope",
+			"local",
+			"--install-root",
+			root,
+		];
+		return { main, a, b, other, profile, local, sync, invoke, native, verify, repaired, dir, env };
+	}
+	const read = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+	const write = (path: string, data: object) => writeFileSync(path, JSON.stringify(data));
+	function args(group: { hooks: { command: string }[] }) {
+		return Array.from(
+			group.hooks[0].command.matchAll(/'([^']*)'|([^ ]+)/g),
+			(match) => match[1] ?? match[2],
+		).slice(4);
+	}
+	const silent = [0, 0, undefined];
+	const once = [1, 1, undefined];
+
+	it.each(
+		variants,
+	)("shares one profile command across equivalent Node paths (alias first %s)", async (aliasFirst) => {
+		const { a, b, sync, profile, invoke } = family();
+		const alias = join(home, "alternate node");
+		symlinkSync(process.execPath, alias);
+		sync(a, false, aliasFirst ? alias : process.execPath);
+		sync(b, false, aliasFirst ? process.execPath : alias);
+		const groups = read(profile).hooks.SessionStart;
+		expect(groups).toHaveLength(1);
+		expect(groups[0].hooks[0].command).toContain(`'${alias}'`);
+		const command = args(groups[0]);
+		for (const root of [a, b]) expect(await invoke(command, join(root, "src/lib"))).toEqual(once);
+		sync(a, true);
+		expect(await invoke(command, join(b, "src/lib"))).toEqual(once);
+	});
+
+	it("keeps the profile alias when the previous Node binary disappears", async () => {
+		const { a, profile, sync, invoke } = family();
+		const node = process.execPath,
+			old = join(home, "node-v1"),
+			alias = join(home, "node");
+		writeFileSync(old, "");
+		symlinkSync(old, alias);
+		try {
+			process.execPath = old;
+			sync(a, false, alias);
+		} finally {
+			process.execPath = node;
+		}
+		rmSync(old);
+		rmSync(alias);
+		symlinkSync(node, alias);
+		sync(a, false, alias);
+		const [slot] = read(profile).hooks.SessionStart;
+		expect(slot.hooks[0].command).toContain(`'${alias}'`);
+		expect(await invoke(args(slot), join(a, "src"))).toEqual(once);
+	});
+	it("binds inherited native hooks to launch even after cd and awaits native repair", async () => {
+		const { main, a, invoke, native, verify, repaired } = family();
+		expect(await invoke(native(main), join(a, "src"), main)).toEqual(silent);
+		expect(await invoke(native(a), a)).toEqual(once);
+		expect(verify).toHaveBeenCalledOnce();
+		expect(repaired).toHaveBeenCalledBefore(verify);
+	});
+	it.each(variants)("dispatches one selected subfolder event with bare parent %s", async (bare) => {
+		const { main, a, b, other, profile, sync, invoke, native, verify } = family(bare);
+		if (!bare) {
+			sync(main);
+			expect(existsSync(profile)).toBe(false);
+		}
+		sync(a);
+		sync(b);
+		const groups = read(profile).hooks.SessionStart;
+		expect(groups).toHaveLength(1);
+		const command = args(groups[0]);
+		const start = join(a, "src/lib");
+		for (const path of [main, a, join(other, "src")])
+			expect(await invoke(command, path)).toEqual(silent);
+		if (!bare) {
+			expect(await invoke(command, start, main)).toEqual(silent);
+			expect(await invoke(native(main), start, main)).toEqual(silent);
+			expect(await invoke(native(main), start)).toEqual(silent);
+		}
+		expect(await invoke(command, start)).toEqual(once);
+		expect(await invoke(native(a), start)).toEqual(silent);
+		expect(await invoke(command, join(b, "src"))).toEqual(once);
+		verify.mockReturnValueOnce([]);
+		expect(await invoke(command, start)).toEqual(silent);
+		for (const payload of [{ cwd: b }, { hook_event_name: "Stop" }])
+			expect(await invoke(command, start, start, payload)).toEqual([1, 0, undefined]);
+		git(home, "init", "-q", start);
+		expect(await invoke(command, start)).toEqual(silent);
+		sync(a, true);
+		expect(read(profile).hooks.SessionStart).toHaveLength(1);
+		renameSync(b, `${b}-old`);
+		git(main, "worktree", "add", "--force", "-q", "--detach", b);
+		mkdirSync(join(b, "src"));
+		expect(await invoke(command, join(b, "src"))).toEqual(silent);
+		sync(b, true);
+		expect(read(profile).hooks.SessionStart).toBeUndefined();
+	});
+	it("revokes loaded commands before stdin independently for both live groups", async () => {
+		const { a, profile, sync, local, invoke } = family();
+		sync(a);
+		const start = join(a, "src/lib");
+		const hooks = read(profile).hooks;
+		const graph = args(hooks.PreToolUse[0]);
+		const edit = args(hooks.PreToolUse[1]);
+		const event = { ...status, tool_input: {} };
+		expect(await invoke(graph, start, start, event)).toEqual(once);
+		expect(await invoke(edit, start, start, event)).toEqual([1, 0, undefined]);
+		const change = { ...event, tool_name: "Edit", tool_input: { file_path: join(a, "x.ts") } };
+		const prompt = { hook_event_name: "UserPromptSubmit", prompt: "test" };
+		expect(await invoke(edit, start, start, change)).toEqual(once);
+		expect(await invoke(args(hooks.UserPromptSubmit[0]), start, start, prompt)).toEqual(once);
+		for (const path of [profile, local(a)]) {
+			const original = read(path);
+			for (const change of ["remove", "edit", "duplicate", "disabled", "all"]) {
+				const next = structuredClone(original);
+				const groups = next.hooks.PreToolUse;
+				if (change === "remove") groups.pop();
+				if (change === "edit") groups[1].hooks[0].timeout++;
+				if (change === "duplicate") groups.push(groups[1]);
+				if (change === "disabled") groups[1].enabled = false;
+				if (change === "all") next.disableAllHooks = true;
+				write(path, next);
+				expect(await invoke(edit, start, start, event)).toEqual(silent);
+				if (change !== "all") expect(await invoke(graph, start, start, event)).toEqual(once);
+				write(path, original);
+			}
+		}
+		delete hooks.UserPromptSubmit;
+		write(profile, { hooks, statusLine: { type: "command", command: "custom" } });
+		sync(a);
+		expect(read(profile).hooks.UserPromptSubmit).toBeUndefined();
+		sync(a, true);
+		expect(read(profile).statusLine.command).toBe("custom");
+	});
+	function linkedFixture(bare: boolean) {
+		vi.unstubAllGlobals();
+		const fixture = claudeHookFixture(home, true, credentials);
+		const main = fixture.root;
+		const a = join(home, "linked checkout");
+		const cwd = join(a, "src/lib");
+		const { parent, base } = worktrees(main, bare, a);
+		const admin = git(a, "rev-parse", "--absolute-git-dir");
+		return { ...fixture, main, parent, a, cwd, admin, base };
+	}
+	it("stops at bare storage inside a verified ordinary checkout", () => {
+		const { main, parent, admin, connect } = linkedFixture(true);
+		const { resolveCheckout } = connect(main);
+		for (const path of [parent, join(parent, "objects"), admin]) {
+			expect.soft(resolveCheckout(path).kind, path).not.toBe("checkout");
+		}
+	});
+	it("ascends through ordinary files named HEAD, objects and refs", () => {
+		const { main, connect } = linkedFixture(true);
+		const { resolveCheckout } = connect(main);
+		const nested = join(main, "documents");
+		mkdirSync(nested);
+		writeFileSync(join(nested, "HEAD"), "contents");
+		const expected = resolveCheckout(main);
+		expect(resolveCheckout(nested)).toEqual(expected);
+		for (const name of ["objects", "refs"]) writeFileSync(join(nested, name), "contents");
+		expect(resolveCheckout(nested)).toEqual(expected);
+	});
+	it("reads the linked index, detached commit and separate main history from bare storage", () => {
+		const { a, cwd, base } = linkedFixture(true);
+		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const head = commit(a, "linked");
+		const blob = git(a, "rev-parse", "HEAD:sample.ts");
+		const path = "src/lib/pending.ts";
+		writeFileSync(join(a, path), "staged");
+		git(a, "add", path);
+		const staged = git(a, "rev-parse", ":" + path);
+		writeFileSync(join(a, path), "saved");
+		const evidence = local.resolveLocalCheckout(cwd, reader);
+		expect(evidence).toMatchObject({
+			kind: "checkout",
+			checkout: { root: a, repoSlug: "example/work" },
+		});
+		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
+		const { checkout } = evidence;
+		const deadline = performance.now() + 8000;
+		expect(local.readHandoffGitHead(checkout, reader, deadline)).toEqual({
+			branch: null,
+			head,
+			shallow: false,
+		});
+		expect(local.readHandoffCommitTree(checkout, reader, head, deadline)?.get("sample.ts")).toBe(
+			"100644 " + blob,
+		);
+		expect(
+			local
+				.readHandoffBlobs(checkout, reader, new Set([blob]), 100, deadline)
+				?.get(blob)
+				?.toString(),
+		).toBe("linked");
+		expect(local.readLocalHistory(checkout, reader, "sample.ts", deadline)).toMatchObject({
+			ref: "main",
+			head: base,
+			commits: [{ sha: base }],
+		});
+		const inventory = local.listSavedCheckoutPaths(checkout, reader, deadline);
+		expect(inventory?.indexEntries.get(path)).toBe("100644 " + staged);
+		expect(inventory?.paths).toContain(path);
+		expect(readFileSync(join(checkout.root, path), "utf8")).toBe("saved");
+	});
+	it("rechecks bare config, origin, overrides and both reciprocal links before reading", () => {
+		const { a, parent, admin } = linkedFixture(true);
+		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const head = git(a, "rev-parse", "HEAD");
+		const blob = git(a, "rev-parse", "HEAD:sample.ts");
+		const current = () => local.resolveLocalCheckout(a, reader);
+		const evidence = current();
+		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
+		const { checkout } = evidence;
+		const config = join(parent, "config");
+		const valid = readFileSync(config, "utf8");
+		const withoutBare = valid.replace(/^\s*bare\s*=\s*true\s*$/im, "");
+		expect(withoutBare).not.toBe(valid);
+		function rejects(path: string, text: string, originChanged = false) {
+			const original = readFileSync(path);
+			writeFileSync(path, text);
+			try {
+				if (!originChanged) expect(current().kind).not.toBe("checkout");
+				expect(local.sameLocalCheckout(checkout, reader)).toBe(false);
+				const deadline = performance.now() + 5000;
+				expect(local.listSavedCheckoutPaths(checkout, reader, deadline)).toBeUndefined();
+				expect(local.readHandoffGitHead(checkout, reader, deadline)).toBeUndefined();
+				expect(local.readHandoffCommitTree(checkout, reader, head, deadline)).toBeUndefined();
+				expect(
+					local.readHandoffBlobs(checkout, reader, new Set([blob]), 100, deadline),
+				).toBeUndefined();
+				expect(local.readLocalHistory(checkout, reader, "sample.ts", deadline)).toBeUndefined();
+			} finally {
+				writeFileSync(path, original);
+			}
+			expect(current()).toEqual(evidence);
+		}
+		rejects(join(admin, "gitdir"), join(home, "checkout/.git"));
+		rejects(join(admin, "commondir"), "../../objects");
+		rejects(config, withoutBare);
+		for (const value of ["false", "maybe", "false\n bare = true"])
+			rejects(config, withoutBare + "\n[core]\n bare = " + value + "\n");
+		rejects(config, valid + "\n[include]\n path = extra\n");
+		rejects(config, valid.replace("example/work", "example/other"), true);
+		writeFileSync(join(admin, "config.worktree"), "[core]\n ignorecase = true\n");
+		rejects(config, valid + "\n[extensions]\n worktreeConfig = true\n");
+	});
+	it.each(
+		variants,
+	)("runs a compiled profile command once in a real linked subfolder with the local registration (bare %s)", (bare) => {
+		const { a, cwd, profile, connect } = linkedFixture(bare);
+		const scope = { kind: "local" as const, root: a };
+		const settings = {
+			home,
+			scope,
+			env: { HOME: home, PATH: process.env.PATH, CLAUDE_PROJECT_DIR: cwd },
+		};
+		const installed = join(home, "hook-fixture");
+		const launch = {
+			command: process.execPath,
+			args: [join(installed, "dist/index.js"), "--install-scope", "local", "--install-root", a],
+		};
+		expect(
+			configureClients([{ client, path: profile, cli: "claude" }], launch, settings)[0].status,
+		).toBe("configured");
+		syncLocalWorktreeHooks(client, join(installed, "runtime/local-worktree-hook.mjs"), settings);
+		const { generation } = connect(a);
+		const hooks = read(join(home, ".claude/settings.json")).hooks;
+		const run = (event: object, group: { hooks: { command: string }[] }) =>
+			execFileSync("/bin/sh", ["-c", group.hooks[0].command], {
+				env: settings.env,
+				cwd,
+				encoding: "utf8",
+				timeout: 5000,
+				input: JSON.stringify({ ...turn, ...event, cwd }),
+			});
+		const output = run({ hook_event_name: "UserPromptSubmit" }, hooks.UserPromptSubmit[0]);
+		const challenge = /challenge: "([A-Za-z0-9_-]{43})"/.exec(
+			JSON.parse(output).hookSpecificOutput.additionalContext,
+		)?.[1];
+		expect(challenge).toBeTruthy();
+		expect(
+			run(
+				{ ...status, mcp_server: { name: "pharaoh", source: "local" }, tool_input: { challenge } },
+				hooks.PreToolUse[0],
+			),
+		).toBe("");
+		expect(verifyRuntimeSession(generation, challenge)?.checkout.root).toBe(a);
+	});
+	it("preserves a user disable and a removed profile slot across retries", () => {
+		const { a, b, sync, profile } = family();
+		write(profile, { disableAllHooks: true });
+		sync(a);
+		expect(read(profile)).toEqual({ disableAllHooks: true });
+		write(profile, {});
+		sync(a);
+		const next = read(profile);
+		delete next.hooks.SessionStart;
+		next.hooks.PreToolUse[1].hooks[0].enabled = false;
+		write(profile, next);
+		sync(b);
+		sync(a, true);
+		sync(b, true);
+		sync(b);
+		expect(read(profile).hooks.SessionStart).toBeUndefined();
+		expect(
+			read(profile).hooks.PreToolUse.find((g: { matcher: string }) => g.matcher.includes("Edit"))
+				.hooks[0].enabled,
+		).toBe(false);
+	});
+	function interruptWrite(profile: string, after: boolean, action: () => void) {
+		const original = fs.renameSync;
+		const rename = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (to !== profile) return original(from, to);
+			if (after) original(from, to);
+			throw new Error("interrupted");
+		});
+		action();
+		rename.mockRestore();
+	}
+	it.each(variants)("settles a profile write interrupted after replacement %s", async (after) => {
+		const { a, sync, profile, invoke } = family();
+		interruptWrite(profile, after, () => sync(a));
+		expect(existsSync(profile)).toBe(after);
+		sync(a);
+		const groups = read(profile).hooks.SessionStart;
+		expect(groups).toHaveLength(1);
+		expect(await invoke(args(groups[0]), join(a, "src"))).toEqual(once);
+	});
+	it("settles pending additions after an unrelated concurrent profile edit", async () => {
+		const { a, profile, sync, invoke } = family();
+		const original = fs.writeFileSync;
+		const edit = vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+			original(file, data, options);
+			if (String(file).endsWith(".runtime.tmp") && String(file).startsWith(join(home, "custom/")))
+				original(profile, '{"theme":"dark"}');
+		});
+		sync(a);
+		edit.mockRestore();
+		expect(read(profile)).toEqual({ theme: "dark" });
+		sync(a);
+		const { theme, hooks } = read(profile);
+		expect(theme).toBe("dark");
+		expect(hooks.SessionStart).toHaveLength(1);
+		expect(await invoke(args(hooks.SessionStart[0]), join(a, "src"))).toEqual(once);
+	});
+	it("settles interrupted final cleanup and permits a new install", () => {
+		const { a, sync, profile } = family();
+		sync(a);
+		interruptWrite(profile, true, () => sync(a, true));
+		expect(read(profile).hooks.SessionStart).toBeUndefined();
+		sync(a, true);
+		sync(a);
+		expect(read(profile).hooks.SessionStart).toHaveLength(1);
+	});
+	it("leaves a deleted profile absent on final cleanup", () => {
+		const { a, sync, profile } = family();
+		sync(a);
+		rmSync(profile);
+		sync(a, true);
+		expect(existsSync(profile)).toBe(false);
+	});
+	it.each(variants)("keeps tracked profiles unchanged with symlinked ancestor %s", (alias) => {
+		const { a, dir, env, sync } = family();
+		if (alias) {
+			mkdirSync(join(dir, "profiles/custom"), { recursive: true });
+			symlinkSync(join(dir, "profiles"), join(home, "alias"));
+			env.CLAUDE_CONFIG_DIR = join(home, "alias/custom");
+		}
+		const profile = join(env.CLAUDE_CONFIG_DIR, "settings.json");
+		writeFileSync(profile, "{}");
+		git(home, "init", "-q", dir);
+		git(dir, "add", realpathSync(profile));
+		sync(a);
+		expect(readFileSync(profile, "utf8")).toBe("{}");
+		expect(
+			fs.readdirSync(memoryClientRoot(home)).filter((name) => name.startsWith("claude-linked-")),
+		).toEqual([]);
+		sync(a, true);
+		expect(readFileSync(profile, "utf8")).toBe("{}");
+	});
+	it("respects disabled profile slots after replacement with a pending receipt", async () => {
+		const { a, profile, invoke, native, sync } = family();
+		const cwd = join(a, "src/lib");
+		const start = () => invoke(native(a), cwd);
+		interruptWrite(profile, false, () => sync(a));
+		expect(await start()).toEqual(once);
+		interruptWrite(profile, true, () => sync(a));
+		const settings = read(profile);
+		settings.hooks.SessionStart[0].hooks[0].enabled = false;
+		write(profile, settings);
+		expect(await start()).toEqual([1, 0, undefined]);
+		const prompt = { hook_event_name: "UserPromptSubmit", prompt: "test" };
+		expect(await invoke(native(a), cwd, cwd, prompt)).toEqual(once);
+		delete settings.hooks.SessionStart;
+		write(profile, settings);
+		expect(await start()).toEqual([1, 0, undefined]);
+	});
+	it("falls back once to a live native handler when linked delivery cannot run", async () => {
+		const { a, profile, local, invoke, native, sync } = family();
+		const cwd = join(a, "src/lib");
+		interruptWrite(profile, false, () => sync(a));
+		expect(existsSync(profile)).toBe(false);
+		const fromCheckout = () => invoke(native(a), cwd);
+		expect(await fromCheckout()).toEqual(once);
+		sync(a);
+		const command = args(read(profile).hooks.SessionStart[0]);
+		expect(await invoke(command, cwd)).toEqual(once);
+		expect(await fromCheckout()).toEqual(silent);
+		const settings = read(local(a));
+		const handler = settings.hooks.SessionStart[0].hooks[0];
+		handler.timeout = 45;
+		write(local(a), settings);
+		expect(await invoke(command, cwd)).toEqual(silent);
+		expect(await fromCheckout()).toEqual(once);
+		handler.enabled = false;
+		write(local(a), settings);
+		expect(await fromCheckout()).toEqual(silent);
+	});
+});
 
 describe.skipIf(process.platform === "win32")("native local-worktree proof", () => {
 	let home: string;
@@ -606,6 +1143,18 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 	it.each(claudeSources)("honors Claude's installed %s server on both saved calls", (source) => {
 		const local = source === "local";
 		const { root, sibling, profile, run, connect } = claudeHookFixture(home, local, credentials);
+		// Claude retains the original launch folder even when the shell changes directory.
+		const execute = child.execFileSync;
+		const shell = vi.spyOn(child, "execFileSync").mockImplementation(((
+			file: string,
+			args: string[],
+			options: import("node:child_process").ExecFileSyncOptions,
+		) => {
+			if (file === "/bin/sh")
+				options = { ...options, env: { ...options.env, CLAUDE_PROJECT_DIR: root } };
+			return execute(file, args, options);
+		}) as typeof execute);
+		onTestFinished(() => shell.mockRestore());
 		const other = connect(sibling);
 		const connection = connect();
 		const mcp_server = { name: "pharaoh", source };

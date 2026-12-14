@@ -767,6 +767,20 @@ async function main() {
 		);
 		process.exit(1);
 	}
+	// Never import a fallback (including versions that treat unknown commands as install).
+	if (
+		mode === "recover-claude" &&
+		(rest.length !== 1 ||
+			selected.version !== family ||
+			readPointer(root, "current.json")?.version !== family ||
+			!stagedReleaseVerified(root, family))
+	) {
+		process.stderr.write(
+			"Pharaoh could not activate the signed release for Claude recovery. Run update again.\n",
+		);
+		process.exitCode = 1;
+		return;
+	}
 	// The running proxy reads which launcher started it from here (src/version.ts).
 	globalThis[Symbol.for("pharaoh.launcher")] = { path: launcher, root, version: selected.version };
 	await import(pathToFileURL(selected.entry).href);

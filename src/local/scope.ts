@@ -370,6 +370,7 @@ export function fingerprintProjectBatch(
 }
 
 interface RepoSettings {
+	bare: boolean;
 	worktreeConfig: boolean;
 	repoSlug: string | null;
 	ignoreCase: boolean;
@@ -395,6 +396,7 @@ function windowsRepoSettings(
 function parseRepoSettings(output: string): RepoSettings | undefined {
 	if (output && !output.endsWith("\0")) return;
 	const urls: string[] = [];
+	let bare: boolean | undefined;
 	let worktreeConfig = false;
 	let ignoreCase = false;
 	let objectFormat: RepoSettings["objectFormat"] = "sha1";
@@ -410,6 +412,10 @@ function parseRepoSettings(output: string): RepoSettings | undefined {
 			key === "core.attributesfile"
 		)
 			return;
+		if (key === "core.bare") {
+			// Conflicting or malformed declarations cannot establish bare storage.
+			bare = bare !== false && (separator < 0 || /^(?:true|yes|on|1)$/i.test(value));
+		}
 		if (key === "extensions.worktreeconfig") {
 			if (separator < 0 || /^(?:true|yes|on|1)$/i.test(value)) worktreeConfig = true;
 			else if (/^(?:false|no|off|0)?$/i.test(value)) worktreeConfig = false;
@@ -430,7 +436,7 @@ function parseRepoSettings(output: string): RepoSettings | undefined {
 		urls.length === 0 ? null : urls.length === 1 ? classifyOrigin(urls[0]) : undefined;
 	return repoSlug === undefined
 		? undefined
-		: { repoSlug, ignoreCase, objectFormat, worktreeConfig };
+		: { repoSlug, ignoreCase, objectFormat, worktreeConfig, bare: bare === true };
 }
 
 /** Codex stores an inert launch preference alongside the Git worktree. Git overrides stay unsupported. */
@@ -508,6 +514,30 @@ function gitMarker(metadata: CapturedMetadata | undefined, prefix = ""): string 
 	if (path && path.trim() === path) return path;
 }
 
+/** Git storage nested inside a checkout must never inherit the enclosing registration. */
+function storageBoundary(root: string, reader: string, deadline: number) {
+	const head = lstatSync(join(root, "HEAD"), { throwIfNoEntry: false });
+	if (!head || !(head.isFile() || head.isSymbolicLink())) return false;
+	const objects = lstatSync(join(root, "objects"), { throwIfNoEntry: false });
+	if (!objects || !(objects.isDirectory() || objects.isSymbolicLink())) return false;
+	const refs = lstatSync(join(root, "refs"), { throwIfNoEntry: false });
+	if (!refs || !(refs.isDirectory() || refs.isSymbolicLink())) return false;
+	if (head.isSymbolicLink() || objects.isSymbolicLink() || refs.isSymbolicLink()) return;
+	const identity = posixDirectoryIdentity(root);
+	const executable = GIT_LOCATIONS.find(existsSync);
+	if (!identity || !executable) return;
+	const metadata = confinedMetadata(
+		reader,
+		root,
+		identity,
+		["HEAD", "config"],
+		deadline,
+		MAX_GIT_CONFIG + 4106,
+	);
+	if (!gitMarker(metadata?.get("HEAD"))) return;
+	if (posixRepoSettings(executable, metadata?.get("config"), deadline)?.bare) return true;
+}
+
 /** Resolve only standard Git layouts, with marker bytes confined by the openat reader. */
 function posixLayout(cwd: string, reader: string, deadline: number): GitLayout | null | undefined {
 	let root = realpathSync(cwd);
@@ -515,6 +545,8 @@ function posixLayout(cwd: string, reader: string, deadline: number): GitLayout |
 		const markerPath = join(root, ".git");
 		const marker = lstatSync(markerPath, { throwIfNoEntry: false });
 		if (!marker) {
+			const storage = storageBoundary(root, reader, deadline);
+			if (storage !== false) return storage ? null : undefined;
 			const parent = dirname(root);
 			if (parent === root) return null;
 			root = parent;
@@ -543,7 +575,7 @@ function posixLayout(cwd: string, reader: string, deadline: number): GitLayout |
 		const gitDir = realpathSync(resolve(root, target));
 		const worktrees = dirname(gitDir);
 		const commonDir = dirname(worktrees);
-		if (basename(worktrees) !== "worktrees" || basename(commonDir) !== ".git") return;
+		if (basename(worktrees) !== "worktrees") return;
 		const gitIdentity = posixDirectoryIdentity(gitDir);
 		const commonIdentity = posixDirectoryIdentity(commonDir);
 		if (!gitIdentity || !commonIdentity) return;
@@ -585,6 +617,46 @@ function posixRepoSettings(
 	return result.error || result.status !== 0 ? undefined : parseRepoSettings(result.stdout);
 }
 
+/** Origin and bare status must come from the same bounded config read. */
+function posixCheckoutSettings(layout: GitLayout, reader: string, deadline: number) {
+	const executable = GIT_LOCATIONS.find(existsSync);
+	if (!executable) return;
+	const config = confinedMetadata(
+		reader,
+		layout.commonDir,
+		layout.commonIdentity,
+		["config"],
+		deadline,
+		MAX_GIT_CONFIG + 5,
+	);
+	const settings = posixRepoSettings(executable, config?.get("config"), deadline);
+	if (settings && supportedPosixSettings(settings, layout, reader, deadline)) return settings;
+}
+
+function supportedPosixSettings(
+	settings: RepoSettings,
+	layout: GitLayout,
+	reader: string,
+	deadline: number,
+) {
+	return (
+		(basename(layout.commonDir) === ".git" || settings.bare) &&
+		supportedWorktreeConfig(settings, layout, reader, deadline)
+	);
+}
+
+/** Direct object and history reads have no inventory pass to recheck the bare parent. */
+function verifiedObjectLayout(checkout: VerifiedCheckout, reader: string, deadline: number) {
+	const layout = posixLayout(checkout.root, reader, deadline);
+	if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+	if (
+		basename(layout.commonDir) !== ".git" &&
+		posixCheckoutSettings(layout, reader, deadline)?.repoSlug !== checkout.repoSlug
+	)
+		return;
+	return layout;
+}
+
 /**
  * Identify the worktree and its single GitHub origin without invoking repository commands.
  * @param cwd - The directory provided by the native host, or the CLI's own process cwd
@@ -602,23 +674,12 @@ export function resolveLocalCheckout(
 	if (!packaged) return unavailable;
 	const deadline = Math.min(until, performance.now() + SCOPE_TIMEOUT_MS);
 	if (process.platform === "win32") return resolveWindowsCheckout(cwd, packaged, deadline);
-	const executable = GIT_LOCATIONS.find(existsSync);
-	if (!executable) return unavailable;
 	try {
 		const layout = posixLayout(cwd, packaged, deadline);
 		if (layout === null) return hostedOnly;
 		if (!layout) return unavailable;
-		const config = confinedMetadata(
-			packaged,
-			layout.commonDir,
-			layout.commonIdentity,
-			["config"],
-			deadline,
-			MAX_GIT_CONFIG + 5,
-		);
-		const settings = posixRepoSettings(executable, config?.get("config"), deadline);
-		if (!settings || !supportedWorktreeConfig(settings, layout, packaged, deadline))
-			return unavailable;
+		const settings = posixCheckoutSettings(layout, packaged, deadline);
+		if (!settings) return unavailable;
 		if (settings.repoSlug === null) return hostedOnly;
 		const [device, inode] = layout.rootIdentity.split(" ");
 		return {
@@ -1063,7 +1124,7 @@ function posixInventory(
 		const settings = posixRepoSettings(executable, common?.get("config"), deadline);
 		if (
 			!settings ||
-			!supportedWorktreeConfig(settings, layout, reader, deadline) ||
+			!supportedPosixSettings(settings, layout, reader, deadline) ||
 			settings.repoSlug !== checkout.repoSlug ||
 			!index ||
 			index.status > 1 ||
@@ -1212,8 +1273,8 @@ export function readHandoffCommitTree(
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable || !OBJECT_NAME.test(head) || performance.now() >= deadline) return;
 	try {
-		const layout = posixLayout(checkout.root, reader, deadline);
-		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+		const layout = verifiedObjectLayout(checkout, reader, deadline);
+		if (!layout) return;
 		return withLocalObjects(join(layout.commonDir, "objects"), head, (scratch, gitDir) => {
 			const result = posixGit(
 				executable,
@@ -1260,8 +1321,8 @@ export function readHandoffBlobs(
 	)
 		return;
 	try {
-		const layout = posixLayout(checkout.root, reader, deadline);
-		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+		const layout = verifiedObjectLayout(checkout, reader, deadline);
+		if (!layout) return;
 		return withLocalObjects(join(layout.commonDir, "objects"), first, (scratch, gitDir) => {
 			const read = (mode: string, names: readonly string[], encoding: BufferEncoding) =>
 				posixGit(
@@ -1345,8 +1406,8 @@ function defaultBranch(
 ) {
 	// POSIX only, like the first-prompt hook that reads it.
 	if (process.platform === "win32") return;
-	const layout = posixLayout(checkout.root, reader, deadline);
-	if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
+	const layout = verifiedObjectLayout(checkout, reader, deadline);
+	if (!layout) return;
 	const read = (paths: string[]) =>
 		confinedMetadata(
 			reader,

@@ -30,7 +30,7 @@ const {
 	actor,
 	hostedMode,
 	authorityDelay,
-	rateTime,
+	rateOffset,
 	designCue,
 	quota,
 	proxyRoot,
@@ -50,7 +50,8 @@ const expectedPriority =
 		? undefined
 		: "background";
 const hostedRequests = [];
-const rateClock = rateTime === undefined ? undefined : () => rateTime;
+// Simulate inter-turn pauses while preserving elapsed cooldowns within each hook.
+const rateClock = rateOffset ? () => Date.now() + rateOffset : undefined;
 let hostedCount;
 let callerSnapshotTime;
 let deliveryRace;

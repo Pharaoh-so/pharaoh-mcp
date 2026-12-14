@@ -211,6 +211,27 @@ it("rejects inventory connections and stops when the checkout registration chang
 	expect(f.manager).toHaveBeenCalledTimes(1);
 });
 
+it("shows the exact reviewable snapshot but never task data while awaiting capacity", async () => {
+	const c = managed(true);
+	const args = { ...start, op: "wait" };
+	const task = {
+		pin: "p".repeat(32),
+		snapshot: "b".repeat(64),
+		reviewableEdit: true,
+		unresolvedOperations: 1,
+	};
+	const wait = () => c.call(batch, args, signal, thread);
+	const notice = { status: "waiting", message: "Retry", retryAfterMs: 2000 };
+	f.manager.mockResolvedValueOnce({ ...notice, runId: "private", tasks: [task] });
+	expect((await wait()).content).toEqual([{ type: "text", text: JSON.stringify(notice) }]);
+	const message = "Inspect this exact snapshot and submit review";
+	f.manager.mockResolvedValueOnce({ status: "ok", message, tasks: [task] });
+	const result = await wait();
+	expect(JSON.stringify(result)).toContain("reviewableEdit");
+	expect(JSON.stringify(result)).toContain(task.snapshot);
+	expect(JSON.stringify(result)).toContain("submit review");
+});
+
 it("keeps the grant across reviews and requires a pin and snapshot per worker", async () => {
 	const c = managed(true);
 	f.manager.mockResolvedValue({ status: "ok" });

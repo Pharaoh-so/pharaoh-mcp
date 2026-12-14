@@ -10,6 +10,7 @@ import { worktreeHookAnalysis } from "../../src/local-host.ts";
 
 const {
 	home,
+	rateOffset,
 	cwd,
 	launcher,
 	machine,
@@ -26,6 +27,7 @@ const {
 	epoch = 1,
 	canOpen = true,
 } = JSON.parse(readFileSync(0, "utf8"));
+const rateClock = rateOffset ? () => Date.now() + rateOffset : undefined;
 const analyzer = installedLocalAnalyzer(process.env.PHARAOH_HANDOFF_FIXTURE_PROXY);
 assert(analyzer, "The machine move fixture needs the pinned local analyzer");
 const repo = "example/handoff-fixture";
@@ -88,7 +90,7 @@ const analysis = {
 	verifiedCodingClients: (options) =>
 		worktreeHookAnalysis.verifiedCodingClients({ ...options, home, env: {} }),
 	handoffAuthority: (slug, credentials, options) =>
-		requestHandoffAuthority(slug, credentials, { ...options, fetcher }),
+		requestHandoffAuthority(slug, credentials, { ...options, fetcher, rateClock }),
 	handoffMirror: undefined,
 	handoffCount: undefined,
 };
@@ -114,6 +116,7 @@ if (input) {
 		entry: launcher,
 		viaLauncher: true,
 		fetcher,
+		rateClock,
 	});
 	const reviews = [];
 	const notices = [];

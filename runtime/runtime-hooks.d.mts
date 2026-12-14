@@ -36,6 +36,12 @@ export function syncLocalWorktreeHooks(
 	options?: LocalWorktreeHookOptions,
 ): void;
 
+/** Maintain the shared subfolder route for a verified Local Claude installation. */
+export function reconcileClaudeLinks(
+	hookPath: string | null,
+	options: LocalWorktreeHookOptions,
+): "ready" | "disabled" | "failed";
+
 /** Repair only an already-verified managed registration, without changing host trust. */
 export function repairLocalWorktreeHooks(
 	client: "claude-code" | "codex",

@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
+import { memoryScopeMatches } from "../project-memory/install-scope.mjs";
 import { conversationMemoryBinding } from "../project-memory/local.mjs";
 import {
 	PROJECT_MEMORY_ORIGIN,
@@ -20,10 +21,14 @@ import {
 } from "../project-memory/memory-api.mjs";
 import { readFeedRegistration } from "../runtime/feed-identity.mjs";
 import type { HandoffManagerSession } from "../runtime/handoff.mjs";
-import type { LocalWorktreeAnalysis } from "../runtime/local-worktree-hook.mjs";
+import type {
+	ClaudeSessionRepair,
+	LocalWorktreeAnalysis,
+} from "../runtime/local-worktree-hook.mjs";
+import { reconcileClaudeLinks } from "../runtime/runtime-hooks.mjs";
 import { runtimeUuid } from "../runtime/runtime-native.mjs";
 import { repairClaudeDiscovery, verifiedCodingClients } from "./client-install.js";
-import { readCredentials } from "./credentials.js";
+import { type Credentials, readCredentials } from "./credentials.js";
 import { readFirstPromptDesign, visualRequest } from "./design-first-prompt.js";
 import type { HandoffHost } from "./handoff-tools.js";
 import type { InstallScope } from "./install-types.js";
@@ -58,6 +63,51 @@ export function savedSignIn(path?: string): LocalSignIn {
 		same: sameCredentialSnapshot,
 		renew: (creds, server) => renewOriginBoundSignIn(creds, server, path),
 	};
+}
+
+/** Negotiation and device authorization can complete in either order. */
+export function reconcileClaudeStartup(
+	client: string | undefined,
+	scope: InstallScope | undefined,
+	server: string,
+	credentials: Credentials | null,
+	args = process.argv.slice(2),
+) {
+	if (client !== "claude-code" || scope?.kind !== "local" || !credentials) return;
+	try {
+		const saved = readCredentials(join(homedir(), ".pharaoh", "credentials.json"));
+		const serverIndex = args.indexOf("--server");
+		const configured = serverIndex < 0 ? undefined : args[serverIndex + 1];
+		if (
+			!saved ||
+			!sameCredentialSnapshot(saved, credentials) ||
+			Date.parse(saved.expires_at) <= Date.now() ||
+			new URL(saved.sse_url).origin !== server ||
+			new URL(configured ?? PROJECT_MEMORY_ORIGIN).origin !== server ||
+			!memoryScopeMatches(process.cwd(), scope)
+		)
+			return;
+		const launcher = launcherInfo();
+		const entry = runningEntry(fileURLToPath(new URL("./index.js", import.meta.url)));
+		if (
+			!verifiedCodingClients({
+				scope,
+				runningLaunch: { command: process.execPath, args: [entry, ...args] },
+				requireExactArgs: true,
+				requireCurrentFeed: true,
+				requireWorktreeHooks: true,
+				rejectProjectOverrides: true,
+			}).includes(client)
+		)
+			return;
+		reconcileClaudeLinks(
+			launcher?.path ??
+				fileURLToPath(new URL("../runtime/local-worktree-hook.mjs", import.meta.url)),
+			{ scope, viaLauncher: !!launcher, server: configured },
+		);
+	} catch {
+		// Missing or changed setup leaves the native installation alone.
+	}
 }
 
 /**
@@ -188,6 +238,8 @@ export function handoffHost(
 								return runAuthorizedHandoffManager(request, {
 									access,
 									nativeSessionRef: binding.sessionRef,
+									current: active,
+									home: homedir(),
 								});
 							}
 						: undefined,
@@ -195,6 +247,9 @@ export function handoffHost(
 		},
 	};
 }
+
+/** The launcher can repair legacy discovery at a native SessionStart only. */
+export const repairClaudeSession: ClaudeSessionRepair = (...args) => repairClaudeDiscovery(...args);
 
 /**
  * What the worktree hook command runs with.
@@ -208,11 +263,7 @@ export const worktreeHookAnalysis: LocalWorktreeAnalysis = {
 	listLocalCheckoutPaths,
 	isLocalSourcePath,
 	installedLocalAnalyzer,
-	verifiedCodingClients(options) {
-		if (options.sessionStartEntry)
-			repairClaudeDiscovery(options.sessionStartEntry, options.scope, options.runningLaunch);
-		return verifiedCodingClients(options);
-	},
+	verifiedCodingClients,
 	handoffAuthority: requestHandoffAuthority,
 	handoffCount: requestHandoffCount,
 	handoffMirror: requestHandoffMirror,

@@ -116,7 +116,7 @@ const unavailable = () => ({
 /** Fresh authority per request. No network calls while the consent or catalog lock is held. */
 export async function runHandoffTasks(
 	input,
-	{ access, current = () => true, managerSelection = false },
+	{ access, current = () => true, managerSelection = false, managerRead = false },
 ) {
 	let committed;
 	try {
@@ -164,6 +164,9 @@ export async function runHandoffTasks(
 		return visibleTasks(result);
 	} catch (error) {
 		if (committed) return committed;
+		// The manager must distinguish a transient confirmation failure from
+		// denied access. Public task calls retain their existing projection.
+		if (managerRead) throw error;
 		if (error?.code === "choose-client")
 			return { status: "unavailable", message: "Choose --client codex or --client claude-code." };
 		return unavailable();

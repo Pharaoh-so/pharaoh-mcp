@@ -121,6 +121,15 @@ function batchRequest(args: Record<string, unknown>): HandoffBatchRequest | unde
 // No transport, registration or internal ledger fields may reach a chat.
 function batchProjection(result: HandoffBatchResult): CallToolResult {
 	const { status, grant, count, message, runId, paused, complete, syncPending } = result;
+	if (status === "waiting")
+		return {
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify({ status, message, retryAfterMs: result.retryAfterMs }),
+				},
+			],
+		};
 	const tasks = result.tasks?.map(
 		({
 			title,
@@ -135,6 +144,7 @@ function batchProjection(result: HandoffBatchResult): CallToolResult {
 			failure,
 			failedPrerequisite,
 			unresolvedOperations,
+			reviewableEdit,
 			writerReleased,
 			terminal,
 			snapshot,
@@ -153,6 +163,7 @@ function batchProjection(result: HandoffBatchResult): CallToolResult {
 			failure,
 			failedPrerequisite,
 			unresolvedOperations,
+			reviewableEdit,
 			writerReleased,
 			terminal,
 			snapshot,
