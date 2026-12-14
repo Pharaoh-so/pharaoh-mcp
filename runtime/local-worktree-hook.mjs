@@ -419,39 +419,85 @@ function patchReceipt(response) {
 				reading = true;
 				continue;
 			}
-			if (!reading) continue;
-			const row = /^[AMD] (.+)$/.exec(line);
+			const row = /^([AMD]) (.+)$/.exec(line);
+			if (row && !reading) return;
 			if (!row) {
 				reading = false;
 				continue;
 			}
-			files.push(row[1]);
+			files.push({ operation: row[1], path: row[2] });
 		}
 	}
 	return files;
 }
 
-// Compare all submitted paths before filtering down to local source files.
-// A matching heading alone cannot tie a successful patch to this edit.
+// nativeEditPaths supplies both endpoints for fingerprinting. Codex reports
+// a move once, as a modification of the destination, even if it was absent.
+function patchOperations(input, edits, post) {
+	const command = input.tool_input.command;
+	const headers = [
+		...command.matchAll(/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/gm),
+	];
+	if (headers.length !== edits.length) return;
+	// Admission needs every distinct source path, even when repeated paths
+	// make it impossible to prove completion from the eventual receipt.
+	if (!post) {
+		for (const [index, header] of headers.entries())
+			if (header[1] === "Move to") edits[index].mayAdd = true;
+		return;
+	}
+	const expected = new Map();
+	const submitted = new Set();
+	for (const [index, header] of headers.entries()) {
+		const [, kind, path] = header;
+		const absolute = resolve(input.cwd, path);
+		if (path !== edits[index].path || submitted.has(absolute)) return;
+		submitted.add(absolute);
+		if (kind === "Move to") {
+			const previous = headers[index - 1];
+			if (
+				previous?.[1] !== "Update File" ||
+				!/^\r?\n$/.test(command.slice(previous.index + previous[0].length, header.index))
+			)
+				return;
+			expected.delete(resolve(input.cwd, previous[2]));
+		}
+		expected.set(absolute, kind === "Add File" ? "A" : kind === "Delete File" ? "D" : "M");
+	}
+	return expected;
+}
+
+// Compare the whole receipt before filtering down to local source files.
 function confirmedEdit(input, client, edits) {
 	if (!edits.length) return false;
-	const completed =
-		client === "codex" ? patchReceipt(input.tool_response) : [input.tool_response?.filePath];
-	if (completed?.length !== edits.length) return false;
-	const reported = new Set();
-	for (const path of completed) {
-		if (typeof path !== "string" || !path || /[\0\r\n]/.test(path)) return false;
-		reported.add(resolve(input.cwd, path));
+	if (client !== "codex") {
+		const path = input.tool_response?.filePath;
+		return (
+			edits.length === 1 &&
+			typeof path === "string" &&
+			path.length > 0 &&
+			!/[\0\r\n]/.test(path) &&
+			typeof edits[0].path === "string" &&
+			resolve(input.cwd, path) === resolve(input.cwd, edits[0].path)
+		);
 	}
-	return edits.every(
-		({ path }) => typeof path === "string" && reported.delete(resolve(input.cwd, path)),
-	);
+	const completed = patchReceipt(input.tool_response);
+	const expected = patchOperations(input, edits, true);
+	if (!expected || completed?.length !== expected.size) return false;
+	for (const { operation, path } of completed) {
+		if (/[\0\r\n]/.test(path)) return false;
+		const absolute = resolve(input.cwd, path);
+		if (expected.get(absolute) !== operation) return false;
+		expected.delete(absolute);
+	}
+	return !expected.size;
 }
 
 function savePaths(input, options, checkout, grant, known, post) {
 	const paths = new Map();
 	const edits = nativeEditPaths(input, options.client, post);
 	if (post && options.requireReceipt && !confirmedEdit(input, options.client, edits)) return paths;
+	if (!post && options.client === "codex" && edits.length) patchOperations(input, edits, false);
 	for (const { path, mayAdd } of edits) {
 		if (typeof path !== "string" || Buffer.byteLength(path) > 4096 || /[\0\r\n]/.test(path))
 			continue;

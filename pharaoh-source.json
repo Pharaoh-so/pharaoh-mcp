@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "3b88a8669c5028f60c7a221398c0fd7afcaf195b",
-  "payloadSha256": "831e54f1d0ecd0d16913b79cbad3039805406049e3e6e75770d941fa1a932a70",
+  "commit": "81c5987f1ff8f595980866191826e53ee07fb0d0",
+  "payloadSha256": "a6e4e2ff4ac3d1aa4c7d82660dc40671464799cd14a48e4615f208ff4262b679",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -191,7 +191,7 @@
     },
     {
       "path": "project-memory/handoff-store.mjs",
-      "sha256": "5ae00aa4d197186a84f1885426b2c1212261bbd873661b50e9017d60d03e2228",
+      "sha256": "b7caf5c92699673966c8ca06dd448b8d1ea1c23256b05e6934e24f793d8bf4f4",
       "mode": "100644"
     },
     {
@@ -426,7 +426,7 @@
     },
     {
       "path": "runtime/handoff-pending.mjs",
-      "sha256": "ae72e7a51709014e8a0d33ad91adc7bcc57eabbbf0912e84b725b879f1ceb775",
+      "sha256": "32f8317efb8b733d63f113469d965b7833efce6e268799b98f79a8dd21d7fe3d",
       "mode": "100644"
     },
     {
@@ -476,7 +476,7 @@
     },
     {
       "path": "runtime/handoff.mjs",
-      "sha256": "d421bcf3b641779d644547846636aaf6e0ac02d9ad6109edee08d68a5dc26d2d",
+      "sha256": "d3c9cabe0352ed43ecc7e082728fda1e911925e8cd17285f6e64d435add24321",
       "mode": "100644"
     },
     {
@@ -496,7 +496,7 @@
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "5d491108ff675fe1395f7d90591f2f1a2618a407b76aa8b5a68dc6339844836f",
+      "sha256": "03c622d0c27666a873b359c1d44d19a708c12fe9cd69f8e6af752f91707363af",
       "mode": "100644"
     },
     {
@@ -1071,7 +1071,7 @@
     },
     {
       "path": "tests/handoff-automatic.test.ts",
-      "sha256": "e022d88ad99cf26f0cf320b36f02dd905e8e5c8c114ef2458d695e27c46b27a2",
+      "sha256": "679b299111e0946426eb1946c322647fc4ee73f529ce73a60ae7f8634223ba87",
       "mode": "100644"
     },
     {
@@ -1141,7 +1141,7 @@
     },
     {
       "path": "tests/handoff-store.test.ts",
-      "sha256": "dea177fdcb179a73830670c9586d8153bf7e2934c9ab73f17799b48f7e239146",
+      "sha256": "fa29a8480e92f46c340a0c07bddb325be2bfe9a90ad749ac9d24560cf41be272",
       "mode": "100644"
     },
     {
