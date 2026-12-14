@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.131] - 2026-12-14 (prepared)
+## [0.3.132] - 2026-12-14 (prepared)
+
+### Changed
+- Updated `src/credentials.ts`, `src/install.ts`.
+
+## [0.3.131] - 2026-12-14
 
 ### Changed
 - Updated `runtime/handoff-pending.mjs`, `runtime/handoff-picker.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `src/client-install.ts`.
