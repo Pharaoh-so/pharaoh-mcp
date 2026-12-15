@@ -9,53 +9,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.134] - 2026-12-15 (prepared)
 
-### Changed
-- Updated `project-memory/bundle.mjs`, `project-memory/capture.mjs`, `project-memory/client-settings.mjs`, `project-memory/execute-turn.mjs`, `project-memory/hook-events.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `project-memory/pharaoh-memory-hook.mjs`, `project-memory/preferences.mjs`, `project-memory/user-target.mjs`, `runtime/update-notice.d.mts`, `runtime/update-notice.mjs`, `src/credentials.ts`, `src/doctor.ts`, `src/helpers.ts`, `src/index.ts`, `src/install.ts`, `src/install-skills.ts`, `src/memory-hint.ts`, `src/refresh.ts`, `src/runtime-command.ts`, `src/runtime.ts`.
+### Fixed
+- After an upgrade, the CLI can repair an oversized saved sign-in the next time you use it.
 
 ## [0.3.133] - 2026-12-15
 
 ### Changed
-- Updated `src/auth.ts`, `src/client-install.ts`, `src/helpers.ts`, `src/index.ts`, `src/install.ts`, `src/install-types.ts`, `src/install-skills.ts`.
+- On an 80×24 terminal, the installer keeps the next action and agent choices in view. Press `d` for setup details.
 
 ## [0.3.132] - 2026-12-14
 
 ### Changed
-- Updated `src/credentials.ts`, `src/install.ts`.
+- When you sign in with many mapped repositories, the CLI can shorten the list it saves on disk and still show the full count.
 
 ## [0.3.131] - 2026-12-14
 
 ### Changed
-- Updated `runtime/handoff-pending.mjs`, `runtime/handoff-picker.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `src/client-install.ts`.
+- If you close the Handoff picker while it is saving a change, it gives the save time to finish.
 
 ## [0.3.130] - 2026-12-14
 
 ### Changed
-- Updated `runtime/handoff-manager.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff-workers.mjs`, `runtime/launcher-v1.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `runtime/runtime-hooks.d.mts`, `runtime/runtime-hooks.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/local/scope.ts`, `src/proxy-server.ts`, `src/update.ts`.
+- Pharaoh can follow edits you save in a linked Claude Code worktree. If an older installation loses its connection to the project folder, Pharaoh shows how to reconnect it.
 
 ## [0.3.129] - 2026-12-14
 
 ### Changed
-- Updated `project-memory/handoff-store.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `runtime/handoff-manager.mjs`, `runtime/handoff-move-command.d.mts`, `runtime/handoff-move-command.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `runtime/handoff.d.mts`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`, `src/local-host.ts`, `src/handoff-tools.ts`.
+- When Codex has limited capacity to start workers, selected Handoff tasks can wait in the queue for a slot.
 
 ## [0.3.128] - 2026-12-14
 
 ### Changed
-- Updated `project-memory/handoff-store.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`.
+- After upgrading, you can reopen a Handoff task you saved manually.
 
 ## [0.3.127] - 2026-12-14
 
 ### Changed
-- Updated `project-memory/handoff-store.d.mts`, `project-memory/handoff-store.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `runtime/handoff-manager.mjs`, `runtime/handoff-move-command.d.mts`, `runtime/handoff-move-command.mjs`, `runtime/handoff-tasks.d.mts`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `runtime/handoff.d.mts`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`, `runtime/runtime-hooks.d.mts`, `runtime/runtime-hooks.mjs`, `src/local-host.ts`, `src/handoff-tools.ts`.
+- From Codex, you can ask Pharaoh to continue several saved Claude tasks in one request.
 
 ## [0.3.126] - 2026-12-13
 
 ### Changed
-- Updated `src/doctor.ts`, `src/helpers.ts`, `src/install.ts`.
+- The installer and offline doctor show how to resume a saved Handoff task.
 
 ## [0.3.125] - 2026-12-13
 
 ### Changed
-- Updated `project-memory/install-scope.d.mts`, `project-memory/install-scope.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/proxy-server.ts`.
+- You can connect Claude Code to Pharaoh in a linked Git worktree without connecting the other worktrees.
 
 ## [0.3.124] - 2026-12-13
 
