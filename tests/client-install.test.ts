@@ -60,24 +60,25 @@ function write(path: string, text: string): void {
 	writeFileSync(path, text);
 }
 
+type Settings = Parameters<typeof configureClients>[2];
 /** Default fixtures keep each case focused on the launch or settings it changes. */
-function configure(targets: ClientTarget[], settings = options, runtime = launch) {
+function configure(targets: ClientTarget[], settings: Settings = options, runtime = launch) {
 	return configureClients(targets, runtime, settings);
 }
 const writeJson = (path: string, value: unknown) => write(path, JSON.stringify(value));
+const recordPath = () => join(home, ".pharaoh", "client-installations.json");
+const snapshot = (...paths: string[]) => paths.map((path) => readFileSync(path, "utf8"));
+const serverConfig = (pharaoh: unknown) => ({ mcpServers: { pharaoh } });
 const readJson = (path: string) => JSON.parse(readFileSync(path, "utf8"));
 const readToml = (path: string) => parseToml(readFileSync(path, "utf8"));
-function packageConfig() {
-	return join(
-		home,
-		"local",
-		"Packages",
-		WINDOWS_CLAUDE_PACKAGE.PackageFamilyName,
-		"LocalCache",
-		"Roaming",
-		"Claude",
-		"claude_desktop_config.json",
-	);
+const packageRoot = () => join(home, "local", "Packages", WINDOWS_CLAUDE_PACKAGE.PackageFamilyName);
+const packageConfig = () =>
+	join(packageRoot(), "LocalCache", "Roaming", "Claude", "claude_desktop_config.json");
+
+function expectNewCodex(targets: ClientTarget[], settings = options) {
+	expect(targets).toEqual([codex()]);
+	expect(configure(targets, settings)[0].status).toBe("configured");
+	expect(readToml(codex().path)).toMatchObject({ mcp_servers: { pharaoh: launch } });
 }
 
 function unavailable(): never {
@@ -96,6 +97,8 @@ function code(): ClientTarget {
 function codex(): ClientTarget {
 	return { client: "codex", path: join(home, ".codex", "config.toml") };
 }
+
+const localCodex = (version = "0.166.0") => ({ ...codex(), cli: "codex", version });
 
 function chat(): ClientTarget {
 	return {
@@ -116,24 +119,32 @@ function managed(version?: string, base = home): string {
 		: join(root, "launcher-v1.mjs");
 }
 
+const managedRuntime = (version?: string) => ({
+	command: launch.command,
+	args: [managed(version)],
+});
+
 /** The fixed Windows query is faked; no PowerShell or customer application is launched. */
 function windowsOptions(
 	packages: unknown,
-	onQuery?: (command: string, args: readonly string[]) => void,
+	onQuery?: (args: readonly string[]) => void,
+	codexPackages: unknown[] = [],
 ): ClientInstallOptions {
 	const local = join(home, "local");
 	const systemRoot = join(home, "Windows");
 	mkdirSync(local, { recursive: true });
-	write(join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "fixture");
+	const powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	write(powershell, "fixture");
 	return {
 		...options,
 		platform: "win32",
 		env: { APPDATA: join(home, "roaming"), LOCALAPPDATA: local, SystemRoot: systemRoot },
 		execute: (command, args) => {
 			if (!command.endsWith("powershell.exe")) return unavailable();
+			expect(command).toBe(powershell);
 			if (args[4]?.includes("Get-AppxPackage -Name OpenAI.Codex -PackageTypeFilter Main"))
-				return "[]";
-			onQuery?.(command, args);
+				return JSON.stringify(codexPackages);
+			onQuery?.(args);
 			return JSON.stringify(packages);
 		},
 	};
@@ -189,12 +200,7 @@ describe("independent client discovery", () => {
 			"bundled client fixture",
 		);
 
-		const targets = discoverClients(options);
-		expect(targets).toEqual([codex()]);
-		expect(configure(targets)[0].status).toBe("configured");
-		expect(readToml(codex().path)).toMatchObject({
-			mcp_servers: { pharaoh: launch },
-		});
+		expectNewCodex(discoverClients(options));
 	});
 
 	it("does not create configurations for absent clients", () => {
@@ -282,40 +288,19 @@ describe("independent client discovery", () => {
 
 describe("Windows Desktop package configuration", () => {
 	it("configures the registered ChatGPT Store app before Codex creates its home", () => {
-		const base = windowsOptions([]);
-		let signature = "Developer";
-		const config: ClientInstallOptions = {
-			...base,
-			execute: (command, args, context) => {
-				if (!args[4]?.includes("Get-AppxPackage -Name OpenAI.Codex -PackageTypeFilter Main"))
-					return base.execute?.(command, args, context) ?? unavailable();
-				expect(command).toBe(
-					join(home, "Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-				);
-				return JSON.stringify([
-					{
-						Name: "OpenAI.Codex",
-						PackageFamilyName: "OpenAI.Codex_2p2nqsd0c76g0",
-						SignatureKind: signature,
-					},
-				]);
-			},
+		const app = {
+			Name: "OpenAI.Codex",
+			PackageFamilyName: "OpenAI.Codex_2p2nqsd0c76g0",
+			SignatureKind: "Developer",
 		};
+		const config = windowsOptions([], undefined, [app]);
 		expect(configure(discoverClients(config), config)[0].status).toBe("ambiguous");
-		signature = "Store";
-		const targets = discoverClients(config);
-		expect(targets).toEqual([codex()]);
-		expect(configure(targets, config)[0].status).toBe("configured");
-		expect(readToml(codex().path)).toMatchObject({
-			mcp_servers: { pharaoh: launch },
-		});
+		app.SignatureKind = "Store";
+		expectNewCodex(discoverClients(config), config);
 	});
 
 	it("uses a fixed trusted PowerShell query and the registered package's private config", () => {
-		const config = windowsOptions([WINDOWS_CLAUDE_PACKAGE], (command, args) => {
-			expect(command).toBe(
-				join(home, "Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-			);
+		const config = windowsOptions([WINDOWS_CLAUDE_PACKAGE], (args) => {
 			expect(args.slice(0, 4)).toEqual(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
 			expect(args[4]).toContain("Get-AppxPackage -Name Claude -PackageTypeFilter Main");
 			expect(args[4]).toContain("Get-AppxPackageManifest");
@@ -339,9 +324,7 @@ describe("Windows Desktop package configuration", () => {
 
 	it("ignores stale package folders when the current-user package query finds no install", () => {
 		const config = windowsOptions([]);
-		mkdirSync(join(home, "local", "Packages", WINDOWS_CLAUDE_PACKAGE.PackageFamilyName), {
-			recursive: true,
-		});
+		mkdirSync(packageRoot(), { recursive: true });
 		expect(discoverClients(config)).toEqual([]);
 	});
 
@@ -375,9 +358,7 @@ describe("Windows Desktop package configuration", () => {
 		const config = windowsOptions([], () => {
 			throw Object.assign(new Error("private-query-canary"), { stderr: "private-query-canary" });
 		});
-		mkdirSync(join(home, "local", "Packages", WINDOWS_CLAUDE_PACKAGE.PackageFamilyName), {
-			recursive: true,
-		});
+		mkdirSync(packageRoot(), { recursive: true });
 		const targets = discoverClients(config);
 		expect(targets[0].ambiguousReason).toBeDefined();
 		const outcomes = configure(targets, config);
@@ -404,7 +385,7 @@ describe("registration ownership", () => {
 
 	it("requires explicit migration of ambiguous exact-version NPX pins", () => {
 		const old = { command: "npx", args: ["@pharaoh-so/mcp@0.3.50"] };
-		writeJson(code().path, { mcpServers: { pharaoh: old } });
+		writeJson(code().path, serverConfig(old));
 		expect(legacyMigrations([code()], options)).toEqual([{ ...code(), launch: old }]);
 		expect(configure([code()])[0]).toMatchObject({
 			status: "preserved-custom",
@@ -417,9 +398,9 @@ describe("registration ownership", () => {
 		expect(readJson(code().path).mcpServers.pharaoh).toEqual(upgraded);
 		// `claude mcp add` writes an empty env; an env with variables in it stays the person's.
 		const added = { type: "stdio", ...old, env: {} };
-		writeJson(code().path, { mcpServers: { pharaoh: added } });
+		writeJson(code().path, serverConfig(added));
 		expect(legacyMigrations([code()], options)).toEqual([{ ...code(), launch: old }]);
-		writeJson(code().path, { mcpServers: { pharaoh: { ...added, env: { PHARAOH_X: "1" } } } });
+		writeJson(code().path, serverConfig({ ...added, env: { PHARAOH_X: "1" } }));
 		expect(legacyMigrations([code()], options)).toEqual([]);
 	});
 
@@ -448,18 +429,14 @@ describe("registration ownership", () => {
 		["disabled", { disabled: true }, "keeps its disabled"],
 	])("configures user scope while preserving %s Desktop registration", (_, fields, detail) => {
 		const pharaoh = "url" in fields ? fields : { ...launch, ...fields };
-		const desktop = JSON.stringify({ mcpServers: { pharaoh } });
+		const desktop = JSON.stringify(serverConfig(pharaoh));
 		write(chat().path, desktop);
 		const target = { ...code(), shadowPath: chat().path };
+		const notice = expect.stringContaining(`Desktop Code ${detail} Desktop registration`);
 		expect(configure([target])[0]).toMatchObject({
 			status: "configured",
-			detail: expect.stringContaining(`Desktop Code ${detail} Desktop registration`),
-			notices: [
-				{
-					kind: "action",
-					text: expect.stringContaining(`Desktop Code ${detail} Desktop registration`),
-				},
-			],
+			detail: notice,
+			notices: [{ kind: "action", text: notice }],
 		});
 		expect(readJson(code().path).mcpServers.pharaoh).toEqual(launch);
 		expect(readFileSync(chat().path, "utf8")).toBe(desktop);
@@ -472,13 +449,13 @@ describe("registration ownership", () => {
 	});
 
 	it("does not treat an unrecorded persistent launcher as installer-owned", () => {
-		writeJson(code().path, { mcpServers: { pharaoh: launch } });
+		writeJson(code().path, serverConfig(launch));
 		expect(configure([code()])[0].status).toBe("preserved-custom");
 	});
 
 	it("moves an unrecorded exact-version runtime pin to the launcher, keeping other entries", () => {
-		const launcher = { command: launch.command, args: [managed()] };
-		const pinned = { command: launch.command, args: [managed("0.3.69")] };
+		const launcher = managedRuntime();
+		const pinned = managedRuntime("0.3.69");
 		const other = { command: "other", args: ["--flag"] };
 		writeJson(chat().path, { mcpServers: { other, pharaoh: pinned }, preferences: {} });
 		expect(configure([chat()], options, launcher)[0].status).toBe("configured");
@@ -488,7 +465,7 @@ describe("registration ownership", () => {
 		});
 		// Node that moved still migrates, here to an exact-version launch (Windows has no launcher).
 		const exact = { command: join(home, "nvm", "node"), args: [managed("0.3.85")] };
-		writeJson(code().path, { mcpServers: { pharaoh: pinned } });
+		writeJson(code().path, serverConfig(pinned));
 		expect(configure([code()], options, exact)[0].status).toBe("configured");
 		// A wrapper, an added setting, another server or another runtimes folder stays the user's.
 		for (const pharaoh of [
@@ -497,7 +474,7 @@ describe("registration ownership", () => {
 			{ ...pinned, args: [...pinned.args, "--server", "https://self-hosted.example"] },
 			{ ...pinned, args: [pinned.args[0].replace(".pharaoh", "elsewhere")] },
 		]) {
-			const text = JSON.stringify({ mcpServers: { pharaoh } });
+			const text = JSON.stringify(serverConfig(pharaoh));
 			write(code().path, text);
 			expect(configure([code()], options, launcher)[0].status).toBe("preserved-custom");
 			expect(readFileSync(code().path, "utf8")).toBe(text);
@@ -589,7 +566,7 @@ describe("registration ownership", () => {
 	});
 
 	it("moves only registrations pinned to one version onto the launcher, adding none", () => {
-		const exact = { command: launch.command, args: [managed("0.3.82")] };
+		const exact = managedRuntime("0.3.82");
 		expect(configure([code()], options, exact)[0].status).toBe("configured");
 		const custom = JSON.stringify({ mcpServers: { pharaoh: { ...exact, env: { DEBUG: "1" } } } });
 		write(chat().path, custom);
@@ -599,10 +576,7 @@ describe("registration ownership", () => {
 			["claude-desktop", "preserved-custom"],
 			["claude-code", "configured"],
 		]);
-		expect(readJson(code().path).mcpServers.pharaoh).toEqual({
-			command: launch.command,
-			args: [managed()],
-		});
+		expect(readJson(code().path).mcpServers.pharaoh).toEqual(managedRuntime());
 		expect(readFileSync(chat().path, "utf8")).toBe(custom);
 		expect(moveToLauncher(managed(), options)).toHaveLength(1);
 		// With no receipt, an entry run through a wrapper or another server stays the user's.
@@ -610,11 +584,158 @@ describe("registration ownership", () => {
 			{ ...exact, command: join(home, "corp-wrapper") },
 			{ ...exact, args: [...exact.args, "--server", "https://self-hosted.example"] },
 		]) {
-			const text = JSON.stringify({ mcpServers: { pharaoh } });
+			const text = JSON.stringify(serverConfig(pharaoh));
 			write(chat().path, text);
 			expect(moveToLauncher(managed(), options)[0].status).toBe("preserved-custom");
 			expect(readFileSync(chat().path, "utf8")).toBe(text);
 		}
+	});
+});
+
+describe("memory refresh for a preserved Claude registration", () => {
+	const serverArgs = () => [managed(), "--server", "https://fixture.example"];
+	function registration(target = code(), runtime = managedRuntime(), settings = options) {
+		const refresh = vi.fn<(recheck: () => void) => void>();
+		const install = () =>
+			configure([target], { ...settings, onPreservedClaudeMemory: refresh }, runtime)[0];
+		const initial = install();
+		expect(initial.status).toBe("configured");
+		expect(install().status).toBe("already-configured");
+		expect(refresh).not.toHaveBeenCalled();
+		const profile = readJson(target.path);
+		const servers = (target.scope?.kind === "local" ? profile.projects[target.scope.root] : profile)
+			.mcpServers;
+		const { command, args } = servers.pharaoh;
+		servers.pharaoh = { args, command };
+		writeJson(target.path, profile);
+		return { initial, install, refresh, profile, servers };
+	}
+
+	it.each([
+		false,
+		true,
+	])("rechecks writer arguments without claiming ownership (native feed %s)", (nativeFeed) => {
+		const root = join(home, "active");
+		const target = { ...code(), path: join(root, ".claude.json") };
+		const runtime = { args: serverArgs(), command: launch.command };
+		const settings = {
+			...options,
+			nativeFeed,
+			scope: { kind: "global" as const },
+			env: { CLAUDE_CONFIG_DIR: root },
+		};
+		const { initial, install, refresh, servers } = registration(target, runtime, settings);
+		if (nativeFeed && process.platform !== "win32")
+			expect(servers.pharaoh.args).toEqual([
+				...runtime.args,
+				"--feed-client",
+				"claude-code",
+				"--feed-registration",
+				initial.nativeFeed?.registration,
+			]);
+		const bytes = () => snapshot(target.path, recordPath());
+		const before = bytes();
+		for (let i = 0; i < 2; i++) {
+			const result = install();
+			expect(result.status).toBe("preserved-custom");
+			expect(result.nativeFeed).toBeUndefined();
+			expect(refresh).toHaveBeenCalledTimes(i + 1);
+			refresh.mock.calls[i][0]();
+		}
+		expect(verifiedCodingClients(settings)).toEqual([]);
+		expect(freshRuntimeClients([target], settings)).toEqual([]);
+		expect(moveToLauncher(managed(), settings)).toEqual([]);
+		expect(cleanupManagedClients(settings)[0].status).toBe("preserved-custom");
+		expect(bytes()).toEqual(before);
+	});
+
+	it("declines historical profiles, Desktop, Local and copied launchers even with matching receipts", () => {
+		const root = join(home, "project");
+		mkdirSync(root);
+		const local = { ...code(), cli: "claude", scope: { kind: "local" as const, root } };
+		for (const [target, entry] of [
+			[{ ...code(), path: join(home, "inactive", ".claude.json") }, managed()],
+			[chat(), managed()],
+			[local, managed()],
+			[code(), managed(undefined, join(home, "other"))],
+		] as const) {
+			const { install, refresh } = registration(target, { ...launch, args: [entry] });
+			expect(install().status).toBe(target === local ? "already-configured" : "preserved-custom");
+			expect(refresh).not.toHaveBeenCalled();
+		}
+	});
+
+	it("retains existing outcomes for disabled, malformed, edited and missing registrations", () => {
+		const runtime = { ...launch, args: serverArgs() };
+		const { install, refresh, servers, profile } = registration(code(), runtime);
+		for (const change of [
+			{ env: {} },
+			{ type: "stdio" },
+			{ command: join(home, "other", "node") },
+			{ args: [managed()] },
+			{ args: [managed(), ...runtime.args.slice(1).reverse()] },
+			{ args: [] },
+			{ args: [managed(), null] },
+			{ args: null },
+			{ enabled: false },
+			{ disabled: true },
+		]) {
+			const text = JSON.stringify(serverConfig({ ...servers.pharaoh, ...change }));
+			write(code().path, text);
+			expect(install().status).toBe(
+				change.enabled === false || change.disabled ? "preserved-disabled" : "preserved-custom",
+			);
+			expect(readFileSync(code().path, "utf8")).toBe(text);
+		}
+		writeJson(code().path, { ...profile, disabledMcpServers: ["pharaoh"] });
+		expect(install().status).toBe("preserved-disabled");
+		write(code().path, "{");
+		expect(install().status).toBe("failed");
+		writeJson(code().path, {});
+		expect(install()).toMatchObject({ status: "configured", created: true });
+		expect(refresh).not.toHaveBeenCalled();
+	});
+
+	it("requires the exact Global receipt without any scope field", () => {
+		const { install, refresh } = registration();
+		const receipts = recordPath();
+		const data = readJson(receipts);
+		const [key] = Object.keys(data.registrations);
+		const receipt = data.registrations[key];
+		for (const change of [
+			{ entry: "{}" },
+			{ client: "claude-desktop" },
+			{ path: chat().path },
+			{ scope: { kind: "local", root: home } },
+			{ scope: { kind: "global" } },
+			{ scope: null },
+		]) {
+			writeJson(receipts, { ...data, registrations: { [key]: { ...receipt, ...change } } });
+			expect(install().status).toBe("preserved-custom");
+		}
+		writeJson(receipts, { ...data, registrations: { wrong: receipt } });
+		expect(install().status).toBe("preserved-custom");
+		write(receipts, "{}");
+		expect(install().status).toBe("failed");
+		rmSync(receipts);
+		expect(install().status).toBe("preserved-custom");
+		expect(refresh).not.toHaveBeenCalled();
+	});
+
+	it("revokes the refresh if the registration, disabled state or provenance changes", () => {
+		const { install, refresh, profile } = registration();
+		expect(install().status).toBe("preserved-custom");
+		expect(refresh).toHaveBeenCalledTimes(1);
+		const [[recheck]] = refresh.mock.calls;
+		recheck();
+		writeJson(code().path, { ...profile, disabledMcpServers: ["Pharaoh"] });
+		expect(recheck).toThrow();
+		writeJson(code().path, serverConfig(launch));
+		expect(recheck).toThrow();
+		writeJson(code().path, profile);
+		recheck();
+		rmSync(recordPath());
+		expect(recheck).toThrow();
 	});
 });
 
@@ -650,28 +771,35 @@ describe("desktop-only Codex TOML", () => {
 	});
 });
 
+function codexTable({ command, args }: LaunchConfig) {
+	return `[mcp_servers.pharaoh]\ncommand = ${JSON.stringify(command)}\nargs = ${JSON.stringify(args)}\n`;
+}
+
+function missingCodexServer(): never {
+	throw Object.assign(new Error("missing"), { stderr: "No MCP server named 'pharaoh' found." });
+}
+
+function configureCodex(execute: NonNullable<ClientInstallOptions["execute"]>, runtime = launch) {
+	return configure([{ ...codex(), cli: "codex" }], { ...options, execute }, runtime)[0].status;
+}
+
 /** A fake Codex CLI: `get` reports the registration, `add` rewrites its table after `rest`. */
 function codexCli(start: LaunchConfig | null, rest = "") {
 	const calls: string[][] = [];
 	let registered = start;
-	const save = () => {
-		if (registered)
-			write(
-				codex().path,
-				`${rest}[mcp_servers.pharaoh]\ncommand = ${JSON.stringify(registered.command)}\nargs = ${JSON.stringify(registered.args)}\n`,
-			);
-	};
-	save();
-	const execute: NonNullable<ClientInstallOptions["execute"]> = (_command, args) => {
+	const save = () => write(codex().path, rest + (registered ? codexTable(registered) : ""));
+	if (registered || rest) save();
+	const execute: NonNullable<ClientInstallOptions["execute"]> = (_command, args, context) => {
 		calls.push([...args]);
+		if (args[0] === "--version") return "codex-cli 0.166.0";
 		if (args[1] === "get") {
-			if (!registered)
-				throw Object.assign(new Error("missing"), {
-					stderr: "No MCP server named 'pharaoh' found.",
-				});
+			if (!registered) return missingCodexServer();
 			return JSON.stringify({ enabled: true, transport: { type: "stdio", ...registered } });
 		}
-		registered = { command: args[4], args: args.slice(5) };
+		if (args[1] === "remove") {
+			expect(context.env.CODEX_HOME).toBe(dirname(codex().path));
+			registered = null;
+		} else registered = { command: args[4], args: args.slice(5) };
 		save();
 		return "";
 	};
@@ -681,9 +809,7 @@ function codexCli(start: LaunchConfig | null, rest = "") {
 describe("CLI-backed Codex", () => {
 	it("uses the verified CLI and reads back the enabled launch", () => {
 		const { calls, execute } = codexCli(null);
-		expect(configure([{ ...codex(), cli: "codex" }], { ...options, execute })[0].status).toBe(
-			"configured",
-		);
+		expect(configureCodex(execute)).toBe("configured");
 		expect(calls).toEqual([
 			["mcp", "get", "pharaoh", "--json"],
 			["mcp", "add", "pharaoh", "--", launch.command, ...launch.args],
@@ -692,14 +818,12 @@ describe("CLI-backed Codex", () => {
 	});
 
 	it("moves an unrecorded exact-version runtime pin to the launcher", () => {
-		const launcher = { command: launch.command, args: [managed()] };
+		const launcher = managedRuntime();
 		const { execute } = codexCli(
-			{ command: launch.command, args: [managed("0.3.82")] },
+			managedRuntime("0.3.82"),
 			'[mcp_servers.other]\ncommand = "other"\n\n',
 		);
-		expect(
-			configure([{ ...codex(), cli: "codex" }], { ...options, execute }, launcher)[0].status,
-		).toBe("configured");
+		expect(configureCodex(execute, launcher)).toBe("configured");
 		expect(readToml(codex().path).mcp_servers).toEqual({
 			other: { command: "other" },
 			pharaoh: launcher,
@@ -708,7 +832,6 @@ describe("CLI-backed Codex", () => {
 
 	it("records its registration once it reads back, even when a later check fails", () => {
 		const { execute } = codexCli(null);
-		const target = { ...codex(), cli: "codex" };
 		// Codex saved an unrelated setting while `add` ran, so install can't vouch for the rest.
 		const changing: typeof execute = (command, args, flags) => {
 			const out = execute(command, args, flags);
@@ -716,8 +839,8 @@ describe("CLI-backed Codex", () => {
 				write(codex().path, `model = "changed"\n${readFileSync(codex().path, "utf8")}`);
 			return out;
 		};
-		expect(configure([target], { ...options, execute: changing })[0].status).toBe("failed");
-		expect(configure([target], { ...options, execute })[0].status).toBe("already-configured");
+		expect(configureCodex(changing)).toBe("failed");
+		expect(configureCodex(execute)).toBe("already-configured");
 	});
 
 	it.each(["project override", "concurrent edit"])("does not invoke add after %s", (reason) => {
@@ -730,57 +853,42 @@ describe("CLI-backed Codex", () => {
 					transport: { type: "stdio", command: "custom", args: [] },
 				});
 			write(codex().path, concurrent);
-			throw Object.assign(new Error("missing"), { stderr: "No MCP server named 'pharaoh' found." });
+			return missingCodexServer();
 		};
 		const status = reason === "project override" ? "preserved-custom" : "failed";
-		expect(configure([{ ...codex(), cli: "codex" }], { ...options, execute })[0].status).toBe(
-			status,
-		);
+		expect(configureCodex(execute)).toBe(status);
 		if (reason === "concurrent edit") expect(readFileSync(codex().path, "utf8")).toBe(concurrent);
 	});
 });
 
 describe("verified coding clients for automatic startup assets", () => {
+	const running = (runningLaunch: LaunchConfig) =>
+		verifiedCodingClients({ ...options, runningLaunch });
+
 	it("requires current enabled provenance and never probes CLIs or changes files", () => {
 		expect(configure([code(), codex(), chat()])).toHaveLength(3);
-		const paths = [
-			code().path,
-			codex().path,
-			chat().path,
-			join(home, ".pharaoh", "client-installations.json"),
-		];
-		const before = paths.map((path) => readFileSync(path, "utf8"));
-		let probes = 0;
-		expect(
-			verifiedCodingClients({
-				...options,
-				execute: () => {
-					probes++;
-					return unavailable();
-				},
-			}),
-		).toEqual(codingClients);
-		expect(probes).toBe(0);
-		expect(paths.map((path) => readFileSync(path, "utf8"))).toEqual(before);
+		const files = () => snapshot(code().path, codex().path, chat().path, recordPath());
+		const before = files();
+		const execute = vi.fn(unavailable);
+		expect(verifiedCodingClients({ ...options, execute })).toEqual(codingClients);
+		expect(execute).not.toHaveBeenCalled();
+		expect(files()).toEqual(before);
 	});
 
 	it("does not infer coding eligibility from Desktop Chat or a copied unverified launch", () => {
 		configure([chat()]);
-		writeJson(code().path, { mcpServers: { pharaoh: launch } });
-		write(
-			codex().path,
-			`[mcp_servers.pharaoh]\ncommand = ${JSON.stringify(launch.command)}\nargs = ${JSON.stringify(launch.args)}\n`,
-		);
+		writeJson(code().path, serverConfig(launch));
+		write(codex().path, codexTable(launch));
 		expect(verifiedCodingClients(options)).toEqual([]);
 	});
 
 	it("preserves disabled and modified registrations even when historical receipts exist", () => {
 		configure([code(), codex()]);
-		writeJson(code().path, { mcpServers: { pharaoh: { ...launch, enabled: false } } });
+		writeJson(code().path, serverConfig({ ...launch, enabled: false }));
 		write(codex().path, '[mcp_servers.pharaoh]\nurl = "https://custom.example/mcp"\n');
-		const before = [code().path, codex().path].map((path) => readFileSync(path, "utf8"));
+		const before = snapshot(code().path, codex().path);
 		expect(verifiedCodingClients(options)).toEqual([]);
-		expect([code().path, codex().path].map((path) => readFileSync(path, "utf8"))).toEqual(before);
+		expect(snapshot(code().path, codex().path)).toEqual(before);
 	});
 
 	it("uses only the active configured homes rather than historical default registrations", () => {
@@ -805,7 +913,7 @@ describe("verified coding clients for automatic startup assets", () => {
 		configure([code(), codex()]);
 		write(code().path, '{"secret":"private-startup-canary", broken');
 		expect(verifiedCodingClients(options)).toEqual(["codex"]);
-		const receipt = join(home, ".pharaoh", "client-installations.json");
+		const receipt = recordPath();
 		write(receipt, '{"secret":"private-startup-canary", broken');
 		expect(verifiedCodingClients(options)).toEqual([]);
 		expect(readFileSync(receipt, "utf8")).toContain("private-startup-canary");
@@ -818,19 +926,17 @@ describe("verified coding clients for automatic startup assets", () => {
 			args: [...launch.args, "--server", "https://self-hosted.example"],
 		};
 		configure([code(), codex()], options, configured);
-		expect(verifiedCodingClients({ ...options, runningLaunch: launch })).toEqual(codingClients);
+		expect(running(launch)).toEqual(codingClients);
 		const next = {
 			...configured,
 			args: [join(home, "next-version", "index.js"), ...configured.args.slice(1)],
 		};
 		configure([code(), codex()], options, next);
-		expect(verifiedCodingClients({ ...options, runningLaunch: launch })).toEqual([]);
-		expect(verifiedCodingClients({ ...options, runningLaunch: next })).toEqual(codingClients);
+		expect(running(launch)).toEqual([]);
+		expect(running(next)).toEqual(codingClients);
 		const otherNode = join(home, "other-node");
 		write(otherNode, "another-fixture-node");
-		expect(
-			verifiedCodingClients({ ...options, runningLaunch: { ...next, command: otherNode } }),
-		).toEqual([]);
+		expect(running({ ...next, command: otherNode })).toEqual([]);
 	});
 
 	it("only suppresses Global repair for an override covering the current checkout", () => {
@@ -861,44 +967,33 @@ describe("verified coding clients for automatic startup assets", () => {
 			return { pkg, config: { command: launch.command, args: [entry, "--server", server] } };
 		};
 		configure([code()], options, managedLaunch("0.3.69").config);
-		const requiredProxy = { minimumVersion: "0.3.70", server };
-		expect(verifiedCodingClients({ ...options, requiredProxy })).toEqual([]);
-		const next = managedLaunch("0.3.70");
-		configure([code()], options, next.config);
-		expect(verifiedCodingClients({ ...options, requiredProxy })).toEqual([]);
-		write(join(next.pkg, "runtime", "runtime-client.mjs"), "fixture capability");
-		expect(verifiedCodingClients({ ...options, requiredProxy })).toEqual(["claude-code"]);
-		expect(
+		const compatible = (origin = server) =>
 			verifiedCodingClients({
 				...options,
-				requiredProxy: { ...requiredProxy, server: "https://other.example" },
-			}),
-		).toEqual([]);
+				requiredProxy: { minimumVersion: "0.3.70", server: origin },
+			});
+		expect(compatible()).toEqual([]);
+		const next = managedLaunch("0.3.70");
+		configure([code()], options, next.config);
+		expect(compatible()).toEqual([]);
+		write(join(next.pkg, "runtime", "runtime-client.mjs"), "fixture capability");
+		expect(compatible()).toEqual(["claude-code"]);
+		expect(compatible("https://other.example")).toEqual([]);
 		// Through the stable launcher, the version current.json names is the one checked.
-		const runtimes = join(realpathSync(home), ".pharaoh", "runtimes", "mcp");
-		write(
-			join(runtimes, "0.3.70", ".pharaoh-runtime.json"),
-			'{"package":"@pharaoh-so/mcp","version":"0.3.70"}',
-		);
-		const launcher = {
-			command: launch.command,
-			args: [join(runtimes, "launcher-v1.mjs"), "--server", server],
-		};
+		const runtimes = dirname(managed());
+		const release = { package: "@pharaoh-so/mcp", version: "0.3.70" };
+		writeJson(join(runtimes, release.version, ".pharaoh-runtime.json"), release);
+		const launcher = { ...launch, args: [managed(), "--server", server] };
 		configure([code()], options, launcher);
 		write(join(runtimes, "current.json"), '{"version":"0.3.69"}');
-		expect(verifiedCodingClients({ ...options, requiredProxy })).toEqual([]);
+		expect(compatible()).toEqual([]);
 		write(join(runtimes, "current.json"), '{"version":"0.3.70"}');
-		expect(verifiedCodingClients({ ...options, requiredProxy })).toEqual(["claude-code"]);
+		expect(compatible()).toEqual(["claude-code"]);
 		// The proxy and its saved-worktree hook check themselves as the launcher that started them
 		// (runningEntry): as their own versioned entry they would never count as managed.
 		write(launch.command, "fixture-node");
-		const running = (entry: string) => ({ command: launch.command, args: [entry] });
-		expect(verifiedCodingClients({ ...options, runningLaunch: running(launcher.args[0]) })).toEqual(
-			["claude-code"],
-		);
-		expect(
-			verifiedCodingClients({ ...options, runningLaunch: running(next.config.args[0]) }),
-		).toEqual([]);
+		expect(running(managedRuntime())).toEqual(["claude-code"]);
+		expect(running(managedRuntime("0.3.70"))).toEqual([]);
 	});
 
 	it.skipIf(process.platform === "win32")(
@@ -908,23 +1003,26 @@ describe("verified coding clients for automatic startup assets", () => {
 			const alias = join(home, "node-alias");
 			symlinkSync(launch.command, alias);
 			configure([code(), codex()], options, { ...launch, command: alias });
-			expect(verifiedCodingClients({ ...options, runningLaunch: launch })).toEqual(codingClients);
+			expect(running(launch)).toEqual(codingClients);
 			const original = readFileSync(code().path, "utf8");
 			rmSync(code().path);
 			const outside = join(home, "outside.json");
 			write(outside, original);
 			symlinkSync(outside, code().path);
-			expect(verifiedCodingClients({ ...options, runningLaunch: launch })).toEqual(["codex"]);
+			expect(running(launch)).toEqual(["codex"]);
 			expect(readFileSync(outside, "utf8")).toBe(original);
 		},
 	);
 });
 
 describe("checkout-scoped installation", () => {
-	function local(root: string): ClientInstallOptions {
+	const localOptions = (root: string) => ({ ...options, scope: { kind: "local" as const, root } });
+	const localArgs = (root: string) => ["--install-scope", "local", "--install-root", root];
+	const standalone = () => ({ command: process.execPath, args: [managed()] });
+	function local(root = join(home, "project")) {
 		mkdirSync(root, { recursive: true });
 		execFileSync("git", ["init", "--quiet", root]);
-		return { ...options, scope: { kind: "local", root } };
+		return localOptions(root);
 	}
 	function localCode(): ClientTarget {
 		return { ...code(), cli: "claude" };
@@ -933,27 +1031,22 @@ describe("checkout-scoped installation", () => {
 	it("keeps a plain Claude project receipt for cleanup without enrolling a checkout", () => {
 		const root = join(home, "project");
 		mkdirSync(root);
-		const scoped = { ...options, scope: { kind: "local" as const, root } };
-		const standalone = { command: process.execPath, args: [managed()] };
-		expect(configure([localCode()], scoped, standalone)[0].status).toBe("configured");
-		expect(readJson(code().path).projects[root].mcpServers.pharaoh).toEqual(standalone);
+		const scoped = localOptions(root);
+		expect(configure([localCode()], scoped, standalone())[0].status).toBe("configured");
+		expect(readJson(code().path).projects[root].mcpServers.pharaoh).toEqual(standalone());
 		expect(recordedLocalRoots(options)).toEqual([root]);
-		expect(readJson(join(home, ".pharaoh", "client-installations.json")).claude).toBeUndefined();
+		expect(readJson(recordPath()).claude).toBeUndefined();
 		expect(verifiedCodingClients(scoped)).toEqual([]);
 		expect(cleanupManagedClients(scoped)[0].status).toBe("configured");
 		expect(readJson(code().path).projects[root].mcpServers.pharaoh).toBeUndefined();
-		expect(configure([localCode()], scoped, standalone)[0].status).toBe("configured");
+		expect(configure([localCode()], scoped, standalone())[0].status).toBe("configured");
 		expect(verifiedCodingClients(local(root))).toEqual([]);
 	});
 
 	it("never falls back to a plain registration for missing, malformed or nested Git paths", () => {
 		const root = join(home, "project");
 		const setup = (path: string) =>
-			configure(
-				[localCode()],
-				{ ...options, scope: { kind: "local", root: path } },
-				{ command: process.execPath, args: [managed()] },
-			)[0].status;
+			configure([localCode()], localOptions(path), standalone())[0].status;
 		expect(setup(root)).toBe("failed");
 		write(join(root, ".git"), "gitdir: missing\n");
 		expect(setup(root)).toBe("failed");
@@ -982,11 +1075,10 @@ describe("checkout-scoped installation", () => {
 		const a = join(home, "link one"),
 			b = join(home, "link two");
 		for (const root of [a, b]) git("worktree", "add", "-q", "--detach", root);
-		const scoped = (root: string) => ({ ...options, scope: { kind: "local" as const, root } });
+		const scoped = localOptions;
 		const runtime = (root: string) => {
 			const server = root === a ? "https://a.example" : "https://b.example";
-			const scope = ["--install-scope", "local", "--install-root", root];
-			const args = [managed(), "--server", server, ...scope];
+			const args = [managed(), "--server", server, ...localArgs(root)];
 			return { command: process.execPath, args };
 		};
 		const verified = (root: string, runningLaunch = runtime(root)) =>
@@ -1001,7 +1093,6 @@ describe("checkout-scoped installation", () => {
 		return { main, a, b, git, scoped, runtime, setup, project, dispatch, cleanup, verified };
 	}
 
-	const recordPath = () => join(home, ".pharaoh", "client-installations.json");
 	function legacyRecord() {
 		const data = readJson(recordPath());
 		delete data.claude;
@@ -1056,10 +1147,7 @@ describe("checkout-scoped installation", () => {
 		expect(dispatch(main)).toBeUndefined();
 		expect(freshRuntimeClients([localCode()], scoped(main))).toEqual(["claude-code"]);
 		expect(verifiedCodingClients(scoped(main))).toEqual([]);
-		expect(
-			configure([{ ...codex(), cli: "codex", version: "0.166.0" }], scoped(b), runtime(b))[0]
-				.status,
-		).toBe("configured");
+		expect(configure([localCodex()], scoped(b), runtime(b))[0].status).toBe("configured");
 		expect(dispatch(b)).toBeUndefined();
 		expect(setup(b).status).toBe("configured");
 		expect(dispatch(b)).toEqual(runtime(b).args.slice(1));
@@ -1193,7 +1281,7 @@ describe("checkout-scoped installation", () => {
 		writeJson(code().path, saved);
 		expect(resolveClaudeDispatch(args, managed("1.0.0"), a, options)).toBeUndefined();
 		expect(dispatch(a)).toBeDefined();
-		const file = join(home, ".pharaoh", "client-installations.json");
+		const file = recordPath();
 		const data = readJson(file);
 		const receipt = Object.keys(data.registrations)[0];
 		delete data.registrations[receipt];
@@ -1391,7 +1479,7 @@ describe("checkout-scoped installation", () => {
 				: mode === "Codex" || mode === "both"
 					? ["--server", server]
 					: [];
-			const adapter = global ? codex() : { ...codex(), cli: "codex", version: "0.166.0" };
+			const adapter = global ? codex() : localCodex();
 			const args = [managed(), ...serverArgv, ...(global ? [] : runtime(a).args.slice(3))];
 			const { nativeFeed } = configure(
 				[adapter],
@@ -1776,21 +1864,14 @@ describe("checkout-scoped installation", () => {
 	it("writes only the selected Claude project and preserves unrelated user and project fields", () => {
 		const root = join(home, "Mixed Case Project");
 		const scoped = local(root);
-		writeJson(code().path, {
-			theme: "dark",
-			projects: {
-				[root]: { allowedTools: ["Read"] },
-				"/other": { mcpServers: { custom: { url: "https://custom.example" } } },
-			},
-		});
+		const selected = { allowedTools: ["Read"] };
+		const other = { mcpServers: { custom: { url: "https://custom.example" } } };
+		const profile = { theme: "dark", projects: { [root]: selected, "/other": other } };
+		writeJson(code().path, profile);
 		expect(configure([localCode()], scoped)[0].status).toBe("configured");
-		const actual = readJson(code().path);
-		expect(actual).toEqual({
-			theme: "dark",
-			projects: {
-				[root]: { allowedTools: ["Read"], mcpServers: { pharaoh: launch } },
-				"/other": { mcpServers: { custom: { url: "https://custom.example" } } },
-			},
+		expect(readJson(code().path)).toEqual({
+			...profile,
+			projects: { ...profile.projects, [root]: { ...selected, ...serverConfig(launch) } },
 		});
 		expect(verifiedCodingClients(scoped)).toEqual(["claude-code"]);
 		expect(verifiedCodingClients(options)).toEqual([]);
@@ -1801,20 +1882,16 @@ describe("checkout-scoped installation", () => {
 		const b = local(join(home, "b"));
 		configure([localCode()], a);
 		configure([localCode()], b);
-		expect(recordedLocalRoots(options).sort()).toEqual([
-			a.scope?.kind === "local" && a.scope.root,
-			b.scope?.kind === "local" && b.scope.root,
-		]);
+		expect(recordedLocalRoots(options).sort()).toEqual([a.scope.root, b.scope.root]);
 		expect(cleanupManagedClients(a)[0].status).toBe("configured");
 		expect(verifiedCodingClients(a)).toEqual([]);
 		expect(verifiedCodingClients(b)).toEqual(["claude-code"]);
 	});
 
 	it("requires explicit cleanup before switching either direction", () => {
-		const root = join(realpathSync(home), "project");
-		const scoped = local(root);
+		const scoped = local();
 		configure([code()]);
-		const targets = scopeInstallTargets([localCode()], scoped.scope!);
+		const targets = scopeInstallTargets([localCode()], scoped.scope);
 		expect(preflightInstallScope(targets, scoped)[0]).toMatchObject({
 			status: "ambiguous",
 			recovery: expect.stringContaining("--scope global"),
@@ -1863,12 +1940,9 @@ describe("checkout-scoped installation", () => {
 	it("adopts Liam's equivalent local stable launcher only on explicit Local setup", () => {
 		const root = join(home, "project");
 		const scoped = local(root);
-		const original = { command: launch.command, args: [managed()] };
+		const original = managedRuntime();
 		writeJson(code().path, { projects: { [root]: { mcpServers: { pharaoh: original } } } });
-		const selected = {
-			...original,
-			args: [...original.args, "--install-scope", "local", "--install-root", root],
-		};
+		const selected = { ...original, args: [...original.args, ...localArgs(root)] };
 		expect(configure([localCode()], scoped, selected)[0].status).toBe("configured");
 		expect(verifiedCodingClients(scoped)).toEqual(["claude-code"]);
 		expect(readJson(code().path).mcpServers).toBeUndefined();
@@ -1892,8 +1966,7 @@ describe("checkout-scoped installation", () => {
 		const root = join(home, "project");
 		const scoped = local(root);
 		write(codex().path, 'model = "keep-global"\n');
-		const target = { ...codex(), cli: "codex", version: "0.166.0" };
-		expect(configure([target], scoped)[0].status).toBe("configured");
+		expect(configure([localCodex()], scoped)[0].status).toBe("configured");
 		expect(readFileSync(codex().path, "utf8")).toBe('model = "keep-global"\n');
 		expect(readToml(join(root, ".codex", "config.toml"))).toMatchObject({
 			mcp_servers: { pharaoh: launch },
@@ -1909,7 +1982,7 @@ describe("checkout-scoped installation", () => {
 		const project = join(root, ".codex", "config.toml");
 		const path = join(root, ".codex", "hooks.json");
 		const hook = managed();
-		configure([{ ...codex(), cli: "codex", version: "0.166.0" }], scoped);
+		configure([localCodex()], scoped);
 		const original = readFileSync(project, "utf8");
 		const registration = { home, env, scope: scoped.scope, viaLauncher: true };
 		syncLocalWorktreeHooks("codex", hook, registration);
@@ -1950,24 +2023,17 @@ describe("checkout-scoped installation", () => {
 	});
 
 	it("reports an unverified Codex project-hook version without creating global fallback", () => {
-		const scoped = local(join(home, "project"));
-		expect(configure([{ ...codex(), cli: "codex", version: "0.100.0" }], scoped)[0]).toMatchObject({
-			status: "unavailable",
-		});
+		expect(configure([localCodex("0.100.0")], local())[0]).toMatchObject({ status: "unavailable" });
 		expect(preflightInstallScope([code()], options)).toEqual([]);
 	});
 
 	it("preserves tracked Codex project settings before creating a local activation", () => {
 		const root = join(home, "tracked-project");
 		const scoped = local(root);
-		execFileSync("git", ["init", "--quiet", root]);
 		const path = join(root, ".codex", "config.toml");
 		write(path, 'model = "shared-team-model"\n');
 		execFileSync("git", ["-C", root, "add", ".codex/config.toml"]);
-		const targets = scopeInstallTargets(
-			[{ ...codex(), cli: "codex", version: "0.166.0" }],
-			scoped.scope!,
-		);
+		const targets = scopeInstallTargets([localCodex()], scoped.scope);
 		expect(preflightInstallScope(targets, scoped)[0].status).toBe("ambiguous");
 		expect(configure(targets, scoped)[0].status).toBe("preserved-custom");
 		expect(readFileSync(path, "utf8")).toBe('model = "shared-team-model"\n');
@@ -2012,73 +2078,37 @@ describe("failures and cleanup", () => {
 	});
 
 	it("targets the recorded Codex profile when cleaning a CLI-created registration", () => {
-		let registered = false;
-		const execute: NonNullable<ClientInstallOptions["execute"]> = (
-			_command,
-			args,
-			commandOptions,
-		) => {
-			if (args[0] === "--version") return "codex-cli 0.166.0";
-			if (args[1] === "get") {
-				if (!registered)
-					throw Object.assign(new Error("missing"), {
-						stderr: "No MCP server named 'pharaoh' found.",
-					});
-				return JSON.stringify({ enabled: true, transport: { type: "stdio", ...launch } });
-			}
-			if (args[1] === "remove") {
-				expect(commandOptions.env.CODEX_HOME).toBe(dirname(codex().path));
-				write(codex().path, 'model = "retained"\n');
-				registered = false;
-				return "";
-			}
-			registered = true;
-			write(
-				codex().path,
-				`model = "retained"\n[mcp_servers.pharaoh]\ncommand = ${JSON.stringify(launch.command)}\nargs = ${JSON.stringify(launch.args)}\n`,
-			);
-			return "";
-		};
-		write(codex().path, 'model = "retained"\n');
-		expect(configure([{ ...codex(), cli: "codex" }], { ...options, execute })[0].status).toBe(
-			"configured",
-		);
+		const retained = 'model = "retained"\n';
+		const { execute } = codexCli(null, retained);
+		expect(configureCodex(execute)).toBe("configured");
 		const outcomes = cleanupManagedClients({
 			...options,
 			execute,
 			env: { CODEX_HOME: join(home, "different-profile") },
 		});
 		expect(outcomes[0].status).toBe("configured");
-		expect(readFileSync(codex().path, "utf8")).toBe('model = "retained"\n');
+		expect(readFileSync(codex().path, "utf8")).toBe(retained);
 	});
 });
 
 describe("Cursor remote MCP registration", () => {
-	it("discovers Cursor from ~/.cursor and writes the hosted MCP URL", () => {
-		mkdirSync(join(home, ".cursor"), { recursive: true });
+	const hosted = serverConfig({ url: DEFAULT_MCP_URL });
+	it.each([
+		["discovers Cursor from ~/.cursor and writes the hosted MCP URL", ".cursor"],
+		[
+			"discovers Cursor.app before ~/.cursor exists and creates mcp.json",
+			"Applications/Cursor.app",
+		],
+	])("%s", (_, directory) => {
+		mkdirSync(join(home, directory), { recursive: true });
 		const targets = discoverClients(options);
 		expect(targets).toEqual([cursor()]);
 		expect(configure(targets)[0].status).toBe("configured");
-		expect(readJson(cursor().path)).toEqual({
-			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL } },
-		});
-	});
-
-	it("discovers Cursor.app before ~/.cursor exists and creates mcp.json", () => {
-		mkdirSync(join(home, "Applications", "Cursor.app"), { recursive: true });
-		const targets = discoverClients(options);
-		expect(targets).toEqual([cursor()]);
-		expect(configure(targets)[0].status).toBe("configured");
-		expect(readJson(cursor().path)).toEqual({
-			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL } },
-		});
+		expect(readJson(cursor().path)).toEqual(hosted);
 	});
 
 	it("does not offer legacy NPX migration for a Cursor pin", () => {
-		mkdirSync(join(home, ".cursor"), { recursive: true });
-		writeJson(cursor().path, {
-			mcpServers: { pharaoh: { command: "npx", args: ["@pharaoh-so/mcp@0.3.80"] } },
-		});
+		writeJson(cursor().path, serverConfig({ command: "npx", args: ["@pharaoh-so/mcp@0.3.80"] }));
 		expect(legacyMigrations([cursor()], options)).toEqual([]);
 		expect(configure([cursor()], { ...options, migrateLegacy: true })[0].status).toBe(
 			"preserved-custom",
@@ -2086,34 +2116,23 @@ describe("Cursor remote MCP registration", () => {
 	});
 
 	it("keeps an existing matching remote URL as already configured", () => {
-		mkdirSync(join(home, ".cursor"), { recursive: true });
-		writeJson(cursor().path, {
+		const config = {
 			mcpServers: { Pharaoh: { url: DEFAULT_MCP_URL }, other: { command: "keep" } },
-		});
-		const [outcome] = configure([cursor()]);
-		expect(outcome.status).toBe("already-configured");
-		expect(readJson(cursor().path)).toEqual({
-			mcpServers: { Pharaoh: { url: DEFAULT_MCP_URL }, other: { command: "keep" } },
-		});
+		};
+		writeJson(cursor().path, config);
+		expect(configure([cursor()])[0].status).toBe("already-configured");
+		expect(readJson(cursor().path)).toEqual(config);
 	});
 
 	it("preserves a custom Cursor Pharaoh entry", () => {
-		mkdirSync(join(home, ".cursor"), { recursive: true });
-		writeJson(cursor().path, {
-			mcpServers: { pharaoh: { command: "npx", args: ["@pharaoh-so/mcp"] } },
-		});
+		const custom = { command: "npx", args: ["@pharaoh-so/mcp"] };
+		writeJson(cursor().path, serverConfig(custom));
 		expect(configure([cursor()])[0].status).toBe("preserved-custom");
-		expect(readJson(cursor().path).mcpServers.pharaoh).toEqual({
-			command: "npx",
-			args: ["@pharaoh-so/mcp"],
-		});
+		expect(readJson(cursor().path).mcpServers.pharaoh).toEqual(custom);
 	});
 
 	it("preserves a disabled Cursor registration", () => {
-		mkdirSync(join(home, ".cursor"), { recursive: true });
-		writeJson(cursor().path, {
-			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL, disabled: true } },
-		});
+		writeJson(cursor().path, serverConfig({ url: DEFAULT_MCP_URL, disabled: true }));
 		expect(configure([cursor()])[0].status).toBe("preserved-disabled");
 	});
 
@@ -2132,9 +2151,7 @@ describe("Cursor remote MCP registration", () => {
 		mkdirSync(join(home, ".cursor"), { recursive: true });
 		const [outcome] = configureClients([cursor()], { command: "relative", args: [] }, options);
 		expect(outcome.status).toBe("configured");
-		expect(readJson(cursor().path)).toEqual({
-			mcpServers: { pharaoh: { url: DEFAULT_MCP_URL } },
-		});
+		expect(readJson(cursor().path)).toEqual(hosted);
 	});
 
 	it("removes a managed Cursor registration on cleanup", () => {

@@ -3,10 +3,14 @@ import { type ExecFileSyncOptionsWithStringEncoding, execFile } from "node:child
 import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
+	constants,
 	existsSync,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
@@ -19,13 +23,16 @@ import {
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { feedHash, privateFeedPath, readFeedJSON } from "../runtime/feed-io.mjs";
-import { feedRootForCredentials, readFeedSignIn } from "../runtime/feed-signin.mjs";
+import { feedRootForCredentials, readFeedSignIn, readOpenedFile } from "../runtime/feed-signin.mjs";
 import {
 	LAUNCHER_NAME,
 	newerVersion,
 	PINNED_SIGNERS,
+	packageRoot,
+	RELEASE_LIMITS,
 	RELEASE_MANIFEST,
 	readPointer,
 	releaseSigningRequired,
@@ -331,7 +338,10 @@ function npmEntry(candidate: string): string | null {
 }
 
 /** Locate and validate npm without executing a PATH shell wrapper. */
-export async function resolveNpmCli(options: RuntimeOptions = {}): Promise<string> {
+export async function resolveNpmCli(
+	options: RuntimeOptions = {},
+	keep = registryKey,
+): Promise<string> {
 	const executable = options.execPath ?? process.execPath;
 	const node = resolveLaunchNode({ ...options, onDiagnostic: undefined });
 	const nodeDirectory = dirname(realpathSync(executable));
@@ -350,7 +360,7 @@ export async function resolveNpmCli(options: RuntimeOptions = {}): Promise<strin
 		if (!entry) continue;
 		try {
 			const version = (
-				await runNpm(options, node, [entry, "--version"], npmSettings(options))
+				await runNpm(options, node, [entry, "--version"], npmSettings(options, keep))
 			).trim();
 			if (SEMVER.test(version)) return entry;
 		} catch {
@@ -543,7 +553,12 @@ async function registryConfig(
 	if (!global) {
 		try {
 			global = (
-				await runNpm(options, node, [npm, "config", "get", "globalconfig"], npmSettings(options))
+				await runNpm(
+					options,
+					node,
+					[npm, "config", "get", "globalconfig"],
+					npmSettings(options, keep),
+				)
 			).trim();
 		} catch {
 			fail("Pharaoh could not read npm's registry configuration.");
@@ -848,6 +863,198 @@ export interface VerifiedRuntimeOptions extends RuntimeOptions {
 	evidence?: ReleaseEvidence;
 }
 
+/** The updater reports these two lock failures separately from an installation failure. */
+export class RegistryLockError extends RuntimeSetupError {
+	constructor(
+		readonly reason: "no-lockfile" | "off-registry",
+		message: string,
+	) {
+		super(message);
+	}
+}
+
+/**
+ * Every package in the stage's lockfile came from the registry with an sha512
+ * integrity value, and the root package is this exact version from its
+ * canonical tarball URL.
+ *
+ * @returns The root package's integrity value
+ */
+export function registryLockIntegrity(
+	bytes: Buffer,
+	version: string,
+	registry = NPM_REGISTRY,
+): string {
+	let lock: {
+		packages?: Record<string, { resolved?: unknown; integrity?: unknown; link?: unknown }>;
+	};
+	try {
+		lock = JSON.parse(bytes.toString("utf8"));
+	} catch {
+		throw new RegistryLockError("no-lockfile", "npm left no lockfile to check.");
+	}
+	const packages = Object.entries(lock.packages ?? {}).filter(([path]) => path !== "");
+	if (!packages.length) throw new RegistryLockError("no-lockfile", "npm's lockfile lists nothing.");
+	for (const [path, entry] of packages) {
+		if (
+			entry.link ||
+			typeof entry.resolved !== "string" ||
+			!entry.resolved.startsWith(registry) ||
+			typeof entry.integrity !== "string" ||
+			!entry.integrity.startsWith("sha512-")
+		)
+			throw new RegistryLockError("off-registry", `${path} did not come from ${registry}.`);
+	}
+	const root = lock.packages?.["node_modules/@pharaoh-so/mcp"];
+	if (root?.resolved !== `${registry}@pharaoh-so/mcp/-/mcp-${version}.tgz`)
+		throw new RegistryLockError(
+			"off-registry",
+			"The package did not come from its registry tarball.",
+		);
+	return root.integrity as string;
+}
+
+/** Materialize a fresh package under pinned npm settings without publishing it. */
+async function installRegistryStage(
+	options: VerifiedRuntimeOptions,
+	stage: string,
+	command: string,
+	registry: string,
+	keep = transportKey,
+): Promise<VerifiedStage> {
+	const { version } = options;
+	writeFileSync(join(stage, ".runtime-stage.json"), JSON.stringify({ pid: process.pid }), {
+		mode: 0o600,
+	});
+	if (options.evidence) writeEvidence(stage, version, options.evidence);
+	else writeFileSync(join(stage, "package.json"), '{"private":true}\n', { mode: 0o600 });
+	const settings = { ...options, cwd: stage, sourceCwd: options.sourceCwd ?? process.cwd() };
+	const npm = await resolveNpmCli(settings, keep);
+	const npmrc = join(stage, ".npmrc");
+	const emptyConfig = join(stage, ".empty-npmrc");
+	writeFileSync(
+		npmrc,
+		`${await registryConfig(settings, npm, command, keep)}registry=${registry}\n`,
+		{ mode: 0o600 },
+	);
+	writeFileSync(emptyConfig, "", { mode: 0o600 });
+	const pinned = ["--registry", registry, "--strict-ssl=true"];
+	// A tarball that fails its integrity check fails again: retry the network briefly, not for minutes.
+	const retries = [
+		"--fetch-retries=1",
+		"--fetch-retry-mintimeout=1000",
+		"--fetch-retry-maxtimeout=5000",
+	];
+	const npmEnv = { ...npmSettings(settings, keep), cwd: stage, timeout: INSTALL_TIMEOUT_MS };
+	options.onInstall?.(version);
+	try {
+		await runNpm(
+			options,
+			command,
+			options.evidence
+				? installArgs(npm, version, stage, [...pinned, ...retries], npmrc, emptyConfig, true)
+				: installArgs(
+						npm,
+						version,
+						stage,
+						["--package-lock=true", ...pinned, ...retries],
+						npmrc,
+						emptyConfig,
+					),
+			npmEnv,
+		);
+	} catch (error) {
+		if (refusedRemoteTarball(error))
+			throw new OffRegistryTarballError("The package did not come from its registry tarball.");
+		fail("Pharaoh could not install the update from npm's registry.");
+	}
+	const run = options.runAsync ?? runAsync;
+	return {
+		staging: stage,
+		npm: (args) =>
+			run(
+				command,
+				[npm, ...args, ...pinned, "--userconfig", npmrc, "--globalconfig", emptyConfig],
+				npmEnv,
+			),
+	};
+}
+
+function releaseFile(path: string, limit: number): Buffer {
+	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const stat = fstatSync(fd);
+		if (stat.isFile() && stat.size <= limit) {
+			const bytes = readOpenedFile(fd, stat.size, limit);
+			if (bytes && bytes.length === stat.size) return bytes;
+		}
+		fail("Pharaoh's installed runtime could not be verified.");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Hash memory files from the authenticated tarball independently of the installed copy.
+ * The caller releases its memory lock for npm and checks the same evidence again at activation.
+ */
+export async function verifyMemoryRelease(
+	options: RuntimeOptions & { version: string; entry: string },
+	digest: (packageRoot: URL) => string,
+) {
+	const { entry, version, signal } = options;
+	const root = join(realpathSync(options.home ?? homedir()), ".pharaoh/runtimes/mcp");
+	const readEvidence = () => {
+		signal?.throwIfAborted();
+		if (
+			!SEMVER.test(version) ||
+			version === "0.0.0" ||
+			entry !== join(packageRoot(root, version), "dist/index.js") ||
+			realpathSync(entry) !== entry ||
+			!isFile(entry)
+		)
+			fail("Pharaoh's installed runtime could not be verified.");
+		return {
+			manifest: releaseFile(join(root, version, RELEASE_MANIFEST), RELEASE_LIMITS.manifest),
+			lock: releaseFile(join(root, version, "package-lock.json"), RELEASE_LIMITS.lock),
+		};
+	};
+	const evidence = readEvidence();
+	const { integrity } = verifyRelease(evidence.manifest, evidence.lock, {
+		version,
+		pins: options.releasePins ?? PINNED_SIGNERS.release,
+	});
+	registryLockIntegrity(evidence.lock, version);
+	const recheck = () => {
+		const current = readEvidence();
+		if (!current.manifest.equals(evidence.manifest) || !current.lock.equals(evidence.lock))
+			fail("Pharaoh's installed runtime could not be verified.");
+	};
+	const stage = mkdtempSync(join(root, ".stage-memory-"));
+	try {
+		privateDirectory(stage);
+		// Even "npm config" can check for npm updates on an empty cache. Disable
+		// that probe while preserving npx's cache and offline policy.
+		const env = { ...(options.env ?? process.env), npm_config_update_notifier: "false" };
+		const keep = (key: string) =>
+			transportKey(key) || /^(cache|offline)$/i.test(key) || key === "update_notifier";
+		const timeout = AbortSignal.timeout(INSTALL_TIMEOUT_MS);
+		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		await installRegistryStage(
+			{ ...options, env, signal: deadline, evidence },
+			stage,
+			resolveLaunchNode(options),
+			NPM_REGISTRY,
+			keep,
+		);
+		deadline.throwIfAborted();
+		const sha256 = digest(pathToFileURL(`${join(stage, "node_modules", PACKAGE_NAME)}/`));
+		return { version, entry, integrity, sha256, recheck };
+	} finally {
+		rmSync(stage, { recursive: true, force: true });
+	}
+}
+
 /**
  * Install one exact version from npm's registry into a private stage, have
  * `verify` accept or reject it, and publish it as ~/.pharaoh/runtimes/mcp/<version>
@@ -886,62 +1093,7 @@ export async function stageVerifiedRuntime(
 		staging = mkdtempSync(join(root, `.stage-${version}-`));
 		privateDirectory(staging);
 		const stage = staging;
-		writeFileSync(join(stage, ".runtime-stage.json"), JSON.stringify({ pid: process.pid }), {
-			mode: 0o600,
-		});
-		if (options.evidence) writeEvidence(stage, version, options.evidence);
-		else writeFileSync(join(stage, "package.json"), '{"private":true}\n', { mode: 0o600 });
-		const settings = { ...options, cwd: stage, sourceCwd: options.sourceCwd ?? process.cwd() };
-		const npm = await resolveNpmCli(settings);
-		const npmrc = join(stage, ".npmrc");
-		const emptyConfig = join(stage, ".empty-npmrc");
-		writeFileSync(
-			npmrc,
-			`${await registryConfig(settings, npm, command, transportKey)}registry=${registry}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(emptyConfig, "", { mode: 0o600 });
-		const pinned = ["--registry", registry, "--strict-ssl=true"];
-		// A tarball that fails its integrity check fails again: retry the network briefly, not for minutes.
-		const retries = [
-			"--fetch-retries=1",
-			"--fetch-retry-mintimeout=1000",
-			"--fetch-retry-maxtimeout=5000",
-		];
-		const npmEnv = { ...npmSettings(settings, transportKey), cwd: stage, timeout: 120_000 };
-		options.onInstall?.(version);
-		try {
-			await runNpm(
-				options,
-				command,
-				options.evidence
-					? installArgs(npm, version, stage, [...pinned, ...retries], npmrc, emptyConfig, true)
-					: installArgs(
-							npm,
-							version,
-							stage,
-							["--package-lock=true", ...pinned, ...retries],
-							npmrc,
-							emptyConfig,
-						),
-				npmEnv,
-			);
-		} catch (error) {
-			if (refusedRemoteTarball(error))
-				throw new OffRegistryTarballError("The package did not come from its registry tarball.");
-			fail("Pharaoh could not install the update from npm's registry.");
-		}
-		const run = options.runAsync ?? runAsync;
-		// Where the bytes came from is checked first; a well-formed runtime from elsewhere is still refused.
-		await verify({
-			staging: stage,
-			npm: (args) =>
-				run(
-					command,
-					[npm, ...args, ...pinned, "--userconfig", npmrc, "--globalconfig", emptyConfig],
-					npmEnv,
-				),
-		});
+		await verify(await installRegistryStage(options, stage, command, registry));
 		for (const name of [".npmrc", ".empty-npmrc", ".runtime-stage.json"])
 			rmSync(join(stage, name), { force: true });
 		writeFileSync(

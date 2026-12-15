@@ -4,8 +4,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parse as parseToml } from "smol-toml";
-import type { CodexMemoryLaunch } from "../project-memory/setup.mjs";
+import { type CodexMemoryLaunch, refreshInstalledClaudeMemory } from "../project-memory/setup.mjs";
 import {
 	nativeFeedDependencyState,
 	nativeFeedHookNode,
@@ -84,6 +85,7 @@ import {
 	RuntimeSetupError,
 	registryKey,
 	upgradeCandidate,
+	verifyMemoryRelease,
 	withProtectedProfile,
 	writableCredentialProfile,
 } from "./runtime.js";
@@ -690,6 +692,8 @@ interface InstallDependencies {
 
 /** Install hooks only for coding clients whose enabled registration was verified. */
 export interface InstallOptions {
+	/** Only the explicit install command can refresh a kept Claude registration's bundle. */
+	explicitInstall?: boolean;
 	/** Use the terminal installer presentation. */
 	branded?: boolean;
 	server: string;
@@ -952,6 +956,20 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 	// Registrations and hooks name the launcher, so a later update changes no client setting.
 	const launcher = await dependencies.launcher(launch);
 	const configuredLaunch = launchFor(plan, launch, launcher);
+	let refreshClaude: ((credentials: Credentials) => Promise<void>) | undefined;
+	const onPreservedClaudeMemory = (recheck: () => void, home: string) => {
+		refreshClaude = (credentials) =>
+			refreshInstalledClaudeMemory(credentials, {
+				home,
+				node: configuredLaunch.command,
+				packageRoot: new URL("../", pathToFileURL(launch.args[0])),
+				selectVersion,
+				stagedReleaseVerified,
+				verifyRelease: (version, digest) =>
+					verifyMemoryRelease({ home, version, entry: launch.args[0], signal }, digest),
+				recheck,
+			});
+	};
 	const register = async () =>
 		(await reportConflicts(plan))
 			? null
@@ -960,6 +978,11 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 					scope,
 					nativeFeed: true,
 					remoteMcpUrl: remoteMcpUrl(options.server),
+					...(options.explicitInstall &&
+						scope.kind === "global" &&
+						launcher && {
+							onPreservedClaudeMemory,
+						}),
 				});
 	// Registrations come before sign-in only for Pharaoh's own server, with no other origin's
 	// sign-in saved: a registration naming another server beside saved credentials would send
@@ -1012,6 +1035,7 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 			launch,
 			configuredLaunch,
 			launcher,
+			refreshClaude,
 		),
 	);
 	const run: ConnectedInstall = {
@@ -1369,6 +1393,7 @@ async function runAfterConfigure(
 	launch: LaunchConfig,
 	runningLaunch: LaunchConfig,
 	launcher: string | null,
+	refreshClaude?: (credentials: Credentials) => Promise<void>,
 ): Promise<{ notes: string[]; extrasFailed: boolean }> {
 	const notes: string[] = [];
 	try {
@@ -1404,6 +1429,7 @@ async function runAfterConfigure(
 			portable,
 			...(codexLaunch ? [codexLaunch] : []),
 		);
+		await refreshClaude?.(credentials);
 		return { notes, extrasFailed: false };
 	} catch {
 		notes.push(`Pharaoh: optional client setup could not finish. Retry ${INSTALL_COMMAND}.`);

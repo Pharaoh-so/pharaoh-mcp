@@ -11,8 +11,10 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
+	truncateSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -76,6 +78,7 @@ import {
 	chooseMemoryHooks,
 	configureChangeReview,
 	ensureMemoryHooks,
+	refreshInstalledClaudeMemory,
 	repairInstalledMemoryRuntimes,
 	syncMemoryHooks,
 } from "../project-memory/setup.mjs";
@@ -180,18 +183,14 @@ beforeEach(() => {
 	const pkg = join(home, "package");
 	packageRoot = pathToFileURL(`${pkg}/`);
 	mkdirSync(join(pkg, "dist"), { recursive: true });
-	cpSync(new URL("../project-memory/", import.meta.url), join(pkg, "project-memory"), {
-		recursive: true,
-	});
-	mkdirSync(join(pkg, "runtime"));
-	for (const name of ["feed-signin.mjs", "pharaoh-tls.mjs"])
-		cpSync(new URL(`../runtime/${name}`, import.meta.url), join(pkg, `runtime/${name}`));
-	mkdirSync(join(pkg, "hooks"));
-	cpSync(new URL("../hooks/route-grep.mjs", import.meta.url), join(pkg, "hooks/route-grep.mjs"));
-	cpSync(
-		new URL("../hooks/change-review-completion.js", import.meta.url),
-		join(pkg, "hooks/change-review-completion.js"),
-	);
+	for (const file of [
+		"project-memory",
+		"runtime/feed-signin.mjs",
+		"runtime/pharaoh-tls.mjs",
+		"hooks/route-grep.mjs",
+		"hooks/change-review-completion.js",
+	])
+		cpSync(new URL(`../${file}`, import.meta.url), join(pkg, file), { recursive: true });
 	writeFileSync(join(pkg, "dist/refresh.js"), "export function originBoundRefresh() {}\n");
 	writeFileSync(
 		join(pkg, "dist/credentials.js"),
@@ -431,11 +430,11 @@ it.each([
 		learnedTarget?.indexOf("Keyboard focus remains visible.") ?? -1,
 	);
 	// A pending decision auto-cues without a UI-path match, the same as an approved one.
+	const dashboard = "web/pages/Dashboard.tsx";
 	const unrelated = render?.({
-		target: "web/pages/Dashboard.tsx",
-		representative: false,
-		text: "local",
-		references: [{ file: "web/pages/Dashboard.tsx", name: "Dashboard", direct: true }],
+		...design,
+		target: dashboard,
+		references: [{ file: dashboard, name: "Dashboard", direct: true }],
 	});
 	expect(unrelated).toContain("Keyboard focus remains visible.");
 	expect(unrelated).toContain("Stacked footers clipped");
@@ -443,56 +442,33 @@ it.each([
 	expect(unrelated).toContain(saved);
 	expect(unrelated).not.toContain("unverified");
 	// A pending note on its own still asks before departing from it.
-	send.mockResolvedValueOnce(
-		Response.json({
-			...packet,
-			records: packet.records.filter((r) => r.status === "candidate"),
-		}),
-	);
-	const learnedOnly = (await read())?.({
-		...design,
-		target: "ui/Footer.tsx",
-		references: [],
-	});
+	const serve = (records: typeof packet.records) =>
+		send.mockResolvedValueOnce(Response.json({ ...packet, records }));
+	serve(packet.records.filter((r) => r.status === "candidate"));
+	const learnedOnly = (await read())?.({ ...design, target: "ui/Footer.tsx", references: [] });
 	expect(learnedOnly).toContain(saved);
 	expect(learnedOnly).not.toContain("Keyboard focus remains visible.");
 	expect(learnedOnly).toContain(note);
 	// A symbol match outranks notes that do not cite this UI, so it keeps a slot.
-	send.mockResolvedValueOnce(
-		Response.json({
-			...packet,
-			records: [
-				{
-					...stale,
-					id: randomUUID(),
-					status: "candidate",
-					summary: "Leave the dashboard alone",
-					detail: "This surface is unrelated.",
-					paths: ["web/pages/Other.tsx"],
-				},
-				{
-					...stale,
-					id: randomUUID(),
-					status: "candidate",
-					summary: "Leave the list alone",
-					detail: "This surface is also unrelated.",
-					paths: ["web/pages/List.tsx"],
-				},
-				{
-					...learned,
-					id: randomUUID(),
-					summary: "Keep the Button ring",
-					detail: "The Button focus ring stays visible.",
-					paths: ["ui/Button.tsx"],
-				},
-			],
-		}),
+	const candidates = [
+		[stale, "Leave the dashboard alone", "This surface is unrelated.", "web/pages/Other.tsx"],
+		[stale, "Leave the list alone", "This surface is also unrelated.", "web/pages/List.tsx"],
+		[learned, "Keep the Button ring", "The Button focus ring stays visible.", reference.file],
+	] as const;
+	serve(
+		candidates.map(([base, summary, detail, path]) => ({
+			...base,
+			id: randomUUID(),
+			status: "candidate",
+			summary,
+			detail,
+			paths: [path],
+		})),
 	);
 	const symbol = (await read())?.({
-		target: "web/pages/Dashboard.tsx",
-		representative: false,
-		text: "local",
-		references: [{ file: "ui/Button.tsx", name: "Button", direct: false }],
+		...design,
+		target: dashboard,
+		references: [{ ...reference, direct: false }],
 	});
 	expect(symbol).toContain("The Button focus ring stays visible.");
 	expect(symbol?.indexOf("The Button focus ring stays visible.")).toBeLessThan(
@@ -697,6 +673,14 @@ it("clears only the denied native feed revision before the next boundary", async
 
 type ProxyArgs = ConstructorParameters<typeof ProxyServer>;
 type FeedSetup = "fallback" | "stripped";
+function stageRelease(root: string, version: string) {
+	const pkg = launcher.packageRoot(root, version);
+	cpSync(packageRoot, pkg, { recursive: true });
+	writeJson(join(pkg, "package.json"), { name: "@pharaoh-so/mcp", version });
+	writeJson(join(root, version, ".pharaoh-runtime.json"), { package: "@pharaoh-so/mcp", version });
+	return pkg;
+}
+
 function managedLaunch(feedClient: (typeof agents)[number], local = false, feed?: FeedSetup) {
 	vi.stubEnv("HOME", home);
 	vi.stubEnv("CODEX_HOME", join(home, ".codex"));
@@ -704,19 +688,12 @@ function managedLaunch(feedClient: (typeof agents)[number], local = false, feed?
 	vi.spyOn(process, "cwd").mockReturnValue(checkout);
 	const root = join(home, ".pharaoh/runtimes/mcp");
 	const version = "0.3.115";
-	const pkg = launcher.packageRoot(root, version);
-	const path = join(root, launcher.LAUNCHER_NAME);
-	const entry = join(pkg, "dist/index.js");
-	mkdirSync(dirname(entry), { recursive: true });
-	mkdirSync(join(pkg, "runtime"));
-	cpSync(packageRoot, pkg, { recursive: true });
+	const pkg = stageRelease(root, version);
 	packageRoot = pathToFileURL(`${pkg}/`);
-	cpSync(new URL("../runtime/launcher-v1.mjs", import.meta.url), path);
+	const path = installLauncher(home, false);
 	cpSync(path, join(pkg, "runtime", launcher.LAUNCHER_NAME));
-	writeFileSync(entry, "");
+	writeFileSync(join(pkg, "dist/index.js"), "");
 	writeFileSync(join(pkg, "runtime/runtime-client.mjs"), "");
-	writeJson(join(pkg, "package.json"), { name: "@pharaoh-so/mcp", version });
-	writeJson(join(root, version, ".pharaoh-runtime.json"), { package: "@pharaoh-so/mcp", version });
 	writeJson(join(root, "current.json"), { version });
 	vi.stubGlobal(Symbol.for("pharaoh.launcher"), { root, path, version });
 	// The fixture trusts its own ephemeral release keys. Node 22 can verify ML-DSA but
@@ -1279,13 +1256,16 @@ it.each(agents)("limits launch repair to the identified %s on a fresh sign-in", 
 	}
 });
 
+function launchChecks() {
+	const { selectVersion, stagedReleaseVerified } = launcher;
+	return { node: process.execPath, selectVersion, stagedReleaseVerified };
+}
+
 function codexLauncher({ root, launch }: ReturnType<typeof managedLaunch>) {
 	return {
-		node: process.execPath,
+		...launchChecks(),
 		launcher: join(root, launcher.LAUNCHER_NAME),
 		entry: launch.entry,
-		selectVersion: launcher.selectVersion,
-		stagedReleaseVerified: launcher.stagedReleaseVerified,
 		registered: () => true,
 	};
 }
@@ -1433,9 +1413,7 @@ it.each([
 	"success",
 ])("keeps current runtime plugin changes behind managed repair authority (%s)", async (mode) => {
 	const { start, proxy, client } = managedLaunch("claude-code");
-	configureClaude();
-	expect(configureChangeReview(true, installOptions())).toEqual([]);
-	const register = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
+	const { register } = enableReview();
 	const source = new URL("hooks/change-review-completion.js", packageRoot);
 	appendFileSync(source, "\n// plugin update\n");
 	if (mode === "deleted") rmSync(register);
@@ -1470,9 +1448,7 @@ it.each([
 });
 
 it("preserves an external register.js edit during managed repair rollback", () => {
-	configureClaude();
-	expect(configureChangeReview(true, installOptions())).toEqual([]);
-	const register = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
+	const { register } = enableReview();
 	const hook = join(home, "replacement.mjs");
 	expect(() =>
 		syncChangeReviewPlugin({
@@ -2488,23 +2464,16 @@ function commandHook(command: string) {
 	return { type: "command", command };
 }
 
-function legacySettings() {
-	const path = join(checkout, ".codex/hooks.json");
-	mkdirSync(join(checkout, ".codex"));
-	writeFileSync(join(checkout, ".git/info/exclude"), "/.codex/hooks.json\n");
-	const marker = createHash("sha256").update(`codex\0${checkout}`).digest("hex");
-	writeJson(path, {
-		hooks: {
-			UserPromptSubmit: [
-				{
-					hooks: [
-						commandHook(`/old/pharaoh-memory-hook.mjs # pharaoh-project-memory:${marker}`),
-						commandHook("keep-checkout-hook"),
-					],
-				},
-			],
-		},
-	});
+function legacySettings(root = checkout) {
+	const path = join(root, ".codex/hooks.json");
+	mkdirSync(dirname(path));
+	const marker = createHash("sha256").update(`codex\0${root}`).digest("hex");
+	const hooks = [commandHook(`/old/pharaoh-memory-hook.mjs # pharaoh-project-memory:${marker}`)];
+	if (root === checkout) {
+		writeFileSync(join(root, ".git/info/exclude"), "/.codex/hooks.json\n");
+		hooks.push(commandHook("keep-checkout-hook"));
+	}
+	writeJson(path, { hooks: { UserPromptSubmit: [{ hooks }] } });
 	return path;
 }
 
@@ -2587,16 +2556,14 @@ it("honors an opt-out saved after setup answers and restores removed cues on the
 	expect(hooks.UserPromptSubmit).toHaveLength(1);
 });
 
+const grantLost = { project_memory: undefined, project_memory_checked_at: "2026-11-10T00:00:00Z" };
+
 it("preserves setup after a temporary eligibility failure and deactivates both clients after grant loss", async () => {
 	const clients = ["claude-code", "codex"];
 	applyChoice(await choose({ clients, ask: async () => true }));
 	const before = readHookPreferences(home);
 	const activation = join(home, ".pharaoh/project-memory-client/active.json");
-	const noGrant = {
-		...credentials,
-		project_memory: undefined,
-		project_memory_checked_at: "2026-11-10T00:00:00Z",
-	};
+	const noGrant = { ...credentials, ...grantLost };
 	const unavailable = { ...noGrant, project_memory_status: "unavailable" as const };
 	applyChoice(await choose({ clients: ["claude-code"], credentials: unavailable }), unavailable);
 	expect(existsSync(activation)).toBe(true);
@@ -2633,12 +2600,7 @@ it("turns memory reminders on at proxy start once, visibly, and never over a dec
 		ensureMemoryHooks({ name }, creds, { ...installOptions() });
 	const claude = join(home, ".claude/settings.json");
 	const codex = join(home, ".codex/hooks.json");
-	const lost = {
-		...credentials,
-		project_memory: undefined,
-		project_memory_checked_at: "2026-11-10T00:00:00Z",
-	};
-	expect(ensure("claude-code", lost)).toEqual([]);
+	expect(ensure("claude-code", { ...credentials, ...grantLost })).toEqual([]);
 	expect(existsSync(claude)).toBe(false);
 	expect(ensure("claude-code")).toEqual([
 		expect.stringContaining("run `npx @pharaoh-so/mcp --disable-memory-hooks`"),
@@ -2730,21 +2692,8 @@ it("removes owned pilot hooks during default setup without changing unrelated se
 	const legacy = legacySettings();
 	const elsewhere = join(home, "other-checkout");
 	git("worktree", "add", "--quiet", "--detach", elsewhere);
-	const elsewhereSettings = join(elsewhere, ".codex/hooks.json");
-	mkdirSync(join(elsewhere, ".codex"));
-	const elsewhereMarker = createHash("sha256").update(`codex\0${elsewhere}`).digest("hex");
-	const elsewhereConfig = JSON.stringify({
-		hooks: {
-			UserPromptSubmit: [
-				{
-					hooks: [
-						commandHook(`/old/pharaoh-memory-hook.mjs # pharaoh-project-memory:${elsewhereMarker}`),
-					],
-				},
-			],
-		},
-	});
-	writeFileSync(elsewhereSettings, elsewhereConfig);
+	const elsewhereSettings = legacySettings(elsewhere);
+	const elsewhereConfig = readFileSync(elsewhereSettings, "utf8");
 	const credentialsFile = join(home, ".pharaoh/credentials.json");
 	const originalCredentials = readFileSync(credentialsFile, "utf8");
 	expect(configure({ credentials: undefined })).toEqual([]);
@@ -2801,33 +2750,21 @@ it("keeps working settings and checkout hooks until a replacement is active", ()
 	const originalActivation = readFileSync(activation, "utf8");
 	const legacy = legacySettings();
 	const originalLegacy = readFileSync(legacy, "utf8");
-
-	expect(
-		configure({
-			enable: true,
-			packageRoot: new URL("missing/", packageRoot),
-		}).join(" "),
-	).toContain("reminders unavailable");
-	expect(readFileSync(codex, "utf8")).toBe(originalSettings);
-	expect(readFileSync(activation, "utf8")).toBe(originalActivation);
-	expect(readFileSync(legacy, "utf8")).toBe(originalLegacy);
-
-	appendFileSync(
-		new URL("project-memory/pharaoh-memory-hook.mjs", packageRoot),
-		"// replacement\n",
-	);
+	function failure(options: Parameters<typeof configure>[0], message: string) {
+		expect(configure({ enable: true, ...options }).join(" ")).toContain(message);
+		expect(readFileSync(codex, "utf8")).toBe(originalSettings);
+		expect(readFileSync(activation, "utf8")).toBe(originalActivation);
+		expect(readFileSync(legacy, "utf8")).toBe(originalLegacy);
+	}
+	failure({ packageRoot: new URL("missing/", packageRoot) }, "reminders unavailable");
+	const hook = new URL("project-memory/pharaoh-memory-hook.mjs", packageRoot);
+	appendFileSync(hook, "// replacement\n");
 	const alias = join(home, "linked-codex");
 	symlinkSync(join(home, ".codex"), alias, "dir");
-	expect(
-		configure({
-			enable: true,
-			clients: ["codex"],
-			env: { CODEX_HOME: alias },
-		}).join(" "),
-	).toContain("could not update codex project memory hooks");
-	expect(readFileSync(codex, "utf8")).toBe(originalSettings);
-	expect(readFileSync(activation, "utf8")).toBe(originalActivation);
-	expect(readFileSync(legacy, "utf8")).toBe(originalLegacy);
+	failure(
+		{ clients: ["codex"], env: { CODEX_HOME: alias } },
+		"could not update codex project memory hooks",
+	);
 
 	expect(configure({ enable: true, clients: ["codex"] })).toEqual([]);
 	expect(readFileSync(activation, "utf8")).not.toBe(originalActivation);
@@ -3812,22 +3749,33 @@ it("retains a live sender lease and acknowledges permanent rejections without po
 	expect(readJson(join(fixture.directory, "gaps.json")).count).toBe(1);
 });
 
+type HookGroup = { matcher?: string; hooks: { command: string; timeout?: number }[] };
+function handlers(hooks: Record<string, HookGroup[]>, event?: string) {
+	const groups = event ? (hooks[event] ?? []) : Object.values(hooks).flat();
+	return groups.flatMap((group) => group.hooks);
+}
+function usesMode(group: HookGroup, mode: string) {
+	return group.hooks.some((hook) => hook.command.includes(mode));
+}
+
 const reviewChoice = { memory: true, graph: true, capture: false };
 function configureClaude(
 	choice: typeof reviewChoice & { diagnostics?: boolean } = reviewChoice,
 	session = false,
+	options: Parameters<typeof configure>[0] = installOptions(),
 ) {
-	writeHookPreferences({ "claude-code": choice }, home);
+	const { home: profile = home, scope } = options;
+	writeHookPreferences({ "claude-code": choice }, profile);
 	if (session) {
 		credentials.project_memory_session = SESSION;
-		writeCredentials(credentials, join(home, ".pharaoh/credentials.json"));
+		writeCredentials(credentials, join(profile, ".pharaoh/credentials.json"));
 	}
-	configure({
-		enable: true,
-		clients: ["claude-code"],
-		graphClients: choice.graph ? ["claude-code"] : [],
-	});
-	return join(home, ".claude/settings.json");
+	const clients = ["claude-code"];
+	const graphClients = choice.graph ? clients : [];
+	expect(configure({ ...options, enable: true, clients, graphClients })).toEqual([]);
+	return scope?.kind === "local"
+		? join(scope.root, ".claude/settings.local.json")
+		: join(profile, ".claude/settings.json");
 }
 
 it("opts one existing Claude installation into review with capture off and preserves that choice on reinstall", () => {
@@ -3839,23 +3787,19 @@ it("opts one existing Claude installation into review with capture off and prese
 	expect(readJson(settings).hooks.Stop).toBeUndefined();
 	expect(configureChangeReview(true, options)).toEqual([]);
 	expect(readJson(join(mod, "hooks/hooks.json")).modules).toEqual(["./register.js"]);
-	expect(readFileSync(join(mod, "hooks/register.js"), "utf8")).toContain(
-		join(
-			memoryClientRoot(home),
-			packagedMemoryBundle(packageRoot).sha256,
-			"pharaoh-memory-hook.mjs",
-		),
+	const register = join(mod, "hooks/register.js");
+	const digest = packagedMemoryBundle(packageRoot).sha256;
+	expect(readFileSync(register, "utf8")).toContain(
+		join(memoryClientRoot(home), digest, "pharaoh-memory-hook.mjs"),
 	);
-	rmSync(join(mod, "hooks/register.js"));
+	rmSync(register);
 	// Startup's rewrite names the PATH Node that resolves to this binary, never process.execPath
 	// (a Cellar path a Homebrew upgrade deletes).
 	const bin = nodeOnPath();
 	expect(
 		ensureMemoryHooks({ name: "claude-code" }, credentials, { ...options, env: { PATH: bin } }),
 	).toEqual([]);
-	expect(readFileSync(join(mod, "hooks/register.js"), "utf8")).toContain(
-		JSON.stringify(join(bin, "node")),
-	);
+	expect(readFileSync(register, "utf8")).toContain(JSON.stringify(join(bin, "node")));
 	expect(changeReviewEnabled(home)).toBe(true);
 	const hooks = readJson(settings).hooks;
 	expect(hooks.Stop).toHaveLength(1);
@@ -3863,20 +3807,13 @@ it("opts one existing Claude installation into review with capture off and prese
 	// This breaks when capture's hooks fall back to 3 s: Claude Code cancelled the recorder at
 	// 2.5-3.9 s under load, so no turn ever recorded its passing check (2026-12-10).
 	expect(hooks.Stop[0].hooks[0].timeout).toBe(10);
-	const timeouts = new Set(
-		Object.values(hooks)
-			.flat()
-			.flatMap((group) => (group as { hooks: Array<{ command: string; timeout?: number }> }).hooks)
-			.map((hook) => `${hook.command.includes("--capture")}:${hook.timeout}`),
+	const timeouts = handlers(hooks).map(
+		(hook) => `${hook.command.includes("--capture")}:${hook.timeout}`,
 	);
-	expect(timeouts).toEqual(new Set(["true:10", "false:3"]));
-	expect(
-		hooks.PostToolUse.some(
-			(group: { matcher?: string; hooks: Array<{ command: string }> }) =>
-				group.hooks.some((hook) => hook.command.includes("--review")) &&
-				group.matcher?.includes("pharaoh_recon"),
-		),
-	).toBe(true);
+	expect(new Set(timeouts)).toEqual(new Set(["true:10", "false:3"]));
+	const review = (group: HookGroup) =>
+		usesMode(group, "--review") && group.matcher?.includes("pharaoh_recon");
+	expect(hooks.PostToolUse.some(review)).toBe(true);
 	expect(readHookPreferences(home)["claude-code"]).toEqual(reviewChoice);
 	configure({ enable: true, graphClients: ["claude-code"] });
 	expect(readJson(settings).hooks.Stop).toHaveLength(1);
@@ -3898,15 +3835,7 @@ it.each([
 	const scope = kind === "local" ? { kind: "local" as const, root: checkout } : undefined;
 	const options = { ...installOptions(), home: linkedHome, scope };
 	writeCredentials(credentials, join(linkedHome, ".pharaoh/credentials.json"));
-	writeHookPreferences({ "claude-code": reviewChoice }, linkedHome);
-	expect(
-		configure({
-			...options,
-			enable: true,
-			clients: ["claude-code"],
-			graphClients: ["claude-code"],
-		}),
-	).toEqual([]);
+	configureClaude(reviewChoice, false, options);
 	expect(configureChangeReview(true, options)).toEqual([]);
 
 	const state = memoryClientRoot(canonicalHome);
@@ -3936,9 +3865,7 @@ it.each([
 it("keeps the Local receipt plugin private and preserves an edited file and disabled choice", () => {
 	const scope = { kind: "local" as const, root: checkout };
 	const options = { ...installOptions(), scope };
-	writeHookPreferences({ "claude-code": reviewChoice }, home);
-	configure({ enable: true, scope, clients: ["claude-code"], graphClients: ["claude-code"] });
-	const settings = join(checkout, ".claude/settings.local.json");
+	const settings = configureClaude(reviewChoice, false, options);
 	const config = readJson(settings);
 	config.enabledPlugins = { "pharaoh-change-review-local@skills-dir": false };
 	writeJson(settings, config);
@@ -3955,60 +3882,64 @@ it("keeps the Local receipt plugin private and preserves an edited file and disa
 	expect(existsSync(join(mod, ".claude-plugin/plugin.json"))).toBe(false);
 });
 
-it.each([
-	false,
-	true,
-])("keeps the receipt after a continuation unless final delivery is superseded (%s)", async (queued) => {
-	const settings = configureClaude();
+function enableReview(capture = false) {
+	const settings = configureClaude({ ...reviewChoice, capture }, capture);
 	expect(configureChangeReview(true, installOptions())).toEqual([]);
-	const file = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
+	return {
+		settings,
+		register: join(home, ".claude/skills/pharaoh-change-review/hooks/register.js"),
+	};
+}
+
+async function reviewHandlers(file: string) {
 	const { register } = await import(pathToFileURL(file).href);
 	type Handler = (
 		client: unknown,
-		event: Record<string, unknown>,
-		next: () => Promise<unknown>,
-	) => Promise<unknown>;
+		event: object,
+		next: (event: object) => Promise<object>,
+	) => Promise<object>;
 	const hooks: Record<string, Handler> = {};
 	register((name: string, handler: Handler) => {
 		hooks[name] = handler;
 	});
+	return hooks;
+}
+
+it.each([
+	false,
+	true,
+])("keeps the receipt after a continuation unless final delivery is superseded (%s)", async (queued) => {
+	const { settings, register } = enableReview();
+	const hooks = await reviewHandlers(register);
 	const answer = { text: "Done" };
 	const next = vi.fn(async () => answer);
+	const boundary = "--completion-boundary";
+	const bind = "--completion-bind";
+	const receipt = "--completion-receipt";
+	const ok = (result: object) => ({ exitCode: 0, stdout: JSON.stringify(result) });
 	const operation = vi.fn(
-		async (
-			args: string[],
-			options: { stdin: string },
-		): Promise<{ exitCode: number; stdout: string }> => {
-			if (args.includes("--completion-boundary"))
-				return {
-					exitCode: 0,
-					stdout: JSON.stringify({ previousReviewTurn: null, retryToken: "fixture-retry-token" }),
-				};
-			if (args.includes("--completion-bind")) {
+		async (args: string[], options: { stdin: string }): Promise<ReturnType<typeof ok>> => {
+			if (args.includes(boundary))
+				return ok({ previousReviewTurn: null, retryToken: "fixture-retry-token" });
+			if (args.includes(bind)) {
 				expect(JSON.parse(options.stdin).retry_token).toBe("fixture-retry-token");
-				return { exitCode: 0, stdout: JSON.stringify({ reviewTurn: "fixture-nonce" }) };
+				return ok({ reviewTurn: "fixture-nonce" });
 			}
-			if (queued)
-				await hooks["prompt.submit"](
-					client,
-					{ turnId: "first", origin: { kind: "composer" } },
-					next,
-				);
-			return { exitCode: 0, stdout: JSON.stringify({ message: "Fixture receipt" }) };
+			if (queued) await submit({ turnId: "first" });
+			return ok({ message: "Fixture receipt" });
 		},
 	);
+	const operations = () => operation.mock.calls.map(([args]) => args[3]);
 	const client = {
 		session: { id: () => "session", root: () => checkout },
 		process: { run: operation },
 	};
-	const submit = () => hooks["prompt.submit"](client, { origin: { kind: "composer" } }, next);
+	const submit = (fields = {}) =>
+		hooks["prompt.submit"](client, { ...fields, origin: { kind: "composer" } }, next);
 	await submit();
 	await submit();
 	await hooks["turn.start"](client, { turnId: "ambiguous" }, next);
-	expect(operation.mock.calls.map(([args]) => args[3])).toEqual([
-		"--completion-boundary",
-		"--completion-boundary",
-	]);
+	expect(operations()).toEqual([boundary, boundary]);
 	operation.mockClear();
 
 	await submit();
@@ -4021,10 +3952,7 @@ it.each([
 	const continued = JSON.parse(runHook(settings, "Stop", { session_id: "session" }));
 	expect(continued.decision).toBe("block");
 	expect(continued.systemMessage).toBeUndefined();
-	expect(operation.mock.calls.map(([args]) => args[3])).toEqual([
-		"--completion-boundary",
-		"--completion-bind",
-	]);
+	expect(operations()).toEqual([boundary, bind]);
 	const final = { turnId: "first", answer: "Done", reason: "answer" };
 	expect(await hooks["turn.complete"](client, final, next)).toEqual(
 		queued ? answer : { text: "Fixture receipt" },
@@ -4032,11 +3960,7 @@ it.each([
 	expect(next).toHaveBeenCalledWith(final);
 	expect(final.answer).toBe("Done");
 	expect(await hooks["turn.complete"](client, final, next)).toBe(answer);
-	expect(operation.mock.calls.map(([args]) => args[3])).toEqual([
-		"--completion-boundary",
-		"--completion-bind",
-		"--completion-receipt",
-	]);
+	expect(operations()).toEqual([boundary, bind, receipt]);
 });
 
 it("keeps the review active and reports unowned receipt files on enrollment and startup", () => {
@@ -4132,13 +4056,10 @@ it("review toggles preserve removed diagnostic and structural handlers", () => {
 	const initial = readJson(settings);
 	delete initial.hooks.PreToolUse;
 	initial.hooks.Stop = initial.hooks.Stop.filter(
-		(group: { hooks: Array<{ command: string }> }) =>
-			!group.hooks.some((hook) => hook.command.includes("--diagnostics")),
+		(group: HookGroup) => !usesMode(group, "--diagnostics"),
 	);
-	for (const group of initial.hooks.PostToolUse) {
-		if (group.hooks.some((hook: { command: string }) => hook.command.includes("--graph")))
-			group.matcher = "^(?:Edit|Write|MultiEdit)$";
-	}
+	for (const group of initial.hooks.PostToolUse)
+		if (usesMode(group, "--graph")) group.matcher = "^(?:Edit|Write|MultiEdit)$";
 	writeJson(settings, initial);
 	const options = { ...installOptions() };
 	for (const enabled of [true, false]) {
@@ -4146,13 +4067,9 @@ it("review toggles preserve removed diagnostic and structural handlers", () => {
 		const next = readJson(settings);
 		expect(next.hooks.PreToolUse).toBeUndefined();
 		expect(JSON.stringify(next.hooks.Stop ?? [])).not.toContain("--diagnostics");
-		expect(
-			next.hooks.PostToolUse.some(
-				(group: { matcher?: string; hooks: Array<{ command: string }> }) =>
-					group.matcher?.includes("mcp__pharaoh__get_codebase_map") &&
-					group.hooks.some((hook) => hook.command.includes("--graph")),
-			),
-		).toBe(false);
+		const map = (group: HookGroup) =>
+			group.matcher?.includes("mcp__pharaoh__get_codebase_map") && usesMode(group, "--graph");
+		expect(next.hooks.PostToolUse.some(map)).toBe(false);
 		// Existing diagnostic observations stay present; only the removed handler remains absent.
 		expect(JSON.stringify(next.hooks.PostToolUse)).toContain("--diagnostics");
 	}
@@ -4304,8 +4221,7 @@ export function bindCompletionTurn(input, options) {
 `,
 		);
 	}
-	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
-	expect(configureChangeReview(true, installOptions())).toEqual([]);
+	const { settings, register } = enableReview(true);
 	await retrieval(SESSION);
 
 	const session = randomUUID();
@@ -4315,17 +4231,7 @@ export function bindCompletionTurn(input, options) {
 		"capture",
 		`turn-${createHash("sha256").update(`claude-code\0${session}`).digest("hex")}.json`,
 	);
-	const file = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
-	const { register } = await import(pathToFileURL(file).href);
-	type Handler = (
-		client: unknown,
-		event: object,
-		next: (event: object) => Promise<object>,
-	) => Promise<object>;
-	const hooks: Record<string, Handler> = {};
-	register((name: string, handler: Handler) => {
-		hooks[name] = handler;
-	});
+	const hooks = await reviewHandlers(register);
 	const calls: Array<{
 		operation: string;
 		input: Record<string, unknown>;
@@ -4496,7 +4402,7 @@ const PORTABLE = `[ -x "$HOME/.pharaoh/bin/pharaoh-hook" ] || exec cat >/dev/nul
 const WORKTREE = `${PORTABLE} 'local-worktree' 'claude-code' --pharaoh-local-worktree-v1`;
 const REMINDER = `${PORTABLE} 'memory' 'claude-code' '--user' # pharaoh-project-memory:user-v1`;
 /** The Mac mini's Pharaoh hooks in the settings it syncs (2026-12-03): its Node and its home. */
-const MINI = "/Users/jason-mini/.pharaoh";
+const MINI = "/Users/fixture-peer/.pharaoh";
 const MINI_HOOK = `${MINI}/project-memory-client/${"5".repeat(64)}/pharaoh-memory-hook.mjs`;
 const mini = {
 	worktree: `'/opt/homebrew/bin/node' '${MINI}/runtimes/mcp/launcher-v1.mjs' 'hook' 'local-worktree' 'claude-code' --pharaoh-local-worktree-v1`,
@@ -4512,6 +4418,359 @@ function installLauncher(at: string, portable: boolean) {
 	if (portable) writePortableHookShim({ home: at, node: process.execPath, launcher });
 	return launcher;
 }
+
+function retainedClaude(mode = "") {
+	const prior = packageRoot;
+	const { root, version, launch } = managedLaunch("claude-code");
+	const stable = join(root, launcher.LAUNCHER_NAME);
+	writePortableHookShim({ home, node: process.execPath, launcher: stable });
+	const shared = mode.startsWith("foreign");
+	const { settings, env } = shared
+		? synced()
+		: { settings: join(home, ".claude/settings.json"), env: {} };
+	if (shared) {
+		const other = join(home, "machine b");
+		mkdirSync(other, { mode: 0o700 });
+		installOn(other, env, false);
+	}
+	const graph = mode.startsWith("graph");
+	writeHookPreferences(
+		{ "claude-code": { memory: true, graph, capture: true, diagnostics: false } },
+		home,
+	);
+	appendFileSync(new URL("project-memory/local.mjs", prior), "\n// prior release\n");
+	const writer = { ...installOptions(), env, packageRoot: prior };
+	expect(
+		configure({
+			...writer,
+			enable: true,
+			portable: mode !== "nonportable",
+			graphClients: graph ? [...agents] : ["codex"],
+		}),
+	).toEqual([]);
+	const previous = packagedMemoryBundle(prior).sha256;
+	const next = packagedMemoryBundle(packageRoot).sha256;
+	const evidence = {
+		version,
+		entry: launch.entry,
+		integrity: "fixture",
+		sha256: next,
+		recheck: vi.fn(),
+	};
+	const verifyRelease = vi.fn(async () => evidence);
+	const registration = join(home, ".claude.json");
+	const registered = readFileSync(registration);
+	const recheck = vi.fn(() => {
+		if (!readFileSync(registration).equals(registered)) throw new Error("Registration changed");
+	});
+	const dispatch = { ...installOptions(), ...launchChecks(), env, recheck, verifyRelease };
+	return {
+		previous,
+		next,
+		refresh: async () => refreshInstalledClaudeMemory(credentials, dispatch),
+		writer,
+		verifyRelease,
+		evidence,
+		recheck,
+		active: memoryActivePath(memoryClientRoot(home)),
+		stable,
+		registration,
+		shim: join(home, ".pharaoh/bin/pharaoh-hook"),
+		release: join(root, "current.json"),
+		settings,
+		preferences: join(memoryClientRoot(home), "hook-preferences-v1.json"),
+	};
+}
+
+it("refreshes only retained Claude memory without restoring removed handlers or graph cues", async () => {
+	const { previous, next, refresh, recheck, settings } = retainedClaude();
+	const config = readJson(settings);
+	expect(config.hooks.PostToolUse[0].matcher).toBe("^(?:Edit|Write|MultiEdit)$");
+	expect(config.hooks.Stop[0].hooks[0].command).toContain("--capture");
+	delete config.hooks.Stop;
+	config.hooks.UserPromptSubmit[0].hooks.unshift(handler("unrelated-hook"));
+	writeJson(settings, config);
+	const before = readFileSync(settings, "utf8");
+	const bundle = await import("../project-memory/bundle.mjs");
+	const stage = vi.spyOn(bundle, "installMemoryBundle");
+	await refresh();
+	expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+	expect(readFileSync(settings, "utf8")).toBe(before);
+	const installed = installedFiles();
+	stage.mockClear();
+	recheck.mockClear();
+	await refresh();
+	expect(recheck).toHaveBeenCalled();
+	expect(stage).not.toHaveBeenCalled();
+	expect(installedFiles()).toBe(installed);
+	const file = join(memoryClientRoot(home), next, "capture.mjs");
+	appendFileSync(file, "// damaged");
+	const damaged = installedFiles();
+	await expect(refresh()).rejects.toThrow();
+	expect(installedFiles()).toBe(damaged);
+});
+
+it.each([
+	"no activation",
+	"memory off",
+	"hooks off",
+	"grant lost",
+	"memory off during verification",
+	"hooks off during verification",
+])("leaves retained Claude memory untouched on install and repeat with %s", async (mode) => {
+	const { active, refresh, settings, previous, verifyRelease, evidence } = retainedClaude();
+	const skip = () => {
+		if (mode === "no activation") {
+			rmSync(active);
+			rmSync(settings);
+		}
+		if (mode.startsWith("hooks off"))
+			writeJson(settings, { ...readJson(settings), disableAllHooks: true });
+		if (mode.startsWith("memory off"))
+			writeHookPreferences({ "claude-code": { memory: false } }, home);
+		if (mode === "grant lost") {
+			credentials.project_memory = [];
+			credentials.project_memory_checked_at = new Date().toISOString();
+		}
+		return installedFiles();
+	};
+	const late = mode.endsWith("during verification");
+	let before = late ? undefined : skip();
+	verifyRelease.mockImplementationOnce(async () => {
+		expect(readActiveMemoryClients(home)["claude-code"]).toBe(previous);
+		before = skip();
+		return evidence;
+	});
+	for (let run = 0; run < 2; run++) {
+		await refresh();
+		expect(installedFiles()).toBe(before);
+		expect(verifyRelease).toHaveBeenCalledTimes(late ? 1 : 0);
+	}
+});
+
+it.each([
+	"foreign first",
+	"foreign last",
+	"three seconds",
+	"mixed timers",
+	"graph review",
+	"graph review no pre",
+	"graph off",
+	"graph off no pre",
+])("accepts writer forms for retained Claude memory twice (%s)", async (mode) => {
+	const { settings, writer, refresh, next, previous } = retainedClaude(mode);
+	const config = readJson(settings);
+	const { hooks } = config;
+	if (mode.startsWith("foreign")) {
+		expect(hooks.UserPromptSubmit[0].hooks[0].command).toContain("[ -f ");
+		expect(hooks.UserPromptSubmit.at(-1).hooks[0].command).toBe(REMINDER);
+		if (mode === "foreign last") hooks.UserPromptSubmit.reverse();
+	} else if (mode.startsWith("graph")) {
+		hooks.PostToolUse.shift();
+		if (mode.endsWith("no pre")) delete hooks.PreToolUse;
+	} else {
+		for (const event of mode === "mixed timers"
+			? ["Stop"]
+			: ["Stop", "PostToolUse", "PostToolUseFailure"]) {
+			const recorder = hooks[event].at(-1).hooks[0];
+			expect(recorder.command).toContain("--capture");
+			recorder.timeout = 3;
+		}
+	}
+	writeJson(settings, config);
+	if (mode.startsWith("graph")) {
+		expect(configureChangeReview(true, writer)).toEqual([]);
+		if (mode.includes("off")) expect(configureChangeReview(false, writer)).toEqual([]);
+		const written = readJson(settings).hooks;
+		expect(written.PostToolUse[0].matcher).toBe("^(?:Edit|Write|MultiEdit)$");
+		expect(Boolean(written.PreToolUse)).toBe(!mode.endsWith("no pre"));
+		expect(changeReviewEnabled(home)).toBe(mode.includes("review"));
+	}
+	const before = readFileSync(settings, "utf8");
+	expect(readActiveMemoryClients(home)["claude-code"]).toBe(previous);
+	for (let run = 0; run < 2; run++) {
+		await refresh();
+		expect(readFileSync(settings, "utf8")).toBe(before);
+		expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+	}
+});
+
+function redirectedShim() {
+	const other = join(home, "second-home");
+	const otherLauncher = installLauncher(other, true);
+	writeFileSync(otherLauncher, executionMarker());
+	return readFileSync(join(other, ".pharaoh/bin/pharaoh-hook"));
+}
+
+function executionMarker() {
+	return `import {writeFileSync} from "node:fs"; writeFileSync(${JSON.stringify(join(home, "ran"))}, "ran");`;
+}
+
+type RetainedFixture = ReturnType<typeof retainedClaude>;
+
+const unsafeInstallations: Record<
+	string,
+	(fixture: RetainedFixture, hooks: ReturnType<typeof readJson>) => void
+> = {
+	"foreign guard": (_, hooks) => {
+		const reminder = hooks.UserPromptSubmit[0].hooks[0];
+		reminder.command = reminder.command.replace("machine b", "machine c");
+	},
+	"foreign alone": (_, hooks) => hooks.UserPromptSubmit.pop(),
+	"foreign options": (_, hooks) => Object.assign(hooks.UserPromptSubmit[0], { enabled: true }),
+	"foreign command": (_, hooks) => {
+		hooks.UserPromptSubmit[0].hooks[0].command += " --changed";
+	},
+	"capture timer": (_, hooks) => Object.assign(hooks.Stop[0].hooks[0], { timeout: 4 }),
+	"graph matcher": (_, hooks) => Object.assign(hooks.PostToolUse[0], { matcher: "^Edit$" }),
+	matcher: (_, hooks) => Object.assign(hooks.PostToolUse[0], { matcher: "^Edit$" }),
+	timeout: (_, hooks) => {
+		hooks.UserPromptSubmit[0].hooks[0].timeout++;
+	},
+	"group option": (_, hooks) => Object.assign(hooks.Stop[0], { enabled: true }),
+	disabled: (_, hooks) => Object.assign(hooks.UserPromptSubmit[0].hooks[0], { enabled: false }),
+	missing: (_, hooks) => {
+		delete hooks.UserPromptSubmit;
+	},
+	"duplicate reminder": (_, hooks) => hooks.UserPromptSubmit.push(hooks.UserPromptSubmit[0]),
+	"duplicate without marker": (_, hooks) =>
+		hooks.UserPromptSubmit.push({ hooks: [handler(REMINDER.split(" #")[0])] }),
+	duplicate: (_, hooks) => hooks.PostToolUse.push(hooks.PostToolUse[0]),
+	misplaced: (_, hooks) => Object.assign(hooks, { Notification: [hooks.Stop[0]] }),
+	nonportable: () => {},
+	"malformed activation": () => activate(home, { "claude-code": "bad" }),
+	journal: ({ active }) => writeFileSync(`${active}.claude-code.pending`, "[]", { mode: 0o600 }),
+	"Local conflict": () =>
+		activate(home, readActiveMemoryClients(home), { kind: "local", root: checkout }),
+	unsigned: () => vi.mocked(launcher.stagedReleaseVerified).mockReturnValue(false),
+	"redirected shim": ({ shim }) => writeFileSync(shim, redirectedShim()),
+	"different Node": ({ stable }) =>
+		writePortableHookShim({ home, node: join(home, "node"), launcher: stable }),
+	"shim mode": ({ shim }) => chmodSync(shim, 0o500),
+	"linked shim": ({ shim }) => {
+		renameSync(shim, `${shim}.copy`);
+		symlinkSync(`${shim}.copy`, shim);
+	},
+	"package launcher": () =>
+		appendFileSync(new URL("runtime/launcher-v1.mjs", packageRoot), "// changed"),
+};
+
+it.each(
+	Object.entries(unsafeInstallations),
+)("rejects an unsafe retained Claude memory installation before staging (%s)", async (mode, edit) => {
+	const fixture = retainedClaude(mode);
+	const { settings, refresh } = fixture;
+	const config = readJson(settings);
+	edit(fixture, config.hooks);
+	writeJson(settings, config);
+	const before = installedFiles();
+	await expect(refresh()).rejects.toThrow(expect.objectContaining({ name: "Error" }));
+	expect(installedFiles()).toBe(before);
+	expect(existsSync(join(home, "ran"))).toBe(false);
+});
+
+type ConcurrentEdit = (fixture: RetainedFixture) => [string, (string | Buffer)?];
+const replaceLauncher: ConcurrentEdit = ({ stable }) => [stable];
+const replaceActivation: ConcurrentEdit = ({ active, next }) => [
+	active,
+	JSON.stringify({ codex: next }),
+];
+const races: Record<string, ConcurrentEdit> = {
+	staging: replaceLauncher,
+	registration: ({ registration }) => [registration, "{}"],
+	preferences: ({ preferences }) => [
+		preferences,
+		JSON.stringify({ version: 1, clients: { "claude-code": { memory: false } } }),
+	],
+	settings: ({ settings }) => [settings, JSON.stringify({ ...readJson(settings), theme: "light" })],
+	release: ({ release }) => {
+		// A usable, trusted release took over. Neither signature nor content checks distinguish it.
+		const version = "0.3.116";
+		stageRelease(dirname(release), version);
+		vi.mocked(launcher.stagedReleaseVerified).mockReturnValue(true);
+		return [release, JSON.stringify({ version })];
+	},
+	active: replaceActivation,
+	"late activation": replaceActivation,
+	shim: ({ shim }) => [shim, redirectedShim()],
+	stable: ({ stable }) => [stable, executionMarker()],
+	"identical replacement": replaceLauncher,
+};
+
+it.each(
+	Object.entries(races),
+)("rechecks retained Claude memory after staging and retries (%s)", async (mode, edit) => {
+	const fixture = retainedClaude();
+	const { previous, next, refresh, active } = fixture;
+	const [path, contents] = edit(fixture);
+	const before = readFileSync(path);
+	const replacement = contents ?? before;
+	const receipt = readFileSync(active);
+	const bundle = await import("../project-memory/bundle.mjs");
+	const install = bundle.installMemoryBundle;
+	const stage = vi.spyOn(bundle, "installMemoryBundle").mockImplementationOnce((...args) => {
+		if (mode === "staging") throw new Error("Staging interrupted");
+		const directory = install(...args);
+		const replace = () => {
+			writeFileSync(`${path}.new`, replacement, { mode: lstatSync(path).mode & 0o777 });
+			renameSync(`${path}.new`, path);
+		};
+		if (mode === "late activation") fixture.recheck.mockImplementationOnce(replace);
+		else replace();
+		return directory;
+	});
+	await expect(refresh()).rejects.toThrow();
+	expect(stage).toHaveBeenCalled();
+	expect(readFileSync(path).equals(Buffer.from(replacement))).toBe(true);
+	if (path !== active) expect(readFileSync(active)).toEqual(receipt);
+	expect(existsSync(join(home, "ran"))).toBe(false);
+	writeFileSync(path, before);
+	await refresh();
+	expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+});
+
+it.each([
+	"release",
+	"cache",
+	"sparse cache",
+	"staged",
+	"sparse staged",
+	"extra file",
+])("checks retained Claude memory after the last callback on upgrade and repeat (%s)", async (mode) => {
+	const fixture = retainedClaude();
+	const { refresh, next, active, recheck, previous } = fixture;
+	const receipt = readFileSync(active);
+	const folder = join(memoryClientRoot(home), next);
+	const module = mode.endsWith("cache")
+		? fileURLToPath(new URL("project-memory/", packageRoot))
+		: folder;
+	const file = join(module, mode === "extra file" ? "extra.mjs" : "local.mjs");
+	const [path, replacement = "// changed"] = mode === "release" ? races.release(fixture) : [file];
+	for (const current of [false, true]) {
+		// Count authorization calls in the same path, then vary only the last one.
+		recheck.mockClear();
+		await refresh();
+		const last = recheck.mock.calls.length;
+		if (!current) writeFileSync(active, receipt);
+		const original = existsSync(path) ? readFileSync(path) : undefined;
+		const before = readFileSync(active);
+		const check = recheck.getMockImplementation();
+		recheck.mockClear().mockImplementation(() => {
+			check?.();
+			if (recheck.mock.calls.length !== last) return;
+			if (mode.startsWith("sparse")) truncateSync(path, 1024 * 1024);
+			else writeFileSync(path, replacement, { mode: 0o600 });
+		});
+		await expect(refresh()).rejects.toThrow();
+		expect(recheck).toHaveBeenCalledTimes(last);
+		recheck.mockReset();
+		expect(readFileSync(active)).toEqual(before);
+		if (original) writeFileSync(path, original);
+		else rmSync(path);
+		await refresh();
+		expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+	}
+});
 
 /** One machine's install of the three families, in install's order: memory, update notice, worktree. */
 function installOn(at: string, env: Record<string, string>, portable: boolean) {
@@ -4530,11 +4789,8 @@ function synced() {
 	const directory = join(home, "synced");
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const settings = join(directory, "settings.json");
-	const commands = (event?: string): string[] =>
-		Object.entries(readJson(settings).hooks)
-			.filter(([name]) => !event || name === event)
-			.flatMap(([, groups]) => groups as Array<{ hooks: Array<{ command: string }> }>)
-			.flatMap((group) => group.hooks.map((entry) => entry.command));
+	const commands = (event?: string) =>
+		handlers(readJson(settings).hooks, event).map((entry) => entry.command);
 	const env = { CLAUDE_CONFIG_DIR: directory, CODEX_HOME: join(home, ".codex") };
 	return { env, settings, commands };
 }
@@ -4584,8 +4840,8 @@ it("installs portable Claude Code hooks over the mini's synced settings and runs
 	expect(readFileSync(settings, "utf8")).toBe(written);
 	// A writer that doesn't decide (the change-review toggle, a sync) keeps portable hooks portable.
 	const all = (text: string) =>
-		(Object.values(JSON.parse(text).hooks).flat() as { hooks: { command: string }[] }[])
-			.flatMap((group) => group.hooks.map((entry) => entry.command))
+		handlers(JSON.parse(text).hooks)
+			.map((entry) => entry.command)
 			.sort();
 	syncMemoryHooks({ ...installOptions(), env, clients: ["claude-code"], enable: true });
 	expect(all(readFileSync(settings, "utf8"))).toEqual(all(written));

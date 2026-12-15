@@ -1,14 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
 	bundledHook,
 	compatibleMemoryPin,
 	installMemoryBundle,
 	packagedMemoryBundle,
 	privateMemoryPath,
+	readBoundedFile,
 } from "./bundle.mjs";
 import { changeReviewPluginNeedsRepair, syncChangeReviewPlugin } from "./change-review-plugin.mjs";
 import {
@@ -34,12 +36,14 @@ import {
 	hasStructuralCueHooks,
 	hasUserHookMode,
 	hasUserHooks,
+	portableHookPath,
 	portableHookReady,
 	repairUserHooks,
 	stableNode,
 	updateHooks,
 	updateUserHooks,
 	validHookTransition,
+	verifyPortableClaudeHooks,
 } from "./hook-config.mjs";
 import {
 	ensureLocalPrivatePaths,
@@ -47,7 +51,7 @@ import {
 	memoryInstallScope,
 	memorySettingsPath,
 } from "./install-scope.mjs";
-import { atomicWrite, checkout, git, hasMemoryGit } from "./local.mjs";
+import { atomicWrite, checkout, git, hasMemoryGit, shellWord } from "./local.mjs";
 import {
 	requestHandoffAuthority,
 	requestMemory,
@@ -150,16 +154,16 @@ const LAUNCHER_NAME = basename(fileURLToPath(LAUNCHER_SOURCE));
 // release's copy and the separately placed launcher to match it byte for
 // byte. Never execute a candidate launcher to discover its capabilities.
 function launcherVerifier(launcher, directory) {
-	const source = readFileSync(LAUNCHER_SOURCE);
+	const source = readBoundedFile(LAUNCHER_SOURCE, 512 * 1024);
 	const copies = [join(directory, "runtime", LAUNCHER_NAME), launcher];
 	const identities = copies.map((path) => ownedFile(path).identity);
 	return () => {
 		for (const [index, path] of copies.entries()) {
-			const { identity, size } = ownedFile(path);
+			const { identity, stat } = ownedFile(path);
 			if (
 				identity !== identities[index] ||
-				size !== source.length ||
-				!readFileSync(path).equals(source) ||
+				stat.size !== source.length ||
+				!readBoundedFile(path, source.length, stat).equals(source) ||
 				ownedFile(path).identity !== identity
 			)
 				throw new Error("The managed memory launcher changed.");
@@ -187,10 +191,11 @@ function memoryLauncher(home, launch) {
 			throw new Error("The managed memory launch changed.");
 		verifyCopies ??= launcherVerifier(launcher, dirname(dirname(entry)));
 		verifyCopies();
+		return selected.version;
 	};
 	try {
-		verify();
-		return { node, launcher, verify };
+		const version = verify();
+		return { node, launcher, version, verify };
 	} catch {
 		return undefined;
 	}
@@ -319,7 +324,7 @@ function ownedFile(path, receipt = false) {
 	)
 		throw new Error("Unsafe project memory installation.");
 	return {
-		size: info.size,
+		stat: info,
 		identity: [info.dev, info.ino, info.ctimeMs, info.mode, directory.ino, directory.mode].join(
 			":",
 		),
@@ -328,8 +333,8 @@ function ownedFile(path, receipt = false) {
 }
 
 function repairFile(path, receipt = false) {
-	const info = ownedFile(path, receipt);
-	const contents = readFileSync(path, "utf8");
+	const { stat, ...info } = ownedFile(path, receipt);
+	const contents = readBoundedFile(path, stat.size, stat).toString("utf8");
 	return { ...info, path, resolved: path, config: JSON.parse(contents), contents };
 }
 
@@ -498,10 +503,10 @@ function prepareRepair(enrolled, receipts, preferences, options, maintain) {
 	// Caller holds the shared installation lock. Recheck the inputs and staged
 	// closure on both sides of the settings renames, publishing the receipt last.
 	function publish(authorize, beforeSettings, beforeActivation) {
-		const check = () => {
+		const check = (final = false) => {
 			verify();
 			for (const item of hooks) unchangedFile(item.settings);
-			authorize?.();
+			authorize?.(final);
 			verifyLauncher?.();
 		};
 		const verifyPins = () => {
@@ -550,12 +555,12 @@ function prepareRepair(enrolled, receipts, preferences, options, maintain) {
 		}
 		verifyBundles(true);
 		beforeActivation?.();
-		check();
+		check(true);
 		if (activating) writeActivation(activePath, next);
 		for (const item of hooks)
 			if (item.changed || item.record) rmSync(item.journal, { force: true });
 	}
-	return { installation, hooks, repairing, verify, publish };
+	return { installation, hooks, repairing, verify, publish, sha256: bundle.sha256 };
 }
 
 /** Inspect before any network or lock activity. Existing installs never fall through to enrollment. */
@@ -703,6 +708,125 @@ function grantLost(credentials) {
 		Boolean(credentials?.project_memory_checked_at) &&
 		credentials?.project_memory_status !== "unavailable"
 	);
+}
+
+// Match writePortableHookShim's exact v1 script. Never probe or replace a retained entry.
+function retainedShim(home, node, launcher) {
+	const path = portableHookPath(home);
+	const expected = `#!/bin/sh
+# Pharaoh hook entry for this machine, written by install. Synced client settings name only "$HOME/.pharaoh/bin/pharaoh-hook".
+exec ${shellWord(node)} ${shellWord(launcher)} hook "$@"
+`;
+	const { identity, stat } = ownedFile(path);
+	return (
+		portableHookReady(home) &&
+		(stat.mode & 0o7777) === 0o700 &&
+		readBoundedFile(path, Buffer.byteLength(expected), stat).equals(Buffer.from(expected)) &&
+		ownedFile(path).identity === identity
+	);
+}
+
+/** Explicit Global reinstall only. Keep registration, settings and preferences read-only. */
+export async function refreshInstalledClaudeMemory(
+	credentials,
+	{
+		home,
+		env = process.env,
+		node,
+		packageRoot,
+		recheck,
+		selectVersion,
+		stagedReleaseVerified,
+		verifyRelease,
+	},
+) {
+	if (typeof process.getuid !== "function" || !hasMemoryGit || grantLost(credentials)) return;
+	const scope = { kind: "global" };
+	const client = "claude-code";
+	const root = join(home, ".pharaoh", "runtimes", "mcp");
+	const launcher = join(root, LAUNCHER_NAME);
+	const entry = fileURLToPath(new URL("dist/index.js", packageRoot));
+	const snapshot = () => {
+		const receipts = readMemoryActivations(home, scope);
+		if (!receipts.global[client]) return;
+		const preferences = readHookPreferences(home);
+		if (preferences[client]?.memory === false) return;
+		const settings = repairFile(canonicalSettingsPath(userSettings(client, home, env, scope)));
+		if (settings.config.disableAllHooks === true) return;
+		return { receipts, preferences, settings };
+	};
+
+	const initial = withMemoryInstallLock(home, () => {
+		const state = snapshot();
+		if (!state) return;
+		// Portable commands omit the launcher path. Retain the verifier's original
+		// file identities across both the independent install and bundle staging.
+		const launch = memoryLauncher(home, {
+			node,
+			launcher,
+			entry,
+			selectVersion,
+			stagedReleaseVerified,
+			registered: () => {
+				recheck();
+				return retainedShim(home, node, launcher);
+			},
+		});
+		if (!launch) throw new Error("The retained Claude memory launcher is unavailable.");
+		return { state, launch };
+	});
+	if (!initial) return;
+
+	// npm must run outside the installation lock. Its input is the signed lockfile,
+	// and its output is independent of the cached package used by prepareRepair.
+	const { state, launch } = initial;
+	const release = await verifyRelease(launch.version, (base) => packagedMemoryBundle(base).sha256);
+	withMemoryInstallLock(home, () => {
+		const current = snapshot();
+		if (!current) return;
+		if (!isDeepStrictEqual(state, current)) throw new Error("Project memory repair superseded.");
+		const { receipts, preferences } = current;
+		const repair = prepareRepair([client], receipts, preferences, {
+			home,
+			env,
+			scope,
+			node,
+			packageRoot,
+		});
+		const [item] = repair.hooks;
+		if (item.record || item.changed) throw new Error("Claude memory needs a settings change.");
+		verifyPortableClaudeHooks(item.settings.config, repair.installation, preferences[client]);
+		if (
+			release.version !== launch.version ||
+			release.entry !== entry ||
+			release.sha256 !== repair.sha256
+		)
+			throw new Error("Memory release changed.");
+
+		const check = (final) => {
+			launch.verify();
+			release.recheck();
+			unchangedFile(item.settings);
+			repair.verify();
+			// Registration can change the pointer during authorization. Resolve again
+			// afterwards, including fallback, and verify both closures before the rename.
+			const selected = selectVersion(root, { log: false });
+			if (
+				selected?.version !== release.version ||
+				selected.entry !== entry ||
+				realpathSync(entry) !== entry
+			)
+				throw new Error("The managed memory launch changed.");
+			if (
+				final &&
+				(packagedMemoryBundle(packageRoot).sha256 !== release.sha256 ||
+					!compatibleMemoryPin(repair.installation.root, release.sha256, packageRoot, true))
+			)
+				throw new Error("The installed Claude memory bundle is incompatible.");
+		};
+		if (repair.repairing) repair.publish(check);
+		else check(true);
+	});
 }
 
 /** Resolve memory defaults and explicit choices after a supported client's MCP registration. */

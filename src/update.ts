@@ -63,10 +63,12 @@ import type { ClientInstallOptions, ClientOutcome } from "./install-types.js";
 import {
 	NPM_REGISTRY,
 	OffRegistryTarballError,
+	RegistryLockError,
 	type ReleaseEvidence,
 	type RuntimeOptions,
 	RuntimeSetupError,
 	refreshLauncher,
+	registryLockIntegrity,
 	stageVerifiedRuntime,
 	type VerifiedRuntimeOptions,
 	type VerifiedStage,
@@ -225,40 +227,6 @@ function sha512Hex(integrity: string): string {
 	return Buffer.from(integrity.slice("sha512-".length), "base64").toString("hex");
 }
 
-/**
- * Every package in the stage's lockfile came from the registry with an sha512
- * integrity value, and the root package is this exact version from its
- * canonical tarball URL.
- *
- * @returns The root package's integrity value
- */
-function checkLockfile(staging: string, version: string, registry: string): string {
-	let lock: {
-		packages?: Record<string, { resolved?: unknown; integrity?: unknown; link?: unknown }>;
-	};
-	try {
-		lock = JSON.parse(readFileSync(join(staging, "package-lock.json"), "utf8"));
-	} catch {
-		throw new UpdateRejected("no-lockfile", "npm left no lockfile to check.");
-	}
-	const packages = Object.entries(lock.packages ?? {}).filter(([path]) => path !== "");
-	if (!packages.length) throw new UpdateRejected("no-lockfile", "npm's lockfile lists nothing.");
-	for (const [path, entry] of packages) {
-		if (
-			entry.link ||
-			typeof entry.resolved !== "string" ||
-			!entry.resolved.startsWith(registry) ||
-			typeof entry.integrity !== "string" ||
-			!entry.integrity.startsWith("sha512-")
-		)
-			throw new UpdateRejected("off-registry", `${path} did not come from ${registry}.`);
-	}
-	const root = lock.packages?.["node_modules/@pharaoh-so/mcp"];
-	if (root?.resolved !== `${registry}@pharaoh-so/mcp/-/mcp-${version}.tgz`)
-		throw new UpdateRejected("off-registry", "The package did not come from its registry tarball.");
-	return root.integrity as string;
-}
-
 /** The in-toto statement inside a bundle's DSSE envelope, and a check of its subject. */
 function checkSubject(attestation: Attestation, version: string, integrity: string) {
 	let statement: {
@@ -303,7 +271,13 @@ async function verifyStage(
 	signed: { sourceRevision: string; manifest: string } | null,
 ): Promise<void> {
 	const { version, dist } = manifest;
-	const integrity = checkLockfile(stage.staging, version, registry);
+	let lock: Buffer;
+	try {
+		lock = readFileSync(join(stage.staging, "package-lock.json"));
+	} catch {
+		throw new UpdateRejected("no-lockfile", "npm left no lockfile to check.");
+	}
+	const integrity = registryLockIntegrity(lock, version, registry);
 	if (dist.integrity !== integrity)
 		throw new UpdateRejected(
 			"digest-mismatch",
@@ -623,7 +597,7 @@ async function stageNewest(
 		return { status: "staged", version, from };
 	} catch (error) {
 		const reason =
-			error instanceof UpdateRejected
+			error instanceof UpdateRejected || error instanceof RegistryLockError
 				? error.reason
 				: error instanceof OffRegistryTarballError
 					? "off-registry"

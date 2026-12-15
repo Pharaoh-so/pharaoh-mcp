@@ -6,8 +6,8 @@ import {
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	opendirSync,
 	openSync,
-	readFileSync,
 	readSync,
 	realpathSync,
 	renameSync,
@@ -16,11 +16,8 @@ import {
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
-// BUNDLE_LIMIT bounds the base64 JSON of MEMORY_RUNTIME_FILES. It is a release-time tripwire,
-// not a runtime budget: the input is this package's own fixed file list, checked when the
-// package is built (stamp-build.mjs), and the hook imports each module only when an event needs
-// it, so the total costs neither hook start time nor install size. It catches a large vendored,
-// generated or minified file entering the readable hook code installed under ~/.pharaoh.
+// BUNDLE_LIMIT bounds the base64 JSON of MEMORY_RUNTIME_FILES at build time and whenever
+// we inspect an extracted package or installed pin. Keep the same order for all three.
 // Includes the shared credential lock, durable capture queue and sign-in-bound undo receipts.
 // Raise it only with the cause stated in the PR, keeping at least 10% headroom.
 // FILE_LIMIT separately bounds re-reading each installed file.
@@ -61,6 +58,43 @@ function digest(files) {
 	return createHash("sha256").update(JSON.stringify(files)).digest("hex");
 }
 
+// Check the opened file before allocation. The extra byte catches growth during the read.
+export function readBoundedFile(path, limit, stat = lstatSync(path)) {
+	if (!stat.isFile()) throw new Error("Invalid installed memory bundle.");
+	if (stat.size > limit) throw new Error("Project memory bundle is oversized.");
+	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const opened = fstatSync(fd);
+		if (
+			!opened.isFile() ||
+			opened.ino !== stat.ino ||
+			opened.dev !== stat.dev ||
+			opened.size !== stat.size ||
+			opened.ctimeMs !== stat.ctimeMs
+		)
+			throw new Error("Memory bundle changed during inspection.");
+		const bytes = Buffer.alloc(opened.size + 1);
+		if (readSync(fd, bytes, 0, bytes.length, 0) !== opened.size)
+			throw new Error("Memory bundle changed during inspection.");
+		return bytes.subarray(0, opened.size);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function readInventory(names, read) {
+	let remaining =
+		BUNDLE_LIMIT - 1 - Buffer.byteLength(JSON.stringify(names.map((name) => [name, ""])));
+	return names.map((name) => {
+		// Four remaining base64 characters can hold at most three source bytes.
+		const limit = Math.min(FILE_LIMIT, Math.floor(remaining / 4) * 3);
+		const content = read(name, limit).toString("base64");
+		remaining -= content.length;
+		if (remaining < 0) throw new Error("Project memory bundle is oversized.");
+		return [name, content];
+	});
+}
+
 // These modules share conversation state with saved-worktree analysis. Both
 // dispatch and upgrade must agree on which pinned copies can still use it.
 const GUARDED_MEMORY_FILES = [
@@ -74,7 +108,7 @@ const GUARDED_MEMORY_FILES = [
 
 export function guardedMemoryMatches(source, readInstalled) {
 	return GUARDED_MEMORY_FILES.every((name) =>
-		readInstalled(name)?.equals(readFileSync(new URL(name, source))),
+		readInstalled(name)?.equals(readBoundedFile(new URL(name, source), FILE_LIMIT)),
 	);
 }
 
@@ -102,9 +136,29 @@ function installedInventory(directory) {
 	return LEGACY_MEMORY_RUNTIME_FILES;
 }
 
+// Every required file is checked by name below. Count entries too so an extra file
+// cannot change how Node loads this closure. Stop at the first surplus entry.
+function checkInventorySize(directory) {
+	let remaining = MEMORY_RUNTIME_FILES.length + 1; // includes the runtime directory
+	for (const path of [directory, join(directory, "runtime")]) {
+		const dir = opendirSync(path);
+		try {
+			while (dir.readSync())
+				if (--remaining < 0) throw new Error("Invalid installed memory bundle.");
+		} finally {
+			dir.closeSync();
+		}
+	}
+}
+
 /** Verify the receipt against the entire immutable closure before retaining or
  * moving a pin. 0.3.105 and 0.3.115 used this same ordered inventory. */
-export function compatibleMemoryPin(root, pin, packageRoot = new URL("../", import.meta.url)) {
+export function compatibleMemoryPin(
+	root,
+	pin,
+	packageRoot = new URL("../", import.meta.url),
+	exact = false,
+) {
 	if (!/^[a-f0-9]{64}$/.test(pin)) throw new Error("Invalid memory pin.");
 	const directory = join(root, pin);
 	privateMemoryPath(root, true);
@@ -112,31 +166,16 @@ export function compatibleMemoryPin(root, pin, packageRoot = new URL("../", impo
 	privateMemoryPath(join(directory, "runtime"), true);
 	// A valid earlier inventory can be replaced, never retained on the
 	// strength of only the subset of guards it happened to include.
-	const inventory = installedInventory(directory);
+	if (exact) checkInventorySize(directory);
+	const inventory = exact ? MEMORY_RUNTIME_FILES : installedInventory(directory);
 	const guards = new Map();
-	let total = Buffer.byteLength(JSON.stringify(inventory.map((name) => [name, ""])));
-	const files = inventory.map((name) => {
+	const files = readInventory(inventory, (name, limit) => {
 		const path = join(directory, name);
 		const stat = privateMemoryPath(path, false);
-		total += 4 * Math.ceil(stat.size / 3);
-		if (stat.size > FILE_LIMIT || total >= BUNDLE_LIMIT || stat.nlink !== 1)
-			throw new Error("Invalid installed memory bundle.");
-		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-		try {
-			const opened = fstatSync(fd);
-			const bytes = Buffer.alloc(stat.size + 1);
-			if (
-				opened.ino !== stat.ino ||
-				opened.dev !== stat.dev ||
-				readSync(fd, bytes, 0, bytes.length, 0) !== stat.size
-			)
-				throw new Error("Memory bundle changed during inspection.");
-			const content = bytes.subarray(0, stat.size);
-			if (GUARDED_MEMORY_FILES.includes(name)) guards.set(name, content);
-			return [name, content.toString("base64")];
-		} finally {
-			closeSync(fd);
-		}
+		if (stat.nlink !== 1) throw new Error("Invalid installed memory bundle.");
+		const bytes = readBoundedFile(path, limit, stat);
+		if (GUARDED_MEMORY_FILES.includes(name)) guards.set(name, bytes);
+		return bytes;
 	});
 	if (digest(files) !== pin) throw new Error("Installed memory bundle does not match its pin.");
 	return (
@@ -160,29 +199,19 @@ export function privateMemoryPath(path, directory) {
 
 /** Read only the executable closure from the installed npm package. */
 export function packagedMemoryBundle(packageRoot = new URL("../", import.meta.url)) {
-	const files = MEMORY_RUNTIME_FILES.map((name) => {
-		let bytes;
-		if (name === "runtime/package.json") {
-			bytes = Buffer.from('{"type":"module"}\n');
-		} else {
-			const location = name.startsWith("runtime/")
-				? new URL(name.endsWith(".mjs") ? name : `dist/${name.slice(8)}`, packageRoot)
-				: new URL(`${name === "route-grep.mjs" ? "hooks" : "project-memory"}/${name}`, packageRoot);
-			try {
-				bytes = readFileSync(location);
-			} catch {
-				throw new Error("The Pharaoh package is missing its project memory runtime.");
-			}
-			if (name === "runtime/refresh.js" && !bytes.includes("function originBoundRefresh(")) {
-				throw new Error("The packaged refresh helper is incompatible with project memory.");
-			}
-		}
-		return [name, bytes.toString("base64")];
+	const files = readInventory(MEMORY_RUNTIME_FILES, (name, limit) => {
+		if (name === "runtime/package.json") return Buffer.from('{"type":"module"}\n');
+		const location = name.startsWith("runtime/")
+			? new URL(name.endsWith(".mjs") ? name : `dist/${name.slice(8)}`, packageRoot)
+			: new URL(`${name === "route-grep.mjs" ? "hooks" : "project-memory"}/${name}`, packageRoot);
+		const stat = lstatSync(location, { throwIfNoEntry: false });
+		if (!stat) throw new Error("The Pharaoh package is missing its project memory runtime.");
+		const bytes = readBoundedFile(location, limit, stat);
+		if (name === "runtime/refresh.js" && !bytes.includes("function originBoundRefresh("))
+			throw new Error("The packaged refresh helper is incompatible with project memory.");
+		return bytes;
 	});
-	const sha256 = digest(files);
-	if (Buffer.byteLength(JSON.stringify(files)) >= BUNDLE_LIMIT)
-		throw new Error("Project memory bundle is oversized.");
-	return { sha256, files };
+	return { sha256: digest(files), files };
 }
 
 export function installMemoryBundle(root, target, bundle) {
@@ -215,9 +244,11 @@ export function installMemoryBundle(root, target, bundle) {
 		privateMemoryPath(join(destination, "runtime"), true);
 		for (const [name, content] of bundle.files) {
 			const path = join(destination, name);
+			const stat = privateMemoryPath(path, false);
 			if (
-				privateMemoryPath(path, false).size > FILE_LIMIT ||
-				readFileSync(path).toString("base64") !== content
+				stat.size !== Buffer.byteLength(content, "base64") ||
+				stat.size > FILE_LIMIT ||
+				readBoundedFile(path, FILE_LIMIT, stat).toString("base64") !== content
 			) {
 				throw new Error(
 					"Installed project memory bundle was modified. Remove it before reinstalling.",
