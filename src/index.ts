@@ -45,9 +45,8 @@ import {
 } from "./helpers.js";
 import { gitWorktreeRoot, installScopeArguments } from "./install-scope.js";
 import {
-	allowReadTools,
 	describeAgentInstructionOutcome,
-	describeAllowReadTools,
+	installReadTools,
 	offerAgentInstructionLines,
 	offerNativeDelegationGuidance,
 	runInstallSkills,
@@ -65,15 +64,6 @@ import {
 } from "./proxy-server.js";
 import { loadAndRefresh } from "./refresh.js";
 import { getPackageVersion, launcherInfo, runningEntry } from "./version.js";
-
-const BANNER = [
-	"",
-	"  ___  _  _   _   ___    _    ___  _  _ ",
-	" | _ \\| || | /_\\ | _ \\  /_\\  / _ \\| || |",
-	" |  _/| __ |/ _ \\|   / / _ \\| (_) | __ |",
-	" |_|  |_||_/_/ \\_\\_|_\\/_/ \\_\\\\___/|_||_|",
-	"",
-].join("\n");
 
 function reportMemorySetup(options?: Parameters<typeof syncMemoryHooks>[0]): boolean {
 	try {
@@ -817,8 +807,6 @@ async function runInteractiveInstall(
 	server: string,
 	serverArgv: string[],
 ): Promise<void> {
-	process.stderr.write(`${BANNER}\n`);
-
 	const { runInstall, validateInstallArguments } = await import("./install.js");
 	const invalid = explicitInstall ? validateInstallArguments(args) : null;
 	if (invalid) {
@@ -828,6 +816,7 @@ async function runInteractiveInstall(
 	}
 	const selectedScope = installScopeArguments(args);
 	process.exitCode = await runInstall({
+		branded: true,
 		server,
 		serverArgv,
 		scope: selectedScope.kind,
@@ -882,7 +871,7 @@ async function configureExtras(
 	args: string[],
 	credentials: Credentials,
 	clients: string[],
-	note: (...lines: string[]) => void,
+	note: ((...lines: string[]) => void) & { detail?: (...lines: string[]) => void },
 	scope: InstallScope,
 	portable: boolean,
 	codexLaunch?: CodexMemoryLaunch,
@@ -893,10 +882,7 @@ async function configureExtras(
 	);
 	let extraFailures = false;
 	if (clients.length && !installExtraSkills(codingClients, scope, note)) extraFailures = true;
-	if (clients.includes("claude-code")) {
-		const allowed = describeAllowReadTools(allowReadTools(undefined, { scope }), { scope });
-		if (allowed) note(allowed);
-	}
+	if (clients.includes("claude-code")) installReadTools(scope, note, note.detail ?? note);
 	if (!(await offerInstructionLines(codingClients, scope, note))) extraFailures = true;
 	await setupMemoryHooks(
 		credentials,
@@ -916,14 +902,14 @@ function installExtraSkills(
 	scope: InstallScope,
 	note: (...lines: string[]) => void,
 ): boolean {
-	const { errors } = runInstallSkills(undefined, {
+	const { errors, warnings } = runInstallSkills(undefined, {
+		collect: true,
 		silent: true,
 		clients: codingClients,
 		scope,
 	});
-	if (!errors.length) return true;
-	note(...errors);
-	return false;
+	note(...warnings, ...errors);
+	return errors.length === 0;
 }
 
 /** Offer the agent instruction lines (Global installs only). False when one failed. */

@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.132] - 2026-12-14 (prepared)
+## [0.3.133] - 2026-12-15 (prepared)
+
+### Changed
+- Updated `src/auth.ts`, `src/client-install.ts`, `src/helpers.ts`, `src/index.ts`, `src/install.ts`, `src/install-types.ts`, `src/install-skills.ts`.
+
+## [0.3.132] - 2026-12-14
 
 ### Changed
 - Updated `src/credentials.ts`, `src/install.ts`.

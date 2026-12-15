@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { setNativeFeedEnabled, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import { readFeedRegistration } from "../runtime/feed-identity.mjs";
@@ -57,7 +57,7 @@ import {
 	validateInstallArguments,
 } from "../src/install.js";
 import { gitWorktreeRoot, resolveInstallScope } from "../src/install-scope.js";
-import { allowReadTools } from "../src/install-skills.js";
+import { allowReadTools, installReadTools } from "../src/install-skills.js";
 import type { ClientTarget, InstallScope, LaunchConfig } from "../src/install-types.js";
 import { RuntimeSetupError } from "../src/runtime.js";
 import {
@@ -109,6 +109,40 @@ const APPROVAL: RuntimeDeviceApproval = {
 	expiresAt: "2999-01-01T00:00:00Z",
 };
 const RUNTIME_SESSION = "011e2c33-3e78-4d7a-8363-d1b99c095c38";
+
+/** Replay the installer terminal, including autowrap and in-place progress/menu redraws. */
+function visibleRows(transcript: string, width: number) {
+	const rows = [""];
+	let x = 0,
+		y = 0;
+	const next = () => {
+		x = 0;
+		y++;
+		rows[y] ??= "";
+		if (y === 24) {
+			rows.shift();
+			y--;
+		}
+	};
+	for (const token of transcript.replaceAll("\x1b", "␛").match(/␛\[[?\d;]*[A-Za-z]|[\s\S]/gu) ??
+		[]) {
+		if (token.startsWith("␛")) {
+			if (token.endsWith("A")) y = Math.max(0, y - Number(token.slice(2, -1)));
+			if (token.endsWith("K")) rows[y] = "";
+			if (token.endsWith("J")) {
+				rows.length = y + 1;
+				rows[y] = rows[y].slice(0, x);
+			}
+		} else if (token === "\r") x = 0;
+		else if (token === "\n") next();
+		else {
+			if (x === width) next();
+			rows[y] = rows[y].slice(0, x) + token + rows[y].slice(x + 1);
+			x++;
+		}
+	}
+	return rows.map((row) => row.trimEnd()).join("\n");
+}
 
 function readJson(path: string) {
 	return JSON.parse(readFileSync(path, "utf8"));
@@ -189,6 +223,18 @@ describe("NPX developer install", () => {
 		};
 	}
 
+	function desktopConfig() {
+		const dir = join(home, "Library", "Application Support", "Claude");
+		mkdirSync(dir, { recursive: true });
+		return join(dir, "claude_desktop_config.json");
+	}
+	function progressStream(chunks: string[], columns = 80, isTTY = true) {
+		return {
+			isTTY,
+			columns,
+			write: (chunk: string | Uint8Array) => chunks.push(String(chunk)) > 0,
+		};
+	}
 	function runFixture(overrides: Partial<InstallOptions> = {}, clis: string[] = []) {
 		return runInstall(options(overrides, clis));
 	}
@@ -197,6 +243,280 @@ describe("NPX developer install", () => {
 		return runFixture({ dependencies });
 	}
 
+	const codexLaunch = { client: "codex", command: "codex", args: [SETUP_TOOL_PROMPT] };
+	const device = activationBox({
+		user_code: "TEST-0000",
+		verification_uri: "https://example.test/activate",
+		verification_uri_complete: "https://example.test/activate?code=TEST-0000",
+		expires_in: 300,
+	});
+
+	/** Use the shipping scope, progress, consent and launch controls against isolated client files. */
+	function terminal(mode = "color") {
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("TERM", mode === "TERM" ? "dumb" : "xterm-256color");
+		vi.stubEnv("NO_COLOR", mode === "NO_COLOR" ? "1" : undefined);
+		vi.stubEnv("CI", mode === "CI" ? "1" : undefined);
+		const input = Object.assign(new PassThrough(), { isTTY: true });
+		const screen = Object.assign(new PassThrough(), { isTTY: true, columns: 80, rows: 24 });
+		const stdin = vi
+			.spyOn(process, "stdin", "get")
+			.mockReturnValue(input as unknown as typeof process.stdin);
+		const stderr = vi
+			.spyOn(process, "stderr", "get")
+			.mockReturnValue(screen as unknown as typeof process.stderr);
+		onTestFinished(() => {
+			stdin.mockRestore();
+			stderr.mockRestore();
+		});
+		const startAgent = vi.fn(async () => true);
+		const log = { text: "" };
+		screen.on("data", (chunk) => {
+			log.text += String(chunk);
+		});
+		const replies = (keys: string) => setImmediate(() => input.write(keys));
+		async function run(
+			deps: InstallOptions["dependencies"],
+			afterConfigure?: InstallOptions["afterConfigure"],
+		) {
+			log.text = "$ install\n";
+			const dependencies = { startAgent, canRestartDesktop: () => false, ...deps };
+			const fixture = options({ branded: true, dependencies, afterConfigure }, ["claude", "codex"]);
+			delete fixture.scope;
+			delete fixture.interactive;
+			delete fixture.dependencies?.write;
+			delete fixture.dependencies?.choose;
+			delete fixture.dependencies?.ask;
+			expect(await runInstall(fixture)).toBe(0);
+		}
+		return { screen, log, startAgent, replies, run };
+	}
+
+	it("shows the entire fresh and returning install above the launch choice on 80×24", async () => {
+		mkdirSync(join(home, ".cursor"));
+		desktopConfig();
+		const { screen, log, replies, startAgent, run } = terminal();
+		const visible = () => visibleRows(log.text, screen.columns);
+		let scope = "",
+			launch = "",
+			beforeDetails = "",
+			waiting = "";
+		screen.on("data", (chunk) => {
+			const text = String(chunk);
+			if (text.includes("Where should Pharaoh run?")) {
+				scope = visible();
+				replies("\r");
+			} else if (text.includes("❯ Claude Code")) {
+				launch = visible();
+				beforeDetails = log.text;
+				replies("jd");
+			} else if (text.includes("d back")) replies(text.includes("1/2") ? "j" : "d\r");
+		});
+		async function capture(reused: boolean) {
+			const credentials = { ...CREDENTIALS, repo_count: 7 };
+			const allow = reused ? ["mcp__pharaoh"] : [];
+			writeJson(join(home, ".claude", "settings.json"), { permissions: { allow } });
+			await run(
+				{
+					latest: async () => "99.99.99",
+					authenticate: async (_server, _intents, ui) => {
+						if (reused) return { credentials, reused: true };
+						ui.activation(device);
+						waiting = visible().replaceAll("\n", "");
+						return { credentials };
+					},
+				},
+				async (_credentials, _clients, note, scope) =>
+					installReadTools(scope, note, note.detail ?? note, home),
+			);
+			expect(scope).toContain("Where should Pharaoh run?\n❯ Global (recommended)\n  Local");
+			expect(scope).not.toContain("details");
+			if (!reused) {
+				expect(waiting).toContain("Your code:  TEST-0000");
+				expect(waiting).toContain("https://example.test/activate?code=TEST-0000");
+				expect(waiting).toContain("Keep this running until sign-in is approved");
+			}
+			const details = log.text.slice(beforeDetails.length);
+			expect(details).toContain("https://pharaoh.so/docs/use-pharaoh/handoff");
+			for (const line of [
+				reused ? "now allows" : "read-only Pharaoh",
+				"Handoff",
+				"Other MCP clients:",
+				"99.99.99",
+				"Desktop Code may use its previous Desktop registration",
+			]) {
+				expect(beforeDetails).not.toContain(line);
+				expect(details.replaceAll("\n", "")).toContain(line);
+			}
+			expect(beforeDetails).not.toContain("read-only Pharaoh");
+			expect(beforeDetails).toContain("\x1b[2m[d] details\x1b[0m");
+			expect(details).toContain("Claude Desktop:");
+			expect(startAgent).toHaveBeenLastCalledWith(codexLaunch);
+			return launch;
+		}
+		const fresh = await capture(false);
+		expect(fresh).toMatchInlineSnapshot(`
+   "$ install
+
+   █▀▀▀▄ █   █ ▄▀▀▀▄ █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▄ █   █
+   █▄▄▄▀ █▄▄▄█ █   █ █▄▄▄▀ █   █ █   █ █▄▄▄█
+   █     █   █ █▀▀▀█ █  █  █▀▀▀█ █   █ █   █
+   █     █   █ █   █ █   █ █   █ ▀▄▄▄▀ █   █
+
+   ✓ Signed in as fixture · 7 mapped repos
+
+   ╭────────────────────────────────────────────╮
+   │ Structure only, never your code or prompts │
+   │ pharaoh.so/docs/use-pharaoh/security       │
+   ╰────────────────────────────────────────────╯
+
+   ✓ Connected to Claude Desktop, Claude Code, Codex and Cursor
+   ! Review Pharaoh in Claude Desktop.
+   ! Codex: trust the Pharaoh hook in /hooks
+
+   Try Pharaoh in:  [d] details
+   ❯ Claude Code
+     Codex
+     Skip"
+ `);
+		// Both paths must match the same complete set of rows, including blank lines.
+		expect(await capture(true)).toBe(fresh);
+		for (const columns of [40, 38]) {
+			screen.columns = columns;
+			const narrow = await capture(false);
+			expect(narrow).toContain("$ install\nPHARAOH");
+			expect(narrow).not.toContain("╭");
+			expect(narrow.replaceAll("\n", "")).toContain("pharaoh.so/docs/use-pharaoh/security");
+			expect(narrow.match(/❯/g)).toHaveLength(1);
+			expect(narrow).toContain("! Review Pharaoh in Claude Desktop.");
+			expect(narrow).toContain("  Skip");
+		}
+	});
+
+	it.each([
+		false,
+		true,
+	])("keeps the disclosure through device approval (queued diagnostic: %s)", async (queued) => {
+		const { log, run, screen, replies } = terminal();
+		let waiting = "";
+		screen.on("data", (chunk) => {
+			if (/❯ Global|❯ Claude Code/.test(String(chunk))) replies("\r");
+		});
+		await run({
+			runtime: async (_install, diagnostic) => {
+				if (queued) diagnostic("Fixture warning");
+				return launch;
+			},
+			runtimeIntent: (client) => (client === "claude-code" ? CLAUDE_INTENT : null),
+			authenticate: async (_server, intents, ui) => {
+				ui.activation(device);
+				waiting = visibleRows(log.text, screen.columns);
+				return {
+					credentials: CREDENTIALS,
+					runtimeApprovals: intents.map((intent) => ({ ...APPROVAL, ...intent })),
+				};
+			},
+		});
+		expect(waiting).toContain(
+			"Eligible new managed clients send runtime usage metadata by default.",
+		);
+		expect(waiting).toContain("--skip-runtime");
+		expect(waiting).toContain("TEST-0000");
+		if (queued) expect(waiting).toContain("Fixture warning");
+		expect(waiting).toContain("#optional-runtime-analytics");
+	});
+
+	it("keeps the second agent through details and resize, then starts it in the Local checkout", async () => {
+		const root = fixtureCheckout("Sample checkout");
+		const { screen, log, run, replies, startAgent } = terminal();
+		screen.columns = 40;
+		const menus: string[] = [];
+		screen.on("data", (chunk) => {
+			const text = String(chunk);
+			if (text.includes("❯ Global") || text.includes("❯ Claude Code")) {
+				screen.columns = 80;
+				replies("j");
+			} else if (text.includes("❯ Local") || text.includes("❯ Codex")) {
+				if (screen.columns === 80) {
+					screen.columns = 40;
+					screen.emit("resize");
+					return;
+				}
+				menus.push(visibleRows(log.text, 40));
+				replies(menus.length === 1 ? "\r" : "d");
+			} else if (text.includes("d back")) {
+				if (screen.columns === 40) {
+					screen.columns = 80;
+					screen.emit("resize");
+				} else replies("d\r");
+			}
+		});
+		await run({
+			resolveRoot: () => root,
+			configure: (targets) => targets.map(({ client }) => ({ client, status: "configured" })),
+		});
+		expect(menus).toHaveLength(2);
+		expect(menus[0]).toContain("❯ Local");
+		expect(menus[0]).not.toContain("details");
+		expect(menus[1]).toContain("❯ Codex");
+		for (const menu of menus) {
+			expect(menu.match(/❯/g)).toHaveLength(1);
+			expect(menu.startsWith("$ install\n")).toBe(true);
+		}
+		expect(startAgent).toHaveBeenCalledExactlyOnceWith({ ...codexLaunch, cwd: root });
+	});
+
+	it.each(["NO_COLOR", "CI", "TERM"])("keeps scope and consent plain under %s", async (mode) => {
+		const { screen, log, replies, startAgent, run } = terminal(mode);
+		const answers = ["1", "n", "d", "2"];
+		screen.on("data", (chunk) => {
+			if (/Choice: |Report basic usage/.test(String(chunk))) replies(answers.shift() + "\n");
+		});
+		const disableRuntime = vi.fn(async () => "disabled" as const);
+		await run({
+			disableRuntime,
+			freshRuntimeClients: () => [],
+			runtimeIntent: (client) => (client === "claude-code" ? CLAUDE_INTENT : null),
+			verifiedRuntimeClients: () => ["claude-code"],
+		});
+		expect(log.text).not.toContain("\x1b");
+		expect(log.text).toContain("1. Global (recommended)");
+		expect(log.text).toContain("Report basic usage");
+		expect(disableRuntime).toHaveBeenCalledWith("claude-code");
+		expect(log.text.match(/Other MCP clients:/g)).toHaveLength(1);
+		if (mode === "TERM") {
+			expect(log.text).toContain("2. Codex");
+			expect(startAgent).toHaveBeenCalledWith(codexLaunch);
+		} else {
+			expect(log.text).not.toContain("[d] details");
+			expect(log.text).toContain("Start: codex");
+			expect(startAgent).not.toHaveBeenCalled();
+		}
+	});
+
+	it("keeps provisional setup and unknown warnings visible, with no duplicate details on a pipe", async () => {
+		vi.stubEnv("HOME", home);
+		const action = "Install the GitHub App at https://example.test/app";
+		const status = await runFixture(
+			{
+				branded: true,
+				afterConfigure: async (_credentials, _clients, note) => {
+					note("Fixture warning");
+					note.detail?.("Fixture migration");
+				},
+				dependencies: {
+					authenticate: async () => ({ credentials: CREDENTIALS, provisionalAction: action }),
+				},
+			},
+			["claude"],
+		);
+		expect(status).toBe(0);
+		expect(output).toContain(action);
+		expect(output).toContain("Fixture warning");
+		expect(output.filter((line) => line === "Fixture migration")).toHaveLength(1);
+		expect(output.join("\n")).not.toContain("\x1b");
+		expect(output).toContain(`Start: claude "${SETUP_TOOL_PROMPT}"`);
+	});
 	function expectedClaudeRegistration() {
 		return {
 			command: launch.command,
@@ -584,50 +904,26 @@ describe("NPX developer install", () => {
 		expect(gitWorktreeRoot(nested)).toBe(realpathSync(root));
 	});
 
-	it("offers the one connected agent CLI in the same menu, starting it when picked and not on Skip", async () => {
+	// With no Codex executable its connected registration must stay out of the picker.
+	it.each([
+		false,
+		true,
+	])("starts only the picked CLI, including Skip, n and EOF (Codex CLI: %s)", async (hasCodex) => {
 		const startAgent = vi.fn(async (_agent: AgentLaunch) => true);
-		const choose = vi.fn<(title: string, options: readonly string[]) => Promise<number | null>>();
-		const install = options({ interactive: true, dependencies: { choose, startAgent } }, [
-			"claude",
-		]);
-		choose.mockResolvedValueOnce(0);
-		expect(await runInstall(install)).toBe(0);
-		expect(output).toContain("Starting Claude Code…");
-		choose.mockResolvedValueOnce(1);
-		expect(await runInstall(install)).toBe(0);
-		// Codex is connected too, but without a CLI it isn't offered.
-		expect(choose.mock.calls).toEqual([
-			["Try Pharaoh in:", ["Claude Code", "Skip"]],
-			["Try Pharaoh in:", ["Claude Code", "Skip"]],
-		]);
-		expect(startAgent).toHaveBeenCalledExactlyOnceWith({
-			client: "claude-code",
-			command: "claude",
-			args: [SETUP_TOOL_PROMPT],
-		});
-	});
-
-	it("lists several agent CLIs, starts the one picked, and none on n or ended input", async () => {
-		const startAgent = vi.fn(async (_agent: AgentLaunch) => true);
-		const choose = vi.fn<(title: string, options: readonly string[]) => Promise<number | null>>();
-		choose.mockResolvedValueOnce(1).mockResolvedValueOnce(-1).mockResolvedValueOnce(null);
-		const install = options({ interactive: true, dependencies: { choose, startAgent } }, [
-			"claude",
-			"codex",
-		]);
-		expect(await runInstall(install)).toBe(0);
-		expect(await runInstall(install)).toBe(0);
-		expect(await runInstall(install)).toBe(0);
-		expect(choose.mock.calls.map(([, labels]) => labels)).toEqual([
-			["Claude Code", "Codex", "Skip"],
-			["Claude Code", "Codex", "Skip"],
-			["Claude Code", "Codex", "Skip"],
-		]);
-		expect(startAgent).toHaveBeenCalledExactlyOnceWith({
-			client: "codex",
-			command: "codex",
-			args: [SETUP_TOOL_PROMPT],
-		});
+		const choose = vi.fn<(title: string, choices: readonly string[]) => Promise<number | null>>();
+		const clis = hasCodex ? ["claude", "codex"] : ["claude"];
+		const labels = hasCodex ? ["Claude Code", "Codex", "Skip"] : ["Claude Code", "Skip"];
+		const install = options({ interactive: true, dependencies: { choose, startAgent } }, clis);
+		const choices = hasCodex ? [1, -1, null] : [0, 1];
+		for (const choice of choices) {
+			choose.mockResolvedValueOnce(choice);
+			expect(await runInstall(install)).toBe(0);
+			expect(choose).toHaveBeenLastCalledWith("Try Pharaoh in:", labels);
+		}
+		expect(choose).toHaveBeenCalledTimes(choices.length);
+		expect(output).toContain(`Starting ${labels[Number(hasCodex)]}…`);
+		const claude = { client: "claude-code", command: "claude", args: [SETUP_TOOL_PROMPT] };
+		expect(startAgent).toHaveBeenCalledExactlyOnceWith(hasCodex ? codexLaunch : claude);
 	});
 
 	it("asks and starts nothing without a terminal, or without an agent CLI", async () => {
@@ -667,7 +963,7 @@ describe("NPX developer install", () => {
 	});
 
 	it("gives Claude Desktop, which has no CLI, the request to send: alone, or beside a CLI", async () => {
-		mkdirSync(join(home, "Library", "Application Support", "Claude"), { recursive: true });
+		desktopConfig();
 		rmSync(join(home, ".claude"), { recursive: true });
 		rmSync(join(home, ".codex"), { recursive: true });
 		// Skip in the menu, so nothing starts.
@@ -685,17 +981,10 @@ describe("NPX developer install", () => {
 	});
 
 	it("restarts an open Claude Desktop onto the new registration, keeping the migration consent", async () => {
-		const config = join(
-			home,
-			"Library",
-			"Application Support",
-			"Claude",
-			"claude_desktop_config.json",
-		);
+		const config = desktopConfig();
 		const legacy = JSON.stringify({
 			mcpServers: { pharaoh: { command: "npx", args: ["@pharaoh-so/mcp@0.3.50"] } },
 		});
-		mkdirSync(dirname(config), { recursive: true });
 		writeFileSync(config, legacy);
 		rmSync(join(home, ".claude"), { recursive: true });
 		rmSync(join(home, ".codex"), { recursive: true });
@@ -781,6 +1070,15 @@ describe("NPX developer install", () => {
 		expect(output).toContain("Waiting for Claude Desktop to quit. Press Enter to skip.");
 		// Its note is the next step: no "restart it and ask", and no "ask your agent" in its place.
 		expect(output.join("\n")).not.toMatch(/\bask\b/);
+		vi.stubEnv("TERM", "xterm");
+		for (const columns of [40, 32]) {
+			writeFileSync(config, legacy);
+			const frames: string[] = [];
+			const progress = () => showProgress(progressStream(frames, columns));
+			const dependencies = { ...declined, progress };
+			expect(await runFixture({ interactive: true, dependencies })).toBe(0);
+			expect(frames.join("")).toContain("Enter skips");
+		}
 	});
 
 	it("counts Enter only once the wait has run its course, dropping keys typed before", async () => {
@@ -1472,13 +1770,9 @@ describe("NPX developer install", () => {
 		vi.stubEnv("TERM", "xterm-256color");
 		const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
 		try {
-			const stream = (isTTY: boolean, chunks: string[]) => ({
-				isTTY,
-				write: (chunk: string | Uint8Array) => chunks.push(String(chunk)) > 0,
-			});
 			let clock = 1_000;
 			const terminal: string[] = [];
-			const progress = showProgress(stream(true, terminal), () => clock);
+			const progress = showProgress(progressStream(terminal), () => clock);
 			progress.step("Installing Pharaoh 9.9.9");
 			clock += 4_200;
 			progress.step("Connecting Claude Code and Codex");
@@ -1495,7 +1789,7 @@ describe("NPX developer install", () => {
 			expect(stderr).toHaveBeenCalledWith("! Codex: trust the Pharaoh hook in /hooks\n");
 			// A question erases the line while it waits and redraws it after the answer.
 			const asked: string[] = [];
-			const questioning = showProgress(stream(true, asked), () => clock);
+			const questioning = showProgress(progressStream(asked), () => clock);
 			questioning.step("Connecting Claude Code");
 			expect(
 				await askYesNo("Add the line? [Y/n] ", Readable.from(["y\n"]), new PassThrough()),
@@ -1508,7 +1802,7 @@ describe("NPX developer install", () => {
 				"\r\x1b[2K",
 			]);
 			const piped: string[] = [];
-			const quiet = showProgress(stream(false, piped));
+			const quiet = showProgress(progressStream(piped, 80, false));
 			quiet.step("Installing Pharaoh 9.9.9");
 			quiet.stop();
 			expect(piped).toEqual([]);
@@ -1814,19 +2108,11 @@ describe("NPX developer install", () => {
 	// code and a runtime download, stops being told to run the install on the person's own computer,
 	// or loses the hosted MCP URL every other run ends with.
 	it("stops before sign-in and runtime work on a computer with no coding agent", async () => {
-		const started: string[] = [];
-		const code = await installWith({
-			discover: () => [],
-			authenticate: async () => {
-				started.push("sign-in");
-				return { credentials: CREDENTIALS };
-			},
-			runtime: async () => {
-				started.push("runtime");
-				return launch;
-			},
-		});
-		expect([code, started]).toEqual([1, []]);
+		const authenticate = vi.fn(async () => ({ credentials: CREDENTIALS }));
+		const runtime = vi.fn(async () => launch);
+		expect(await installWith({ discover: () => [], authenticate, runtime })).toBe(1);
+		expect(authenticate).not.toHaveBeenCalled();
+		expect(runtime).not.toHaveBeenCalled();
 		expect(output.join("\n")).toContain(
 			"Pharaoh: no Claude Code, Codex, Claude Desktop or Cursor on this computer, so there's nothing to connect.",
 		);
@@ -1838,17 +2124,10 @@ describe("NPX developer install", () => {
 	// adds or rewrites an entry.
 	it("connects every client before sign-in, keeps them when it times out, and completes on a rerun", async () => {
 		mkdirSync(join(home, ".cursor"));
-		mkdirSync(join(home, "Library", "Application Support", "Claude"), { recursive: true });
 		const claude = join(home, ".claude.json");
 		const codex = join(home, ".codex", "config.toml");
 		const cursor = join(home, ".cursor", "mcp.json");
-		const desktop = join(
-			home,
-			"Library",
-			"Application Support",
-			"Claude",
-			"claude_desktop_config.json",
-		);
+		const desktop = desktopConfig();
 		const receipts = join(home, ".pharaoh", "client-installations.json");
 		const files = () =>
 			[claude, codex, cursor, desktop, receipts].map((path) => readFileSync(path, "utf8"));
@@ -1989,14 +2268,9 @@ describe("NPX developer install", () => {
 	// in it, drops the code's lifetime, stops telling whoever runs it (often an agent) to keep it
 	// running until approval, or breaks its frame.
 	it("shows the link with the code and asks to keep running until approval", () => {
-		const box = activationBox({
-			user_code: "ABCD-1234",
-			verification_uri: "https://mcp.pharaoh.so/activate",
-			verification_uri_complete: "https://mcp.pharaoh.so/activate?code=ABCD-1234",
-			expires_in: 300,
-		});
+		const box = device;
 		const text = box.join("\n");
-		expect(text).toContain("https://mcp.pharaoh.so/activate?code=ABCD-1234");
+		expect(text).toContain("https://example.test/activate?code=TEST-0000");
 		expect(text).not.toMatch(/activate\s*│/);
 		expect(text).toContain("approved (5 min)");
 		const framed = box.filter((line) => line.length > 0);

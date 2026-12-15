@@ -955,7 +955,7 @@ function onlyPharaohHooks(hooks: unknown): boolean {
  */
 export function allowReadTools(
 	home = homedir(),
-	options?: { scope?: InstallScope },
+	options?: { scope?: InstallScope; report?: (message: string) => void },
 ): AllowReadToolsResult {
 	const scope = options?.scope;
 	const settingsPath = claudeExtrasSettings(home, scope);
@@ -1013,9 +1013,9 @@ export function allowReadTools(
 				if (readFileSync(settingsPath, "utf8") === writtenSettings)
 					writeNoFollow(settingsPath, originalSettings, REWRITE_NO_FOLLOW);
 			} catch {
-				writeStderr(
-					`Pharaoh: permission setup could not be rolled back; inspect ${settingsPath}.\n`,
-				);
+				const message = `Pharaoh: permission setup could not be rolled back; inspect ${settingsPath}.`;
+				if (options?.report) options.report(message);
+				else writeStderr(message + "\n");
 			}
 		}
 		return "error";
@@ -1028,7 +1028,7 @@ export function allowReadTools(
  *
  * @param result - What `allowReadTools` returned.
  */
-export function describeAllowReadTools(
+function describeAllowReadTools(
 	result: AllowReadToolsResult,
 	options?: { scope?: InstallScope },
 ): string | null {
@@ -1049,6 +1049,18 @@ export function describeAllowReadTools(
 		case "error":
 			return `Pharaoh: ${path} could not be read safely. Pharaoh's tools ask before they run.`;
 	}
+}
+
+/** Successful permission changes are available in details. Any failure stays on screen. */
+export function installReadTools(
+	scope: InstallScope,
+	report: (message: string) => void,
+	detail: (message: string) => void,
+	home = homedir(),
+) {
+	const result = allowReadTools(home, { scope, report });
+	const message = describeAllowReadTools(result, { scope });
+	if (message) (result === "error" ? report : detail)(message);
 }
 
 // ── Claude Code instructions (~/.claude/CLAUDE.md) ──────────────────
@@ -2012,6 +2024,8 @@ export function runInstallSkills(
 	home = homedir(),
 	options?: {
 		silent?: boolean;
+		/** Installer reports the returned warnings and errors alongside client outcomes. */
+		collect?: boolean;
 		claude?: ClaudeCli;
 		clients?: readonly AgentInstructionClient[];
 		scope?: InstallScope;
@@ -2030,7 +2044,7 @@ export function runInstallSkills(
 	const warn = (message: string | null) => {
 		if (!message) return;
 		warnings.push(message);
-		writeStderr(`${message}\n`);
+		if (!options?.collect) writeStderr(`${message}\n`);
 	};
 
 	// ── Claude Code ──
@@ -2070,7 +2084,7 @@ export function runInstallSkills(
 			const message =
 				"Pharaoh: optional Claude Code plugin setup could not finish. Other clients continue.";
 			errors.push(message);
-			writeStderr(`${message}\n`);
+			if (!options?.collect) writeStderr(`${message}\n`);
 		}
 		installed = true;
 	}
@@ -2111,7 +2125,7 @@ export function runInstallSkills(
 			const msg = err instanceof Error ? err.message : String(err);
 			const message = `Pharaoh: couldn't remove retired Codex skills — ${msg}`;
 			errors.push(message);
-			writeStderr(`${message}\n`);
+			if (!options?.collect) writeStderr(`${message}\n`);
 		}
 		installed = true;
 	}

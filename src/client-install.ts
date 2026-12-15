@@ -2372,22 +2372,34 @@ function desktopPrecedence(
 	target: ClientTarget,
 	launch: LaunchConfig,
 	options: ClientInstallOptions,
-): string | undefined {
+): NonNullable<ClientOutcome["notices"]>[number] | undefined {
 	if (!target.shadowPath || !existsSync(target.shadowPath)) return;
 	const shadow: ClientTarget = { client: "claude-desktop", path: target.shadowPath };
 	try {
 		const document = json(snapshot(shadow.path).text);
 		const value = entry(document, shadow.client);
 		if (disabled(document, value))
-			return "Desktop Code keeps its disabled Desktop registration. The Claude Code CLI uses this user registration.";
+			return {
+				kind: "action",
+				text: "Desktop Code keeps its disabled Desktop registration. The Claude Code CLI uses this user registration.",
+			};
 		if (value === undefined) return;
 		const data = readProvenance(options).data;
 		if (!owned(shadow, value, data))
-			return "Desktop Code uses its retained custom Desktop registration. The Claude Code CLI uses this user registration.";
+			return {
+				kind: "action",
+				text: "Desktop Code uses its retained custom Desktop registration. The Claude Code CLI uses this user registration.",
+			};
 		if (canonical(value) !== canonical(launch))
-			return "Desktop Code may use its previous Desktop registration; review the separate Desktop installation result.";
+			return {
+				kind: "desktop-review",
+				text: "Desktop Code may use its previous Desktop registration; review the separate Desktop installation result.",
+			};
 	} catch {
-		return "Desktop Code could not be verified; review the separate Desktop installation result.";
+		return {
+			kind: "desktop-review",
+			text: "Desktop Code could not be verified; review the separate Desktop installation result.",
+		};
 	}
 }
 
@@ -2490,18 +2502,34 @@ function configureJson(
 			"The existing registration was kept.",
 			legacy(current) ? RECOVERY : undefined,
 		);
-	const notes =
-		target.scope?.kind === "local"
-			? []
-			: [projectOverrides(document), desktopPrecedence(target, launch, options)];
+	const notices: NonNullable<ClientOutcome["notices"]> = [];
+	if (target.scope?.kind !== "local") {
+		const overrides = projectOverrides(document);
+		if (overrides) notices.push({ kind: "action", text: overrides });
+		const desktop = desktopPrecedence(target, launch, options);
+		if (desktop) notices.push(desktop);
+	}
+	const connected = (status: "configured" | "already-configured") => {
+		const outcome = result(
+			target,
+			status,
+			notices.map((note) => note.text).join(" "),
+			undefined,
+			current === undefined,
+		);
+		return notices.length ? { ...outcome, notices } : outcome;
+	};
 	if (current !== undefined && canonical(current) === canonical(launch)) {
 		if (target.scope?.kind === "local" && !receipt) remember(target, current, options);
-		return result(target, "already-configured", notes.filter(Boolean).join(" "));
+		return connected("already-configured");
 	}
 	// A pgrep that couldn't tell adds no note: the install can't say Desktop is open.
 	const desktopOpen = target.client === "claude-desktop" && (desktopPids(options)?.length ?? 0) > 0;
-	if (desktopOpen) notes.push(current === undefined ? DESKTOP_OPEN.created : DESKTOP_OPEN.updated);
-	const detail = notes.filter(Boolean).join(" ");
+	if (desktopOpen)
+		notices.push({
+			kind: "action",
+			text: current === undefined ? DESKTOP_OPEN.created : DESKTOP_OPEN.updated,
+		});
 	const destination = targetDocument(document, target, true);
 	const servers = entries(destination, target.client);
 	servers.pharaoh = { command: launch.command, args: [...launch.args] };
@@ -2512,7 +2540,7 @@ function configureJson(
 		throw new Error("The configuration update changed unrelated settings.");
 	remember(target, servers.pharaoh, options);
 	atomicReplace(target.path, before, next);
-	const outcome = result(target, "configured", detail, undefined, current === undefined);
+	const outcome = connected("configured");
 	return desktopOpen ? { ...outcome, desktopOpen: true } : outcome;
 }
 
@@ -2877,6 +2905,10 @@ export async function restartDesktop(
 		// Its registration is saved; the person opens Desktop themselves.
 		return {
 			...outcome,
+			notices: outcome.notices && [
+				...outcome.notices,
+				{ kind: "action", text: "Open Claude Desktop again." },
+			],
 			detail: [outcome.detail, "Open Claude Desktop again."].filter(Boolean).join(" "),
 		};
 	}

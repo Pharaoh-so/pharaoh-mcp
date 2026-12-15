@@ -1623,18 +1623,68 @@ describe("the Pharaoh-first line in ~/.claude/CLAUDE.md (interactive setup only)
 		expect(await reply("maybe\n", true)).toBe(null);
 	});
 
+	it.each([
+		40, 35,
+	])("keeps every row of long details and a copyable link on %i×5 terminals", async (columns) => {
+		const input = new PassThrough();
+		const screen = Object.assign(new PassThrough(), { columns, rows: 5 });
+		const url = "https://pharaoh.so/docs/use-pharaoh/handoff";
+		const prose = "Complete setup. ".repeat(7) + "Continue.";
+		const details = columns === 40 ? [prose, url] : [prose.slice(0, 96) + url];
+		const choice = pickOption("Start", ["Agent", "Skip"], input, screen, details);
+		input.write("djd\r");
+		expect(await choice).toBe(0);
+		const pages = screen
+			.read()
+			.toString()
+			.split("\x1b[H\x1b[0J")
+			.slice(1)
+			.map((page: string) => page.split("\n\n")[0]);
+		expect(pages).toHaveLength(2);
+		for (const page of pages) {
+			const rows = page
+				.split("\n")
+				.reduce((n: number, line: string) => n + Math.ceil(line.length / columns), 0);
+			expect(rows).toBeLessThanOrEqual(3);
+		}
+		expect(pages.join("").replaceAll("\n", "")).toBe(details.join(""));
+		expect(pages[1]).toContain(url);
+	});
+
 	it("pickOption: arrows and Enter pick, a number picks at once, n skips, and the menu erases itself", async () => {
 		const options = ["Claude Code", "Codex", "Skip"];
 		const pick = async (keys: string) => {
 			const stdin = new PassThrough();
-			const drawn: string[] = [];
 			const stdout = new PassThrough();
-			stdout.on("data", (chunk: Buffer) => drawn.push(chunk.toString()));
-			const answer = pickOption("Try Pharaoh in:", options, stdin, stdout);
-			stdin.write(keys);
-			setImmediate(() => stdin.end());
-			return { answer: await answer, drawn: drawn.join("") };
+			const answer = pickOption("Try Pharaoh in:", options, stdin, stdout, ["Details"]);
+			if (keys === "escape") stdin.emit("keypress", undefined, { name: "escape" });
+			else if (keys === "interrupt") {
+				stdin.write("d");
+				const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+					throw new Error("exit fixture");
+				});
+				try {
+					expect(() => stdin.emit("keypress", undefined, { ctrl: true, name: "c" })).toThrow(
+						"exit fixture",
+					);
+					expect(exit).toHaveBeenCalledWith(130);
+				} finally {
+					exit.mockRestore();
+				}
+			} else stdin.write(keys);
+			stdin.end();
+			const result = await answer;
+			const drawn = stdout.read().toString();
+			expect(stdout.listenerCount("resize")).toBe(0);
+			expect(drawn.endsWith("\x1b[3A\r\x1b[0J\x1b[?25h")).toBe(true);
+			return { answer: result, drawn };
 		};
+		const interrupt = await pick("interrupt");
+		expect(interrupt.answer).toBeNull();
+		expect(interrupt.drawn).toContain("\x1b[?1049l");
+		expect((await pick("3")).answer).toBe(2);
+		expect((await pick("escape")).answer).toBe(-1);
+		expect((await pick("")).answer).toBeNull();
 		expect((await pick("\r")).answer).toBe(0);
 		expect((await pick("\x1b[B\r")).answer).toBe(1);
 		// Up from the first option wraps to the last.
@@ -1644,10 +1694,7 @@ describe("the Pharaoh-first line in ~/.claude/CLAUDE.md (interactive setup only)
 		expect((await pick("n")).answer).toBe(-1);
 		// A number past the list and stray keys pick nothing; ended input is no answer.
 		expect((await pick("9x")).answer).toBe(null);
-		const { drawn } = await pick("\x1b[B\r");
-		expect(drawn).toContain("❯ Codex");
-		// Erased back to the title's first column, with the cursor shown again.
-		expect(drawn.endsWith("\x1b[3A\r\x1b[0J\x1b[?25h")).toBe(true);
+		expect((await pick("\x1b[B\r")).drawn).toContain("❯ Codex");
 	});
 
 	it("askYesNo on a terminal drops an Enter pressed before the question showed", async () => {

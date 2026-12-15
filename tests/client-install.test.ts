@@ -454,6 +454,12 @@ describe("registration ownership", () => {
 		expect(configure([target])[0]).toMatchObject({
 			status: "configured",
 			detail: expect.stringContaining(`Desktop Code ${detail} Desktop registration`),
+			notices: [
+				{
+					kind: "action",
+					text: expect.stringContaining(`Desktop Code ${detail} Desktop registration`),
+				},
+			],
 		});
 		expect(readJson(code().path).mcpServers.pharaoh).toEqual(launch);
 		expect(readFileSync(chat().path, "utf8")).toBe(desktop);

@@ -31,10 +31,11 @@ import {
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { copyUpdateNoticeHook } from "../runtime/update-notice.mjs";
 import {
+	authIdentity,
 	DeviceCodeExpiredError,
 	pollForToken,
 	printActivationPrompt,
-	printAuthSuccess,
+	privacyLine,
 	requestDeviceCode,
 } from "./auth.js";
 import {
@@ -110,6 +111,159 @@ const CONNECTED: ReadonlySet<ClientOutcome["status"]> = new Set([
 	"already-configured",
 	"preserved-custom",
 ]);
+
+const BANNER = [
+	"",
+	"█▀▀▀▄ █   █ ▄▀▀▀▄ █▀▀▀▄ ▄▀▀▀▄ ▄▀▀▀▄ █   █",
+	"█▄▄▄▀ █▄▄▄█ █   █ █▄▄▄▀ █   █ █   █ █▄▄▄█",
+	"█     █   █ █▀▀▀█ █  █  █▀▀▀█ █   █ █   █",
+	"█     █   █ █   █ █   █ █   █ ▀▄▄▄▀ █   █",
+	"",
+].join("\n");
+
+type Write = (...lines: string[]) => void;
+interface InstallUi {
+	progress: Progress;
+	asked: boolean;
+	installing?: string;
+	runtimeReady: boolean;
+	held: string[];
+	details: string[];
+	activation(lines: string[]): void;
+	notice: Write;
+	ask(question: string, preface: readonly string[]): Promise<boolean | null>;
+	action(message: string): void;
+	signedIn(credentials: Credentials): void;
+	detail: Write;
+	flush(): void;
+	question(text: string): string;
+	launchTitle(text: string): string;
+}
+
+/** Drawing requires cursor control. Scope and consent are independent choices. */
+function canDrawInstall() {
+	return Boolean(
+		process.stderr.isTTY &&
+			process.stdin.isTTY &&
+			!process.env.CI &&
+			!process.env.NO_COLOR &&
+			process.env.TERM !== "dumb",
+	);
+}
+
+/** Own progress, replaceable notices and deferred details for one installer run. */
+function createInstallUi(
+	branded: boolean,
+	{ write, ask }: { write: Write; ask: (question: string) => Promise<boolean | null> },
+): InstallUi {
+	const terminal = process.stderr;
+	const draw = branded && canDrawInstall();
+	const width = () => terminal.columns || 80;
+	const gold = (text: string) => (draw ? `\x1b[1;38;5;220m${text}\x1b[0m` : text);
+	const details: string[] = [];
+	// The runtime disclosure and device prompt form one block. Retire both only after approval.
+	let pending: string[] = [];
+	const clearNotice = () => {
+		if (draw && pending.length) {
+			const count = pending.reduce(
+				(rows, line) => rows + Math.max(1, Math.ceil(line.length / width())),
+				0,
+			);
+			terminal.write(`\x1b[${Math.min(count, (terminal.rows || 24) - 1)}A\r\x1b[0J`);
+		}
+		pending = [];
+	};
+	const notice = (...lines: string[]) => {
+		pending.push(...lines);
+		write(...lines);
+	};
+	if (branded) write(gold(draw && width() >= 60 ? BANNER : "PHARAOH"));
+	return {
+		progress: { visible: false, step() {}, stop() {} },
+		asked: false,
+		runtimeReady: false,
+		held: [],
+		details,
+		question: gold,
+		launchTitle: (text) => gold(text) + "  " + (draw ? "\x1b[2m[d] details\x1b[0m" : "[d] details"),
+		notice,
+		async ask(question, preface) {
+			// Long consent text belongs with its question. Restore the same install on every exit.
+			const restore = () => {
+				terminal.write("\x1b[?1049l");
+			};
+			if (draw) {
+				terminal.write("\x1b[?1049h");
+				process.once("exit", restore);
+			}
+			try {
+				if (preface.length) write(...preface);
+				return await ask(question);
+			} finally {
+				if (draw) {
+					process.off("exit", restore);
+					restore();
+				}
+			}
+		},
+		action(message) {
+			if (!draw) {
+				write(message);
+				return;
+			}
+			const lines: string[] = [];
+			let line = "";
+			for (const word of message.split(" ")) {
+				if (line && line.length + word.length + 1 > width()) {
+					lines.push(line);
+					line = "  " + word;
+				} else line += (line ? " " : "") + word;
+			}
+			write(...lines, line);
+		},
+		activation(lines) {
+			if (!draw) return notice(...lines);
+			// Leave room for the disclosure, even with a queued setup warning above it.
+			const compact = lines.some((line) => line.length > width());
+			const prompt = compact
+				? lines.filter((line) => line.startsWith("│")).map((line) => line.slice(3, -1).trimEnd())
+				: lines.slice(1, -1);
+			notice(...prompt);
+		},
+		signedIn(credentials) {
+			clearNotice();
+			const identity = authIdentity(
+				credentials.github_login,
+				credentials.tenant_name,
+				mappedRepoCount(credentials),
+			);
+			const privacy = privacyLine();
+			if (!draw || width() < 76) {
+				write(identity, privacy);
+				return;
+			}
+			const [claim, url] = privacy.trim().split(" · ");
+			const size = Math.max(claim.length, url.length) + 2;
+			const edge = "─".repeat(size);
+			const frame = (text: string) => `\x1b[38;5;178m${text}\x1b[0m`;
+			write(
+				identity,
+				"",
+				frame(`╭${edge}╮`),
+				...[claim, url].map((line) => `${frame("│")} ${line.padEnd(size - 1)}${frame("│")}`),
+				frame(`╰${edge}╯`),
+				"",
+			);
+		},
+		detail(...lines) {
+			if (branded) details.push(...lines);
+			else write(...lines);
+		},
+		flush() {
+			if (details.length) write(...details.splice(0));
+		},
+	};
+}
 
 /** An agent CLI the installer can start with the setup prompt. */
 export interface AgentLaunch {
@@ -212,10 +366,13 @@ async function chooseAgent(
 	desktop: "open" | "restart" | "rerun" | null,
 	interactive: boolean,
 	{ choose, write }: Pick<InstallDependencies, "choose" | "write">,
+	ui: InstallUi,
 ): Promise<AgentLaunch | null> {
 	const request = JSON.stringify(SETUP_TOOL_PROMPT);
 	if (desktop === "open" || desktop === "restart")
-		write(`Claude Desktop: ${desktop} it and ask ${request}`);
+		(interactive && agents.length ? ui.detail : write)(
+			`Claude Desktop: ${desktop} it and ask ${request}`,
+		);
 	else if (!desktop && !agents.length) write(`Next: ask your agent ${request}`);
 	if (!agents.length) return null;
 	if (!interactive) {
@@ -223,7 +380,11 @@ async function chooseAgent(
 		return null;
 	}
 	const labels = agents.map((agent) => CLIENT_LABELS[agent.client]);
-	const picked = await choose(TRY_TITLE, [...labels, "Skip"]);
+	if (ui.details.length) write("");
+	const choices = [...labels, "Skip"];
+	const picked = ui.details.length
+		? await choose(ui.launchTitle(TRY_TITLE), choices, ui.details.splice(0))
+		: await choose(TRY_TITLE, choices);
 	// Skip, n/Esc (-1) and an ended input (null) all start nothing.
 	if (picked === null || picked < 0 || picked >= agents.length) return null;
 	write(`Starting ${labels[picked]}…`);
@@ -327,6 +488,7 @@ function sameOrigin(left: string, right: string): boolean {
 }
 
 interface InstallAuthResult {
+	provisionalAction?: string;
 	credentials: Credentials;
 	runtimeApprovals?: RuntimeDeviceApproval[];
 	/** The saved sign-in was still good, so this run updates an existing setup. */
@@ -371,16 +533,12 @@ export async function installUpdateNotice(
 async function authenticateInstall(
 	server: string,
 	runtimeInstallations: readonly RuntimeEnrollmentIntent[],
+	ui: InstallUi,
 ): Promise<InstallAuthResult> {
 	const existing = readCredentials();
 	if (existing && sameOrigin(existing.sse_url, server)) {
 		const current = await loadAndRefresh(server, undefined, true);
 		if (current?.ok) {
-			printAuthSuccess(
-				current.creds.github_login,
-				current.creds.tenant_name,
-				mappedRepoCount(current.creds),
-			);
 			// Which repos have memory is checked in the background at the next session start.
 			return { credentials: current.creds, reused: true };
 		}
@@ -392,7 +550,7 @@ async function authenticateInstall(
 	}
 
 	const device = await requestDeviceCode(server, runtimeInstallations);
-	printActivationPrompt(device);
+	printActivationPrompt(device, ui.activation);
 	const token = await pollForToken(server, device.device_code, device.interval);
 	// Validate the server binding before replacing credentials.
 	const sseUrl = resolveSseUrl(token.sse_url, server);
@@ -411,11 +569,13 @@ async function authenticateInstall(
 	if (runtimeApprovals.length) credentials.runtime_session = randomUUID();
 	// A device ticket stays in this process. Only the ordinary OAuth record goes to disk.
 	await saveAuthorizedCredentials(credentials);
-	if (token.provisional) {
-		printLines(`Pharaoh: install the GitHub App to map your repos: ${token.install_url ?? ""}`);
-	}
-	printAuthSuccess(credentials.github_login, credentials.tenant_name, mappedRepoCount(credentials));
-	return { credentials, runtimeApprovals };
+	return {
+		credentials,
+		runtimeApprovals,
+		provisionalAction: token.provisional
+			? `Pharaoh: install the GitHub App to map your repos: ${token.install_url ?? ""}`
+			: undefined,
+	};
 }
 
 interface InstallDependencies {
@@ -429,7 +589,7 @@ interface InstallDependencies {
 		signal: AbortSignal,
 	) => Promise<LaunchConfig>;
 	/** A transient progress line naming the current step. */
-	progress: () => Progress;
+	progress: () => InstallUi["progress"];
 	/** Puts the runtime behind the stable launcher; null keeps the exact-version launch (Windows). */
 	launcher: (launch: LaunchConfig) => Promise<string | null>;
 	configure: typeof configureClients;
@@ -448,7 +608,11 @@ interface InstallDependencies {
 	resolveRoot: (path: string) => string | null;
 	preflightScope: (targets: readonly ClientTarget[], scope: InstallScope) => ClientOutcome[];
 	/** Pick one of `options` from a menu: its 0-based index, -1 for none, null on ended input. */
-	choose: (title: string, options: readonly string[]) => Promise<number | null>;
+	choose: (
+		title: string,
+		options: readonly string[],
+		details?: readonly string[],
+	) => Promise<number | null>;
 	startAgent: (agent: AgentLaunch) => Promise<boolean>;
 	write: (...lines: string[]) => void;
 	latest: typeof fetchLatestVersion;
@@ -475,6 +639,8 @@ interface InstallDependencies {
 
 /** Install hooks only for coding clients whose enabled registration was verified. */
 export interface InstallOptions {
+	/** Use the terminal installer presentation. */
+	branded?: boolean;
 	server: string;
 	/** Literal --server option tokens; absent retains the existing programmatic default. */
 	serverArgv?: string[];
@@ -501,7 +667,7 @@ export interface InstallOptions {
 	afterConfigure?: (
 		credentials: Credentials,
 		clients: string[],
-		note: (...lines: string[]) => void,
+		note: ((...lines: string[]) => void) & { detail?: (...lines: string[]) => void },
 		scope: InstallScope,
 		portable: boolean,
 		codexLaunch?: CodexMemoryLaunch,
@@ -516,21 +682,9 @@ export interface InstallOptions {
 	dependencies?: Partial<InstallDependencies>;
 }
 
-/** The installer's progress line, and the runtime's notes held back until its questions are done. */
-interface InstallUi {
-	/** The current progress line: a placeholder until the questions are done, then the real one. */
-	progress: Progress;
-	/** The questions before setup (legacy migration, the runtime notice) are done. */
-	asked: boolean;
-	/** The runtime version being installed, once one has to be. */
-	installing?: string;
-	runtimeReady: boolean;
-	/** Runtime notes written before the questions were done. */
-	held: string[];
-}
-
 /** What an install connects: where it activates, and the clients it targets. */
 interface InstallPlan {
+	ui: InstallUi;
 	options: InstallOptions;
 	dependencies: InstallDependencies;
 	/** Ask questions (a terminal on both sides, unless the caller said otherwise). */
@@ -543,7 +697,6 @@ interface InstallPlan {
 
 /** An install that has signed in and configured its clients. */
 interface ConnectedInstall extends InstallPlan {
-	ui: InstallUi;
 	credentials: Credentials;
 	runtimeApprovals?: RuntimeDeviceApproval[];
 	/** The saved sign-in was still good, so this run updates an existing setup. */
@@ -574,19 +727,14 @@ interface ConnectedInstall extends InstallPlan {
 export async function runInstall(options: InstallOptions): Promise<number> {
 	const dependencies = installDependencies(options);
 	const write = dependencies.write;
-	const ui: InstallUi = {
-		progress: { visible: false, step() {}, stop() {} },
-		asked: false,
-		runtimeReady: false,
-		held: [],
-	};
+	const ui = createInstallUi(Boolean(options.branded), dependencies);
 	// Whichever way runInstall leaves, nothing it started keeps the process alive: an
 	// unfinished runtime preparation stops (a finished one ignores this).
 	const preparation = new AbortController();
 	try {
-		const plan = await planInstall(options, dependencies);
+		const plan = await planInstall(options, dependencies, ui);
 		if (typeof plan === "number") return plan;
-		return await install(plan, ui, preparation.signal);
+		return await install(plan, preparation.signal);
 	} catch (error) {
 		ui.progress.stop();
 		// Never print native process errors: npm output/configuration may contain registry secrets.
@@ -606,7 +754,10 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		authenticate: authenticateInstall,
 		runtime: (onInstall, onDiagnostic, signal) =>
 			ensureRuntime({ onDiagnostic, onInstall, signal }),
-		progress: () => showProgress(),
+		progress: () =>
+			options.branded && canDrawInstall()
+				? showProgress()
+				: { visible: false, step() {}, stop() {} },
 		launcher: (launch) => adoptLauncher(launch),
 		configure: configureClients,
 		canRestartDesktop: () => desktopRestartable(),
@@ -616,7 +767,15 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		askPath: askInstallPath,
 		resolveRoot: gitWorktreeRoot,
 		preflightScope: (targets, scope) => preflightInstallScope(targets, { scope }),
-		choose: (title, labels) => pickOption(title, labels),
+		choose: (title, labels, details) =>
+			pickOption(
+				title,
+				labels,
+				process.stdin,
+				process.stderr,
+				details,
+				!options.branded || !canDrawInstall(),
+			),
 		startAgent,
 		write: printLines,
 		latest: fetchLatestVersion,
@@ -647,6 +806,7 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 async function planInstall(
 	options: InstallOptions,
 	dependencies: InstallDependencies,
+	ui: InstallUi,
 ): Promise<InstallPlan | number> {
 	const write = dependencies.write;
 	// Nothing here to connect (an agent's cloud sandbox, say): stop before sign-in and before
@@ -662,7 +822,7 @@ async function planInstall(
 		path: options.path,
 		cwd: options.cwd,
 		interactive,
-		choose: dependencies.choose,
+		choose: (title, labels) => dependencies.choose(ui.question(title), labels),
 		askPath: dependencies.askPath,
 		resolveRoot: dependencies.resolveRoot,
 		write,
@@ -674,7 +834,15 @@ async function planInstall(
 	const activeTargets = targets.filter(
 		(target) => !target.unavailableReason && !target.ambiguousReason,
 	);
-	const plan: InstallPlan = { options, dependencies, interactive, scope, targets, activeTargets };
+	const plan: InstallPlan = {
+		ui,
+		options,
+		dependencies,
+		interactive,
+		scope,
+		targets,
+		activeTargets,
+	};
 	if (await reportConflicts(plan)) return 1;
 	if (targets.every((target) => target.unavailableReason || target.ambiguousReason)) {
 		for (const target of targets)
@@ -711,8 +879,8 @@ async function reportConflicts({
  * next step. Registrations come first and need no sign-in: a stdio launch serves sign-in itself
  * and Cursor runs its own OAuth, so a sign-in that never finishes still leaves each client working.
  */
-async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): Promise<number> {
-	const { options, dependencies, scope, targets } = plan;
+async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> {
+	const { options, dependencies, scope, targets, ui } = plan;
 	// The runtime and the newest version start now; the install waits only for what's left.
 	const runtime = startRuntime(dependencies, ui, signal);
 	const latestVersion = dependencies.latest();
@@ -742,9 +910,20 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 	let outcomes = early ? await register() : [];
 	if (!outcomes) return 1;
 	ui.progress.stop();
+	// Runtime diagnostics are permanent. Print them before starting the replaceable approval block.
+	if (runtimeInstallations.length) {
+		ui.notice(
+			"Eligible new managed clients send runtime usage metadata by default. No prompt or instruction text is sent.",
+			`To turn it off, run ${INSTALL_COMMAND} --skip-runtime.`,
+			"https://pharaoh.so/docs/use-pharaoh/what-we-measure#optional-runtime-analytics",
+		);
+	}
 	const signedIn = await signIn(plan, outcomes, runtimeInstallations);
 	if (!signedIn) return 1;
 	const { credentials, runtimeApprovals, reused } = signedIn;
+	if (options.branded || dependencies.authenticate === authenticateInstall)
+		ui.signedIn(credentials);
+	if (signedIn.provisionalAction) dependencies.write(signedIn.provisionalAction);
 	// The hooks and instruction line need the sign-in.
 	ui.progress = dependencies.progress();
 	ui.progress.step(`Connecting ${listClients(targets)}`);
@@ -798,7 +977,7 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 	await askRuntimeAnalytics(run);
 	const latest = await latestVersion;
 	if (latest && isNewerVersion(latest, getPackageVersion())) {
-		dependencies.write(`Pharaoh ${latest} is available: ${UPGRADE_COMMAND}`);
+		ui.detail(`Pharaoh ${latest} is available: ${UPGRADE_COMMAND}`);
 	}
 	const status =
 		extras.extrasFailed ||
@@ -806,6 +985,7 @@ async function install(plan: InstallPlan, ui: InstallUi, signal: AbortSignal): P
 			? 1
 			: 0;
 	await nextStep(run, connected, desktopRestarted);
+	ui.flush();
 	return status;
 }
 
@@ -824,7 +1004,11 @@ function startRuntime(
 			ui.installing = version;
 			if (ui.asked) ui.progress.step(`Installing Pharaoh ${version}`);
 		},
-		(message) => (ui.asked ? write(message) : ui.held.push(message)),
+		(message) => {
+			if (ui.asked) {
+				write(message);
+			} else ui.held.push(message);
+		},
 		signal,
 	);
 	// Awaited once the questions are done; a failure before then must not go unhandled.
@@ -844,12 +1028,12 @@ function startRuntime(
  * @returns The sign-in, or null when it didn't finish.
  */
 async function signIn(
-	{ options, dependencies }: InstallPlan,
+	{ options, dependencies, ui }: InstallPlan,
 	outcomes: ClientOutcome[],
 	runtimeInstallations: RuntimeEnrollmentIntent[],
 ): Promise<InstallAuthResult | null> {
 	try {
-		return await dependencies.authenticate(options.server, runtimeInstallations);
+		return await dependencies.authenticate(options.server, runtimeInstallations, ui);
 	} catch (error) {
 		const write = dependencies.write;
 		write(
@@ -885,6 +1069,7 @@ async function disableRuntimeAnalytics(dependencies: InstallDependencies): Promi
 
 /** Whether to move existing pinned NPX connections to the managed runtime: --migrate-legacy, or asked. */
 async function legacyMigrationConsent({
+	ui,
 	options,
 	dependencies,
 	interactive,
@@ -894,15 +1079,17 @@ async function legacyMigrationConsent({
 	const migrations = dependencies.migrations(targets);
 	let migrateLegacy = options.migrateLegacy === true;
 	if (!migrations.length || migrateLegacy) return migrateLegacy;
-	write("Existing pinned NPX connections:");
-	for (const item of migrations) {
-		write(`  ${CLIENT_LABELS[item.client]}: ${item.launch.command} ${item.launch.args.join(" ")}`);
-	}
-	if (interactive) {
+	const pins = [
+		"Existing pinned NPX connections:",
+		...migrations.map(
+			(item) =>
+				`  ${CLIENT_LABELS[item.client]}: ${item.launch.command} ${item.launch.args.join(" ")}`,
+		),
+	];
+	if (interactive)
 		migrateLegacy =
-			(await dependencies.ask("Move these connections to Pharaoh's managed runtime? [Y/n] ")) ===
-			true;
-	}
+			(await ui.ask("Move these connections to Pharaoh's managed runtime? [Y/n] ", pins)) === true;
+	else write(...pins);
 	if (!migrateLegacy) {
 		write(`Kept those pins. To migrate them: ${INSTALL_COMMAND} --migrate-legacy`);
 	}
@@ -928,13 +1115,6 @@ function runtimeEnrollments({
 		} catch {
 			// Unavailable runtime metadata cannot prevent sign-in or setup.
 		}
-	}
-	if (runtimeInstallations.length) {
-		dependencies.write(
-			"Eligible new managed clients send runtime usage metadata by default. No prompt or instruction text is sent.",
-			`To turn it off, run ${INSTALL_COMMAND} --skip-runtime.`,
-			"https://pharaoh.so/docs/use-pharaoh/what-we-measure#optional-runtime-analytics",
-		);
 	}
 	return runtimeInstallations;
 }
@@ -992,8 +1172,9 @@ async function restartOpenDesktop(
 	ui.progress.stop();
 	let desktopRestarted = false;
 	if (
-		await dependencies.ask(
+		await ui.ask(
 			"Claude Desktop is open and saves its earlier settings over this change. Restart it now? [Y/n] ",
+			[],
 		)
 	) {
 		ui.progress.step("Restarting Claude Desktop");
@@ -1002,7 +1183,7 @@ async function restartOpenDesktop(
 		const skip = dependencies.skipOnEnter(() => {
 			const waiting = "Waiting for Claude Desktop to quit";
 			// Where the line doesn't draw (TERM=dumb, stderr piped), Enter still works: say so once.
-			if (ui.progress.visible) ui.progress.step(`${waiting} · Enter skips`);
+			if (ui.progress.visible) ui.progress.step(`Enter skips · ${waiting}`);
 			else dependencies.write(`${waiting}. Press Enter to skip.`);
 		});
 		try {
@@ -1113,7 +1294,7 @@ function reportSlowHookNode({
 
 /** The caller's optional client setup: its notes, and whether it failed (a nonzero exit). */
 async function runAfterConfigure(
-	{ options, scope, dependencies }: InstallPlan,
+	{ options, scope, dependencies, ui }: InstallPlan,
 	credentials: Credentials,
 	codingClients: ClientId[],
 	portable: boolean,
@@ -1145,7 +1326,12 @@ async function runAfterConfigure(
 		await options.afterConfigure?.(
 			credentials,
 			codingClients,
-			(...lines) => notes.push(...lines),
+			Object.assign(
+				(...lines: string[]) => {
+					notes.push(...lines);
+				},
+				{ detail: ui.detail },
+			),
 			scope,
 			portable,
 			...(codexLaunch ? [codexLaunch] : []),
@@ -1245,6 +1431,7 @@ function reportDeadHooks({
 		const report = `${hooks} can't run: ${dead[0].missing} is missing.`;
 		outcomes[index] = {
 			...outcome,
+			notices: outcome.notices && [...outcome.notices, { kind: "action", text: report }],
 			detail: outcome.detail ? `${outcome.detail} ${report}` : report,
 		};
 	}
@@ -1455,10 +1642,9 @@ async function askRuntimeAnalytics(run: ConnectedInstall): Promise<void> {
 			return intent && runtimeActivatable(run, client)() ? [intent] : [];
 		});
 		if (!intents.length) return;
-		dependencies.write(
+		const answer = await run.ui.ask(RUNTIME_QUESTION, [
 			"Shares usage data like counts, model and app versions, and session IDs. No code, prompts, instruction text or file paths are sent. To skip, answer n or use --skip-runtime. https://pharaoh.so/docs/use-pharaoh/what-we-measure#optional-runtime-analytics",
-		);
-		const answer = await dependencies.ask(RUNTIME_QUESTION);
+		]);
 		if (answer === null) return;
 		for (const intent of intents) {
 			if (answer)
@@ -1497,6 +1683,7 @@ async function attachRuntimeAnalytics(run: ConnectedInstall): Promise<void> {
  * @returns The connected clients' outcomes.
  */
 function writeSummary({
+	ui,
 	options,
 	dependencies,
 	codingClients,
@@ -1507,7 +1694,17 @@ function writeSummary({
 	const write = dependencies.write;
 	const connected = outcomes.filter((outcome) => CONNECTED.has(outcome.status));
 	if (connected.length) write(`✓ Connected to ${listClients(connected)}`);
-	for (const outcome of outcomes) writeOutcome(outcome, write);
+	for (const outcome of outcomes) {
+		if (options.branded && outcome.notices?.length && CONNECTED.has(outcome.status)) {
+			for (const notice of outcome.notices) {
+				if (notice.kind === "desktop-review") {
+					ui.action("! Review Pharaoh in Claude Desktop.");
+					ui.detail(notice.text);
+				} else ui.action(`! ${CLIENT_LABELS[outcome.client]}: ${notice.text}`);
+			}
+			if (outcome.recovery) write(`  ${outcome.recovery}`);
+		} else writeOutcome(outcome, write);
+	}
 	if (notes.length) write(...notes);
 	const codex = targets.find((target) => target.client === "codex");
 	if (
@@ -1517,9 +1714,9 @@ function writeSummary({
 	)
 		write("! Codex: trust the Pharaoh hook in /hooks");
 	// Registration alone skips project memory setup. The CLI supplies afterConfigure.
-	if (options.afterConfigure && codingClients.length) write(...handoffGuidance());
+	if (options.afterConfigure && codingClients.length) ui.detail(...handoffGuidance());
 	// Always print once for editors install does not auto-write (VS Code, Windsurf, …).
-	write(`Other MCP clients: ${remoteMcpUrl(options.server)}`);
+	ui.detail(`Other MCP clients: ${remoteMcpUrl(options.server)}`);
 	return connected;
 }
 
@@ -1539,7 +1736,7 @@ function writeOutcome(outcome: ClientOutcome, write: InstallDependencies["write"
  * update, or the next step (offering to start a connected agent CLI).
  */
 async function nextStep(
-	{ options, dependencies, scope, targets, reused }: ConnectedInstall,
+	{ options, dependencies, scope, targets, reused, ui }: ConnectedInstall,
 	connected: ClientOutcome[],
 	desktopRestarted: boolean,
 ): Promise<void> {
@@ -1553,6 +1750,14 @@ async function nextStep(
 	}
 	// An agent that ran this update tells the person to restart; starting another agent is a first-setup step.
 	if (reused && !(options.interactive ?? canStartAgent())) {
+		if (options.branded)
+			await chooseAgent(
+				[],
+				desktopNextStep(connected, desktopRestarted) ?? "rerun",
+				false,
+				dependencies,
+				ui,
+			);
 		write(`Restart ${listClients(connected)} to use Pharaoh ${getPackageVersion()}.`);
 		return;
 	}
@@ -1573,6 +1778,7 @@ async function nextStep(
 		desktopNextStep(connected, desktopRestarted),
 		options.interactive ?? canStartAgent(),
 		dependencies,
+		ui,
 	);
 	if (agent && !(await dependencies.startAgent(agent))) {
 		write(`Pharaoh: ${agent.command} could not start. Run: ${agentCommand(agent)}`);
