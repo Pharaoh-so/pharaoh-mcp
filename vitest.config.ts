@@ -22,6 +22,9 @@ class QualitySequencer extends BaseSequencer {
 		// Cold runs sort by file size, which starts these two long tests too late.
 		let automatic: TestSpecification | undefined;
 		let move: TestSpecification | undefined;
+		let auth: TestSpecification | undefined;
+		let workers: TestSpecification | undefined;
+		let duplicateAuthOrWorkers = false;
 		for (const file of sorted) {
 			const path = relative(config.root, file.moduleId).replaceAll(sep, "/");
 			if (cache.getFileTestResults(`${file.project.name}:${path}`)) return sorted;
@@ -32,6 +35,12 @@ class QualitySequencer extends BaseSequencer {
 			} else if (path === "tests/handoff-machine-move.test.ts") {
 				if (move) return sorted;
 				move = file;
+			} else if (path === "tests/auth-flow-e2e.integration.test.ts") {
+				if (auth) duplicateAuthOrWorkers = true;
+				auth = file;
+			} else if (path === "tests/handoff-workers.test.ts") {
+				if (workers) duplicateAuthOrWorkers = true;
+				workers = file;
 			}
 		}
 		if (!automatic || !move || automatic.project !== move.project) return sorted;
@@ -40,6 +49,15 @@ class QualitySequencer extends BaseSequencer {
 		const rest = sorted.filter(
 			(file) => file.project === project && file !== automatic && file !== move,
 		);
+		// Fifth gives the auth proxies time to finish before the worker tests.
+		// Earlier slots pushed the long Handoff runtime into the same window in CI replays.
+		if (!duplicateAuthOrWorkers && auth?.project === project && workers?.project === project) {
+			const authIndex = rest.indexOf(auth);
+			if (authIndex > 2) {
+				rest.splice(authIndex, 1);
+				rest.splice(2, 0, auth);
+			}
+		}
 		const units = [automatic, move, ...rest];
 		let next = 0;
 		return sorted.map((file) => (file.project === project ? units[next++] : file));
