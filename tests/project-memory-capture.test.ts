@@ -11,16 +11,17 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as capture from "../project-memory/capture.mjs";
 import * as turn from "../project-memory/execute-turn.mjs";
+import { memoryCue, refreshAnchoredMemory } from "../project-memory/graph-cues.mjs";
 import { requestMemory } from "../project-memory/memory-api.mjs";
 import * as preferences from "../project-memory/preferences.mjs";
-import { captureGuard } from "../project-memory/user-target.mjs";
+import { captureGuard, checkoutMemoryHint } from "../project-memory/user-target.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import {
 	readCredentials,
 	saveAuthorizedCredentials,
 	writeCredentials,
 } from "../src/credentials.js";
-import { DEFAULT_SERVER, tokenToCredentials } from "../src/helpers.js";
+import { DEFAULT_SERVER, memoryDigest, tokenToCredentials } from "../src/helpers.js";
 import { updateMemoryHint } from "../src/memory-hint.js";
 import { bindRuntimeSignIn } from "../src/runtime-command.js";
 
@@ -420,6 +421,99 @@ async function refreshMapping(remove = false) {
 	if (remove) expect(updated?.project_memory_capture_session ?? readiness).not.toBe(memorySession);
 	else expect(updated?.project_memory_capture_session).toBe(memorySession);
 }
+
+type Row = { repo: string; revision: string | null };
+function serve(rows: Row[], prefix = 0, firstOnly = false) {
+	const digest = memoryDigest(rows);
+	for (let offset = prefix; offset < rows.length; offset += 200) {
+		const entries = rows.slice(offset, offset + 200);
+		const next = offset + 200 < rows.length ? String(offset + 200) : null;
+		vi.mocked(pharaohFetch).mockResolvedValueOnce(
+			Response.json({
+				project_memory_checked: true,
+				project_memory: rows.slice(0, prefix),
+				project_memory_index: { version: 1, total: rows.length, digest, offset, entries, next },
+			}),
+		);
+		if (firstOnly) break;
+	}
+}
+const applyPages = () => updateMemoryHint(DEFAULT_SERVER, { force: true, path: credentialPath() });
+const filler = (count: number) =>
+	Array.from({ length: count }, (_, i) => ({ repo: `fixture/r${i}`, revision: null }));
+it.each([
+	false,
+	true,
+])("removal hides warm notes after page failure (middle %s)", async (middle) => {
+	const rest = filler(402);
+	const rows = rest.slice() as Row[];
+	rows.splice(middle ? 211 : 402, 0, { repo, revision: head() });
+	serve(rows);
+	const old = await applyPages();
+	const binding = old?.project_memory_session;
+	const stateDirectory = join(home, ".pharaoh", "project-memory-client");
+	fs.mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+	const records = [{ ...recordA, summary, paths: ["src/math.js"], kind: "decision" }];
+	await refreshAnchoredMemory(repo, {
+		binding,
+		directory: stateDirectory,
+		request: async () => ({ records }),
+	});
+	const read = (profile: typeof old) => {
+		const event = { ...edit("src/math.js"), session_id: randomUUID() };
+		const client = "claude-code";
+		const target = { root, repo };
+		return (
+			profile &&
+			checkoutMemoryHint({ repo }, profile, home) &&
+			memoryCue(event, {
+				binding: profile.project_memory_session,
+				client,
+				target,
+				stateDirectory,
+				launch: vi.fn(),
+			})
+		);
+	};
+	expect(JSON.stringify(read(old))).toContain(summary);
+	serve(rest, 0, true);
+	vi.mocked(pharaohFetch).mockResolvedValueOnce(new Response(null, { status: 503 }));
+	const partial = await applyPages();
+	expect(read(partial)).toBeUndefined();
+	expect(partial?.project_memory_session).not.toBe(binding);
+	expect(checkoutMemoryHint({ repo }, readCredentials(credentialPath()), home)).toBeUndefined();
+});
+
+const pageChanges = ["normal", "removed", "prefix", "reordered"];
+it.each(pageChanges)("retries only continuous overflow proof (%s)", async (mode) => {
+	const removed = mode === "removed";
+	const target = { repo, revision: head() };
+	const rest = filler(850);
+	const publish = async (rows: Row[]) => {
+		serve(rows);
+		const saved = await applyPages();
+		expect(saved?.project_memory_index?.count).toBe(rows.length);
+		expect(saved?.project_memory).toEqual([]);
+	};
+	await publish([...rest, target]);
+	const path = queued();
+	const request = vi
+		.fn()
+		.mockRejectedValueOnce(Object.assign(Error("later"), { status: 429, rejected: true }))
+		.mockResolvedValue(candidate(recordA));
+	await capture.sendCapture(path, { credentials, request });
+	const { retryAt } = JSON.parse(fs.readFileSync(path, "utf8"));
+	expect(retryAt).toBeGreaterThan(0);
+	if (removed) await publish(rest);
+	const reordered = [rest[0], ...rest.slice(2).reverse(), target, rest[1]];
+	if (mode === "prefix") serve(reordered, 20, true);
+	if (mode === "reordered") serve([...rest, target], 0, true);
+	await publish(reordered);
+	await capture.sendCapture(path, { credentials, request, now: retryAt });
+	expect(request).toHaveBeenCalledTimes(removed ? 1 : 2);
+	if (!removed) expect(request.mock.calls[1][1]).toEqual(request.mock.calls[0][1]);
+	await expectUndo(...(removed ? [] : [recordA]));
+});
 
 const identities = ["native_feed_generation", "runtime_session", "legacy"];
 const interruptUndo = () =>

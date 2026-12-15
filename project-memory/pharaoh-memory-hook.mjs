@@ -12,6 +12,7 @@ import {
 } from "./local.mjs";
 import {
 	activeMemoryRuntime,
+	checkoutMemoryHint,
 	matchingMemoryHint,
 	projectMemoryCaptureSession,
 	projectMemoryHint,
@@ -114,9 +115,16 @@ try {
 		let eligible;
 		if (completion === "completionBoundary") {
 			const local = checkout(input?.cwd, deadline);
-			if (local && matchingMemoryHint(local, projectMemoryHint(credentials))) eligible = local;
+			if (local && checkoutMemoryHint(local, credentials)) eligible = local;
 		} else {
-			eligible = await resolveMemoryHookTarget(client, input?.cwd, credentials, reminder, deadline);
+			eligible = await resolveMemoryHookTarget(
+				client,
+				input?.cwd,
+				credentials,
+				reminder,
+				deadline,
+				!diagnosticOnly,
+			);
 		}
 		if (!eligible || performance.now() >= deadline) process.exit(0);
 		let reviewRuntime;
@@ -246,7 +254,11 @@ try {
 				const ask = observe(() => proof.recordToolEvent(captureInput, options));
 				if (ask) result = { hookSpecificOutput: { hookEventName: event, additionalContext: ask } };
 			}
-		} else if ((reminder || diagnosticOnly) && choice?.diagnostics === true) {
+		} else if (
+			(reminder || diagnosticOnly) &&
+			choice?.diagnostics === true &&
+			matchingMemoryHint(eligible, projectMemoryHint(credentials))
+		) {
 			const { requestMemoryPolicy } = await import("./memory-api.mjs");
 			const { collectDiagnosticEvent } = await import("./diagnostics-collector.mjs");
 			const policy = await requestMemoryPolicy(eligible.repo, credentials, deadline, client);
@@ -266,6 +278,17 @@ try {
 			if (skipMemoryPrompt(input.prompt)) process.exit(0);
 			// The records that cite a file are fetched ahead of the first edit, for its memory cue.
 			const { primeAnchoredMemory, retrievalLocked } = await import("./graph-cues.mjs");
+			// Readiness may have waited through a sign-out, a replacement or a lost page.
+			if (credentials.project_memory_index) {
+				const current = readPrivateMemoryCredentials();
+				if (
+					current?.project_memory_index?.binding !== credentials.project_memory_index.binding ||
+					!checkoutMemoryHint(eligible, current) ||
+					readHookPreferences()[client]?.memory === false ||
+					!activeMemoryRuntime(client, runtime, undefined, scope)
+				)
+					process.exit(0);
+			}
 			primeAnchoredMemory(eligible.repo, cue);
 			// A plan that keeps memories without giving them back gets no reminder; capture ran above.
 			if (!retrievalLocked(eligible.repo, cue))

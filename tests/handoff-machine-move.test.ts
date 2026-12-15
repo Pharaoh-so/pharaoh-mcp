@@ -6,6 +6,7 @@ import {
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -105,9 +106,9 @@ function invoke(machine: Machine, runner: string, args: object) {
 	);
 }
 
-function chat(machine: Machine, client: Client, session_id: string, authorityDelay = 0) {
+function chat(machine: Machine, client: Client, session_id: string, tier = "premium", delay = 0) {
 	let turn = 0;
-	const event = (hook_event_name: string, fields: object, plan = "premium") => {
+	const event = (hook_event_name: string, fields: object, plan = tier) => {
 		const turnId = `turn-${turn}`;
 		const input = {
 			hook_event_name,
@@ -118,9 +119,9 @@ function chat(machine: Machine, client: Client, session_id: string, authorityDel
 			...fields,
 		};
 		const runner = machine.machine === "source" ? "handoff-machine-runner.mjs" : hookRunner;
-		const args = { input, client, actor: 42, plan, hostedMode: "ready", authorityDelay };
+		const args = { input, client, actor: 42, plan, hostedMode: "ready", authorityDelay: delay };
 		const reply = invoke(machine, runner, args);
-		if (authorityDelay && hook_event_name !== "PreToolUse")
+		if (delay && hook_event_name !== "PreToolUse")
 			expect(reply.authorityRequests).toBeGreaterThanOrEqual(2);
 		return reply.context as string;
 	};
@@ -181,8 +182,11 @@ if (process.platform === "win32") {
 	});
 } else
 	it.each(
-		clients,
-	)("moves a reviewed task between independent clones and resumes its next edit in a fresh %s chat", (client) => {
+		clients.flatMap((client) => ["premium", "trial"].map((plan) => ({ client, plan }))),
+	)("moves a reviewed task between independent clones and resumes its next edit in a fresh $client $plan chat", ({
+		client,
+		plan,
+	}) => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-made-up-move-")));
 		try {
 			const { proxyRoot: proxy } = handoffFixtureAnalyzer();
@@ -336,31 +340,38 @@ if (process.platform === "win32") {
 			expect(copy.result).toEqual({ status: "original-required" });
 			const resume = `Pharaoh handoff resume ${importedPin}`;
 			expect(imported.notices).toContain(resume);
-			const unpinned = chat(destination, client, "made-up-unpinned").command("resume");
-			expect(unpinned).toEqual({
+			const eligible = (session: string, delay = 0) =>
+				chat(destination, client, session, plan, delay);
+			expect(eligible("made-up-unpinned").command("resume")).toEqual({
 				status: "pin_required",
 				pin: importedPin,
-				command: `Pharaoh handoff resume ${importedPin}`,
+				command: resume,
 			});
-			const newer = chat(destination, client, "made-up-postage").command(
-				`checkpoint\n${JSON.stringify(b)}`,
-			);
+			const newer = eligible("made-up-postage").command(`checkpoint\n${JSON.stringify(b)}`);
 			expect(newer.status).toBe("saved");
 			const locked = (pin: string) => ({
 				status: "locked",
 				count: 2,
 				pin,
 				sources: { local: 2, hosted: 2, overlap: 2 },
-				message: `With Pro or an active trial, send Pharaoh handoff resume ${pin} here.`,
+				message: `For Pro, open https://mcp.pharaoh.so/setup with the account that saved the work. With Pro or an active trial, send Pharaoh handoff resume ${pin} here.`,
 			});
-			for (const plan of ["free", "expired-trial"]) {
-				const reader = chat(destination, client, `made-up-${plan}`);
-				expect(reader.command(`resume ${importedPin}`, plan)).toEqual(locked(importedPin));
+			const directory = join(destination.home, ".pharaoh/project-memory-client/handoff-v1");
+			const [file] = readdirSync(directory).filter((name) => name.endsWith(".json"));
+			const importedTask = () =>
+				JSON.parse(readFileSync(join(directory, file), "utf8")).tasks.find(
+					(row: { revisions: { pin: string }[] }) => row.revisions[0].pin === importedPin,
+				);
+			for (const restricted of ["free", "expired-trial"]) {
+				const reader = chat(destination, client, `made-up-${restricted}`, restricted);
+				expect(reader.command(`resume ${importedPin}`)).toEqual(locked(importedPin));
+				expect(importedTask().writer).toBeUndefined();
 			}
 			const summary = chat(destination, client, "made-up-count");
 			expect(summary.command("resume", "free")).toEqual(locked(newer.pin));
 			// At measured network latency the confirmation alone used to overrun the design cue deadline.
-			const receiver = chat(destination, client, "made-up-fresh-parcel", 1_350);
+			const receiver = eligible("made-up-fresh-parcel", 1_350);
+			expect(importedTask().writer).toBeUndefined();
 			const opened = JSON.parse(receiver.prompt(resume));
 			expect(opened).toMatchObject({
 				status: "opened",
@@ -371,6 +382,10 @@ if (process.platform === "win32") {
 				sourceWorkWarning: expect.stringMatching(/inspected files.*other files.*separately/i),
 			});
 			expect(opened.imported).toEqual(approved);
+			expect(importedTask()).toMatchObject({
+				id: opened.taskId,
+				writer: { claimedPin: importedPin },
+			});
 			expect(opened.taskId).not.toBe(newer.taskId);
 			for (const marker of [
 				b.task,
@@ -385,14 +400,20 @@ if (process.platform === "win32") {
 			const refreshed = receiver.editCounter(17, 18);
 			expect(refreshed).toMatchObject({ status: "saved", pin: expect.any(String) });
 			expect(refreshed.pin).not.toBe(importedPin);
-			const inspect = chat(destination, client, "made-up-inspector");
+			const inspect = eligible("made-up-inspector");
 			expect(inspect.command(`resume ${refreshed.pin}`)).toMatchObject({
 				status: "opened",
 				taskId: opened.taskId,
 				imported: approved,
 				pin: refreshed.pin,
 			});
-			expect(inspect.command(`withdraw ${refreshed.pin}`)).toEqual({ status: "retired" });
+			const preview = inspect.command(`withdraw ${refreshed.pin}`);
+			expect(preview.status).toBe("confirm");
+			const [, command] = preview.message.split("\n");
+			expect(command).toMatch(
+				new RegExp(`^Pharaoh handoff withdraw ${refreshed.pin} --upgrade [\\w-]{32}$`),
+			);
+			expect(JSON.parse(inspect.prompt(command))).toEqual({ status: "retired" });
 			expect(inspect.command("resume")).toMatchObject({
 				status: "opened",
 				taskId: newer.taskId,

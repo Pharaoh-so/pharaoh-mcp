@@ -100,6 +100,18 @@ export class HandoffAuthorityRevoked extends PilotError {
 }
 
 type HandoffPacing = { home: string; rateClock?(): number; launchId?: string };
+export class HandoffPublicationDeferred extends Error {}
+
+interface HandoffResumeRecovery {
+	deadline: number;
+	signal: AbortSignal;
+	arm?(): boolean;
+	/** A shared prompt lock already pinned the checkout before this request. */
+	armed?: boolean;
+	refresh(): Promise<boolean>;
+	canDebit(): boolean;
+	optional?: boolean;
+}
 export function handoffWindowDelay(
 	pacing: HandoffPacing,
 	count?: number,
@@ -123,11 +135,13 @@ export function requestHandoffAuthority(
 		home?: string;
 		rateClock?(): number;
 		launchId?: string;
+		recovery?: HandoffResumeRecovery;
 		canSend?(): boolean;
 	},
 ): Promise<HandoffAuthority>;
 
 type HandoffMetadataOptions = {
+	recovery?: HandoffResumeRecovery;
 	home?: string;
 	rateClock?(): number;
 	launchId?: string;

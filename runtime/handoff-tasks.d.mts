@@ -1,4 +1,4 @@
-import type { HandoffScope } from "../project-memory/handoff-store.mjs";
+import type { HandoffScope, NativeHandoffPrompt } from "../project-memory/handoff-store.mjs";
 
 export type HandoffTaskState = "ready" | "later" | "archived" | "finished";
 
@@ -66,6 +66,8 @@ export interface HandoffTaskResult {
 	status: "ok" | "confirm" | "denied" | "stale" | "blocked" | "limit" | "invalid" | "unavailable";
 	message?: string;
 	migrationRequired?: true;
+	/** Internal acknowledgment consumed by the native reply renderer. */
+	continuation?: string;
 	counts?: Record<HandoffTaskState, number>;
 	canOpen?: boolean;
 	tasks?: HandoffTaskSummary[];
@@ -94,5 +96,6 @@ export function runHandoffTasks(
 		access: () => Promise<HandoffCatalogSession>;
 		current?: () => boolean;
 		managerSelection?: boolean;
+		native?: NativeHandoffPrompt;
 	},
 ): Promise<HandoffTaskResult>;

@@ -9,6 +9,27 @@ import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
 import type { Credentials } from "./credentials.js";
 
+/** Limit decoded bytes even for compressed/chunked responses without Content-Length. */
+export async function boundedJson(response: Response, limit: number): Promise<unknown> {
+	const reader = response.body?.getReader();
+	if (!reader) throw new Error("Missing response body.");
+	const chunks: Uint8Array[] = [];
+	let bytes = 0;
+	try {
+		if (Number(response.headers.get("content-length")) > limit)
+			throw new Error("Response too large.");
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+			bytes += value.byteLength;
+			if (bytes > limit) throw new Error("Response too large.");
+			chunks.push(value);
+		}
+	} finally {
+		void reader.cancel().catch(() => undefined);
+	}
+}
+
 /** Response from POST /device. */
 export interface DeviceCodeResponse {
 	device_code: string;
@@ -39,7 +60,10 @@ export interface TokenResponse {
 	github_login?: string;
 	tenant_name?: string;
 	repos?: string[];
+	/** Total before display-only shortening on negotiated device grants. */
+	repo_count?: number;
 	project_memory?: Array<{ repo: string; revision: string | null }>;
+	project_memory_index?: unknown;
 	project_memory_status?: "unavailable";
 	provisional?: boolean;
 	install_url?: string;
@@ -119,7 +143,7 @@ export async function pollOnce(baseUrl: string, deviceCode: string): Promise<Pol
 	try {
 		res = await pharaohFetch(`${baseUrl}/device/token`, {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { "Content-Type": "application/json", "X-Pharaoh-Memory-Index": "1" },
 			body: JSON.stringify({ device_code: deviceCode, grant_type: grantType }),
 			redirect: "error",
 		});
@@ -131,8 +155,15 @@ export async function pollOnce(baseUrl: string, deviceCode: string): Promise<Pol
 	}
 
 	if (res.ok) {
-		const token = (await res.json()) as TokenResponse;
-		return { status: "authorized", token };
+		// Negotiating servers bound the display list independently of the
+		// single-use grant. Leave room for older servers sending the full list.
+		// Additional eligibility pages only travel on the repeatable GET.
+		try {
+			const token = (await boundedJson(res, 8 * 1024 * 1024)) as TokenResponse;
+			return { status: "authorized", token };
+		} catch {
+			return { status: "network_error", error: "Couldn't read the device sign-in response." };
+		}
 	}
 
 	// 5xx is an upstream/transport issue (CDN 503, Render cold-start 502,

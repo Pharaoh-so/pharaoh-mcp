@@ -1,5 +1,6 @@
 /** Project memory runtimes on disk, as an install leaves them, for the checks that compare them. */
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	copyFileSync,
 	cpSync,
@@ -17,7 +18,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import { expect, onTestFinished } from "vitest";
-import { memoryActivePath, memoryClientRoot } from "../../project-memory/client-settings.mjs";
+import {
+	bindMemoryIndex,
+	memoryActivePath,
+	memoryClientRoot,
+	stageMemoryIndex,
+} from "../../project-memory/client-settings.mjs";
 import { memorySettingsPath, setMemoryInstallScope } from "../../project-memory/install-scope.mjs";
 import {
 	localWorktreeBinding,
@@ -28,11 +34,32 @@ import {
 import { syncLocalWorktreeHooks } from "../../runtime/runtime-hooks.mjs";
 import { runtimeScopeArguments } from "../../runtime/runtime-scope.mjs";
 import { configureClients } from "../../src/client-install.js";
+import type { Credentials } from "../../src/credentials.js";
 import { resolveLocalCheckout } from "../../src/local/scope.js";
 import { installedLocalAnalyzer } from "../../src/local/worker-host.js";
 
 /** This package's project-memory files, which the hook compares runtimes against. */
 export const PACKAGE_MEMORY = new URL("../../project-memory/", import.meta.url);
+
+/** A checked sign-in with the checkout at rank 850 and no legacy prefix. */
+export function indexedSignIn(
+	home: string,
+	credentials: Credentials,
+	repo: string,
+	revision: string | null,
+) {
+	const path = join(home, ".pharaoh", "credentials.json");
+	const rows = Array.from({ length: 851 }, (_, i) => ({ repo: `fixture/project-${i}`, revision }));
+	rows[849] = { repo, revision };
+	const profile = {
+		...credentials,
+		project_memory: [],
+		project_memory_session: credentials.project_memory_session ?? randomUUID(),
+		project_memory_checked_at: new Date().toISOString(),
+	};
+	const index = bindMemoryIndex(path, profile, stageMemoryIndex(path, rows));
+	return { ...profile, project_memory_index: index };
+}
 
 /** Stage the workspace dependency as a regular npm installation for the production verifier. */
 export function handoffFixtureAnalyzer() {
@@ -88,7 +115,7 @@ export function handoffHookFixture(home: string) {
 				input: JSON.stringify({ ...event, home, proxyRoot }),
 			}),
 		);
-	return { analyzer, run };
+	return { analyzer, run, proxyRoot, runner, host: join(dist, "local-host.js") };
 }
 
 /** Run Claude's registered command with its real argv, stdin and checkout, in a made-up home. */

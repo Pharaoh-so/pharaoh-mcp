@@ -59,11 +59,13 @@ import { configureClients } from "../src/client-install.js";
 import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
 import * as local from "../src/local/scope.js";
+import { captureLocalSnapshot } from "../src/local/snapshot.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 import {
 	activate,
 	claudeHookFixture,
 	handoffFixtureAnalyzer,
+	indexedSignIn,
 	memoryRuntime,
 } from "./fixtures/memory-runtime.js";
 import { fixtureCredentials } from "./native-feed-test-support.js";
@@ -380,9 +382,15 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		for (const name of ["objects", "refs"]) writeFileSync(join(nested, name), "contents");
 		expect(resolveCheckout(nested)).toEqual(expected);
 	});
+	function verifiedLinkedCheckout(path: string) {
+		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const current = () => local.resolveLocalCheckout(path, reader);
+		const evidence = current();
+		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
+		return { reader, current, evidence, checkout: evidence.checkout };
+	}
 	it("reads the linked index, detached commit and separate main history from bare storage", () => {
 		const { a, cwd, base } = linkedFixture(true);
-		const reader = handoffFixtureAnalyzer().analyzer.reader;
 		const head = commit(a, "linked");
 		const blob = git(a, "rev-parse", "HEAD:sample.ts");
 		const path = "src/lib/pending.ts";
@@ -390,13 +398,8 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		git(a, "add", path);
 		const staged = git(a, "rev-parse", ":" + path);
 		writeFileSync(join(a, path), "saved");
-		const evidence = local.resolveLocalCheckout(cwd, reader);
-		expect(evidence).toMatchObject({
-			kind: "checkout",
-			checkout: { root: a, repoSlug: "example/work" },
-		});
-		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
-		const { checkout } = evidence;
+		const { reader, checkout } = verifiedLinkedCheckout(cwd);
+		expect(checkout).toMatchObject({ root: a, repoSlug: "example/work" });
 		const deadline = performance.now() + 8000;
 		expect(local.readHandoffGitHead(checkout, reader, deadline)).toEqual({
 			branch: null,
@@ -422,15 +425,78 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		expect(inventory?.paths).toContain(path);
 		expect(readFileSync(join(checkout.root, path), "utf8")).toBe("saved");
 	});
+	it("preserves one-hop saved paths, callers and omissions across the entry limit", async () => {
+		const { a, parent } = linkedFixture(true);
+		const { reader, checkout } = verifiedLinkedCheckout(a);
+		const deps = join(a, "node_modules");
+		const ignore = join(a, ".gitignore");
+		const visible = "node_modules/visible.ts";
+		const caller = "export function savedCaller() { return target(); }";
+		writeFileSync(join(a, "sample.ts"), caller);
+		const saved = () => local.listSavedCheckoutPaths(checkout, reader);
+		const direct = () => local.listOneHopCheckoutPaths(checkout, reader);
+		const capture = (inventory?: ReturnType<typeof saved>) =>
+			captureLocalSnapshot(checkout, reader, new AbortController().signal, "one-hop", inventory);
+		async function compare(omitted?: string, installed = false) {
+			const parked = join(home, "installed");
+			if (installed) renameSync(deps, parked);
+			const control = saved();
+			if (!control) throw new Error("Missing saved walk control");
+			const { fingerprint, omittedSources, incomplete } = await capture(control);
+			if (installed) renameSync(parked, deps);
+			expect(direct()).toEqual(control);
+			const snapshot = await capture();
+			expect(snapshot.fingerprint).toBe(fingerprint);
+			expect(snapshot.omittedSources).toEqual(omittedSources);
+			expect(snapshot.incomplete).toBe(incomplete);
+			expect(snapshot.incomplete).toBe(false);
+			expect(snapshot.omittedSources).toEqual(omitted ? [omitted] : undefined);
+			expect(new TextDecoder().decode(snapshot.sources.get("sample.ts"))).toBe(caller);
+		}
+		mkdirSync(deps);
+		writeFileSync(join(a, visible), "target();");
+		const include = "node_modules/*\n!node_modules/visible.ts\n";
+		writeFileSync(ignore, include);
+		await compare(visible);
+		writeFileSync(ignore, "node_modules/\n");
+		git(a, "add", "-f", visible);
+		await compare(visible);
+		renameSync(join(a, visible), join(home, "missing.ts"));
+		await compare();
+		renameSync(join(home, "missing.ts"), join(a, visible));
+		git(a, "rm", "--cached", visible);
+		// Count the directories and .git as well as regular files.
+		const entries = fs.readdirSync(a, { recursive: true }).length;
+		for (let i = entries; i < 25_000; i++) writeFileSync(join(deps, String(i)), "");
+		expect(saved()?.paths).toContain("sample.ts");
+		writeFileSync(join(deps, "extra"), "");
+		expect(saved()).toBeUndefined();
+		git(a, "add", "-f", visible);
+		await expect(capture()).rejects.toThrow("Worktree inventory unavailable");
+		git(a, "rm", "--cached", visible);
+		writeFileSync(ignore, include);
+		expect(direct()).toBeUndefined();
+		writeFileSync(ignore, "node_modules/\n");
+		await compare(undefined, true);
+		writeFileSync(join(a, "pending.ts"), "target();");
+		git(a, "add", "-N", "pending.ts");
+		await compare(undefined, true);
+		git(parent, "worktree", "add", "-q", "--detach", join(a, "nested"));
+		await compare(undefined, true);
+		const blob = git(a, "rev-parse", "HEAD:sample.ts");
+		const hidden = "nested/hidden.ts";
+		git(a, "update-index", "--add", "--cacheinfo", "100644", blob, hidden);
+		await compare(hidden, true);
+		renameSync(join(a, "nested"), join(home, "outside"));
+		symlinkSync(join(home, "outside"), join(a, "nested"));
+		symlinkSync(join(home, "absent"), join(a, "src/.gitignore"));
+		await compare(hidden, true);
+	});
 	it("rechecks bare config, origin, overrides and both reciprocal links before reading", () => {
 		const { a, parent, admin } = linkedFixture(true);
-		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const { reader, current, evidence, checkout } = verifiedLinkedCheckout(a);
 		const head = git(a, "rev-parse", "HEAD");
 		const blob = git(a, "rev-parse", "HEAD:sample.ts");
-		const current = () => local.resolveLocalCheckout(a, reader);
-		const evidence = current();
-		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
-		const { checkout } = evidence;
 		const config = join(parent, "config");
 		const valid = readFileSync(config, "utf8");
 		const withoutBare = valid.replace(/^\s*bare\s*=\s*true\s*$/im, "");
@@ -1499,7 +1565,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 	const marked = (session: string) =>
 		sessionLocalSensitivity(conversationMemoryBinding("claude-code", session), { home });
 
-	const publishes = ["global", "local", "subscribe", "already finished"];
+	const publishes = ["global", "local", "subscribe", "already finished", "indexed"];
 	const skipped = [
 		"declined",
 		"no hint",
@@ -1531,7 +1597,10 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		const publish = () => activate(home, { codex: current }, local);
 		const decline = () => writeHookPreferences({ codex: { memory: false } }, home);
 		const hint = [{ repo: checkout.repoSlug, revision: null }];
-		const signIn = { ...fixtureCredentials(), project_memory: mode === "no hint" ? [] : hint };
+		const signIn =
+			mode === "indexed"
+				? indexedSignIn(home, fixtureCredentials(), checkout.repoSlug, null)
+				: { ...fixtureCredentials(), project_memory: mode === "no hint" ? [] : hint };
 		writeFileSync(join(home, ".pharaoh/credentials.json"), JSON.stringify(signIn));
 		const input = { ...turn, cwd: home, hook_event_name: "UserPromptSubmit", turn_id: "one" };
 		const evidence = { kind: "checkout" as const, checkout: { ...checkout, root: home } };
@@ -1546,6 +1615,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		const root = mode === "other checkout" ? checkout.root : home;
 		const release = mode === "old release" ? "0.3.117" : version;
 		const key = [root, checkout.repoSlug, release, signIn.access_token, signIn.project_memory];
+		if ("project_memory_index" in signIn) key.push(signIn.project_memory_index.generation);
 		const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
 		const prefix = join(memoryClientRoot(home), `repair-${digest}`);
 		const signal = `${prefix}.json`;

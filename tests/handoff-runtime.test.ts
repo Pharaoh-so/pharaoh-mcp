@@ -47,6 +47,7 @@ import {
 import { runHandoffMove } from "../runtime/handoff-move.mjs";
 import { createHandoffMoveAccess } from "../runtime/handoff-move-command.mjs";
 import { pendingHandoffTurn } from "../runtime/handoff-pending.mjs";
+import * as handoffTasks from "../runtime/handoff-tasks.mjs";
 import { readProjectEditProof } from "../src/handoff-project-edits.js";
 import { captureHandoffEvidence, type HandoffEvidence } from "../src/local/handoff-evidence.js";
 import { resolveLocalCheckout } from "../src/local/scope.js";
@@ -213,7 +214,7 @@ it("stops a busy draft at expiry or revocation", async () => {
 	expect(drafts()).toEqual([]);
 });
 
-function guardFixture() {
+function guardFixture(server = origin) {
 	const home = temporaryHome();
 	const requests = vi.fn(
 		async (): Promise<Parameters<typeof handoffMoveConsent>[0]["authority"]> => authority,
@@ -226,7 +227,7 @@ function guardFixture() {
 		inode: "2",
 	};
 	const entry = "fixture-launcher";
-	const move = { ...registration, home, entry, checkout };
+	const move = { ...registration, origin: server, home, entry, checkout };
 	const baseline = {
 		head: "a".repeat(40),
 		branch: "main",
@@ -245,10 +246,11 @@ function guardFixture() {
 		...move,
 		binding,
 		protect,
+		configuredServer: server,
 		credentials: {
 			access_token: "fixture-access",
 			expires_at: new Date(Date.now() + 60_000).toISOString(),
-			sse_url: origin,
+			sse_url: server,
 		},
 		deadline: performance.now() + 15_000,
 		turnRef: "fixture-turn",
@@ -277,10 +279,10 @@ function guardFixture() {
 			},
 		},
 	} satisfies Parameters<typeof runHandoff>[1];
-	const prompt = async (command: string) => {
+	const prompt = async (command: string, turnRef = options.turnRef) => {
 		const response = await runHandoff(
 			{ hook_event_name: "UserPromptSubmit", prompt: `Pharaoh handoff ${command}` },
-			options,
+			{ ...options, directPrompt: true, turnRef },
 		);
 		assert.isDefined(response, "Expected native output for the Handoff command");
 		return response;
@@ -288,7 +290,7 @@ function guardFixture() {
 	const root = memoryClientRoot(home);
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
-	const installation = digest(["handoff-v1", entry, origin, move.scope]);
+	const installation = digest(["handoff-v1", entry, server, move.scope]);
 	const path = join(root, `handoff-choice-${digest([installation, checkout.worktreeId])}.json`);
 	const turn = (sessionRef: string, automaticPrompt: string, budget = 2500) =>
 		runHandoff(
@@ -819,6 +821,158 @@ const denied = guidance(/check.*account.*access/i);
 const revoked = guidance(/revoked.*access/i, "revoked");
 
 const clients = ["claude-code", "codex"];
+const proSetup = "For Pro, open https://mcp.pharaoh.so/setup with the account that saved the work.";
+const migration = {
+	migrationRequired: true,
+	message:
+		"Update every client before saving or organizing tasks. Older versions cannot read the new format.",
+} as const;
+const emptyCounts = { ready: 0, later: 0, archived: 0, finished: 0 };
+const upgradeNotice =
+	"Older clients won’t be able to read saved tasks on this device after this change. Update those clients first. To continue, send this command.";
+
+function copyUpgrade(reply: { status: string; message: string }) {
+	expect(reply.status).toBe("confirm");
+	const [notice, command] = reply.message.split("\n").slice(-2);
+	expect(notice).toBe(upgradeNotice);
+	expect(command).toMatch(/^Pharaoh handoff /);
+	return command.slice("Pharaoh handoff ".length);
+}
+
+const actions = [
+	"archive",
+	"restore",
+	"pin",
+	"unpin",
+	"snooze",
+	"delete",
+	"purge",
+	"done",
+	"withdraw",
+];
+nativeTest.each(clients.flatMap((client) => actions.map((action) => ({ client, action }))))(
+	"requires a separate $client submission to migrate on $action",
+	({ client, action }) => {
+		const home = temporaryHome();
+		const { prompt, command } = nativeFixture(home);
+		const { pin } = command("owner", checkpoint, "premium", 42, client);
+		const dir = join(memoryClientRoot(home), "handoff-v1");
+		const [file] = readdirSync(dir).filter((file) => file.endsWith(".json"));
+		const path = join(dir, file);
+		const catalog = () => readFileSync(path, "utf8");
+		if (action === "restore") {
+			const old = JSON.parse(catalog());
+			old.tasks[0].progressAt = Date.now() - 15 * 86400000;
+			writeFileSync(path, JSON.stringify(old));
+		}
+		const deleting = action === "delete" || action === "purge";
+		const plan = deleting ? "free" : "premium";
+		const { version } = command("owner", "tasks list", plan, 42, client);
+		const submit = (body: string, count: number) => {
+			const reply = prompt("owner", "Pharaoh handoff " + body, plan, 42, client);
+			expect(reply.authorityRequests).toBe(count);
+			return JSON.parse(reply.context);
+		};
+		const close = action === "done" || action === "withdraw";
+		const verb = action === "snooze" ? "snooze --until " + (Date.now() + 86400000) : action;
+		const args = action === "purge" ? "delete --purge" : verb;
+		const pins = action === "purge" ? "" : " -- " + pin;
+		const body = close ? action + " " + pin : `tasks ${args} --version ${version}${pins}`;
+		const before = catalog();
+		const preview = submit(body, 2);
+		const next = copyUpgrade(preview);
+		const start = close
+			? body + " --upgrade "
+			: `tasks ${args} --version ` + (deleting ? version + " --confirm " : "");
+		expect(next).toMatch(new RegExp(`^${start}[\\w-]{32}${close ? "" : pins}$`));
+		if (deleting)
+			expect(preview.message.split("\n")[0]).toBe(
+				"Delete 1 saved task from this checkout and branch? Files and commits stay in place.",
+			);
+		expect(catalog()).toBe(before);
+		expect(submit(next, close ? 2 : 3).status).toBe(
+			action === "done" ? "finished" : close ? "retired" : "ok",
+		);
+		expect(JSON.parse(catalog()).version).toBe(3);
+		expect(submit(next, 2).status).toBe("stale");
+	},
+	20_000,
+);
+
+const listCases = clients.flatMap((client) =>
+	["free", "expired-trial", "ready"].map((scenario) => [client, scenario]),
+);
+nativeTest.each(listCases)(
+	"shows only the next available step on restricted %s task lists (%s)",
+	(client, scenario) => {
+		const { command, prompt } = nativeFixture(temporaryHome());
+		const read = (body: string, plan = "premium", session = "made-up") =>
+			command(session, body, plan, 42, client);
+		const readyCounts = { ...emptyCounts, ready: 1 };
+		const save = () => {
+			const { pin } = read(checkpoint);
+			expect(pin).toMatch(/^[\w-]{32}$/);
+			return pin;
+		};
+		if (scenario === "ready") {
+			const pin = save();
+			const ready = { status: "ok", counts: readyCounts, version: expect.any(String) };
+			const tasks = [expect.objectContaining({ pin })];
+			const filtered = read("tasks list --state ready", "free");
+			expect(filtered).toEqual({ ...ready, canOpen: false, ...migration });
+			const spaced = prompt("made-up", "  pHaRaOh HANDOFF TASKS   list  ", "free", 42, client);
+			expect(JSON.parse(spaced.context)).toEqual(read("tasks", "free"));
+			if (client === "codex") {
+				const discovery = prompt("made-up", "Show my saved tasks from Codex", "free", 42, client);
+				expect(JSON.parse(discovery.context)).toEqual(filtered);
+			}
+			for (const plan of ["trial", "premium"]) {
+				const page = read("tasks", plan);
+				expect(page).toEqual({ ...ready, canOpen: true, tasks });
+				expect(read("tasks list", plan)).toEqual(page);
+				const warned = { ...page, ...migration };
+				expect(read("tasks list --state ready", plan)).toEqual(warned);
+				expect(read(`tasks list --version ${page.version}`, plan)).toEqual(warned);
+			}
+			return;
+		}
+		const ready = `${proSetup} With Pro or an active trial, send Pharaoh handoff resume here.`;
+		const setup = "Open https://mcp.pharaoh.so/setup for Pro.";
+		const lists = (counts: typeof emptyCounts, message?: string) => {
+			const page = read("tasks", scenario);
+			expect(page).toEqual({
+				status: "ok",
+				canOpen: false,
+				version: expect.stringMatching(/^[\w-]{32}$/),
+				counts,
+				...(message && { message }),
+			});
+			expect(read("tasks list", scenario)).toEqual(page);
+		};
+		lists(emptyCounts);
+		const pin = save();
+		lists(readyCounts, ready);
+		const change = (action: string) => {
+			const version = read("tasks").version;
+			const result = read(`tasks ${action} --version ${version} -- ${pin}`);
+			expect(action.startsWith("snooze") ? read(copyUpgrade(result)) : result).toMatchObject({
+				status: "ok",
+				message: "Updated the selected tasks.",
+			});
+		};
+		change(`snooze --until ${Date.now() + 86_400_000}`);
+		lists({ ...emptyCounts, later: 1 }, setup);
+		change("archive");
+		lists({ ...emptyCounts, archived: 1 }, setup);
+		change("restore");
+		expect(read(`done ${pin}`)).toEqual({ status: "finished" });
+		lists({ ...emptyCounts, finished: 1 }, setup);
+		expect(read(checkpoint, "trial", "second-task").status).toBe("saved");
+		lists({ ...readyCounts, finished: 1 }, ready);
+	},
+	30_000,
+);
+
 const advice = /Handoff.*didn.t save.*restate.*verified edit/i;
 nativeTest.each(clients)(
 	"delivers %s command and consent replies",
@@ -854,7 +1008,11 @@ nativeTest.each(clients)(
 		expect(files.some((n) => n.startsWith("handoff-turn-"))).toBe(false);
 		const invalid = /checkpoint.*task ID.*first line.*nextAction.*selector/i;
 		expect(read("checkpoint\nprivate-input")).toEqual(guidance(invalid, "invalid_checkpoint"));
-		const missing = guidance(/pin.*Pharaoh handoff resume/i, "missing");
+		const missing = {
+			status: "missing",
+			message:
+				"Check the pin from the original checkout. There, send Pharaoh handoff resume followed by a space and the saved pin.",
+		};
 		expect(read(`resume ${wrong}`)).toEqual({ ...missing, count: 0 });
 		const { pin, taskId } = read(checkpoint, "trial");
 		expect(pin).toMatch(/^[\w-]{32}$/);
@@ -867,7 +1025,7 @@ nativeTest.each(clients)(
 		const revised = read(`${update}\n${JSON.stringify(corrected)}`);
 		expect(revised).toMatchObject({ status: "saved", taskId });
 		expect(read(`resume ${revised.pin}`)).toMatchObject({ status: "opened", taskId, ...corrected });
-		for (const plan of ["free", "trial", "premium"])
+		for (const plan of ["free", "expired-trial", "trial", "premium"])
 			expect(read(`resume ${wrong}`, plan)).toEqual({ ...missing, count: 1 });
 		expect(read(`resume ${pin}`)).toMatchObject({ status: "opened", pin, ...task });
 		advanceAccessEpoch();
@@ -976,7 +1134,7 @@ async function recoveryFixture(kind: "clean" | "local" | "import") {
 	const { pin, taskId } = seed;
 	const body = `resume ${pin}`;
 	const plan = kind === "import" ? "trial" : "premium";
-	expect(command("stopped", body, plan)).toMatchObject({ status: "opened", pin });
+	expect(command("stopped", body, plan)).toMatchObject({ status: "opened", pin, taskId });
 	const actor = { ...authority, canOpen: !sibling };
 	const requests: object[] = [];
 
@@ -1031,7 +1189,21 @@ nativeTest.each(["tracked edit", "branch switch", "HEAD race"])(
 			expect(receipt.status).not.toBe("opened");
 			expect(open(result.pin)).toEqual(next);
 		} else {
-			expect(command("bare", "resume", "premium").status).not.toBe("opened");
+			for (const client of clients) {
+				for (const plan of ["trial", "premium"]) {
+					expect(command("bare", "resume", plan, 42, client)).toEqual({
+						status: "pin_required",
+						pin: result.pin,
+						command: `Pharaoh handoff ${resume}`,
+					});
+					expect(command("bare", resume, plan, 42, client, true)).toMatchObject({
+						status: "opened",
+						pin: result.pin,
+						readOnly: true,
+						evidence: { scope: "local", head },
+					});
+				}
+			}
 			expect(command("new-chat", resume, "premium").status).toBe("opened");
 		}
 	},
@@ -1144,10 +1316,10 @@ nativeTest(
 			});
 			expect(result).not.toContain(salt);
 			expect(result).not.toContain(task.task);
-			if (client === "codex")
-				expect(command("new-codex", `done ${selected.pin}`)).toEqual({
-					status: "finished",
-				});
+			if (client === "codex") {
+				const done = command("new-codex", `done ${selected.pin}`);
+				expect(command("new-codex", copyUpgrade(done))).toEqual({ status: "finished" });
+			}
 		}
 		const headB = commitCaller();
 		const resumed = command("new-claude-code", `resume ${moved.pin}`, "premium", 42, "claude-code");
@@ -1247,7 +1419,7 @@ nativeTest(
 				status: "locked",
 				count: 1,
 				pin: refreshed.pin,
-				message: `With Pro or an active trial, send Pharaoh handoff resume ${refreshed.pin} here.`,
+				message: `${proSetup} With Pro or an active trial, send Pharaoh handoff resume ${refreshed.pin} here.`,
 			});
 		expect(command("refused", "resume", "revoked")).toEqual(denied);
 		expect(command("refused", "resume", "premium", 43)).toEqual(retry);
@@ -1262,7 +1434,8 @@ nativeTest(
 			if (mode === "new-head-after-analysis") {
 				const rival = command("locked", "resume");
 				expect(rival.pin).not.toBe(refreshed.pin);
-				expect(command("locked", `withdraw ${rival.pin}`)).toEqual({ status: "retired" });
+				const withdraw = command("locked", `withdraw ${rival.pin}`);
+				expect(command("locked", copyUpgrade(withdraw))).toEqual({ status: "retired" });
 			}
 			expect(JSON.parse(refusal.context), mode).toEqual(retry);
 		}
@@ -1861,7 +2034,7 @@ it("guards task disclosure and destructive confirmation across entitlement and c
 	await prompt("off");
 	await prompt("setup");
 	await prompt("consent");
-	const reply = await prompt(remove + " --confirm " + preview.confirmation + " -- " + task.pin);
+	const reply = await prompt(copyUpgrade(preview), randomUUID());
 	expect(JSON.parse(reply).status).toBe("stale");
 	expect(readFileSync(catalog, "utf8")).toBe(initial);
 });
@@ -1902,8 +2075,8 @@ it("uses an explicit checkpoint after the previous automatic grant expires", asy
 	}
 });
 
-async function savedCatalogFixture() {
-	const fixture = guardFixture();
+async function savedCatalogFixture(server = origin) {
+	const fixture = guardFixture(server);
 	const { prompt, turn, options, edit } = fixture;
 	await turn(options.binding.sessionRef, fixtureObjective);
 	const save = async (file: string) => {
@@ -1913,16 +2086,38 @@ async function savedCatalogFixture() {
 		expect(task.status).toBe("saved");
 		return task.pin as string;
 	};
-	const ask = async (command: string) => JSON.parse(await prompt(command));
+	const ask = async (command: string) => JSON.parse(await prompt(command, randomUUID()));
 	return { ...fixture, save, ask, pin: await save("parcel.ts") };
 }
+
+it("omits only the exact migration pair from successful plain native lists", async () => {
+	const { ask } = await savedCatalogFixture();
+	const page = { status: "ok", canOpen: false, counts: { ...emptyCounts, ready: 1 } } as const;
+	const run = vi.spyOn(handoffTasks, "runHandoffTasks");
+	try {
+		for (const result of [
+			{ ...page, ...migration, status: "unavailable" },
+			{ ...page, ...migration, message: "Another compatibility warning." },
+			{ ...page, message: migration.message },
+		] as const) {
+			run.mockResolvedValueOnce(result);
+			expect(await ask("tasks")).toEqual(result);
+		}
+		const readable = { ...page, canOpen: true, nextCursor: "c".repeat(32), tasks: [] };
+		run.mockResolvedValueOnce({ ...readable, ...migration });
+		expect(await ask("tasks list")).toEqual(readable);
+		expect(run).toHaveBeenCalledTimes(4);
+	} finally {
+		run.mockRestore();
+	}
+});
 
 it("makes archived withdrawal irreversible through the native prompt", async () => {
 	const { ask, save, pin: prior, catalog } = await savedCatalogFixture();
 	const pin = await save("shipment.ts");
 	const change = async (action: string) =>
 		ask(`tasks ${action} --version ${(await ask("tasks")).version} -- ${pin}`);
-	expect((await change("archive")).counts.archived).toBe(1);
+	expect((await ask(copyUpgrade(await change("archive")))).counts.archived).toBe(1);
 	expect((await ask("withdraw " + prior)).status).toBe("stale");
 	expect((await ask("withdraw " + catalog().tasks[0].id)).status).toBe("retired");
 	expect((await change("restore")).status).toBe("stale");
@@ -1940,11 +2135,13 @@ it("follows a provider-bound cursor through the native task prompt", async () =>
 		if (i % 12 !== 0) continue;
 		const { version, tasks } = await ask("tasks list --state ready");
 		const pins = tasks.map((task: { pin: string }) => task.pin).join(" ");
-		expect((await ask(`tasks archive --version ${version} -- ${pins}`)).status).toBe("ok");
+		const result = await ask(`tasks archive --version ${version} -- ${pins}`);
+		expect((i === 12 ? await ask(copyUpgrade(result)) : result).status).toBe("ok");
 	}
 	const list = "tasks list --sourceClient codex --state archived";
 	const { version, nextCursor, tasks } = await ask(list);
 	expect(tasks).toHaveLength(48);
+	for (const plain of ["tasks", "tasks list"]) expect((await ask(plain)).nextCursor).toBeDefined();
 	const page = `--version ${version} --cursor ${nextCursor}`;
 	expect((await ask(`tasks list --state archived ${page}`)).status).toBe("stale");
 	const next = await ask(`${list} ${page}`);
@@ -1952,8 +2149,20 @@ it("follows a provider-bound cursor through the native task prompt", async () =>
 	expect(next.nextCursor).toBeUndefined();
 });
 
-it("counts other checkouts when the only local task is snoozed", async () => {
-	const { ask, options, move, pin } = await savedCatalogFixture();
+it.each([
+	origin,
+	"http://127.0.0.1:4317",
+	"https://localhost:4317",
+	"http://[::1]:4317",
+])("counts other checkouts when the only local task is snoozed on %s", async (server) => {
+	const { ask, options, move, pin, requests } = await savedCatalogFixture(server);
+	const prefix =
+		proSetup.replace(origin, server) + " With Pro or an active trial, send Pharaoh handoff resume";
+	const restricted = { ...authority, canOpen: false };
+	requests.mockResolvedValue(restricted);
+	expect((await ask("tasks")).message).toBe(prefix + " here.");
+	expect((await ask("resume " + pin)).message).toBe(prefix + " " + pin + " here.");
+	requests.mockResolvedValue(authority);
 	const access = await handoffMoveConsent(move);
 	assert.isDefined(access);
 	const { taskScope } = access;
@@ -1971,7 +2180,7 @@ it("counts other checkouts when the only local task is snoozed", async () => {
 		tasks: [{ taskId }],
 	} = await ask("tasks");
 	const snooze = `tasks snooze --version ${version} --until ${Date.now() + 86400000} -- ${pin}`;
-	expect((await ask(snooze)).counts.later).toBe(1);
+	expect((await ask(copyUpgrade(await ask(snooze)))).counts.later).toBe(1);
 	const ids = new Set(
 		[taskScope, other].flatMap((scope) => handoffManifest(scope, { home })?.taskIds ?? []),
 	);
@@ -1991,6 +2200,22 @@ it("counts other checkouts when the only local task is snoozed", async () => {
 	});
 	expect(reply.message).toContain("original checkout");
 	expect(count.mock.calls[0][2]).toEqual([taskId]);
+	requests.mockResolvedValue(restricted);
+	expect((await ask("tasks list")).message).toBe(`Open ${server}/setup for Pro.`);
+	expect((await ask("resume")).message).toBe(
+		prefix + " in the original checkout where you saved the task.",
+	);
+	requests.mockClear();
+	for (const url of [
+		"",
+		"https://localhost.invalid",
+		server.replace("://", "://fake@"),
+		server + ":999",
+	]) {
+		options.credentials.sse_url = url;
+		expect(await ask("tasks")).toEqual(retry);
+	}
+	expect(requests).not.toHaveBeenCalled();
 });
 
 it("keeps native manager status passive and rejects an unbound dispatch request", async () => {

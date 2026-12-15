@@ -29,6 +29,8 @@ interface LocalWorktreeHookOptions {
 	onReset?(nativeSession: string, epoch: string): void;
 	/** Recheck this exact prompt epoch before sharing optional project history. */
 	onPrompt?(current: () => boolean): void;
+	/** Retry only an unentered grant write, still fenced by its original turn. */
+	onGrantBusy?(checkout: VerifiedCheckout, retry: () => true | null | undefined): void;
 	/** Negotiated native client family. */
 	client: "claude-code" | "codex";
 	/** Verified launch scope. Omitted for legacy Global callers. */

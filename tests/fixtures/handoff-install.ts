@@ -42,7 +42,7 @@ export function installHandoffFixture(home: string, machine?: "source" | "destin
 
 /** Same made-up repo for a first edit in a linked tree or a later edit in the main checkout. */
 export function checkoutFixture(home: string, mode: "linked" | "caller", turnSpacingMs = 0) {
-	const { analyzer, run } = handoffHookFixture(home);
+	const { run, ...host } = handoffHookFixture(home);
 	const launcher = installHandoffFixture(home);
 	const sibling = join(home, "checkout");
 	const cwd = mode === "linked" ? join(home, "linked") : sibling;
@@ -81,5 +81,5 @@ export function checkoutFixture(home: string, mode: "linked" | "caller", turnSpa
 		}
 		return run({ ...defaults, ...options, rateOffset, input: { cwd, ...input } });
 	};
-	return { analyzer, launcher, sibling, cwd, git, write, headA, send, rateClock, nextTurn };
+	return { ...host, launcher, sibling, cwd, git, write, headA, send, rateClock, nextTurn };
 }

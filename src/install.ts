@@ -51,8 +51,8 @@ import {
 	bootstrapLegacyFeedSignIn,
 	type Credentials,
 	mappedRepoCount,
+	publishAuthorizedCredentials,
 	readCredentialSnapshot,
-	saveAuthorizedCredentials,
 } from "./credentials.js";
 import {
 	abortOnEnter,
@@ -620,9 +620,8 @@ export async function authenticateInstall(
 	});
 	if (runtimeApprovals.length) credentials.runtime_session = randomUUID();
 	// A device ticket stays in this process. Only the ordinary OAuth record goes to disk.
-	await saveAuthorizedCredentials(credentials);
 	return {
-		credentials,
+		credentials: await publishAuthorizedCredentials(credentials),
 		runtimeApprovals,
 		provisionalAction: token.provisional
 			? `Pharaoh: install the GitHub App to map your repos: ${token.install_url ?? ""}`

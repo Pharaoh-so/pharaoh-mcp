@@ -53,6 +53,42 @@ const SCHEMA_VERSION = 2;
 // The runtime, memory and feed hooks reject larger files.
 export const CREDENTIALS_READ_LIMIT = 65_536;
 
+export type MemoryRow = { repo: string; revision: string | null };
+export type MemoryCatalog = {
+	version: 1;
+	total: number;
+	digest: string;
+	prefix?: number;
+	next?: string;
+};
+type MemoryIndex = { generation: string; root: string; count: number; binding: string };
+// The package and immutable hooks both ship this dependency-free leaf.
+export const {
+	stageMemoryIndex,
+	bindMemoryIndex,
+	memoryIndexBound,
+	cleanMemoryIndexes,
+	purgeMemoryIndexes,
+	cleanupStagedMemoryIndex,
+	firstMemoryIndexHint,
+	lookupMemoryIndex,
+	readMemoryIndex,
+	memoryIndexDamaged,
+	memoryRepairPath,
+}: {
+	stageMemoryIndex: (path: string, rows: MemoryRow[]) => MemoryIndex;
+	bindMemoryIndex: (path: string, creds: Credentials, index: MemoryIndex) => MemoryIndex;
+	memoryIndexBound: (path: string, creds: Credentials) => boolean;
+	cleanMemoryIndexes: (path: string, keep?: string) => void;
+	purgeMemoryIndexes: (path: string) => void;
+	cleanupStagedMemoryIndex: (path: string, generation: string) => void;
+	firstMemoryIndexHint: (path: string, creds: Credentials) => MemoryRow | undefined;
+	lookupMemoryIndex: (path: string, creds: Credentials, repo: string) => MemoryRow | undefined;
+	readMemoryIndex: (path: string, creds: Credentials) => MemoryRow[] | undefined;
+	memoryIndexDamaged: (path: string, creds: Credentials) => boolean;
+	memoryRepairPath: (path: string, generation?: string) => string;
+} = await import(new URL("client-settings.mjs", MEMORY_API).href);
+
 /** Stored credential shape. */
 export interface Credentials {
 	/** Only set on the separate origin-bound design credential. */
@@ -74,7 +110,11 @@ export interface Credentials {
 	/** Full mapped count when the display list on disk is shortened. */
 	repo_count?: number;
 	/** Device sign-in hint only; the server authorizes every memory operation. */
-	project_memory?: Array<{ repo: string; revision: string | null }>;
+	project_memory?: MemoryRow[];
+	project_memory_catalog?: MemoryCatalog;
+	/** Local references only. Device responses never supply a path or generation. */
+	project_memory_index?: MemoryIndex;
+	project_memory_pending?: MemoryIndex;
 	project_memory_status?: "unavailable";
 	/** Local readiness binding, stable only across refreshes of this sign-in. */
 	project_memory_session?: string;
@@ -134,9 +174,15 @@ export function preserveUndoIdentity(creds: Credentials): void {
 }
 
 /** Keep the sign-in intact. Only local hints and their bindings can be shortened or retired. */
-function serializeCredentials(creds: Credentials, retained: number): [Credentials, string] {
+function serializeCredentials(
+	creds: Credentials,
+	retained: number,
+	indexed = false,
+): [Credentials, string] {
 	const original = JSON.stringify(creds, null, "\t");
 	if (Buffer.byteLength(original) <= CREDENTIALS_READ_LIMIT) return [creds, original];
+	const minimal = JSON.stringify(creds);
+	if (Buffer.byteLength(minimal) <= CREDENTIALS_READ_LIMIT) return [creds, minimal];
 
 	// Prefer the memory hint to display names. Partial hint refreshes can also
 	// accumulate more entries than an ordinary sign-in would return.
@@ -169,6 +215,7 @@ function serializeCredentials(creds: Credentials, retained: number): [Credential
 			// Never let adding it back revive proof from before that gap.
 			const count = saved.project_memory?.length ?? 0;
 			if (
+				!indexed &&
 				(count < retained || (count === 0 && creds.project_memory?.length)) &&
 				(saved.project_memory_session || saved.project_memory_capture_session)
 			) {
@@ -182,6 +229,69 @@ function serializeCredentials(creds: Credentials, retained: number): [Credential
 		stored[key] = [];
 	}
 	throw new Error("Sign-in data exceeds the credentials file size limit.");
+}
+
+/** A failed optional write must never cost a user a consumed device grant or token rotation. */
+function inlineFallback(creds: Credentials): Credentials {
+	const copy = { ...creds };
+	delete copy.project_memory_catalog;
+	delete copy.project_memory_pending;
+	delete copy.project_memory_checked_at;
+	if (copy.project_memory_index) {
+		preserveUndoIdentity(copy);
+		delete copy.project_memory_index;
+		delete copy.project_memory_capture_session;
+		if (copy.project_memory?.length) copy.project_memory_session = randomUUID();
+		else delete copy.project_memory_session;
+	}
+	return copy;
+}
+
+/** Call before taking the publication lock. The generation isn't discoverable until rename. */
+export function stageCoverage(
+	creds: Credentials,
+	path: string,
+	rows: MemoryRow[],
+	pending = false,
+): boolean {
+	let staged: MemoryIndex | undefined;
+	try {
+		staged = stageMemoryIndex(path, rows);
+		const index = bindMemoryIndex(path, creds, staged);
+		if (pending) creds.project_memory_pending = index;
+		else creds.project_memory_index = index;
+		return true;
+	} catch {
+		if (staged) cleanupStagedMemoryIndex(path, staged.generation);
+		return false;
+	}
+}
+
+function serializeProfile(
+	creds: Credentials,
+	path: string,
+	retained: number,
+): [Credentials, string] {
+	const { project_memory_index: index, project_memory_pending: pending } = creds;
+	if (!index && !pending && !creds.project_memory_catalog)
+		return serializeCredentials(creds, retained);
+	try {
+		if (
+			(index && !memoryIndexBound(path, creds)) ||
+			(pending && !memoryIndexBound(path, { ...creds, project_memory_index: pending }))
+		)
+			throw new Error("Stale memory reference.");
+		const [saved, raw] = serializeCredentials(creds, retained, !!index);
+		if (saved.project_memory?.length === creds.project_memory?.length) return [saved, raw];
+		if (index) {
+			saved.project_memory_index = bindMemoryIndex(path, saved, index);
+			if (pending) saved.project_memory_pending = bindMemoryIndex(path, saved, pending);
+			return [saved, JSON.stringify(saved)];
+		}
+	} catch {
+		// Retry without the optional metadata under the same byte ceiling.
+	}
+	return serializeCredentials(inlineFallback(creds), retained);
 }
 
 /** Read valid v2 credentials, returning null for absent, malformed or old records. */
@@ -223,16 +333,18 @@ export function writeCredentials(
 	path = CREDENTIALS_PATH,
 	beforeReplace?: () => boolean,
 	retained = creds.project_memory?.length ?? 0,
+	verify?: () => boolean,
 ): Credentials {
 	const recheck = prepareCredentialWrite(path, !!beforeReplace);
-	const [saved, contents] = serializeCredentials(creds, retained);
+	const [saved, contents] = serializeProfile(creds, path, retained);
 	const tmp = `${path}.${randomUUID()}.tmp`;
 	try {
 		writeFileSync(tmp, contents, { mode: 0o600, flag: "wx" });
 		// Optional hints must not perform a repair that startup declined or could not finish.
 		if (recheck() && !beforeReplace && lstatSync(path).size > CREDENTIALS_READ_LIMIT)
 			throw new Error("Saved sign-in still needs verification.");
-		if (beforeReplace && !beforeReplace()) throw new Error("Saved sign-in changed during setup.");
+		if ((beforeReplace && !beforeReplace()) || (verify && !verify()))
+			throw new Error("Saved sign-in changed during setup.");
 		renameSync(tmp, path);
 	} catch (err) {
 		rmSync(tmp, { force: true });
@@ -245,38 +357,74 @@ export function writeCredentials(
 // Sign-in and renewal return their own copies. Hooks compare the hint and
 // readiness UUID to disk, while callers still need their full display list.
 function syncMemoryTrim(creds: Credentials, saved: Credentials): void {
-	if (saved.project_memory_undo_session)
-		creds.project_memory_undo_session = saved.project_memory_undo_session;
-	if (saved.project_memory?.length !== creds.project_memory?.length) {
-		creds.project_memory = saved.project_memory;
-		creds.project_memory_session = saved.project_memory_session;
-		if (!Object.hasOwn(saved, "project_memory_capture_session"))
-			delete creds.project_memory_capture_session;
+	if (creds === saved) return;
+	for (const key of [
+		"native_feed_generation",
+		"project_memory_signed_in_at",
+		"project_memory",
+		"project_memory_session",
+		"project_memory_capture_session",
+		"project_memory_undo_session",
+		"project_memory_index",
+		"project_memory_catalog",
+		"project_memory_pending",
+		"project_memory_checked_at",
+	] as const) {
+		if (saved[key] === undefined) delete creds[key];
+		else Object.assign(creds, { [key]: saved[key] });
 	}
 }
 
-/** Publish a newly authorized sign-in without racing a refresh from the previous one. */
+/** Preserve the write-only API. An older caller may reuse its grant in another profile.
+ * Report a shortened hint, but never attach a local sign-in identity to the input.
+ */
 export async function saveAuthorizedCredentials(
 	credentials: Credentials,
 	path = CREDENTIALS_PATH,
 ): Promise<void> {
-	const release = await acquireCredentialsLock(path);
+	const saved = await publishAuthorizedCredentials(credentials, path);
+	if (credentials.project_memory?.length !== saved.project_memory?.length) {
+		credentials.project_memory = saved.project_memory;
+		credentials.project_memory_session = saved.project_memory_session;
+		if (!saved.project_memory_capture_session) delete credentials.project_memory_capture_session;
+	}
+}
+
+/** Return the committed sign-in to the installer or gateway without rereading a racing writer. */
+export async function publishAuthorizedCredentials(
+	credentials: Credentials,
+	path = CREDENTIALS_PATH,
+): Promise<Credentials> {
+	const generation = randomUUID();
+	const fresh: Credentials = {
+		...credentials,
+		native_feed_generation: generation,
+		project_memory_undo_session: undefined,
+		project_memory_signed_in_at: Date.now(),
+	};
+	delete fresh.project_memory_pending;
+	delete fresh.project_memory_index;
+	if (
+		fresh.project_memory_catalog &&
+		fresh.project_memory?.length &&
+		Buffer.byteLength(JSON.stringify(fresh)) > CREDENTIALS_READ_LIMIT
+	) {
+		prepareCredentialWrite(path, false);
+		stageCoverage(fresh, path, fresh.project_memory);
+	}
+	const staged = fresh.project_memory_index as MemoryIndex | undefined;
+	let release: Awaited<ReturnType<typeof acquireCredentialsLock>> | undefined;
 	try {
+		release = await acquireCredentialsLock(path);
 		// The credential write fences old feed state even when optional marker IO fails.
-		const generation = randomUUID();
 		// A fresh sign-in has no previous repo proof to retire.
-		const saved = writeCredentials(
-			{
-				...credentials,
-				native_feed_generation: generation,
-				project_memory_undo_session: undefined,
-				project_memory_signed_in_at: Date.now(),
-			},
-			path,
-			undefined,
-			0,
-		);
-		syncMemoryTrim(credentials, saved);
+		const saved = writeCredentials(fresh, path, undefined, 0, release.owned);
+		purgeMemoryIndexes(path);
+		try {
+			rmSync(path + ".memory-check", { force: true });
+		} catch {
+			// An old claim will expire. The new sign-in is already committed.
+		}
 		if (process.platform !== "win32") {
 			try {
 				const pending = beginFeedSignIn(credentials.sse_url, path, generation);
@@ -285,8 +433,10 @@ export async function saveAuthorizedCredentials(
 				// Native context is optional; a mismatching marker stays unreadable.
 			}
 		}
+		return { ...saved, repos: credentials.repos };
 	} finally {
-		release();
+		release?.();
+		if (staged) cleanupStagedMemoryIndex(path, staged.generation);
 	}
 }
 
@@ -319,7 +469,13 @@ export async function bootstrapLegacyFeedSignIn(
 		try {
 			return bootstrapFeedSignIn(server, path, (generation) => {
 				preserveUndoIdentity(current);
-				writeCredentials({ ...current, native_feed_generation: generation }, path);
+				const next = { ...current, native_feed_generation: generation };
+				for (const field of ["project_memory_index", "project_memory_pending"] as const) {
+					const ref = current[field];
+					if (ref && memoryIndexBound(path, { ...current, project_memory_index: ref }))
+						next[field] = bindMemoryIndex(path, next, ref);
+				}
+				writeCredentials(next, path, undefined, undefined, release.owned);
 			});
 		} catch {
 			// A failed optional bootstrap must not prevent the working client setup.
@@ -339,7 +495,7 @@ export async function bootstrapLegacyFeedSignIn(
 export async function acquireCredentialsLock(
 	path = CREDENTIALS_PATH,
 	{ existingOnly = false }: { existingOnly?: boolean } = {},
-): Promise<() => void> {
+): Promise<(() => void) & { owned: () => boolean }> {
 	const recheck = prepareCredentialWrite(path, existingOnly);
 	const { tryCredentialLock }: typeof import("../project-memory/memory-api.mjs") = await import(
 		MEMORY_API
@@ -349,7 +505,10 @@ export async function acquireCredentialsLock(
 	for (;;) {
 		recheck();
 		const release = tryCredentialLock(path, owner);
-		if (release) return release;
+		if (release)
+			return Object.assign(release, {
+				owned: () => readFileSync(`${path}.lock`, "utf8") === owner,
+			});
 		if (Date.now() >= deadline) {
 			throw new Error(
 				`Another Pharaoh process has held ${path}.lock for over ${LOCK_WAIT_MS / 1000}s`,
@@ -380,8 +539,9 @@ export function deleteCredentials(path = CREDENTIALS_PATH): void {
 	try {
 		unlinkSync(path);
 	} catch {
-		// File doesn't exist — nothing to delete
+		// Cleanup below also covers an interrupted logout with no credentials left.
 	}
+	purgeMemoryIndexes(path);
 }
 
 /**
