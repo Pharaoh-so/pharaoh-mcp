@@ -1310,14 +1310,62 @@ test("only cold, unsharded quality runs start both long handoff files first", as
 	await check([...files, { ...automatic }]);
 	await check([...files, move]);
 	await check([large, automatic, { ...move, project: { ...unit } }]);
+
+	const medium = spec("tests/medium.test.ts", 25);
+	const small = spec("tests/small.test.ts", 15);
+	const auth = spec("tests/auth-flow-e2e.integration.test.ts", 12);
+	const workers = spec("tests/handoff-workers.test.ts", 8);
+	const cold = [...files, other, medium, small, auth, workers];
+	await check(cold, [other, automatic, move, large, nested, auth, medium, small, workers, native]);
+	await check(
+		[...files, medium, auth, workers],
+		[automatic, move, large, nested, auth, medium, workers, native],
+	);
+	for (const ahead of [[], [large], [large, nested]]) {
+		await check(
+			[workers, auth, ...ahead, move, automatic],
+			[automatic, move, ...ahead, auth, workers],
+		);
+	}
+
+	async function checkPairOnly(tail, foreign) {
+		const selection = [...files, medium, ...tail];
+		const expected = [automatic, move, large, nested, medium, ...tail, native];
+		if (foreign) {
+			selection.push(foreign);
+			const order = await base.sort(selection);
+			expected.splice(order.indexOf(foreign), 0, foreign);
+		}
+		await check(selection, expected);
+	}
+	const nestedAuth = spec("tests/nested/tests/auth-flow-e2e.integration.test.ts", 12);
+	const nestedWorkers = spec("tests/nested/tests/handoff-workers.test.ts", 8);
+	const secondUnit = { ...unit };
+	const otherAuth = { ...auth, project: secondUnit };
+	const otherWorkers = { ...workers, project: secondUnit };
+	await checkPairOnly([auth]);
+	await checkPairOnly([workers]);
+	await checkPairOnly([nestedAuth, workers]);
+	await checkPairOnly([auth, nestedWorkers]);
+	await checkPairOnly([auth, { ...auth }, workers]);
+	await checkPairOnly([auth, workers, { ...workers }]);
+	await checkPairOnly([workers], otherAuth);
+	await checkPairOnly([auth], otherWorkers);
+	await checkPairOnly([auth, workers], otherAuth);
+	await checkPairOnly([auth, workers], otherWorkers);
+
 	ctx.config.shard = { index: 1, count: 1 };
 	await check(files);
+	await check(cold);
 	delete ctx.config.shard;
 	results.set("unit:tests/nested/tests/handoff-automatic.test.ts", { failed: true, duration: 1 });
 	await check(files);
+	await check(cold);
 	results.clear();
 	results.set("native-feed-latency:tests/native-feed-hook.test.ts", { failed: false, duration: 1 });
 	await check(files);
+	await check(cold);
+	await check([...cold, otherWorkers]);
 });
 
 test("publish permissions are separated from package builds and write access", () => {
