@@ -139,7 +139,14 @@ describe("SC-2: package launch metadata is pinned to the running version", () =>
 		expect(result.stdout).toContain("Handoff");
 		// Doctor can run against an older client pin without inspecting its version.
 		expect(result.stdout).toContain("on by default starting in 0.3.115");
-		expect(result.stdout).toContain("In 0.3.112 to 0.3.114, send this once per checkout");
+		expect(result.stdout).toContain(
+			"Handoff needs a signed-in client with trusted project memory hooks\nand automatic capture.",
+		);
+		expect(result.stdout).not.toContain("Finish setup and sign in");
+		expect(result.stdout).not.toMatch(/Handoff is (?:ready|enabled|active)/);
+		expect(result.stdout).toContain(
+			"If your client still uses 0.3.112 to 0.3.114, send this once per checkout\nin Claude Code or Codex.\nPharaoh handoff setup",
+		);
 		expect(result.stdout).toContain("after a verified edit");
 		expect(result.stdout).toContain("Free");
 		expect(result.stdout).toContain("free trial or Pro");
@@ -159,6 +166,9 @@ describe("SC-2: package launch metadata is pinned to the running version", () =>
 		expect(result.stdout).not.toContain("SENTINEL");
 		expect(readFileSync(settings, "utf8")).toBe(JSON.stringify({ hooks: { Stop: [{ hooks }] } }));
 		expect(readFileSync(credentials, "utf8")).toBe("PRIVATE-CREDENTIAL-SENTINEL");
+		expect(readFileSync(join(home, ".claude", "CLAUDE.md"), "utf8")).toBe(
+			"PRIVATE-INSTRUCTION-SENTINEL",
+		);
 		expect(readdirSync(home)).toEqual([".claude", ".pharaoh"]);
 		const project = join(home, "repo");
 		mkdirSync(join(project, ".git"), { recursive: true });

@@ -2,10 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { memoryClientRoot, readActiveMemoryClients, readHookSettings } from "./client-settings.mjs";
+import {
+	memoryClientRoot,
+	projectMemoryCaptureSession,
+	projectMemorySession,
+	readActiveMemoryClients,
+	readHookPreferences,
+	readHookSettings,
+} from "./client-settings.mjs";
 import { hasLegacyHooks, hasPinnedLocalReviewHooks } from "./hook-config.mjs";
 import { atomicWrite, checkout, gitBefore } from "./local.mjs";
-import { PROJECT_MEMORY_ORIGIN, requestMemoryReadiness } from "./memory-api.mjs";
+import { PilotError, PROJECT_MEMORY_ORIGIN, requestMemoryReadiness } from "./memory-api.mjs";
 
 const REVISION = /^(?!0{40}$)[a-f0-9]{40}$/;
 const READINESS_RETRY_MS = 15_000;
@@ -28,11 +35,11 @@ export function projectMemoryHint(credentials) {
 	return credentials.project_memory;
 }
 
-export function projectMemorySession(credentials) {
-	const session = credentials?.project_memory_session;
-	if (typeof session === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(session))
-		return session;
-}
+export {
+	projectMemoryCaptureSession,
+	projectMemorySession,
+	readPrivateMemoryCredentials,
+} from "./client-settings.mjs";
 
 export function matchingMemoryHint(target, hints) {
 	return hints.find(
@@ -67,6 +74,34 @@ function readReadiness(path, binding) {
 	} catch {
 		// A missing or unreadable cache cannot authorize a checkout.
 	}
+}
+
+/** Recheck the actual checkout and choices immediately before dispatch, after any waits. */
+export function captureGuard({ root, repo, client, memorySession, home, automatic }) {
+	return (current) => {
+		const target = checkout(root);
+		const choice = readHookPreferences(home)[client];
+		if (
+			!memorySession ||
+			projectMemoryCaptureSession(current) !== memorySession ||
+			target?.root !== root ||
+			target?.repo.toLowerCase() !== repo.toLowerCase() ||
+			!Object.hasOwn(LEGACY_SETTINGS, client) ||
+			choice?.memory === false ||
+			(automatic && choice?.capture === false)
+		)
+			throw new PilotError("This checkout or sign-in is no longer eligible for capture.", true);
+		const hint = matchingMemoryHint(target, projectMemoryHint(current));
+		if (!hint) throw new PilotError("This repository is no longer mapped for capture.", true);
+		let revision = hint.revision;
+		if (revision === null) {
+			const path = join(memoryClientRoot(home), `ready-${hash(repo.toLowerCase())}.json`);
+			revision = readReadiness(path, hash(projectMemorySession(current)))?.revision;
+			if (!revision) throw new PilotError("Project memory is still checking this repository.");
+		}
+		if (!hasMappedCommit(target, revision))
+			throw new PilotError("The mapped commit is missing from this checkout.", true);
+	};
 }
 
 function tryReadinessLease(path, now) {

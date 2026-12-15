@@ -17,8 +17,9 @@
  * start (pending.json) counts as accepted; and the agent is told to use
  * pharaoh_update, which verifies the release before staging it.
  */
-import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	closeSync,
 	lstatSync,
@@ -32,7 +33,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The marker that ends the hook command, so cleanup removes only this handler. */
@@ -41,6 +42,37 @@ export const UPDATE_NOTICE_MARKER = "--pharaoh-update-notice-v1";
 export const UPDATE_NOTICE_HOOK = "update-notice-hook.mjs";
 const STATE = "update-notice.json";
 const SHOWN = "update-notice-shown";
+
+// The copied hook runs standalone. Keep this shared guard independent of proxy imports.
+const protectedDirectory = new AsyncLocalStorage();
+
+/** Preserve both spellings even if the directory disappears during an asynchronous check. */
+export function withProtectedDirectory(directory, work) {
+	if (!directory) return work();
+	const observed = resolve(directory);
+	const paths = new Set([observed]);
+	try {
+		paths.add(join(realpathSync(dirname(observed)), basename(observed)));
+	} catch {
+		// A missing home must still be protected at its original path.
+	}
+	return protectedDirectory.run(paths, work);
+}
+
+/** Only startup work for this particular profile must skip directory preparation. */
+export function isProtectedDirectory(directory) {
+	return protectedDirectory.getStore()?.has(resolve(directory)) ?? false;
+}
+
+/** The normal POSIX writer uses an owner-only directory. Never loosen a stricter mode. */
+export function writableProfileDirectory(directory) {
+	try {
+		const stat = lstatSync(directory);
+		return stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o700;
+	} catch {
+		return false;
+	}
+}
 /** The command that installs the newest release, and repairs a damaged one. */
 export const UPDATE_COMMAND = "npx @pharaoh-so/mcp@latest install";
 const LABELS = { "claude-code": "Claude Code", codex: "Codex" };
@@ -105,12 +137,17 @@ export function readUpdateState(directory) {
  * race (the installer, the daily check) hold the credentials lock.
  * @param {{ version?: string, latest?: string, release_checked_at?: string }} fields
  * @param {string} directory - ~/.pharaoh, or a test directory
+ * @param {{existingOnly?: boolean}} options - Leave a removed or restricted directory untouched.
  * @returns {boolean} true when written; never throws
  */
-export function writeUpdateState(fields, directory) {
+export function writeUpdateState(fields, directory, { existingOnly = false } = {}) {
 	const temporary = join(directory, `${STATE}.${randomUUID()}.tmp`);
 	try {
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		if (existingOnly || isProtectedDirectory(directory)) {
+			if (!writableProfileDirectory(directory)) return false;
+		} else {
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+		}
 		const next = { ...readUpdateState(directory), ...fields };
 		writeFileSync(temporary, `${JSON.stringify(next)}\n`, { flag: "wx", mode: 0o600 });
 		renameSync(temporary, join(directory, STATE));
@@ -124,9 +161,11 @@ export function writeUpdateState(fields, directory) {
 /**
  * Copy this file to its stable hook path, replacing an older copy atomically.
  * @param {string} directory - ~/.pharaoh, or a test directory
+ * @param {{existingOnly?: boolean}} options - Only write into an existing private profile.
  * @returns {string | null} The hook's path, or null when it couldn't be written
  */
-export function copyUpdateNoticeHook(directory) {
+export function copyUpdateNoticeHook(directory, { existingOnly = false } = {}) {
+	if (existingOnly && !writableProfileDirectory(directory)) return null;
 	const target = join(directory, UPDATE_NOTICE_HOOK);
 	const temporary = `${target}.${randomUUID()}.tmp`;
 	try {
@@ -136,7 +175,7 @@ export function copyUpdateNoticeHook(directory) {
 		} catch {
 			// No copy yet.
 		}
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		if (!existingOnly) mkdirSync(directory, { recursive: true, mode: 0o700 });
 		writeFileSync(temporary, source, { flag: "wx", mode: 0o600 });
 		renameSync(temporary, target);
 		return target;

@@ -10,7 +10,7 @@ import {
 	shellWord,
 	turnStore,
 } from "./local.mjs";
-import { projectMemorySession } from "./user-target.mjs";
+import { projectMemoryCaptureSession, projectMemorySession } from "./user-target.mjs";
 
 const CLI = fileURLToPath(new URL("pharaoh-memory.mjs", import.meta.url));
 const REFRESH = new URL("runtime/refresh.js", import.meta.url);
@@ -109,7 +109,7 @@ export function handleEvent(
 	const readOnly = input.permission_mode === "plan" || input.permission_mode === "read-only";
 	const store = turnStore(home);
 	if (isPrompt) {
-		const memorySession = projectMemorySession(credentials);
+		const memorySession = projectMemoryCaptureSession(credentials);
 		const noCapture =
 			readOnly ||
 			/\b(?:read[- ]only (?:\w+ )?(?:check|plan|pass|exercise|investigation)|keep (?:this|it) read[- ]only)\b/i.test(
@@ -124,7 +124,10 @@ export function handleEvent(
 		});
 		if (!opened?.token) return;
 		// No recall lines once Pharaoh said this repo's plan keeps memories without giving them back; capture never depends on it.
-		const cue = { binding: memorySession, stateDirectory: memoryClientRoot(home) };
+		const cue = {
+			binding: projectMemorySession(credentials),
+			stateDirectory: memoryClientRoot(home),
+		};
 		primeAnchoredMemory(repo, cue);
 		const context = promptContext(
 			opened.token,

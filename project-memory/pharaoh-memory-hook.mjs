@@ -13,9 +13,11 @@ import {
 import {
 	activeMemoryRuntime,
 	matchingMemoryHint,
+	projectMemoryCaptureSession,
 	projectMemoryHint,
 	projectMemorySession,
 	readMemoryCredentials,
+	readPrivateMemoryCredentials,
 	resolveMemoryHookTarget,
 } from "./user-target.mjs";
 
@@ -79,7 +81,9 @@ try {
 		}
 		const runtime = dirname(fileURLToPath(import.meta.url));
 		if (!activeMemoryRuntime(client, runtime, undefined, scope)) process.exit(0);
-		const { readHookPreferences, changeReviewEnabled } = await import("./preferences.mjs");
+		const { readHookPreferences, changeReviewEnabled, withMemoryInstallLock } = await import(
+			"./preferences.mjs"
+		);
 		const choice = readHookPreferences()[client];
 		const review =
 			client === "claude-code" && choice?.graph !== false && changeReviewEnabled(undefined, scope);
@@ -138,7 +142,45 @@ try {
 					captureEnabled,
 				};
 		}
+		const memorySession = projectMemoryCaptureSession(credentials);
+		const bind = completion === "bindCompletionTurn";
+		let proof;
+		if (captureEnabled && memorySession && (capture || reminder || bind)) {
+			try {
+				proof = await import("./capture.mjs");
+			} catch {
+				/* An unavailable recorder must not suppress review or recall. */
+			}
+		}
+		const options = proof && {
+			client,
+			target: eligible,
+			directory: proof.captureDirectory(memoryClientRoot()),
+			home: homedir(),
+			installRoot: scope?.root,
+			memorySession,
+			binding: conversationMemoryBinding(client, input.session_id),
+		};
+		// Off clears the logs under this lock. Never recreate them from an earlier choice.
+		function observe(work) {
+			if (!proof || performance.now() >= deadline) return;
+			try {
+				return withMemoryInstallLock(options.home, () => {
+					const latest = readHookPreferences()[client];
+					if (
+						latest?.memory !== false &&
+						latest?.capture !== false &&
+						activeMemoryRuntime(client, runtime, options.home, scope) &&
+						projectMemoryCaptureSession(readPrivateMemoryCredentials()) === memorySession
+					)
+						return work();
+				});
+			} catch {
+				/* A busy or disabled installation cannot establish proof. */
+			}
+		}
 		if (completion || reviewOnly) {
+			if (bind) observe(() => proof.reserveCapture(input, options));
 			const response = reviewCall(
 				reviewRuntime,
 				completion ?? "observeReviewTool",
@@ -146,51 +188,41 @@ try {
 				reviewOptions,
 			);
 			// A classic prompt carrying its own ID already opened the capture log.
-			if (completion === "bindCompletionTurn" && response?.needsCaptureNonce && captureEnabled) {
-				try {
-					const { beginTurn, captureDirectory } = await import("./capture.mjs");
-					// The scan has finished. Capture has its own time left before the hook exits.
-					if (performance.now() < deadline)
-						beginTurn(
-							{ ...input, prompt_id: response.reviewTurn },
-							{
-								client,
-								target: eligible,
-								directory: captureDirectory(memoryClientRoot()),
-							},
-						);
-				} catch {
-					/* Optional capture cannot suppress the recovered review binding. */
-				}
-			}
+			if (bind && response?.needsCaptureNonce)
+				observe(() =>
+					proof.beginTurn(
+						{ ...input, prompt_id: response.reviewTurn },
+						{ ...options, bound: true },
+					),
+				);
 			if (completion && response && performance.now() < deadline)
 				await new Promise((done) => process.stdout.write(JSON.stringify(response), done));
 			process.exit(0);
 		}
 		if (capture) {
-			const { captureDirectory, deferCaptureForReview, recordToolEvent, stopDecision } =
-				await import("./capture.mjs");
-			const options = {
-				client,
-				target: eligible,
-				directory: captureDirectory(memoryClientRoot()),
-				memorySession: projectMemorySession(credentials),
-				binding: conversationMemoryBinding(client, input.session_id),
-			};
 			const captureInput =
 				reviewCall(reviewRuntime, "reviewTurnInput", input, reviewOptions) ?? input;
+			if (proof && captureInput[proof.RECOVERED_CAPTURE_START] !== undefined) {
+				// The review owner authenticates both original nonces against its current turn.
+				const rebind = (native, retry) =>
+					reviewCall(
+						reviewRuntime,
+						"bindCompletionTurn",
+						{
+							session_id: input.session_id,
+							cwd: input.cwd,
+							previous_review_turn: null,
+							completion_turn_id: native,
+							retry_token: retry,
+						},
+						reviewOptions,
+					);
+				observe(() => proof.beginTurn(captureInput, { ...options, rebind }));
+			}
 			if (event === "Stop") {
 				const continuation = reviewCall(reviewRuntime, "reviewStop", input, reviewOptions);
 				if (continuation?.decision === "block") {
-					let memoryCue;
-					try {
-						memoryCue =
-							captureEnabled && options.memorySession
-								? deferCaptureForReview(captureInput, options)
-								: undefined;
-					} catch {
-						/* An optional memory write cannot suppress review's continuation. */
-					}
+					const memoryCue = observe(() => proof.deferCaptureForReview(captureInput, options));
 					result = {
 						...continuation,
 						reason: [continuation.reason, memoryCue].filter(Boolean).join("\n\n"),
@@ -204,16 +236,14 @@ try {
 					);
 					let saved;
 					try {
-						saved = captureEnabled
-							? stopDecision(captureInput, { ...options, verifiedCheck })
-							: undefined;
+						saved = proof?.stopDecision(captureInput, { ...options, verifiedCheck });
 					} catch {
 						/* A failed optional capture leaves native completion free to claim its receipt. */
 					}
 					result = saved;
 				}
-			} else if (captureEnabled) {
-				const ask = recordToolEvent(captureInput, options);
+			} else {
+				const ask = observe(() => proof.recordToolEvent(captureInput, options));
 				if (ask) result = { hookSpecificOutput: { hookEventName: event, additionalContext: ask } };
 			}
 		} else if ((reminder || diagnosticOnly) && choice?.diagnostics === true) {
@@ -231,15 +261,8 @@ try {
 			stateDirectory: memoryClientRoot(),
 		};
 		if (reminder) {
-			if (choice?.capture !== false) {
-				// Automatic capture needs the turn's start to see edits no edit hook reports.
-				const { beginTurn, captureDirectory } = await import("./capture.mjs");
-				beginTurn(input, {
-					client,
-					target: eligible,
-					directory: captureDirectory(memoryClientRoot()),
-				});
-			}
+			// Open the log before any shell edits, including ones that emit no edit hook.
+			if (input.prompt_id || input.turn_id) observe(() => proof.beginTurn(input, options));
 			if (skipMemoryPrompt(input.prompt)) process.exit(0);
 			// The records that cite a file are fetched ahead of the first edit, for its memory cue.
 			const { primeAnchoredMemory, retrievalLocked } = await import("./graph-cues.mjs");
@@ -249,14 +272,13 @@ try {
 				result = memoryReminder(eligible.repo, conversationMemoryBinding(client, input.session_id));
 			// Establish the ordinary cue first; a bounded review failure leaves it intact.
 			reviewCall(reviewRuntime, "beginReviewTurn", input, reviewOptions);
-			if (captureEnabled && !input.prompt_id && !input.turn_id && reviewRuntime) {
-				const { beginTurn, captureDirectory } = await import("./capture.mjs");
-				beginTurn(reviewCall(reviewRuntime, "reviewTurnInput", input, reviewOptions) ?? input, {
-					client,
-					target: eligible,
-					directory: captureDirectory(memoryClientRoot()),
-				});
-			}
+			if (!input.prompt_id && !input.turn_id && reviewRuntime)
+				observe(() =>
+					proof.beginTurn(
+						reviewCall(reviewRuntime, "reviewTurnInput", input, reviewOptions) ?? input,
+						options,
+					),
+				);
 		} else if (!capture) {
 			const { memoryCue, worktreeCue } = await import("./graph-cues.mjs");
 			const outputs = [

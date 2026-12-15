@@ -270,6 +270,23 @@ describe("Handoff in the install summary", () => {
 		return { status, text: lines.join("\n") };
 	}
 
+	function expectInstallerGuidance(text: string) {
+		expect(text).not.toContain("Finish setup and sign in");
+		expect(text).not.toMatch(
+			/0\.3\.112|0\.3\.114|send this once per checkout|Pharaoh handoff setup/,
+		);
+		expect(text).toContain("on by default starting in 0.3.115");
+		expect(text).toContain(
+			"Your client needs trusted project memory hooks\nand automatic capture.",
+		);
+		expect(text).toContain("Pharaoh handoff off");
+		expect(text).toContain("--disable-memory-hooks");
+		expect(text).toContain("--disable-memory-capture");
+		expect(text).toContain("Pharaoh handoff resume");
+		expect(text).toContain("https://pharaoh.so/docs/use-pharaoh/handoff");
+		expect(text).not.toMatch(/SENTINEL|Handoff is (?:ready|enabled|active)/);
+	}
+
 	it.each([
 		"claude-code",
 		"codex",
@@ -277,8 +294,7 @@ describe("Handoff in the install summary", () => {
 		for (const status of ["configured", "already-configured"] as const) {
 			const result = await summary([{ client, status }]);
 			expect(result.status).toBe(0);
-			expect(result.text).toContain("Pharaoh handoff resume");
-			expect(result.text).toContain("https://pharaoh.so/docs/use-pharaoh/handoff");
+			expectInstallerGuidance(result.text);
 			expect(result.text).not.toContain(home);
 			expect(result.text).not.toContain(credentials.repos[0]);
 		}
@@ -295,13 +311,7 @@ describe("Handoff in the install summary", () => {
 		expect(result.status).toBe(1);
 		expect(result.text).toContain("optional client setup could not finish");
 		expect(result.text.match(/Pharaoh handoff resume/g)).toHaveLength(1);
-		expect(result.text).toContain("Finish setup and sign in");
-		expect(result.text).toContain("trusted project memory hooks");
-		expect(result.text).toContain("automatic capture");
-		expect(result.text).toContain("Pharaoh handoff off");
-		expect(result.text).toContain("--disable-memory-hooks");
-		expect(result.text).toContain("--disable-memory-capture");
-		expect(result.text).not.toMatch(/SENTINEL|Handoff is (?:ready|enabled|active)/);
+		expectInstallerGuidance(result.text);
 	});
 
 	it("skips Handoff when no coding client received managed setup", async () => {

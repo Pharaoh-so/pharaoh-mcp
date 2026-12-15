@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { basename, dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { memoryClientRoot } from "./client-settings.mjs";
+import {
+	memoryClientRoot,
+	PROJECT_MEMORY_ORIGIN,
+	readPrivateMemoryCredentials,
+} from "./client-settings.mjs";
 import {
 	diagnosticEventForEgress,
 	memoryEgressDecision,
@@ -10,7 +14,8 @@ import {
 	updateLocalState,
 } from "./local.mjs";
 
-export const PROJECT_MEMORY_ORIGIN = "https://mcp.pharaoh.so";
+export { PROJECT_MEMORY_ORIGIN, tryCredentialLock } from "./client-settings.mjs";
+
 const READY_TIMEOUT_MS = 1_200;
 const REQUEST_TIMEOUT_MS = 12_000;
 const BUILD = new URL("runtime/refresh.js", import.meta.url);
@@ -400,6 +405,7 @@ export async function requestMemory(
 		credentials,
 		client,
 		binding,
+		guard,
 		home,
 		timeoutMs = REQUEST_TIMEOUT_MS,
 	} = {},
@@ -426,7 +432,25 @@ export async function requestMemory(
 		payload = diagnosticsForEgress(payload, privacy);
 		if (!payload) return { acceptedEventIds: [], rejectedEventIds: [] };
 	}
-	const response = await send(fetcher, operation, payload, session, timeoutMs);
+	const dispatch = (transport, current) => send(transport, operation, payload, current, timeoutMs);
+	let response;
+	if (guard) {
+		// Resolve all async dependencies before the final check. send() invokes the
+		// transport synchronously and the locks release before awaiting its result.
+		const { withCaptureLocks } = await import("./preferences.mjs");
+		const transport =
+			fetcher === pharaohFetch ? (await import(TRANSPORT.href)).pharaohFetch : fetcher;
+		response = await withCaptureLocks(home, () => {
+			const current = readPrivateMemoryCredentials(home);
+			if (!current) throw new PilotError("The previous Pharaoh sign-in is unavailable.", true, 401);
+			if (!(Date.parse(current.expires_at) > Date.now())) throw new PilotError(UNAVAILABLE);
+			requireMemoryEgress(binding, operation, privacy);
+			guard(current);
+			return dispatch(transport, current);
+		});
+	} else {
+		response = await dispatch(fetcher, session);
+	}
 	if (!response.ok) throw await refusal(response, operation);
 	const result = await answer(response, operation);
 	return checkedAnswer(operation, payload, result, () =>

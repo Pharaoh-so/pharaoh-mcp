@@ -4,29 +4,34 @@
  * events only. VISION.md § Memory saves what a turn proved, without asking.
  */
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as capture from "../project-memory/capture.mjs";
+import * as turn from "../project-memory/execute-turn.mjs";
+import { requestMemory } from "../project-memory/memory-api.mjs";
+import * as preferences from "../project-memory/preferences.mjs";
+import { captureGuard } from "../project-memory/user-target.mjs";
+import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import {
-	beginTurn,
-	captureDirectory,
-	checkCommand,
-	deferCaptureForReview,
-	recordToolEvent,
-	sendCapture,
-	stopDecision,
-	undoLastCapture,
-} from "../project-memory/capture.mjs";
-import { setMemoryCapture } from "../project-memory/preferences.mjs";
+	readCredentials,
+	saveAuthorizedCredentials,
+	writeCredentials,
+} from "../src/credentials.js";
+import { DEFAULT_SERVER, tokenToCredentials } from "../src/helpers.js";
+import { updateMemoryHint } from "../src/memory-hint.js";
+import { bindRuntimeSignIn } from "../src/runtime-command.js";
+
+vi.mock("../runtime/pharaoh-tls.mjs", () => ({ pharaohFetch: vi.fn() }));
 
 const repo = "Pharaoh-so/fixture";
+const undo = (request: ReturnType<typeof vi.fn>) => capture.undoLastCapture({ request, home });
+const captureOff = () => preferences.setMemoryCapture(false, home);
 const memorySession = "8b24e18d-4541-4da3-941e-ce145b7cb53e";
-const credentials = {
-	access_token: "fixture",
-	expires_at: "2099-01-01T00:00:00Z",
-	project_memory_session: memorySession,
-};
+let credentials: ReturnType<typeof signIn>;
+const binding = { client: "codex", sessionRef: "a".repeat(64) };
 let home: string;
 let root: string;
 let directory: string;
@@ -34,20 +39,13 @@ const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args]);
 const commit = (...args: string[]) =>
 	git("-c", "user.email=f@x", "-c", "user.name=f", "commit", "-q", ...args, "-m", "fixture");
 
-function context(client: "claude-code" | "codex", session: string, turn: string, ref = "a") {
+type Client = "claude-code" | "codex";
+function context(client: Client, session: string, turn: string, ref = "a") {
+	const field = client === "codex" ? "turn_id" : "prompt_id";
+	const binding = { client, sessionRef: ref.repeat(64) };
 	return {
-		input: {
-			session_id: session,
-			cwd: root,
-			[client === "codex" ? "turn_id" : "prompt_id"]: turn,
-		},
-		options: {
-			client,
-			target: { root, repo },
-			directory,
-			memorySession,
-			binding: { client, sessionRef: ref.repeat(64) },
-		},
+		input: { session_id: session, cwd: root, [field]: turn },
+		options: { client, target: { root, repo }, directory, memorySession, binding },
 	};
 }
 
@@ -58,21 +56,21 @@ beforeEach(() => {
 	fs.writeFileSync(join(root, "src/math.js"), "export const median = () => 0;\n");
 	git("init", "-q");
 	commit("--allow-empty");
-	directory = captureDirectory(join(home, ".pharaoh", "project-memory-client"));
+	git("remote", "add", "origin", `https://github.com/${repo}.git`);
+	credentials = signIn();
+	directory = capture.captureDirectory(join(home, ".pharaoh", "project-memory-client"));
 });
 
 afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 
-function run(client: "claude-code" | "codex", events: Record<string, unknown>[], launch = vi.fn()) {
-	const { input: identity, options } = context(
-		client,
-		`session-${client}`,
-		client === "codex" ? "turn-1" : "prompt-1",
-	);
+type Event = Record<string, unknown>;
+function run(client: Client, events: Event[], launch = vi.fn()) {
+	const id = client === "codex" ? "turn-1" : "prompt-1";
+	const { input: identity, options } = context(client, `session-${client}`, id);
 	const outputs = events.map((event) => {
 		const input = { ...identity, ...event };
-		if (event.hook_event_name !== "Stop") return recordToolEvent(input, options);
-		return stopDecision(input, { ...options, launch });
+		if (event.hook_event_name !== "Stop") return capture.recordToolEvent(input, options);
+		return capture.stopDecision(input, { ...options, launch });
 	});
 	return { outputs, launch };
 }
@@ -98,47 +96,42 @@ const stop = (message?: string) => ({
 const note =
 	"Fixed it.\n\nPharaoh memory: Sort numbers with a comparator in median.\nWhy: Default sort compares text, so 10 sorted before 9.";
 
+const vitest = "node node_modules/vitest/vitest.mjs run tests/check.test.ts";
+const workspace = "cd packages/api && pnpm test -- --run";
+const clean = (command: string) => ({ command, piped: false });
+const test = clean("npm test");
+const piped = { ...test, piped: true };
+const filtered = { ...piped, narrowed: true };
+
 it.each([
-	["npm test", "", { command: "npm test", piped: false }],
-	[
-		"node node_modules/vitest/vitest.mjs run tests/check.test.ts",
-		"",
-		{ command: "node node_modules/vitest/vitest.mjs run tests/check.test.ts", piped: false },
-	],
-	["node scripts/arbitrary.mjs", "", undefined],
-	["npm test 2>&1 | tail -30", "", { command: "npm test", piped: true }],
-	[
-		'npm test 2>&1 | grep -E "^# (pass|fail)"',
-		"",
-		{ command: "npm test", piped: true, narrowed: true },
-	],
-	["npm test | head -20", "", { command: "npm test", piped: true, narrowed: true }],
-	["npm ci && npm test", "", { command: "npm test", piped: false }],
-	// A procedure leaves the machine: no inline environment, no credential-shaped text.
-	[
-		"CI=1 GITHUB_TOKEN=ghp_Zx81kLm2Qp9vRt7Yw3Nb npm test",
-		"",
-		{ command: "npm test", piped: false },
-	],
-	["npm test -- --password=hunter2hunter2", "", undefined],
-	["pytest --key 9f8e7d6c5b4a39281706f5e4d3c2b1a0", "", undefined],
-	["npm test -- --reporter=sk-proj-abcdefghijklmnopqrstu", "", undefined],
-	["npm test && npm run lint", "", { command: "npm run lint", piped: false }],
-	["npm test | grep -v fail", "", undefined],
-	[
-		"cd packages/api && pnpm test -- --run",
-		"",
-		{ command: "cd packages/api && pnpm test -- --run", piped: false },
-	],
-	["npm test && git diff --check", "", { command: "npm test", piped: false }],
-	["pytest -q", "server", { command: "cd server && pytest -q", piped: false }],
-	["npm test || true", "", undefined],
-	["npm test; echo done", "", undefined],
-	["cd /tmp/x && npm test", "", undefined],
-	["pnpm vitest run --token=$TOKEN", "", undefined],
-	["git status", "", undefined],
-])("keeps only a provable check from %j", (command, prefix, expected) => {
-	expect(checkCommand(command, prefix)).toEqual(expected);
+	["npm test", test],
+	[vitest, clean(vitest)],
+	["npm test 2>&1 | tail -30", piped],
+	['npm test 2>&1 | grep -E "^# (pass|fail)"', filtered],
+	["npm test | head -20", filtered],
+	["npm ci && npm test", test],
+	["CI=1 GITHUB_TOKEN=ghp_Zx81kLm2Qp9vRt7Yw3Nb npm test", test],
+	["npm test && npm run lint", clean("npm run lint")],
+	[workspace, clean(workspace)],
+	["npm test && git diff --check", test],
+	["pytest -q", clean("cd server && pytest -q"), "server"],
+] as const)("keeps only a provable check from %j", (command, expected, prefix = "") => {
+	expect(capture.checkCommand(command, prefix)).toEqual(expected);
+});
+
+it.each([
+	"node scripts/arbitrary.mjs",
+	"npm test -- --password=hunter2hunter2",
+	"pytest --key 9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+	"npm test -- --reporter=sk-proj-abcdefghijklmnopqrstu",
+	"npm test | grep -v fail",
+	"npm test || true",
+	"npm test; echo done",
+	"cd /tmp/x && npm test",
+	"pnpm vitest run --token=$TOKEN",
+	"git status",
+])("rejects unprovable or sensitive commands like %j", (command) => {
+	expect(capture.checkCommand(command, "")).toBeUndefined();
 });
 
 it("asks once when a check proves the edit, then saves the note and the observed procedure, with an undo", async () => {
@@ -167,7 +160,7 @@ it("asks once when a check proves the edit, then saves the note and the observed
 	const throttled = vi.fn(async (_operation: string, _payload: { operationId?: string }) => {
 		throw Object.assign(new Error("rate limited"), { rejected: true, status: 429 });
 	});
-	await sendCapture(pending, { request: throttled, credentials });
+	await capture.sendCapture(pending, { request: throttled, credentials });
 	const retry = vi.fn();
 	run("claude-code", [stop(note)], retry);
 	expect(retry).not.toHaveBeenCalled();
@@ -176,7 +169,7 @@ it("asks once when a check proves the edit, then saves the note and the observed
 			? { record: { id: payload.operationId, status: "candidate", version: 1 } }
 			: { forgotten: true },
 	);
-	await sendCapture(pending, { request, credentials, now: Date.now() + 31_000 });
+	await capture.sendCapture(pending, { request, credentials, now: Date.now() + 31_000 });
 	expect(fs.existsSync(pending)).toBe(false);
 	const saved = request.mock.calls.map(([, payload]) => payload);
 	expect(saved[0].operationId).toBe(throttled.mock.calls[0]?.[1].operationId);
@@ -199,17 +192,14 @@ it("asks once when a check proves the edit, then saves the note and the observed
 	// A record already gone (a shared procedure undone earlier) doesn't stop the rest.
 	request.mockRejectedValueOnce(Object.assign(new Error("gone"), { rejected: true }));
 	// Rate limited: the receipt stays, so the undo can run again.
-	const limited = vi.fn(async () => {
-		throw Object.assign(new Error("rate limited"), { rejected: true, status: 429 });
-	});
-	await expect(undoLastCapture({ request: limited, home })).rejects.toThrow("rate limited");
-	expect(await undoLastCapture({ request, home })).toEqual({ undone: 1, repo });
+	await expect(undo(throttled)).rejects.toThrow("rate limited");
+	expect(await undo(request)).toEqual({ undone: 1, repo });
 	expect(request).toHaveBeenLastCalledWith(
 		"forget",
 		{ repo, id: saved[1].operationId, version: 1 },
-		{ binding: null, home, helper: undefined },
+		{ binding: null, home, helper: undefined, guard: expect.any(Function) },
 	);
-	expect(await undoLastCapture({ request, home })).toEqual({ undone: 0, repo: undefined });
+	expect(await undo(request)).toEqual({ undone: 0, repo: undefined });
 });
 
 it("saves nothing without proof: read-only, unproven, stale or declined turns", () => {
@@ -225,9 +215,10 @@ it("saves nothing without proof: read-only, unproven, stale or declined turns", 
 	};
 	expect(codex([patch, bash("npm test", { tool_response: "done" }), stop()])).toBeUndefined();
 	expect(codex([patch, bash("npm test", passing), stop()])).toMatchObject({ decision: "block" });
-	const claude = (events: Record<string, unknown>[]) => run("claude-code", events);
-	const turnOf = (id: string, events: Record<string, unknown>[]) =>
-		claude(events.map((event) => ({ ...event, prompt_id: id }))).outputs.at(-1);
+	const claude = (events: Event[]) => run("claude-code", events);
+	const turn = (id: string, events: Event[]) =>
+		claude(events.map((event) => ({ ...event, prompt_id: id })));
+	const turnOf = (id: string, events: Event[]) => turn(id, events).outputs.at(-1);
 	expect(claude([bash("npm test"), edit("src/math.js"), stop()]).outputs.at(-1)).toBeUndefined();
 	expect(claude([edit("README.md"), bash("npm test"), stop()]).outputs.at(-1)).toBeUndefined();
 	// Behind grep or head, only a visible zero-failure total proves a pass.
@@ -241,18 +232,12 @@ it("saves nothing without proof: read-only, unproven, stale or declined turns", 
 		tool_response: { stdout: "Tests  2 failed | 1 passed" },
 	});
 	expect(claude([edit("src/math.js"), piped, stop()]).outputs.at(-1)).toBeUndefined();
-	const declined = claude([
-		edit("src/math.js"),
-		bash("npm test"),
-		stop(),
-		stop("Pharaoh memory: none"),
-	]);
+	const decline = stop("Pharaoh memory: none");
+	const declined = claude([edit("src/math.js"), bash("npm test"), stop(), decline]);
 	expect(declined.outputs[2]).toMatchObject({ decision: "block" });
 	expect(declined.outputs[3]).toBeUndefined();
 	expect(declined.launch).not.toHaveBeenCalled();
 	// A background command reports before it finishes; a pasted code line hides in a Why paragraph.
-	const turn = (id: string, events: Record<string, unknown>[]) =>
-		claude(events.map((event) => ({ ...event, prompt_id: id })));
 	const background = bash("npm test", {
 		tool_input: { command: "npm test", run_in_background: true },
 	});
@@ -265,26 +250,430 @@ it("saves nothing without proof: read-only, unproven, stale or declined turns", 
 });
 
 it("undoes only the newest save, and turning capture off drops what was not sent", async () => {
-	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-	const write = (name: string, data: object) =>
-		fs.writeFileSync(join(directory, name), JSON.stringify(data), { mode: 0o600 });
 	const pending = `pending-${memorySession}.json`;
-	write("last.json", { repo, records: [{ id: memorySession, version: 1 }], at: 1 });
-	write(pending, { repo, createdAt: 2, records: [{ operationId: "a" }], done: [] });
+	const records = [{ id: memorySession, version: 1 }];
+	const last = privateFile("last.json", { repo, records, at: 1 });
+	const queue = (createdAt: number, record: object) =>
+		privateFile(pending, { repo, memorySession, createdAt, records: [record], done: [] });
+	queue(2, { operationId: "a" });
 	const request = vi.fn();
-	expect(await undoLastCapture({ request, home })).toEqual({ undone: 1, repo });
+	expect(await undo(request)).toEqual({ undone: 1, repo });
 	expect(request).not.toHaveBeenCalled();
-	expect(fs.existsSync(join(directory, "last.json"))).toBe(true);
+	expect(fs.existsSync(last)).toBe(true);
 	const unsent = { operationId: memorySession, kind: "decision", provenance: "agent_reported" };
-	write(pending, { repo, createdAt: 3, records: [{ ...unsent, summary: "Unsent." }], done: [] });
-	setMemoryCapture(false, home);
-	expect([
-		fs.existsSync(join(directory, pending)),
-		fs.existsSync(join(directory, "last.json")),
-	]).toEqual([false, true]);
-	// Opted out, an agent's unsent decision never leaves the machine.
-	await sendCapture(join(directory, pending), { request, credentials });
+	const path = queue(3, { ...unsent, summary: "Unsent." });
+	captureOff();
+	expect([fs.existsSync(path), fs.existsSync(last)]).toEqual([false, true]);
+	await capture.sendCapture(path, { request, credentials });
 	expect(request).not.toHaveBeenCalled();
+});
+
+const recordA = { id: "10000000-0000-4000-8000-000000000001", version: 3 };
+const recordB = { id: "10000000-0000-4000-8000-000000000002", version: 4 };
+const credentialPath = () => join(home, ".pharaoh", "credentials.json");
+const head = () => git("rev-parse", "HEAD").toString().trim();
+
+function makeCredentials(session: string) {
+	const url = `${DEFAULT_SERVER}/sse`;
+	const token = {
+		token_type: "Bearer",
+		access_token: `fictional-${randomUUID()}`,
+		refresh_token: `fictional-${randomUUID()}`,
+		expires_in: 3600,
+		refresh_token_expires_in: 86400,
+		sse_url: url,
+		github_login: "fixture-user",
+		repos: [repo],
+		project_memory: [{ repo, revision: head() }],
+	};
+	const current = tokenToCredentials(token, url, DEFAULT_SERVER);
+	current.project_memory_session = session;
+	return current;
+}
+
+const signIn = (session = memorySession) =>
+	writeCredentials(makeCredentials(session), credentialPath());
+
+function privateFile(name: string, data: object) {
+	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+	const path = join(directory, name);
+	fs.writeFileSync(path, JSON.stringify(data), { mode: 0o600 });
+	return path;
+}
+
+type QueueState = "single" | "pair" | "partial";
+const refs = [{ path: "src/math.js" }];
+const target = (memorySession: string) => ({ root, repo, client: "codex", binding, memorySession });
+const summary = "Fixture summary.";
+
+function queued(state: QueueState = "single", createdAt = Date.now(), session = memorySession) {
+	const record = (kind: string) => ({ operationId: randomUUID(), kind, summary, refs });
+	const records = [record("decision")];
+	if (state !== "single") records.push(record("observation"));
+	const save = { ...target(session), createdAt, records };
+	const name = `pending-${randomUUID()}.json`;
+	if (state !== "partial") return privateFile(name, save);
+	const done = [{ operationId: records[0].operationId, ...recordB }];
+	const retry = { gitRev: head(), attempts: 1, retryAt: createdAt + 30_000 };
+	return privateFile(name, { ...save, ...retry, done });
+}
+
+type Confirmation = typeof recordA;
+
+// One manual undo per save. A save can contain both a decision and its observed procedure.
+async function expectUndo(...saves: (Confirmation | Confirmation[])[]) {
+	const request = vi.fn(async (_operation: string, _payload: object) => ({ forgotten: true }));
+	for (const save of saves) {
+		const records = Array.isArray(save) ? save : [save];
+		expect(await undo(request)).toEqual({ undone: records.length, repo });
+		expect(request.mock.calls.map((call) => call.slice(0, 2))).toEqual(
+			records.map((record) => ["forget", { repo, ...record }]),
+		);
+		request.mockClear();
+	}
+	expect(await undo(request)).toEqual({ undone: 0, repo: undefined });
+	expect(request).not.toHaveBeenCalled();
+}
+
+const ageCases = ["older", "tied", "newer"];
+const order = ["replace before", "replace after"];
+const credentialCases = ["absent", "malformed", ...order, ...order.map((mode) => `${mode} older`)];
+it.each([...ageCases, ...credentialCases])("Off and .131 undo (%s)", async (mode) => {
+	const replacement = mode.startsWith("replace");
+	const receipt = { repo, at: Date.now() - 1000, records: [recordA] };
+	const last = privateFile("last.json", receipt);
+	const offset = mode.endsWith("older") ? -1 : mode === "tied" ? 0 : 1;
+	const path = queued("partial", receipt.at + offset);
+	const replace = () => saveAuthorizedCredentials(makeCredentials(randomUUID()), credentialPath());
+	if (mode.startsWith("replace before")) await replace();
+	if (mode === "absent") fs.rmSync(credentialPath());
+	if (mode === "malformed")
+		fs.writeFileSync(credentialPath(), JSON.stringify({ project_memory_session: memorySession }));
+	captureOff();
+	expect(fs.existsSync(path)).toBe(false);
+	if (mode.startsWith("replace after")) await replace();
+	if (replacement) expect(fs.existsSync(last)).toBe(true);
+	if (mode === "absent" || mode === "malformed") {
+		for (const client of ["codex", "claude-code"] as const)
+			expect(preferences.readHookPreferences(home)[client]?.capture).toBe(false);
+		expect(JSON.parse(fs.readFileSync(last, "utf8"))).toEqual(receipt);
+		signIn();
+	}
+	await expectUndo(...(replacement ? [] : [mode === "newer" ? recordB : recordA]));
+});
+
+it.each([false, true])("undo skips an ID-only .131 record (missing first: %s)", async (first) => {
+	const records = [recordA, { id: recordB.id }];
+	if (first) records.reverse();
+	const legacy = { repo, at: Date.now(), records };
+	const pending = `pending-${randomUUID()}.json`;
+	privateFile("last.json", { ...legacy, pending, memorySession, ownerSession: memorySession });
+	await expectUndo();
+	privateFile("last.json", legacy);
+	if (first) captureOff();
+	await expectUndo(recordA);
+});
+
+it("never treats a damaged or non-private receipt as a .131 save", async () => {
+	const receipt = { repo, at: Date.now(), records: [recordA] };
+	for (const data of [
+		{ ...receipt, memorySession },
+		{ ...receipt, records: [{ ...recordA, version: 1_000_001 }] },
+		{ ...receipt, records: [{ ...recordA, operationId: randomUUID() }] },
+	]) {
+		privateFile("last.json", data);
+		await expectUndo();
+	}
+	fs.chmodSync(privateFile("last.json", receipt), 0o644);
+	await expectUndo();
+});
+
+const candidate = (record: object) => ({ record: { ...record, status: "candidate" } });
+
+const scenarios = [false, true].flatMap((replace) =>
+	[false, true].map((newer) => ({ replace, newer })),
+);
+it.each(scenarios)("failed undo (replacement $replace, newer save $newer)", async (scenario) => {
+	const { replace: replacement, newer } = scenario;
+	privateFile("last.json", { repo, at: Date.now() - 1_000, records: [recordA] });
+	const publish = vi.fn(async () => candidate(recordB));
+	const request = vi.fn(async () => {
+		if (newer) await capture.sendCapture(queued(), { credentials, request: publish });
+		throw new Error("temporary failure");
+	});
+	await expect(undo(request)).rejects.toThrow("temporary failure");
+	expect(publish).toHaveBeenCalledTimes(newer ? 1 : 0);
+	expect(request).toHaveBeenCalledWith("forget", { repo, ...recordA }, expect.anything());
+	if (replacement) signIn(randomUUID());
+	await expectUndo(...(replacement ? [] : newer ? [recordA, recordB] : [recordA]));
+});
+
+async function refreshMapping(remove = false) {
+	const other = { repo: "fixture/other", revision: null };
+	const project_memory = [...(remove ? [] : [other]), { repo, revision: head() }];
+	const result = Response.json({ project_memory_checked: true, project_memory });
+	vi.mocked(pharaohFetch).mockResolvedValueOnce(result);
+	const updated = await updateMemoryHint(DEFAULT_SERVER, { force: true, path: credentialPath() });
+	const readiness = updated?.project_memory_session;
+	expect(readiness).toBeDefined();
+	expect(readiness).not.toBe(memorySession);
+	if (remove) expect(updated?.project_memory_capture_session ?? readiness).not.toBe(memorySession);
+	else expect(updated?.project_memory_capture_session).toBe(memorySession);
+}
+
+const identities = ["native_feed_generation", "runtime_session", "legacy"];
+const interruptUndo = () =>
+	expect(undo(vi.fn().mockRejectedValue(Error("retry")))).rejects.toThrow("retry");
+it.each([
+	"completed",
+	"interrupted",
+	"re-enabled",
+])("first runtime binding keeps %s Undo", async (mode) => {
+	const path = credentialPath();
+	expect(readCredentials(path)?.runtime_session).toBeUndefined();
+	const request = vi.fn(async () => candidate(recordA));
+	await capture.sendCapture(queued(), { credentials, request });
+	expect(request).toHaveBeenCalledTimes(1);
+	if (mode === "interrupted") await interruptUndo();
+	expect(await bindRuntimeSignIn(DEFAULT_SERVER, path)).toBe(true);
+	const session = readCredentials(path)?.runtime_session;
+	expect(session).toBeTruthy();
+	if (mode === "re-enabled") {
+		await refreshMapping();
+		expect(await bindRuntimeSignIn(DEFAULT_SERVER, path)).toBe(true);
+		expect(readCredentials(path)?.runtime_session).toBe(session);
+	}
+	await expectUndo(recordA);
+});
+
+it.each(identities)("Undo survives unrelated removal (%s)", async (key) => {
+	if (key !== "legacy") writeCredentials({ ...credentials, [key]: randomUUID() }, credentialPath());
+	await refreshMapping();
+	const request = vi.fn(async () => candidate(recordA));
+	await capture.sendCapture(queued(), { credentials, request });
+	expect(request).toHaveBeenCalledTimes(1);
+	if (key !== "native_feed_generation") await interruptUndo();
+	const stale = queued();
+	await refreshMapping(true);
+	await capture.sendCapture(stale, { credentials, request });
+	expect(request).toHaveBeenCalledTimes(1);
+	await expectUndo(recordA);
+});
+
+it.each([false, true])("durable Undo fences a restored queue (sender first: %s)", async (first) => {
+	const path = queued("partial", Date.now() - 31_000);
+	const saved = fs.readFileSync(path);
+	await interruptUndo();
+	expect(fs.existsSync(join(directory, "undo.json"))).toBe(true);
+	fs.writeFileSync(path, saved, { mode: 0o600 });
+	const request = vi.fn(async () => candidate(recordA));
+	if (first) await capture.sendCapture(path, { credentials, request });
+	await expectUndo(recordB);
+	expect(fs.existsSync(path)).toBe(false);
+	await capture.sendCapture(path, { credentials, request });
+	expect(request).not.toHaveBeenCalled();
+});
+
+it.each(["first", "second", "both"] as const)(".131 queue retries %s when due", async (due) => {
+	const path = queued("partial");
+	const save = JSON.parse(fs.readFileSync(path, "utf8"));
+	const [first, second] = save.records;
+	// An ID alone, without a version, still needs replay before Undo can target it.
+	if (due !== "second") delete save.done[0].version;
+	if (due === "first") save.done.push({ operationId: second.operationId, ...recordA });
+	fs.writeFileSync(path, JSON.stringify(save));
+	const request = vi.fn(async (_operation: string, payload: Event) =>
+		candidate(payload.operationId === first.operationId ? recordB : recordA),
+	);
+	if (due === "second") await refreshMapping();
+	await capture.sendCapture(path, { credentials, request, now: save.retryAt - 1 });
+	expect(request).not.toHaveBeenCalled();
+	await capture.sendCapture(path, { credentials, request, now: save.retryAt });
+	const expected = { first: [first], second: [second], both: [first, second] }[due];
+	const pins = { repo, client: "codex", gitRev: save.gitRev };
+	const calls = expected.map((record) => ["capture", { ...record, ...pins }, expect.anything()]);
+	expect(request.mock.calls).toEqual(calls);
+	expect(fs.existsSync(path)).toBe(false);
+	await expectUndo([recordB, recordA]);
+});
+
+it("rechecks the checkout, mapped commit and capture choice before dispatch", async () => {
+	const record = { id: recordA.id, status: "candidate" };
+	const fetcher = vi.fn(async () => Response.json({ record }));
+	const capture = (automatic: boolean) => {
+		const guard = captureGuard({ ...target(memorySession), home, automatic });
+		return requestMemory("capture", { repo }, { credentials, fetcher, home, binding, guard });
+	};
+	await refreshMapping();
+	await expect(capture(false)).resolves.toMatchObject({ record });
+	captureOff();
+	await expect(capture(true)).rejects.toThrow(/eligible/);
+	git("remote", "set-url", "origin", "https://github.com/fixture/different.git");
+	await expect(capture(false)).rejects.toThrow(/eligible/);
+	git("remote", "set-url", "origin", `https://github.com/${repo}.git`);
+	const missing = { repo, revision: "a".repeat(40) };
+	writeCredentials({ ...credentials, project_memory: [missing] }, credentialPath());
+	await expect(capture(false)).rejects.toThrow(/commit/);
+	expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it("pins a versionless success across HEAD movement and retries the identical operation", async () => {
+	const path = queued();
+	const first = head();
+	const rows = new Set();
+	const request = vi.fn(async (_operation: string, payload: Record<string, unknown>) => {
+		rows.add(payload.operationId);
+		return candidate(request.mock.calls.length === 1 ? { id: recordA.id } : recordA);
+	});
+	await capture.sendCapture(path, { credentials, request });
+	expect(request).toHaveBeenCalledTimes(1);
+	commit("--allow-empty");
+	expect(head()).not.toBe(first);
+	await refreshMapping();
+	await capture.sendCapture(path, { credentials, request, now: Date.now() + 61_000 });
+	expect(request).toHaveBeenCalledTimes(2);
+	const payload = request.mock.calls[0][1];
+	expect(payload).toMatchObject({ operationId: expect.any(String), gitRev: first, refs });
+	expect(request.mock.calls[1][1]).toEqual(payload);
+	expect(rows.size).toBe(1);
+	await expectUndo(recordA);
+});
+
+it.each(["Off", "successor"])("a sender paused before dispatch yields to %s", async (winner) => {
+	const path = queued();
+	const cite = turn.citeRefs;
+	const loser = vi.fn().mockRejectedValue(new Error("stale sender"));
+	const request = vi.fn().mockResolvedValue(candidate(recordB));
+	const pause = vi.fn(async (...args: Parameters<typeof cite>) => {
+		if (winner === "Off") captureOff();
+		else {
+			commit("--allow-empty");
+			await capture.sendCapture(path, { credentials, request, now: Date.now() + 61_000 });
+			expect(request.mock.calls[0]?.[1]).toMatchObject({ gitRev: head() });
+		}
+		return cite(...args);
+	});
+	const spy = vi.spyOn(turn, "citeRefs").mockImplementationOnce(pause);
+	try {
+		await capture.sendCapture(path, { credentials, request: loser });
+		expect(pause).toHaveBeenCalledTimes(1);
+	} finally {
+		spy.mockRestore();
+	}
+	expect(loser).not.toHaveBeenCalled();
+	expect(request).toHaveBeenCalledTimes(winner === "Off" ? 0 : 1);
+	expect(fs.existsSync(path)).toBe(false);
+	await expectUndo(...(winner === "Off" ? [] : [recordB]));
+});
+
+it.each([59_500, 61_000])("Off at %i ms keeps Undo past claim expiry", async (offAt) => {
+	const start = Date.now();
+	const path = queued();
+	const cite = turn.citeRefs;
+	const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+	const spy = vi.spyOn(turn, "citeRefs").mockImplementationOnce(async (...args) => {
+		clock.mockReturnValue(start + 59_000);
+		return cite(...args);
+	});
+	const request = vi.fn(async () => {
+		clock.mockReturnValue(start + offAt);
+		captureOff();
+		clock.mockReturnValue(start + offAt + 2_000);
+		return candidate(recordA);
+	});
+	try {
+		await capture.sendCapture(path, { credentials, request });
+		expect(spy).toHaveBeenCalledTimes(1);
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(preferences.readHookPreferences(home).codex?.capture).toBe(false);
+		expect(fs.existsSync(path)).toBe(false);
+		await expectUndo(recordA);
+	} finally {
+		spy.mockRestore();
+		clock.mockRestore();
+	}
+});
+
+it("Off alone recovers a stale credential lock and cancels unsent work", () => {
+	const path = queued();
+	const lock = `${credentialPath()}.lock`;
+	fs.writeFileSync(lock, `99999999:${randomUUID()}`, { mode: 0o600 });
+	fs.utimesSync(lock, 1, 1);
+	captureOff();
+	expect(fs.existsSync(lock)).toBe(false);
+	expect(fs.existsSync(path)).toBe(false);
+	expect(preferences.readHookPreferences(home).codex?.capture).toBe(false);
+});
+
+// Change state while the sender awaits confirmation, then check exactly which records survived.
+it.each([
+	["single", "Off", recordB],
+	["single", "cleanup"],
+	["single", "sign out"],
+	["single", "replace"],
+	["single", "unchanged", recordB],
+	["single", "replace and publish", recordA],
+	["single", "undo", recordB],
+	["first", "Off", recordB],
+	["first", "replace"],
+	["second", "undo", [recordA, recordB]],
+] as const)("holds the %s response during %s", async (held, mode, expected) => {
+	const path = queued(held === "single" ? "single" : "pair");
+	const entered = Promise.withResolvers<void>();
+	const response = Promise.withResolvers<ReturnType<typeof candidate>>();
+	const request = vi.fn(() => {
+		entered.resolve();
+		return response.promise;
+	});
+	if (held === "second") request.mockResolvedValueOnce(candidate(recordA));
+	const sender = capture.sendCapture(path, { credentials, request });
+	const count = held === "second" ? 2 : 1;
+	try {
+		await Promise.race([entered.promise, sender]);
+		expect(request).toHaveBeenCalledTimes(count);
+		if (mode === "Off" || mode === "cleanup") {
+			captureOff();
+			captureOff();
+			for (const name of fs.readdirSync(directory)) {
+				expect(name).not.toMatch(/^pending-/);
+				expect(fs.readFileSync(join(directory, name), "utf8")).not.toContain(summary);
+			}
+		}
+		if (mode === "cleanup") preferences.resetHookPreferences(false, home);
+		if (mode === "sign out") fs.rmSync(credentialPath());
+		if (mode === "replace") signIn(randomUUID());
+		if (mode === "replace and publish") {
+			const next = signIn(randomUUID());
+			const newer = queued("single", Date.now(), next.project_memory_session);
+			const publish = async () => candidate(recordA);
+			await capture.sendCapture(newer, { credentials: next, request: publish });
+		}
+		if (mode === "undo") {
+			const forget = vi.fn(async () => ({ forgotten: true }));
+			await expect(undo(forget)).rejects.toThrow(/retry/i);
+			expect(forget).not.toHaveBeenCalled();
+		}
+	} finally {
+		response.resolve(candidate(recordB));
+		await sender;
+	}
+	expect(request).toHaveBeenCalledTimes(count);
+	expect(fs.existsSync(path)).toBe(false);
+	expect(fs.readdirSync(directory).filter((name) => name.startsWith("marker-"))).toEqual([]);
+	if (!expected) expect(fs.readdirSync(directory)).toEqual([]);
+	await expectUndo(...(expected ? [expected] : []));
+});
+
+it("stops a two-record undo when the sign-in changes during the first forget", async () => {
+	privateFile("last.json", { repo, records: [recordA, recordB], at: Date.now() });
+	const request = vi.fn(async () => {
+		signIn(randomUUID());
+		return { forgotten: true };
+	});
+	await expect(undo(request)).rejects.toThrow(/retry/i);
+	const first = { repo, ...recordA };
+	expect(request).toHaveBeenCalledExactlyOnceWith("forget", first, expect.anything());
+	await expectUndo();
 });
 
 it("sees an edit made without an edit tool, and voids the proof when one follows the check", () => {
@@ -297,45 +686,33 @@ it("sees an edit made without an edit tool, and voids the proof when one follows
 	// Tracked, so git reports it as " M src/math.js": the leading space must survive.
 	git("add", "-A");
 	commit();
-	beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, { ...options, now: t0 });
+	capture.beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, { ...options, now: t0 });
 	touch(t0 + 1_000); // python3 fix.py: no edit hook fires
-	const check = {
-		...input,
-		hook_event_name: "PostToolUse",
-		tool_name: "Bash",
-		tool_input: { command: "npm test" },
-		tool_response: "# pass 2\n# fail 0\n",
-	};
-	expect(recordToolEvent(check, { ...options, now: t0 + 2_000 })).toContain("changed src/math.js");
+	const check = { ...input, ...bash("npm test", { tool_response: "# pass 2\n# fail 0\n" }) };
+	const cue = capture.recordToolEvent(check, { ...options, now: t0 + 2000 });
+	expect(cue).toContain("changed src/math.js");
 	touch(t0 + 3_000);
 	const stop = { ...input, hook_event_name: "Stop", last_assistant_message: note };
-	expect(stopDecision(stop, { ...options, now: t0 + 4_000, launch: vi.fn() })).toBeUndefined();
+	const decision = capture.stopDecision(stop, { ...options, now: t0 + 4000, launch: vi.fn() });
+	expect(decision).toBeUndefined();
 });
 
 it("defers memory to the review continuation and consumes fresh verifier evidence without a second block", () => {
 	const { input, options } = context("claude-code", "review-capture", "turn-review");
-	beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, options);
-	expect(deferCaptureForReview(input, options)).toContain("After review and all tools finish");
+	capture.beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, options);
+	const cue = capture.deferCaptureForReview(input, options);
+	expect(cue).toContain("After review and all tools finish");
 	// Review may end inconclusively: even a client omitting stop_hook_active cannot request a second continuation.
-	expect(
-		stopDecision(
-			{ ...input, hook_event_name: "Stop", last_assistant_message: "No finding." },
-			options,
-		)?.decision,
-	).toBeUndefined();
+	const inconclusive = { ...input, hook_event_name: "Stop", last_assistant_message: "No finding." };
+	expect(capture.stopDecision(inconclusive, options)?.decision).toBeUndefined();
 	const launch = vi.fn();
-	const saved = stopDecision(
-		{ ...input, hook_event_name: "Stop", stop_hook_active: true, last_assistant_message: note },
-		{
-			...options,
-			launch,
-			verifiedCheck: {
-				paths: ["src/math.js"],
-				check: "vitest run tests/math.test.ts",
-				evidence: "1 behavioral test passed",
-			},
-		},
-	);
+	const verifiedCheck = {
+		paths: ["src/math.js"],
+		check: "vitest run tests/math.test.ts",
+		evidence: "1 behavioral test passed",
+	};
+	const final = { ...input, ...stop(note) };
+	const saved = capture.stopDecision(final, { ...options, launch, verifiedCheck });
 	expect(saved?.systemMessage).toContain("Pharaoh is saving");
 	expect(saved?.decision).toBeUndefined();
 	expect(launch).toHaveBeenCalledTimes(1);
@@ -343,25 +720,25 @@ it("defers memory to the review continuation and consumes fresh verifier evidenc
 
 it("never repeats an earlier memory cue and still observes review edits and checks", () => {
 	const { input, options } = context("claude-code", "review-after-cue", "same-turn");
-	beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, options);
-	recordToolEvent({ ...input, ...edit("src/math.js") }, options);
-	expect(recordToolEvent({ ...input, ...bash("npm test") }, options)).toContain("Pharaoh memory:");
-	expect(deferCaptureForReview(input, options)).toBeUndefined();
-	recordToolEvent({ ...input, ...edit("src/math.js") }, options);
+	capture.beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, options);
+	const event = (tool: Event) => capture.recordToolEvent({ ...input, ...tool }, options);
+	event(edit("src/math.js"));
+	expect(event(bash("npm test"))).toContain("Pharaoh memory:");
+	expect(capture.deferCaptureForReview(input, options)).toBeUndefined();
+	event(edit("src/math.js"));
 	const launch = vi.fn();
 	fs.writeFileSync(join(root, "src/worker.js"), "export const worker = () => true;\n");
-	recordToolEvent({ ...input, ...edit("src/worker.js") }, options);
-	recordToolEvent(
-		{ ...input, ...bash("npm run lint"), hook_event_name: "PostToolUseFailure" },
-		options,
-	);
+	event(edit("src/worker.js"));
+	event(bash("npm run lint", { hook_event_name: "PostToolUseFailure" }));
 	// The prior cue controls prompting only; this new check must still be recorded.
-	expect(recordToolEvent({ ...input, ...bash("npm run lint") }, options)).toBeUndefined();
+	expect(event(bash("npm run lint"))).toBeUndefined();
 	const decision =
 		"Pharaoh memory: **Decision:** Run the worker check in lint.\nWhy: The worker shares lint's parser.";
-	expect(
-		stopDecision({ ...input, ...stop(decision) }, { ...options, launch })?.systemMessage,
-	).toContain("Pharaoh is saving");
+	const savedMessage = capture.stopDecision(
+		{ ...input, ...stop(decision) },
+		{ ...options, launch },
+	);
+	expect(savedMessage?.systemMessage).toContain("Pharaoh is saving");
 	expect(launch).toHaveBeenCalledTimes(1);
 	const saved = JSON.parse(fs.readFileSync(launch.mock.calls[0][0], "utf8"));
 	// A decision is saved as one, and stays a candidate until a person approves it.

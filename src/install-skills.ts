@@ -41,6 +41,7 @@ import {
 	writeFeedJSON,
 } from "../runtime/feed-io.mjs";
 import { readPointer, withActivateLockSync } from "../runtime/launcher-v1.mjs";
+import { isProtectedDirectory, writableProfileDirectory } from "../runtime/update-notice.mjs";
 import { ensurePharaohHome } from "./credentials.js";
 import { writeStderr } from "./helpers.js";
 import type { InstallScope } from "./install-types.js";
@@ -2048,11 +2049,15 @@ export function runInstallSkills(
 	};
 
 	// ── Claude Code ──
-	if (hasClaudeCode) {
+	const directory = join(home, ".pharaoh");
+	const pluginFailure =
+		"Pharaoh: optional Claude Code plugin setup could not finish. Other clients continue.";
+	if (hasClaudeCode && isProtectedDirectory(directory) && !writableProfileDirectory(directory)) {
+		warn(pluginFailure);
+		installed = true;
+	} else if (hasClaudeCode) {
 		try {
-			// The marketplace lives under ~/.pharaoh, which may not exist yet: create
-			// it 0700 (and keep it 0700) before anything is written there.
-			ensurePharaohHome(join(home, ".pharaoh"));
+			ensurePharaohHome(directory);
 			removeLegacyClaudePlugin(home);
 			writeClaudeMarketplace(home);
 			const registration = registerClaudePlugin(home, options?.claude ?? claudeCliFor(home));
@@ -2081,10 +2086,8 @@ export function runInstallSkills(
 				);
 			}
 		} catch {
-			const message =
-				"Pharaoh: optional Claude Code plugin setup could not finish. Other clients continue.";
-			errors.push(message);
-			if (!options?.collect) writeStderr(`${message}\n`);
+			errors.push(pluginFailure);
+			if (!options?.collect) writeStderr(`${pluginFailure}\n`);
 		}
 		installed = true;
 	}

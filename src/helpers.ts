@@ -32,17 +32,25 @@ export const NPX_COMMAND = "npx @pharaoh-so/mcp";
 export const INSTALL_COMMAND = "npx @pharaoh-so/mcp@latest install";
 
 /** Explain Handoff without inspecting a checkout or claiming its hooks are running. */
-export function handoffGuidance(): string[] {
+export function handoffGuidance(surface: "installer" | "doctor" = "installer"): string[] {
 	const command = `${NPX_COMMAND}@latest handoff`;
+	const doctor = surface === "doctor";
 	return [
 		"Handoff can save eligible tasks locally after a verified edit.",
 		"It's on by default starting in 0.3.115. Use a mapped repo on a supported",
 		"version of macOS or Linux.",
-		"Finish setup and sign in. Your client needs trusted project memory hooks",
+		doctor
+			? "Handoff needs a signed-in client with trusted project memory hooks"
+			: "Your client needs trusted project memory hooks",
 		'and automatic capture. Handoff stays off after "Pharaoh handoff off",',
 		"--disable-memory-hooks or --disable-memory-capture.",
-		"In 0.3.112 to 0.3.114, send this once per checkout in Claude Code or Codex.",
-		"Pharaoh handoff setup",
+		...(doctor
+			? [
+					"If your client still uses 0.3.112 to 0.3.114, send this once per checkout",
+					"in Claude Code or Codex.",
+					"Pharaoh handoff setup",
+				]
+			: []),
 		"Free saves tasks and shows the count. You need the free trial or Pro to",
 		"resume or move a task.",
 		"In the same checkout and branch, open a fresh Claude Code or Codex chat and send",

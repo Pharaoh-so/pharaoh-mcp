@@ -1,7 +1,7 @@
 import type { memoryEgressDecision } from "./local.mjs";
 
 export const PROJECT_MEMORY_ORIGIN: "https://mcp.pharaoh.so";
-
+export function tryCredentialLock(path: string, owner: string): (() => void) | null;
 export class PilotError extends Error {
 	constructor(message: string, rejected?: boolean, status?: number);
 	readonly rejected: boolean;
@@ -75,6 +75,7 @@ export function requestMemory<Operation extends string>(
 		fetcher?: Fetcher;
 		helper?: RefreshHelper<RequestCredentials>;
 		credentials?: RequestCredentials;
+		guard?: (current: MemoryCredentials) => void;
 		client?: string;
 		binding?: Parameters<typeof memoryEgressDecision>[0];
 		home?: string;

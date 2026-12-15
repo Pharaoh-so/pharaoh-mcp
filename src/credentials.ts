@@ -5,6 +5,7 @@
  * Every proxy on a machine shares this file and the one OAuth session behind it, so
  * refreshes take a lock (acquireCredentialsLock) and writes are atomic.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
@@ -13,7 +14,6 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
-	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -28,13 +28,16 @@ import {
 	withdrawFeedSignIn,
 } from "../runtime/feed-signin.mjs";
 
-/**
- * A lock older than this was left by a proxy that died mid-refresh; it may be
- * broken. Above refresh.ts REFRESH_TIMEOUT_MS, so a live refresh never looks stale.
- */
-const LOCK_STALE_MS = 15_000;
+// Hook pins place credentials.js in runtime/ beside the bundle's memory-api.mjs.
+// In the package, credentials.js lives under dist/ and the helper under project-memory/.
+const MEMORY_API = new URL(
+	new URL(".", import.meta.url).pathname.endsWith("/runtime/")
+		? "../memory-api.mjs"
+		: "../project-memory/memory-api.mjs",
+	import.meta.url,
+).href;
 
-/** How long to wait for another proxy's refresh — longer than LOCK_STALE_MS, so a dead holder's lock gets broken. */
+/** How long to wait for another proxy's refresh — longer than the 15s stale lock threshold. */
 const LOCK_WAIT_MS = 20_000;
 
 /** How often to check whether the lock is free. */
@@ -48,7 +51,7 @@ const LOCK_POLL_MS = 50;
  */
 const SCHEMA_VERSION = 2;
 // The runtime, memory and feed hooks reject larger files.
-const CREDENTIALS_READ_LIMIT = 65_536;
+export const CREDENTIALS_READ_LIMIT = 65_536;
 
 /** Stored credential shape. */
 export interface Credentials {
@@ -75,6 +78,12 @@ export interface Credentials {
 	project_memory_status?: "unavailable";
 	/** Local readiness binding, stable only across refreshes of this sign-in. */
 	project_memory_session?: string;
+	/** Capture can outlive readiness. Absent on older sign-ins, where both used the same UUID. */
+	project_memory_capture_session?: string;
+	/** Retain a pre-feed sign-in's Undo identity when a map change invalidates capture. */
+	project_memory_undo_session?: string;
+	/** A legacy receipt can only describe a save started during this sign-in. */
+	project_memory_signed_in_at?: number;
 	/** When the server last answered the hint completely (memory-hint.ts); absent before 0.3.80. */
 	project_memory_checked_at?: string;
 	/** Private installation binding, preserved across refresh and replaced on a new sign-in. */
@@ -86,6 +95,18 @@ export interface Credentials {
 /** Default credential file path (route-grep-hook.ts checks the same file to know Pharaoh is signed in). */
 export const CREDENTIALS_PATH = join(homedir(), ".pharaoh", "credentials.json");
 
+/** Size belongs to this read. A second stat could describe a replacement sign-in. */
+export interface CredentialSnapshot {
+	creds: Credentials;
+	bytes?: number;
+}
+
+/**
+ * The standalone memory hook has no CLI modules. Startup supplies its guard during setup.
+ * The guard returns false for other profiles and throws on a missing or restricted target.
+ */
+export const profileWrites = new AsyncLocalStorage<(directory: string, path?: string) => boolean>();
+
 /** Old sign-ins store the complete list. Later writes may shorten it again. */
 export function mappedRepoCount({ repo_count, repos }: Credentials): number {
 	return repo_count !== undefined && Number.isSafeInteger(repo_count) && repo_count >= repos.length
@@ -93,10 +114,29 @@ export function mappedRepoCount({ repo_count, repos }: Credentials): number {
 		: repos.length;
 }
 
-/** The server authorizes repositories. Only trim local hints, never session fields. */
-function serializeCredentials(creds: Credentials): string {
+/** Keep the original Undo owner before adding a binding or retiring a legacy hint. */
+export function preserveUndoIdentity(creds: Credentials): void {
+	if (
+		creds.native_feed_generation === undefined &&
+		creds.project_memory_undo_session === undefined
+	) {
+		for (const field of [
+			"runtime_session",
+			"project_memory_capture_session",
+			"project_memory_session",
+		] as const) {
+			if (creds[field] !== undefined) {
+				creds.project_memory_undo_session = creds[field];
+				return;
+			}
+		}
+	}
+}
+
+/** Keep the sign-in intact. Only local hints and their bindings can be shortened or retired. */
+function serializeCredentials(creds: Credentials, retained: number): [Credentials, string] {
 	const original = JSON.stringify(creds, null, "\t");
-	if (Buffer.byteLength(original) <= CREDENTIALS_READ_LIMIT) return original;
+	if (Buffer.byteLength(original) <= CREDENTIALS_READ_LIMIT) return [creds, original];
 
 	// Prefer the memory hint to display names. Partial hint refreshes can also
 	// accumulate more entries than an ordinary sign-in would return.
@@ -104,6 +144,12 @@ function serializeCredentials(creds: Credentials): string {
 	for (const key of ["repos", "project_memory"] as const) {
 		const entries = stored[key];
 		if (!entries?.length) continue;
+		// Reserve the legacy identity's bytes before calculating the retained prefix.
+		if (key === "project_memory") {
+			const compact = JSON.stringify(stored);
+			if (Buffer.byteLength(compact) <= CREDENTIALS_READ_LIMIT) return [stored, compact];
+			preserveUndoIdentity(stored);
+		}
 		let low = 0;
 		let high = entries.length;
 		let best: string | undefined;
@@ -117,42 +163,95 @@ function serializeCredentials(creds: Credentials): string {
 				high = count - 1;
 			}
 		}
-		if (best !== undefined) return best;
+		if (best !== undefined) {
+			const saved: Credentials = JSON.parse(best);
+			// A larger token or a new binding can displace a previously retained repo.
+			// Never let adding it back revive proof from before that gap.
+			const count = saved.project_memory?.length ?? 0;
+			if (
+				(count < retained || (count === 0 && creds.project_memory?.length)) &&
+				(saved.project_memory_session || saved.project_memory_capture_session)
+			) {
+				saved.project_memory_session = count ? randomUUID() : undefined;
+				delete saved.project_memory_capture_session;
+				best = JSON.stringify(saved);
+				if (Buffer.byteLength(best) > CREDENTIALS_READ_LIMIT) break;
+			}
+			return [saved, best];
+		}
 		stored[key] = [];
 	}
 	throw new Error("Sign-in data exceeds the credentials file size limit.");
 }
 
-/**
- * Read and parse stored credentials. Returns null if missing, unreadable,
- * malformed, or wrong schema version (v1 credentials will return null here,
- * forcing one last re-auth on upgrade to v2).
- */
+/** Read valid v2 credentials, returning null for absent, malformed or old records. */
 export function readCredentials(path = CREDENTIALS_PATH): Credentials | null {
+	return readCredentialSnapshot(path)?.creds ?? null;
+}
+
+/** Validate one file image, keeping the byte count for first reuse after upgrade. */
+export function readCredentialSnapshot(path = CREDENTIALS_PATH): CredentialSnapshot | null {
 	try {
-		const raw = readFileSync(path, "utf-8");
-		const parsed: unknown = JSON.parse(raw);
+		const raw = readFileSync(path);
+		const parsed: unknown = JSON.parse(raw.toString("utf8"));
 		if (!isValidCredentials(parsed)) return null;
-		return parsed;
+		return { creds: parsed, bytes: raw.byteLength };
 	} catch {
 		return null;
 	}
 }
 
+/** Recheck the original directory on every lock attempt and before the final rename. */
+function prepareCredentialWrite(path: string, existingOnly: boolean) {
+	const directory = dirname(path);
+	const guard = profileWrites.getStore();
+	if (!guard?.(directory, path)) {
+		if (existingOnly) throw new Error("Missing upgrade profile.");
+		ensurePharaohHome(directory);
+	}
+	return () => guard?.(directory, path);
+}
+
 /**
- * Write credentials to disk with restrictive permissions.
- * Creates the parent directory (0700) if it doesn't exist. Writes a 0600 temp
- * file and renames it over the target, so a reader never sees a half-written file.
+ * Replace the 0600 file atomically. During upgrade, the caller must be able to
+ * identify the original sign-in immediately before the rename.
+ * @param retained Minimum hint length needed to keep all previously known repos.
+ * @returns The credentials actually persisted, including any shortened lists.
  */
-export function writeCredentials(creds: Credentials, path = CREDENTIALS_PATH): void {
-	ensureDir(path);
+export function writeCredentials(
+	creds: Credentials,
+	path = CREDENTIALS_PATH,
+	beforeReplace?: () => boolean,
+	retained = creds.project_memory?.length ?? 0,
+): Credentials {
+	const recheck = prepareCredentialWrite(path, !!beforeReplace);
+	const [saved, contents] = serializeCredentials(creds, retained);
 	const tmp = `${path}.${randomUUID()}.tmp`;
 	try {
-		writeFileSync(tmp, serializeCredentials(creds), { mode: 0o600 });
+		writeFileSync(tmp, contents, { mode: 0o600, flag: "wx" });
+		// Optional hints must not perform a repair that startup declined or could not finish.
+		if (recheck() && !beforeReplace && lstatSync(path).size > CREDENTIALS_READ_LIMIT)
+			throw new Error("Saved sign-in still needs verification.");
+		if (beforeReplace && !beforeReplace()) throw new Error("Saved sign-in changed during setup.");
 		renameSync(tmp, path);
 	} catch (err) {
 		rmSync(tmp, { force: true });
 		throw err;
+	}
+	syncMemoryTrim(creds, saved);
+	return saved;
+}
+
+// Sign-in and renewal return their own copies. Hooks compare the hint and
+// readiness UUID to disk, while callers still need their full display list.
+function syncMemoryTrim(creds: Credentials, saved: Credentials): void {
+	if (saved.project_memory_undo_session)
+		creds.project_memory_undo_session = saved.project_memory_undo_session;
+	if (saved.project_memory?.length !== creds.project_memory?.length) {
+		creds.project_memory = saved.project_memory;
+		creds.project_memory_session = saved.project_memory_session;
+		if (!Object.hasOwn(saved, "project_memory_capture_session"))
+			delete creds.project_memory_capture_session;
 	}
 }
 
@@ -165,7 +264,19 @@ export async function saveAuthorizedCredentials(
 	try {
 		// The credential write fences old feed state even when optional marker IO fails.
 		const generation = randomUUID();
-		writeCredentials({ ...credentials, native_feed_generation: generation }, path);
+		// A fresh sign-in has no previous repo proof to retire.
+		const saved = writeCredentials(
+			{
+				...credentials,
+				native_feed_generation: generation,
+				project_memory_undo_session: undefined,
+				project_memory_signed_in_at: Date.now(),
+			},
+			path,
+			undefined,
+			0,
+		);
+		syncMemoryTrim(credentials, saved);
 		if (process.platform !== "win32") {
 			try {
 				const pending = beginFeedSignIn(credentials.sse_url, path, generation);
@@ -207,6 +318,7 @@ export async function bootstrapLegacyFeedSignIn(
 		if (current.native_feed_generation) return null;
 		try {
 			return bootstrapFeedSignIn(server, path, (generation) => {
+				preserveUndoIdentity(current);
 				writeCredentials({ ...current, native_feed_generation: generation }, path);
 			});
 		} catch {
@@ -219,105 +331,43 @@ export async function bootstrapLegacyFeedSignIn(
 }
 
 /**
- * Take the lock that serializes token refreshes across every proxy on this
- * machine. Waits while another proxy holds it; breaks a lock older than
- * LOCK_STALE_MS (its owner died mid-refresh).
- *
- * @param path - Credentials file the lock guards (lock lives at `${path}.lock`).
- * @returns A release function that removes the lock only if this caller still owns it.
- * @throws If the lock stays held for LOCK_WAIT_MS, or a stale lock can't be removed.
+ * Serialize refresh and setup. Only the owner can release the lock before it goes stale.
+ * Set existingOnly inside a protected profile to refuse ordinary directory preparation.
+ * @returns A release function for this caller's lock.
+ * @throws If a waiter times out or the guarded profile can no longer be written.
  */
-export async function acquireCredentialsLock(path = CREDENTIALS_PATH): Promise<() => void> {
-	ensureDir(path);
-	const lockPath = `${path}.lock`;
+export async function acquireCredentialsLock(
+	path = CREDENTIALS_PATH,
+	{ existingOnly = false }: { existingOnly?: boolean } = {},
+): Promise<() => void> {
+	const recheck = prepareCredentialWrite(path, existingOnly);
+	const { tryCredentialLock }: typeof import("../project-memory/memory-api.mjs") = await import(
+		MEMORY_API
+	);
 	const owner = `${process.pid}:${randomUUID()}`;
 	const deadline = Date.now() + LOCK_WAIT_MS;
 	for (;;) {
-		try {
-			writeFileSync(lockPath, owner, { flag: "wx", mode: 0o600 });
-			return () => {
-				try {
-					releaseLock(lockPath, owner);
-				} catch (err) {
-					// The refresh is done; a lock left behind goes stale and is broken later.
-					process.stderr.write(
-						`Pharaoh: couldn't remove ${lockPath}: ${err instanceof Error ? err.message : String(err)}\n`,
-					);
-				}
-			};
-		} catch (err) {
-			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-		}
-		// Remove only the lock judged stale: another waiter may already have broken
-		// it and taken a fresh one, which an unconditional unlink would delete.
-		const holder = lockHolder(lockPath);
-		if (holder !== null && lockAgeMs(lockPath) > LOCK_STALE_MS) {
-			releaseLock(lockPath, holder);
-			continue;
-		}
+		recheck();
+		const release = tryCredentialLock(path, owner);
+		if (release) return release;
 		if (Date.now() >= deadline) {
 			throw new Error(
-				`Another Pharaoh process has held ${lockPath} for over ${LOCK_WAIT_MS / 1000}s`,
+				`Another Pharaoh process has held ${path}.lock for over ${LOCK_WAIT_MS / 1000}s`,
 			);
 		}
 		await sleep(LOCK_POLL_MS);
 	}
 }
 
-/** The lock's owner tag, or null when no lock exists. */
-function lockHolder(lockPath: string): string | null {
-	try {
-		return readFileSync(lockPath, "utf-8");
-	} catch (err) {
-		if (!isMissing(err)) throw err;
-		return null; // released between our create attempt and this read — retry immediately
-	}
-}
-
-/**
- * Remove the lock file — only while it still holds `owner`.
- * @throws When the lock exists but can't be read or removed (permissions).
- */
-function releaseLock(lockPath: string, owner: string): void {
-	try {
-		if (readFileSync(lockPath, "utf-8") !== owner) return;
-		unlinkSync(lockPath);
-	} catch (err) {
-		if (!isMissing(err)) throw err; // already gone — nothing to release
-	}
-}
-
-/** True when a filesystem error means the file isn't there — the only one the lock helpers expect. */
 function isMissing(err: unknown): boolean {
 	return (err as NodeJS.ErrnoException).code === "ENOENT";
 }
 
-/** Milliseconds since the lock was written; 0 if it vanished meanwhile. */
-function lockAgeMs(lockPath: string): number {
-	try {
-		return Date.now() - statSync(lockPath).mtimeMs;
-	} catch (err) {
-		if (!isMissing(err)) throw err;
-		return 0; // released between our create attempt and this stat — retry immediately
-	}
-}
-
-/**
- * Create `~/.pharaoh` with mode 0700 and set that mode again if it already
- * exists. The one place the directory is created, whichever path gets there
- * first (credentials or the Claude Code plugin marketplace), so it is never
- * left world-readable (security review SC-8).
- *
- * @param dir - The directory (defaults to `~/.pharaoh`).
- */
+/** Keep credentials and plugin state private. Never recreate or chmod a guarded profile. */
 export function ensurePharaohHome(dir = join(homedir(), ".pharaoh")): void {
+	if (profileWrites.getStore()?.(dir)) return;
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	chmodSync(dir, 0o700);
-}
-
-/** Create the directory holding a credentials file (0700). */
-function ensureDir(path: string): void {
-	ensurePharaohHome(dirname(path));
 }
 
 /** Delete the credential file. No-op if it doesn't exist. */

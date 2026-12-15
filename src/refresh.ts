@@ -63,25 +63,12 @@ function classifyRefreshError(
 	status: number,
 	body: { error?: string; error_description?: string },
 ): RefreshFailureAction {
-	// 503 or network — the server or GitHub API had a blip. Keep the refresh
-	// token; the next proxy spawn will retry. Blowing away good creds on a
-	// transient failure is exactly the "forced re-auth" pattern we're trying
-	// to eliminate (VestaTech-BV churn was this exact shape).
+	// A server failure must not sign the user out.
 	if (status >= 500) return "preserve";
 
-	// 400 invalid_grant covers all three terminal cases from the server:
-	//   • user removed from GitHub org (not_member)
-	//   • session unreadable / pre-GCM CBC (reauth_required)
-	//   • refresh token expired or rotated out of grace window
-	// All three mean: the creds cannot produce a working session. Delete them
-	// so the next spawn shows the re-auth prompt instead of looping forever.
+	// Only invalid_grant confirms revocation, expiry past grace or lost membership.
 	if (status === 400 && body.error === "invalid_grant") return "reauth";
 
-	// Anything else — 401 without invalid_grant, 403, 404, parse error, etc.
-	// Don't delete creds (might be recoverable), but don't pretend it's
-	// transient either. Log-friendly exit, preserve creds, let the next spawn
-	// retry. If this case fires in practice, we'll see it in logs and tighten
-	// the classification.
 	return "transient";
 }
 
@@ -250,13 +237,8 @@ async function requestRefresh(
 			refresh_expires_at: new Date(now + token.refresh_token_expires_in * 1000).toISOString(),
 			expires_in: token.expires_in,
 		};
-		// Persist new credentials. If the disk write fails (EACCES, ENOSPC,
-		// EROFS), report `preserve` — the server already rotated the token
-		// server-side, so the old refresh_token is now in grace. Returning
-		// `ok: true` here would mean the next spawn reads stale creds and
-		// attempts to refresh with a rotated token, forcing an unnecessary
-		// re-auth. Preserving lets the user fix the disk issue and retry
-		// within the grace window.
+		// The server already rotated the token. Report a disk failure so the user can retry
+		// in the grace window instead of silently depending on a stale refresh token.
 		try {
 			writeCredentials(newCreds, path);
 		} catch (err) {
@@ -282,37 +264,35 @@ async function requestRefresh(
 }
 
 /**
- * Read credentials from disk and refresh if the access token is expired.
- *
- * Returns:
- * - `null` if no credentials exist (caller should show re-auth instructions)
- * - `RefreshOutcome` with `ok: true` if creds are fresh or refresh succeeded
- * - `RefreshOutcome` with `ok: false` if refresh failed (check `.action`)
- *
- * Intended use: called at proxy startup to replace the current "die if expired"
- * branch in index.ts.
+ * The pinned memory hook contains only the refresh and credential helpers. When called
+ * from the CLI, defer the first read to the selected reader. That reader can require
+ * verification even if a later observation finds no credentials at all.
+ */
+type StartupRead =
+	| { creds: Credentials | null }
+	| { upgrade: RefreshOutcome | Promise<RefreshOutcome> };
+
+/**
+ * Reuse or refresh a sign-in. A pending upgrade owns the result, including any failure.
+ * Only an ordinary missing sign-in returns null and permits a new device flow.
  */
 export async function loadAndRefresh(
 	server: string,
-	path?: string,
+	path = CREDENTIALS_PATH,
 	strictOrigin = false,
+	startup?: () => StartupRead,
 ): Promise<RefreshOutcome | null> {
-	const creds = readCredentials(path);
+	const saved = startup ? startup() : { creds: readCredentials(path) };
+	if ("upgrade" in saved) return saved.upgrade;
+	const { creds } = saved;
 	if (!creds) return null;
 	if (strictOrigin && !matchesOrigin(creds, server)) return originMismatch();
-
-	// Access token still valid — no refresh needed.
-	const expiresAt = new Date(creds.expires_at).getTime();
-	const bufferMs = creds.expires_in * 1000 * 0.1;
-	if (Date.now() < expiresAt - bufferMs) {
-		return { ok: true, creds };
-	}
-
+	if (!isExpired(creds)) return { ok: true, creds };
 	return refreshIfNeeded(creds, server, path, undefined, strictOrigin);
 }
 
 /** A fixed-origin caller must never send credentials issued by another server. */
-function matchesOrigin(creds: Credentials, server: string): boolean {
+export function matchesOrigin(creds: Credentials, server: string): boolean {
 	try {
 		return new URL(creds.sse_url).origin === new URL(server).origin;
 	} catch {

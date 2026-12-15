@@ -21,10 +21,11 @@ import { dirname, join, relative } from "node:path";
 // package is built (stamp-build.mjs), and the hook imports each module only when an event needs
 // it, so the total costs neither hook start time nor install size. It catches a large vendored,
 // generated or minified file entering the readable hook code installed under ~/.pharaoh.
-// Measured 409,139 bytes (~306 KB of source) in Dec 2026. Raise it only with the cause stated in
-// the PR, keeping at least 10% headroom. FILE_LIMIT separately bounds re-reading each installed file.
+// Includes the shared credential lock, durable capture queue and sign-in-bound undo receipts.
+// Raise it only with the cause stated in the PR, keeping at least 10% headroom.
+// FILE_LIMIT separately bounds re-reading each installed file.
 // These artifact bounds are independent of memory capture and diagnostic limits.
-export const BUNDLE_LIMIT = 448 * 1024;
+export const BUNDLE_LIMIT = 544 * 1024;
 const FILE_LIMIT = 256 * 1024;
 export const LEGACY_MEMORY_RUNTIME_FILES = [
 	"execute-turn.mjs",
