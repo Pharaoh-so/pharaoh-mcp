@@ -294,8 +294,13 @@ export function activationBox(device: ActivationDevice): string[] {
  * activation link in the default browser.
  * @param device - The server's device-code response.
  */
-export function printActivationPrompt(device: ActivationDevice): void {
-	process.stderr.write(`${activationBox(device).join("\n")}\n`);
+export function printActivationPrompt(
+	device: ActivationDevice,
+	show = (lines: string[]) => {
+		process.stderr.write(lines.join("\n") + "\n");
+	},
+): void {
+	show(activationBox(device));
 	openBrowser(activationLink(device));
 }
 
@@ -330,12 +335,21 @@ export function printAuthSuccess(
 	tenant: string | null,
 	repoCount: number,
 ): void {
+	process.stderr.write(`${authIdentity(login, tenant, repoCount)}\n${privacyLine()}\n`);
+}
+
+/** Format the signed-in account and mapped repo count for both CLI presentations. */
+export function authIdentity(
+	login: string | null,
+	tenant: string | null,
+	repoCount: number,
+): string {
 	const parts: string[] = ["✓ Signed in"];
 	if (login) parts.push(`as ${login}`);
 	// A personal account is named after its login; say it once.
 	if (tenant && tenant.toLowerCase() !== login?.toLowerCase()) parts.push(`(${tenant})`);
 	parts.push(`· ${repoCount} mapped repo${repoCount === 1 ? "" : "s"}`);
-	process.stderr.write(`${parts.join(" ")}\n${privacyLine()}\n`);
+	return parts.join(" ");
 }
 
 function sleep(ms: number): Promise<void> {
