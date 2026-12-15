@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { requestHandoffAuthority } from "../../project-memory/memory-api.mjs";
 import { createHandoffMoveAccess } from "../../runtime/handoff-move-command.mjs";
 import { runHook } from "../../runtime/local-worktree-hook.mjs";
-import { readProjectEditProof } from "../../src/handoff-project-edits.ts";
-import { installedLocalAnalyzer } from "../../src/local/worker-host.ts";
-import { worktreeHookAnalysis } from "../../src/local-host.ts";
 
 const {
 	home,
+	dist,
 	rateOffset,
 	cwd,
 	launcher,
@@ -27,6 +27,13 @@ const {
 	epoch = 1,
 	canOpen = true,
 } = JSON.parse(readFileSync(0, "utf8"));
+const load = (file) => import(pathToFileURL(join(dist, file)).href);
+const [{ readProjectEditProof }, { installedLocalAnalyzer }, { worktreeHookAnalysis }] =
+	await Promise.all([
+		load("handoff-project-edits.js"),
+		load("local/worker-host.js"),
+		load("local-host.js"),
+	]);
 const rateClock = rateOffset ? () => Date.now() + rateOffset : undefined;
 const analyzer = installedLocalAnalyzer(process.env.PHARAOH_HANDOFF_FIXTURE_PROXY);
 assert(analyzer, "The machine move fixture needs the pinned local analyzer");

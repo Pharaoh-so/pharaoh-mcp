@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "b634efe4b97c59391d190664720dfe70da7cee9b",
-  "payloadSha256": "e767ad8bd1b79f8262fab9ccba1053bf386f3063c7738d6017ef4bcb975369e7",
+  "commit": "4524d4c8950891ad11bbda93ee81c01169c72ffc",
+  "payloadSha256": "1b6b3843577247ef6e4a7376e2f364a1fcecb8a7c4ef5d37e2d269fb36a8833c",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -991,7 +991,7 @@
     },
     {
       "path": "tests/fixtures/handoff-machine-runner.mjs",
-      "sha256": "ac285e583c5c151825299848759f4b353fc5208dc8a42247b27720ffb6416f12",
+      "sha256": "e972d54d8b667c370ad0d06bae256768fc746ffae4dcbca370100f1c789f07f9",
       "mode": "100644"
     },
     {
@@ -1086,7 +1086,7 @@
     },
     {
       "path": "tests/handoff-machine-move.test.ts",
-      "sha256": "90912763bd626b57e8d8bf923419d29cf5ecc9f7cd3d2eaae120b0949425e912",
+      "sha256": "524e1cc917cd57e008508f2106b0407f3e53418a173905515f6304b0ebdabb77",
       "mode": "100644"
     },
     {
