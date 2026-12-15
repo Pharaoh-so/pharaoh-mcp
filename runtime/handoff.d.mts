@@ -60,7 +60,27 @@ type HandoffAnalysisPort = Pick<
 
 type Fingerprints = ReadonlyArray<readonly [path: string, digest: string | null]> | undefined;
 
+interface ResumeGrantOrigin {
+	worktreeId: string;
+	root: string;
+	head: string;
+	branch: string | null;
+	owner: string;
+	generation: string;
+}
+
+export function retryResumeGrant(
+	input: Record<string, unknown>,
+	options: NativeCheckout &
+		Pick<NativeTurn, "analysis" | "analyzer" | "credentials" | "deadline"> & {
+			server?: string;
+			first: NonNullable<ReturnType<NonNullable<LocalWorktreeAnalysis["readHandoffCheckout"]>>>;
+		},
+	issue: () => boolean | null | undefined,
+): Promise<ResumeGrantOrigin | undefined>;
+
 interface NativeTurn extends NativeCheckout {
+	grantOrigin?: ResumeGrantOrigin;
 	configuredServer?: string;
 	credentials: Parameters<typeof requestHandoffAuthority>[1];
 	analyzer?: LocalAnalyzer;
@@ -72,6 +92,7 @@ interface NativeTurn extends NativeCheckout {
 	expiresAt: number;
 	deadline: number;
 	current(): boolean;
+	resumeCurrent?(): boolean;
 	protect(): boolean;
 	eligibleCheckpoint?: boolean;
 	eligibleTaskCard?: string | false | null;
@@ -89,7 +110,7 @@ interface NativeTurn extends NativeCheckout {
 export function runHandoff(
 	input: Record<string, unknown> & { hook_event_name: string },
 	options: NativeTurn & { deferResume: true },
-): Promise<string | undefined | (() => string | undefined)>;
+): Promise<string | undefined | (() => string | undefined | Promise<string | undefined>)>;
 export function runHandoff(
 	input: Record<string, unknown> & { hook_event_name: string },
 	options: NativeTurn,

@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "no
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import {
+	lookupMemoryIndex,
 	memoryClientRoot,
 	projectMemoryCaptureSession,
 	projectMemorySession,
@@ -48,6 +49,13 @@ export function matchingMemoryHint(target, hints) {
 	);
 }
 
+/** The bounded legacy prefix is still the complete list for diagnostic consent. */
+export function checkoutMemoryHint(target, credentials, home = homedir()) {
+	const inline = matchingMemoryHint(target, projectMemoryHint(credentials));
+	if (inline || !credentials?.project_memory_index) return inline;
+	return lookupMemoryIndex(join(home, ".pharaoh", "credentials.json"), credentials, target.repo);
+}
+
 /** Require the exact mapped commit to exist in this checkout before using hosted evidence. */
 export function hasMappedCommit(target, revision, deadline = Infinity) {
 	if (typeof revision !== "string" || !REVISION.test(revision)) return false;
@@ -91,7 +99,7 @@ export function captureGuard({ root, repo, client, memorySession, home, automati
 			(automatic && choice?.capture === false)
 		)
 			throw new PilotError("This checkout or sign-in is no longer eligible for capture.", true);
-		const hint = matchingMemoryHint(target, projectMemoryHint(current));
+		const hint = checkoutMemoryHint(target, current, home);
 		if (!hint) throw new PilotError("This repository is no longer mapped for capture.", true);
 		let revision = hint.revision;
 		if (revision === null) {
@@ -170,10 +178,9 @@ async function resolveMappedCheckout(target, credentials, hint, probe, deadline 
 }
 
 export async function cachedMemoryCheckout(cwd, credentials) {
-	const hints = projectMemoryHint(credentials);
-	if (!hints.length) return;
+	if (!credentials?.project_memory_index && !projectMemoryHint(credentials).length) return;
 	const target = checkout(cwd);
-	const hint = target && matchingMemoryHint(target, hints);
+	const hint = target && checkoutMemoryHint(target, credentials);
 	if (hint) return resolveMappedCheckout(target, credentials, hint, false);
 }
 
@@ -248,12 +255,17 @@ export async function resolveMemoryHookTarget(
 	credentials,
 	probe = false,
 	deadline = Infinity,
+	includeIndex = false,
 ) {
 	if (!Object.hasOwn(LEGACY_SETTINGS, client)) return;
 	const hints = projectMemoryHint(credentials);
-	if (!hints.length) return;
+	if (!hints.length && !(includeIndex && credentials?.project_memory_index)) return;
 	const target = checkout(cwd, deadline);
-	const hint = target && matchingMemoryHint(target, hints);
+	if (!target) return;
+	// The diagnostics sender and diagnostic-only events stay within the consent list.
+	const hint = includeIndex
+		? checkoutMemoryHint(target, credentials)
+		: matchingMemoryHint(target, hints);
 	if (!hint) return;
 	// Leave a checkout enrolled by the original pilot in charge until setup migrates it.
 	if (legacyMemoryHooksMayRun(client, target.root)) return;

@@ -23,10 +23,9 @@ import {
 import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
 import { memoryHookStateForClient, readHookPreferences } from "../project-memory/preferences.mjs";
 import {
+	checkoutMemoryHint,
 	hasMappedCommit,
 	legacyMemoryHooksMayRun,
-	matchingMemoryHint,
-	projectMemoryHint,
 	projectMemorySession,
 } from "../project-memory/user-target.mjs";
 import { nativeFeedEnabled } from "./feed-hooks.mjs";
@@ -780,8 +779,9 @@ function newGrant(directory, input, options, session, turn, epoch) {
 	const memoryBinding = conversationMemoryBinding(client, input.session_id);
 	if (!memoryBinding) return;
 	const challenge = randomToken();
-	const granted = mutateGrants(directory, now, (grants) => {
-		if (currentEpoch(directory, session)?.epoch !== epoch) return;
+	const issue = (grants) => {
+		const latest = currentEpoch(directory, session);
+		if (latest?.epoch !== epoch || latest.turn !== turn) return;
 		const prior = grants.findIndex((grant) => grant.session === session);
 		if (prior !== -1) grants.splice(prior, 1);
 		grants.splice(MAX_GRANTS - 1);
@@ -799,7 +799,20 @@ function newGrant(directory, input, options, session, turn, epoch) {
 			markers: [],
 		});
 		return true;
-	});
+	};
+	const granted = mutateGrants(directory, now, issue);
+	// Keep the original turn, challenge and expiry. Never replay the prompt reset.
+	if (granted === null) {
+		let pending = true;
+		options.onGrantBusy?.(evidence.checkout, () => {
+			const at = Date.now();
+			if (!pending || at < now || at >= now + GRANT_MS) return;
+			pending = false;
+			const result = mutateGrants(directory, at, issue);
+			pending = result === null;
+			return result;
+		});
+	}
 	if (granted) {
 		return context(
 			"UserPromptSubmit",
@@ -1001,7 +1014,7 @@ export function handleLocalWorktreeHook(input, options) {
 			if (prior) options.onReset?.(nativeSession, prior.epoch);
 			// Recovery may issue the ordinary challenge, never reserve a second turn.
 			const grant = (binding, resolveCheckout = options.resolveCheckout) => {
-				const proof = { client, binding, resolveCheckout, now };
+				const proof = { client, binding, resolveCheckout, now, onGrantBusy: options.onGrantBusy };
 				return newGrant(directory, input, proof, session, turn, epoch);
 			};
 			options.onPrompt?.(() => currentEpoch(directory, session)?.epoch === epoch, turn && grant);
@@ -1459,7 +1472,7 @@ async function recoverPrompt(input, options, current, grant, deadline) {
 				typeof credentials.access_token === "string" &&
 				credentials.access_token &&
 				Date.parse(credentials.expires_at) > Date.now() &&
-				matchingMemoryHint({ repo: checkout.repoSlug }, projectMemoryHint(credentials))
+				checkoutMemoryHint({ repo: checkout.repoSlug }, credentials, home)
 			)
 				return { credentials, binding };
 		};
@@ -1473,7 +1486,15 @@ async function recoverPrompt(input, options, current, grant, deadline) {
 		if (stale.length) {
 			const version = globalThis[Symbol.for("pharaoh.launcher")]?.version;
 			const { access_token, project_memory } = before.credentials;
-			const key = [checkout.root, checkout.repoSlug, version, access_token, project_memory];
+			const key = [
+				checkout.root,
+				checkout.repoSlug.toLowerCase(),
+				version,
+				access_token,
+				project_memory,
+			];
+			if (before.credentials.project_memory_index)
+				key.push(before.credentials.project_memory_index.generation);
 			const prefix = `repair-${hash(JSON.stringify(key))}`;
 			if (version) await waitForActivation(home, local, prefix, deadline, current);
 			// A writer can finish between the stale read and checking its signal, even before watch().
@@ -1722,8 +1743,9 @@ export async function firstPromptMemory(
 		send = pharaohFetch,
 	},
 ) {
+	if (scope?.kind === "local" && scope.root !== checkout.root) return;
 	const target = { root: checkout.root, repo: checkout.repoSlug };
-	const hint = matchingMemoryHint(target, projectMemoryHint(credentials));
+	const hint = checkoutMemoryHint(target, credentials, home);
 	if (
 		!hint ||
 		!projectMemorySession(credentials) ||
@@ -1775,7 +1797,10 @@ export async function firstPromptMemory(
 		const proofDeadline = Math.min(deadline, performance.now() + 100);
 		if (!packet || abort.signal.aborted || !hasMappedCommit(target, packet.revision, proofDeadline))
 			return;
-		return (design) => (current() ? promptReasons(design, packet) : "");
+		return (design) =>
+			current() && checkoutMemoryHint(target, credentials, home)
+				? promptReasons(design, packet)
+				: "";
 	} catch {
 		// Refusal, an unavailable host or an incomplete response leaves local evidence available.
 	} finally {
@@ -2003,16 +2028,12 @@ async function handoffTurn(input, options) {
 		const session = hash(JSON.stringify([client, nativeSession]));
 		const epoch = currentEpoch(directory, session);
 		const turn = nativeTurn ? hash(nativeTurn) : epoch?.turn;
-		const grant = readGrants(directory, Date.now()).find(
-			(item) =>
-				item.session === session &&
-				item.turn === turn &&
-				item.epoch === epoch?.epoch &&
-				item.binding === binding &&
-				sameCheckout(item.checkout, checkout),
-		);
-		if (!grant) return;
-
+		const matchesTurn = (item) =>
+			item.session === session &&
+			item.turn === turn &&
+			item.epoch === epoch?.epoch &&
+			item.binding === binding &&
+			sameCheckout(item.checkout, checkout);
 		const hookPath = launcher ?? fileURLToPath(import.meta.url);
 		const registered = () =>
 			handoffHooksRegistered(client, hookPath, {
@@ -2024,25 +2045,59 @@ async function handoffTurn(input, options) {
 				taskCard: eligibleTaskCard,
 				viaLauncher: Boolean(launcher),
 			});
-		const current = () => {
+		const runtimeCurrent = (recovering) => {
 			if (
 				performance.now() >= deadline ||
-				grant.expiresAt <= Date.now() ||
 				(quotaCurrent && !quotaCurrent(checkout.root)) ||
 				!managed() ||
 				!registered() ||
 				!checkoutMemoryReady(home, scope, checkout.root) ||
-				legacyMemoryHooksMayRun(client, checkout.root, conversationStorage) ||
-				currentEpoch(directory, session)?.epoch !== grant.epoch
+				legacyMemoryHooksMayRun(client, checkout.root, conversationStorage)
 			)
 				return false;
-			const retained = readGrants(directory, Date.now()).find((item) => item.token === grant.token);
-			if (!retained || (retained.attachment && !attachmentAlive(retained.attachment))) return false;
 			const saved = readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536);
+			if (
+				recovering &&
+				(!(Date.parse(credentials.expires_at) > Date.now()) ||
+					!(Date.parse(saved?.expires_at) > Date.now()) ||
+					localWorktreeBinding(client, entry, saved, scope) !== binding)
+			)
+				return false;
+			if (recovering && input.cwd !== checkout.root) {
+				const at = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+				if (at.kind !== "checkout" || !sameCheckout(at.checkout, checkout)) return false;
+			}
 			return (
 				saved?.access_token === credentials.access_token &&
 				saved?.refresh_token === credentials.refresh_token &&
 				saved?.sse_url === credentials.sse_url
+			);
+		};
+		let grantOrigin;
+		if (options.pendingGrant) {
+			const { original, first, retry } = options.pendingGrant;
+			if (!nativeTurn || epoch?.turn !== turn || !sameCheckout(original, checkout)) return;
+			const { retryResumeGrant } = await import("./handoff.mjs");
+			grantOrigin = await retryResumeGrant(
+				input,
+				{ ...options, checkout, first, deadline },
+				() => runtimeCurrent(true) && performance.now() < deadline && retry(),
+			);
+			if (!grantOrigin) return;
+		}
+		const grant = readGrants(directory, Date.now()).find(matchesTurn);
+		if (!grant) return;
+		const current = (recovering = Boolean(grantOrigin)) => {
+			if (grant.expiresAt <= Date.now() || !runtimeCurrent(recovering)) return false;
+			const latest = currentEpoch(directory, session);
+			if (latest?.epoch !== grant.epoch || (recovering && latest.turn !== turn)) return false;
+			const retained = readGrants(directory, Date.now()).find((item) => item.token === grant.token);
+			if (!retained || (retained.attachment && !attachmentAlive(retained.attachment))) return false;
+			return (
+				!recovering ||
+				(retained.client === client &&
+					matchesTurn(retained) &&
+					retained.memoryBinding.sessionRef === grant.memoryBinding.sessionRef)
 			);
 		};
 		const { runHandoff } = await import("./handoff.mjs");
@@ -2089,6 +2144,7 @@ async function handoffTurn(input, options) {
 		};
 		const message = await runHandoff(input, {
 			deferResume: true,
+			grantOrigin,
 			client,
 			home,
 			scope,
@@ -2105,6 +2161,7 @@ async function handoffTurn(input, options) {
 			epoch: grant.epoch,
 			expiresAt: grant.expiresAt,
 			current,
+			resumeCurrent: () => current(true),
 			protect: () =>
 				current() && markSessionLocal(grant.memoryBinding, { home, storage: conversationStorage }),
 			deadline,
@@ -2122,7 +2179,7 @@ async function handoffTurn(input, options) {
 			env,
 		});
 		// Bind the writer only after the final native grant check, in the same synchronous turn.
-		if (message && current()) return typeof message === "function" ? message() : message;
+		if (message && current()) return typeof message === "function" ? await message() : message;
 	} catch {
 		// An unavailable Handoff command leaves the rest of the native hook usable.
 	}
@@ -2425,6 +2482,23 @@ export async function runHook(
 	let currentTurn;
 	let promptGrant;
 	let result = handleLocalWorktreeHook(input, {
+		onGrantBusy: (original, retry) => {
+			if (
+				!verified ||
+				!binding ||
+				!handoffPrompt ||
+				!analysis.handoffAuthority ||
+				input.agent_id != null ||
+				input.agent_type != null ||
+				["plan", "read-only"].includes(input.permission_mode) ||
+				!/^pharaoh handoff resume$/i.test(input.prompt.trim())
+			)
+				return;
+			// Pin the branch and commit synchronously at the collision. Re-resolving
+			// the physical worktree after an await cannot detect a branch switch.
+			const first = analysis.readHandoffCheckout(original, analyzer, new AbortController().signal);
+			if (first) handoffOptions.pendingGrant = { original, first, retry };
+		},
 		onPrompt: (check, grant) => {
 			currentTurn = check;
 			promptGrant = grant;

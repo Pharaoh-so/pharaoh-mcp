@@ -18,10 +18,13 @@ import type { Credentials } from "./credentials.js";
 import {
 	acquireCredentialsLock,
 	CREDENTIALS_PATH,
+	CREDENTIALS_READ_LIMIT,
+	cleanupStagedMemoryIndex,
 	deleteCredentials,
 	isExpired,
 	isRefreshExpired,
 	readCredentials,
+	stageCoverage,
 	writeCredentials,
 } from "./credentials.js";
 
@@ -105,7 +108,7 @@ export async function refreshIfNeeded(
 	strictOrigin = false,
 	sameSignIn = false,
 ): Promise<RefreshOutcome> {
-	let release: () => void;
+	let release: Awaited<ReturnType<typeof acquireCredentialsLock>>;
 	try {
 		release = await acquireCredentialsLock(path);
 	} catch (err) {
@@ -127,7 +130,14 @@ export async function refreshIfNeeded(
 		if (current && current.access_token !== creds.access_token && !isExpired(current)) {
 			return { ok: true, creds: current };
 		}
-		const outcome = await requestRefresh(source, server, timeoutMs, path, strictOrigin);
+		const outcome = await requestRefresh(
+			source,
+			server,
+			timeoutMs,
+			path,
+			strictOrigin,
+			release.owned,
+		);
 		if (outcome.ok || outcome.action !== "reauth") return outcome;
 
 		const after = readCredentials(path);
@@ -153,6 +163,7 @@ async function requestRefresh(
 	timeoutMs: number,
 	path?: string,
 	strictOrigin = false,
+	owned?: () => boolean,
 ): Promise<RefreshOutcome> {
 	// Guard: refresh token itself expired. No point hitting the server — the
 	// grant will fail with invalid_grant. Short-circuit to reauth.
@@ -239,14 +250,29 @@ async function requestRefresh(
 		};
 		// The server already rotated the token. Report a disk failure so the user can retry
 		// in the grace window instead of silently depending on a stale refresh token.
+		let staged: string | undefined;
 		try {
-			writeCredentials(newCreds, path);
+			// If the larger tokens would
+			// displace a negotiated inline-only list, preserve those exact rows.
+			if (
+				newCreds.project_memory_catalog &&
+				!newCreds.project_memory_index &&
+				newCreds.project_memory?.length &&
+				newCreds.project_memory.length <= 200 &&
+				Buffer.byteLength(JSON.stringify({ ...newCreds, repos: [] })) > CREDENTIALS_READ_LIMIT
+			) {
+				stageCoverage(newCreds, path ?? CREDENTIALS_PATH, newCreds.project_memory);
+				staged = (newCreds as Credentials).project_memory_index?.generation;
+			}
+			writeCredentials(newCreds, path, undefined, undefined, owned);
 		} catch (err) {
 			return {
 				ok: false,
 				action: "preserve",
 				message: `Could not persist refreshed credentials: ${err instanceof Error ? err.message : String(err)}`,
 			};
+		} finally {
+			if (staged) cleanupStagedMemoryIndex(path ?? CREDENTIALS_PATH, staged);
 		}
 		return { ok: true, creds: newCreds };
 	}

@@ -591,6 +591,29 @@ it("serializes a writer transfer on either side of native edit admission", () =>
 	expect(reserve(edit)).toBe("stale");
 });
 
+it("permits only read-only delivery when just the writer changed", () => {
+	const head = saveTask();
+	const observed = { taskId: head.taskId, writerSession: sender };
+	const installDraft = vi.fn(() => true);
+	const pending = { ...select(head, id("e"), id("f")), explicit: false, observed, installDraft };
+	const owner = claimed({ ...select(head), explicit: false });
+	const bytes = catalogBytes();
+	expect(resume(pending)).toEqual({ status: "assigned", writerChanged: true });
+	for (const changed of [
+		{ observed: { ...observed, taskId: "different" } },
+		{ observed: { ...observed, writerSession: receiver } },
+		{ explicit: true },
+		{ handbackRef: owner.handbackRef },
+		{ turnRef },
+		{ sessionRef: receiver },
+	])
+		expect(resume({ ...pending, ...changed })).toEqual({ status: "stale" });
+	expect(catalogBytes()).toBe(bytes);
+	saveChecked({ ...revision(head), sessionRef: receiver, writerRef: owner.writerRef });
+	expect(resume(pending)).toEqual({ status: "stale" });
+	expect(installDraft).not.toHaveBeenCalled();
+});
+
 it("keeps a claimed task alive when its former writer tries to close it during an edit", () => {
 	const head = saveTask();
 	const claim = claimed(select(head));

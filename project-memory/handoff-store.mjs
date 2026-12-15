@@ -282,6 +282,12 @@ function readCatalog(paths) {
 }
 
 function writeCatalog(paths, catalog, protect = true) {
+	return replaceCatalog(paths, catalog, undefined, protect) === "ok";
+}
+
+// Prepare even a preview through the final compaction and byte limit. The
+// candidate lives only inside this lock and is discarded on confirmation.
+function replaceCatalog(paths, catalog, preview, protect = true) {
 	pruneNoChanges(catalog);
 	if (protect && paths.scopeDigest) compactSettled(paths, catalog, Date.now());
 	if (catalog.version === 1) {
@@ -289,9 +295,10 @@ function writeCatalog(paths, catalog, protect = true) {
 		else for (const task of catalog.tasks) delete task.legacyWriter;
 	}
 	const bytes = JSON.stringify(catalog);
-	if (Buffer.byteLength(bytes) > MAX_CATALOG) return false;
+	if (Buffer.byteLength(bytes) > MAX_CATALOG) return "limit";
+	if (preview) return "confirm";
 	atomicWrite(paths.catalog, bytes);
-	return true;
+	return "ok";
 }
 
 function readKey(paths, create) {
@@ -1759,8 +1766,26 @@ export function continueHandoff(
 			};
 		}
 		if (admitted && !task.turns?.includes(turnRef)) return { status: "stale" };
-		if ((observed && observed.taskId !== task.id) || observed?.writerRef !== writer.ref)
+		if (observed && observed.taskId !== task.id) return { status: "stale" };
+		if (observed?.writerRef !== writer.ref) {
+			// Two native readers opened this same latest revision. Only the first
+			// may install a draft. The other can inspect it without recording a turn.
+			if (
+				turnRef &&
+				!admitted &&
+				!explicit &&
+				!handbackRef &&
+				!isImport(task) &&
+				!task.legacyWriter &&
+				!pendingForTask(catalog, task) &&
+				token(observed?.writerSession, DIGEST) &&
+				writer.previousSession === observed.writerSession &&
+				writer.sessionRef !== sessionRef &&
+				writer.claimedPin === pin
+			)
+				return { status: "assigned", writerChanged: true };
 			return { status: "stale" };
+		}
 		const upgrading = task.legacyWriter;
 		const pending = pendingForTask(catalog, task);
 		if (
@@ -1893,10 +1918,16 @@ export function finishHandoff(scope, taskId, options) {
 	return endHandoff(scope, taskId, options, true);
 }
 
-function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, finish) {
+function endHandoff(
+	scope,
+	taskId,
+	{ home = homedir(), observed, sessionRef, native, upgrade },
+	finish,
+) {
 	if (!token(taskId, OPAQUE_ID)) return { status: "missing" };
 	return updateStore(scope, home, (paths, catalog) => {
 		const tasks = scopedTasks(catalog, paths);
+		if (upgrade && (!native || catalog.version >= 3)) return { status: "stale" };
 		const task = retirementTask(tasks, taskId);
 		if (!task) return { status: "missing" };
 		if (task.retiredAt) return { status: "retired" };
@@ -1918,13 +1949,31 @@ function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, f
 					(task.writer && writerFor(task).sessionRef !== sessionRef)))
 		)
 			return { status: "stale" };
+		let preview;
+		if (native && catalog.version < 3) {
+			const action = finish ? "done" : "withdraw";
+			const continuation = migrationToken(
+				readKey(paths),
+				paths,
+				catalog,
+				native,
+				upgrade,
+				Date.now(),
+				action,
+				taskId,
+				task,
+			);
+			if (!continuation || (upgrade && upgrade !== continuation)) return { status: "stale" };
+			if (!upgrade) preview = { status: "confirm", continuation };
+		}
 		if (finish) {
 			if (task.archivedAt) return { status: "stale" };
 			if (!observed || !token(sessionRef, DIGEST) || writerFor(task).sessionRef !== sessionRef)
 				return { status: "stale" };
 			if (task.finishedAt) return { status: "finished" };
 			markFinished(task);
-			const status = commitChanges(paths, catalog, task.finishedAt, () => true);
+			const status = commitChanges(paths, catalog, task.finishedAt, () => true, preview);
+			if (status === "confirm") return preview;
 			return { status: status === "ok" ? "finished" : status };
 		}
 		const sequence = catalog.sequence + 1;
@@ -1935,7 +1984,9 @@ function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, f
 		catalog.reservations = catalog.reservations?.filter((row) => row.taskId !== task.id);
 		erase(paths, catalog, task, sequence);
 		trimRetired(catalog);
-		return writeCatalog(paths, catalog) ? { status: "retired" } : { status: "limit" };
+		const status = replaceCatalog(paths, catalog, preview);
+		if (status === "confirm") return preview;
+		return { status: status === "ok" ? "retired" : status };
 	});
 }
 
@@ -2203,7 +2254,7 @@ function trimRetired(catalog) {
 	catalog.tasks = catalog.tasks.filter((task) => !expired.has(task));
 }
 
-function commitChanges(paths, catalog, now, current) {
+function commitChanges(paths, catalog, now, current, preview) {
 	applyAging(paths, catalog, now);
 	if (
 		!Number.isSafeInteger(catalog.sequence + 1) ||
@@ -2215,7 +2266,7 @@ function commitChanges(paths, catalog, now, current) {
 	catalog.sequence++;
 	trimRetired(catalog);
 	if (!current()) return "unavailable";
-	return writeCatalog(paths, catalog) ? "ok" : "limit";
+	return replaceCatalog(paths, catalog, preview);
 }
 
 function resultContext(task) {
@@ -2388,16 +2439,44 @@ const limit = () => ({
 		"Check available space and the limit of 16 active tasks. Archive or remove older work, then try again.",
 });
 
-function deletionToken(key, version, request, now) {
-	// Prefix a four-byte deadline to a 160-bit tag. Keep the same opaque format as a pin.
-	const supplied = request.confirmation && Buffer.from(request.confirmation, "base64url");
-	const deadline = supplied ? supplied.readUInt32BE() : Math.floor(now / 1000) + 120;
+// Reuse the deletion token's deadline and opaque pin size. For a native
+// upgrade, authenticate the issuing turn too, so it cannot confirm itself.
+// No pending state or user data is written to the installation.
+function expiringToken(key, supplied, now, turnRef, purpose, ...parts) {
+	const prior = supplied && Buffer.from(supplied, "base64url");
+	const deadline = prior ? prior.readUInt32BE() : Math.floor(now / 1000) + 120;
 	if (deadline <= now / 1000) return;
-	const header = Buffer.alloc(4);
+	const header = Buffer.alloc(turnRef ? 8 : 4);
 	header.writeUInt32BE(deadline);
-	const tag = authTag(key, "delete", deadline, version, request.purge ? "purge" : request.pins);
-	return Buffer.concat([header, Buffer.from(tag, "base64url").subarray(0, 20)]).toString(
-		"base64url",
+	if (turnRef) {
+		const turn = Buffer.from(authTag(key, "turn", turnRef), "base64url").readUInt32BE();
+		const issued = prior ? prior.readUInt32BE(4) : turn;
+		if (prior && issued === turn) return;
+		header.writeUInt32BE(issued, 4);
+		parts.push(issued);
+	}
+	const tag = authTag(key, purpose, deadline, ...parts);
+	return Buffer.concat([header, Buffer.from(tag, "base64url")], 24).toString("base64url");
+}
+
+function migrationToken(key, paths, catalog, native, supplied, now, ...selection) {
+	const { client, sessionRef, generation, head, canOpen, turnRef } = native;
+	if (!turnRef) return;
+	return expiringToken(
+		key,
+		supplied,
+		now,
+		turnRef,
+		"native-upgrade",
+		client,
+		sessionRef,
+		paths.scopeDigest,
+		generation,
+		head,
+		canOpen,
+		catalog.version,
+		catalog.sequence,
+		...selection,
 	);
 }
 
@@ -2438,7 +2517,7 @@ function catalogVersion(key, paths, catalog, tasks, head, generation, canOpen) {
 export function catalogHandoff(
 	scope,
 	request,
-	{ home, generation, head, canOpen, current, managerSelection },
+	{ home, generation, head, canOpen, current, managerSelection, native, expectLegacy },
 ) {
 	const response = updateStore(scope, home, (paths, catalog) => {
 		if (!current() || !generation || !head || typeof canOpen !== "boolean")
@@ -2469,8 +2548,35 @@ export function catalogHandoff(
 		const { tasks, summary } = view();
 		const { version } = summary;
 		const { action, pins, state, cursor, branch } = request;
-		if (request.version !== undefined && request.version !== version) return stale();
-		if (!["list", "detail"].includes(action) && request.version !== version) return stale();
+		const migrating = native && catalog.version < 3;
+		// A sibling may have upgraded the installation without changing this
+		// branch's selection version while the deletion preview waited.
+		if (expectLegacy && !migrating) return stale();
+		const organize = ["archive", "restore", "pin", "unpin", "snooze"].includes(action);
+		let preview;
+		if (migrating && organize) {
+			const supplied = request.version === version ? undefined : request.version;
+			const continuation = migrationToken(
+				key,
+				paths,
+				catalog,
+				native,
+				supplied,
+				now,
+				action,
+				version,
+				pins,
+				request.until,
+			);
+			if (!continuation || (supplied && continuation !== supplied)) return stale();
+			// A continuation is not a result version. No result confirmation
+			// or mirror reconciliation is due until the mutation succeeds.
+			if (!supplied) preview = { status: "confirm", continuation };
+		} else if (
+			request.version !== version &&
+			(request.version !== undefined || !["list", "detail"].includes(action))
+		)
+			return stale();
 		if (!canOpen && !["list", "delete"].includes(action))
 			return {
 				status: "denied",
@@ -2538,16 +2644,32 @@ export function catalogHandoff(
 		if (selected.some((task) => task.runningAt || (busy(catalog, task) && !task.finishedAt)))
 			return blocked();
 		if (action === "delete") {
-			const confirmation = deletionToken(key, version, request, now);
-			if (!request.confirmation)
-				return {
+			const selection = request.purge ? "purge" : pins;
+			const confirmation = migrating
+				? migrationToken(
+						key,
+						paths,
+						catalog,
+						native,
+						request.confirmation,
+						now,
+						action,
+						version,
+						selection,
+					)
+				: expiringToken(key, request.confirmation, now, undefined, "delete", version, selection);
+			if (!confirmation) return stale();
+			if (!request.confirmation) {
+				preview = {
 					...summary,
 					status: "confirm",
 					confirmation,
 					message: `Delete ${selected.length} saved task${selected.length === 1 ? "" : "s"} from this checkout and branch? Files and commits stay in place.`,
 					...(canOpen && !request.purge ? { tasks: selected.map(summarize) } : {}),
 				};
-			if (!confirmation || confirmation !== request.confirmation) return stale();
+				if (!migrating) return preview;
+				preview.continuation = confirmation;
+			} else if (confirmation !== request.confirmation) return stale();
 		} else {
 			if (
 				selected.some(
@@ -2590,7 +2712,8 @@ export function catalogHandoff(
 					return { status: "invalid" };
 			}
 		}
-		const status = commitChanges(paths, catalog, now, current);
+		const status = commitChanges(paths, catalog, now, current, preview);
+		if (status === "confirm") return preview;
 		if (status === "limit") return limit();
 		if (status !== "ok") return { status };
 		return {
@@ -2652,9 +2775,37 @@ export function nativeManagerLaunch(installation, { home, destination, client, s
 
 function readManagerLedger(paths) {
 	const { manager } = readCatalog(paths);
-	return manager
-		? JSON.parse(openPayload(readKey(paths), managerContext(paths), manager))
-		: undefined;
+	if (manager === undefined) return;
+	return JSON.parse(openPayload(readKey(paths), managerContext(paths), manager));
+}
+
+/** Recovery is only for a free destination and a session outside every assignment. */
+export function unmanagedHandoffReader(installation, { home, destination, sessionRef }) {
+	let paths;
+	try {
+		paths = installationPaths(installation, home);
+	} catch (error) {
+		return error.code === "ENOENT";
+	}
+	try {
+		const ledger = readManagerLedger(paths);
+		if (ledger === undefined) return true;
+		return ledger.runs.every((run) =>
+			run.assignments.every(
+				(assignment) =>
+					typeof assignment.released === "boolean" &&
+					["claude", "codex"].includes(assignment.provider) &&
+					typeof assignment.destination === "string" &&
+					isAbsolute(assignment.destination) &&
+					(assignment.expectedSession === undefined || token(assignment.expectedSession, DIGEST)) &&
+					assignment.expectedSession !== sessionRef &&
+					(assignment.released || assignment.destination !== destination),
+			),
+		);
+	} catch {
+		// A missing key, an invalid envelope or an unreadable ledger cannot clear a fence.
+		return false;
+	}
 }
 
 /** Locate the single reservation in a verified destination. A match only locates

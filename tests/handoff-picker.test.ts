@@ -21,6 +21,7 @@ import { temporaryHome } from "./fixtures/handoff-install.js";
 
 const pin = (i: number) => String(i).padStart(32, "-");
 const version = "Q".repeat(32);
+const migrationWarning = "Update all clients first. Older versions cannot read the new format.";
 const tasks = Array.from(
 	{ length: 10 },
 	(_, i): HandoffTaskSummary => ({
@@ -228,6 +229,8 @@ it.each(interruptions)("settles $action through the task command despite $event 
 		const settled = vi.fn();
 		const done = runHandoffTaskCommand([], command).finally(settled);
 		await opened;
+		expect(Boolean(before.migrationRequired)).toBe(!setup);
+		expect(t.text().includes(migrationWarning)).toBe(!setup);
 		if (action === "restore") t.key("tab", "tab");
 		t.key("space", key);
 		if (action === "delete") {
@@ -409,7 +412,7 @@ it("keeps unfinished proof pending in terminal lists and details", async () => {
 	}
 });
 
-it.each([
+const managerStates = [
 	"escape",
 	"stale",
 	"blocked",
@@ -417,7 +420,16 @@ it.each([
 	"denied",
 	"changed",
 	"revoked",
-] as const)("manager picker shows each state and reports %s", async (status) => {
+] as const;
+const managerCases = managerStates.flatMap((status) =>
+	[false, true].map((legacy) => ({ status, legacy })),
+);
+it.each(
+	managerCases,
+)("manager picker shows each state and reports $status (legacy $legacy)", async ({
+	status,
+	legacy,
+}) => {
 	const io = terminal();
 	const states = ["ready", "later", "archived", "finished"] as const;
 	const rows = states.map((state, i) => ({ ...tasks[i], state }));
@@ -427,6 +439,7 @@ it.each([
 			if (request.cursor && status === "changed") return { ...page, version: pin(8) };
 			return {
 				...page,
+				...(legacy && { migrationRequired: true as const }),
 				counts: { ready: 1, later: 1, archived: 1, finished: 1 },
 				tasks: request.cursor ? rows.slice(2) : rows.slice(0, 2),
 				nextCursor: request.cursor ? undefined : pin(6),
@@ -461,6 +474,7 @@ it.each([
 			return;
 		}
 		expect(choose).toHaveBeenCalledOnce();
+		expect(io.text().includes(migrationWarning)).toBe(legacy);
 		for (const row of rows) expect(io.text()).toContain(row.title);
 		expect(exit).toBe(status === "escape" ? 0 : 1);
 		if (status === "escape") expect(error).not.toHaveBeenCalled();

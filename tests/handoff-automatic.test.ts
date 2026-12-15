@@ -413,6 +413,7 @@ native(
 const submission = (prompt: string) => ({ hook_event_name: "UserPromptSubmit", prompt });
 const changes = [{ path: "target.ts", change: "modified" }];
 const resume = "Pharaoh handoff resume";
+const proSetup = "For Pro, open https://mcp.pharaoh.so/setup with the account that saved the work.";
 const readerLock = (boundClient: string) => ({
 	boundClient,
 	readOnly: true,
@@ -781,20 +782,22 @@ native.each<{
 		const empty = {
 			status: "missing",
 			count: 0,
-			message: expect.stringContaining("No saved tasks here"),
+			message:
+				"No saved tasks here. Check the original checkout or make a verified edit to save a task.",
 		};
 		const localLock = (count: number, pin: string) => ({
 			status: "locked",
 			count,
 			pin,
-			message: `With Pro or an active trial, send Pharaoh handoff resume ${pin} here.`,
+			message: `${proSetup} With Pro or an active trial, send Pharaoh handoff resume ${pin} here.`,
 		});
 		const summary = () => JSON.parse(prompt(receiver, resume, "free").context);
 		const hosted = (mode = "ready") => prompt(receiver, resume, "free", mode);
 		const notice = event({ hook_event_name: "SessionStart", session_id: sender });
 		expect(notice.authorityRequests).toBe(0);
-		expect(notice.systemMessage).toContain(resume);
-		expect(notice.systemMessage).not.toContain("Pharaoh handoff setup");
+		expect(notice.systemMessage).toBe(
+			"If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume. Send Pharaoh handoff tasks to choose saved work.",
+		);
 		const objective =
 			fresh || (crossClient && delay)
 				? "Implement sign-in recovery by email."
@@ -1034,7 +1037,7 @@ native.each<{
 					sources: { local: 0, hosted: 1, overlap: 0 },
 					message: canOpen
 						? "Send Pharaoh handoff resume in the original checkout where you saved the task."
-						: "With Pro or an active trial, send Pharaoh handoff resume in the original checkout where you saved the task.",
+						: `${proSetup} With Pro or an active trial, send Pharaoh handoff resume in the original checkout where you saved the task.`,
 				});
 			}
 		}
@@ -1115,13 +1118,23 @@ native.each<{
 			"fingerprint",
 		])
 			expect(context).not.toContain(excluded);
-		const withdrawal = prompt(
-			receiver,
-			`Pharaoh handoff withdraw ${opened.pin}`,
-			"free",
-			"mirror-offline",
-		);
+		const catalogPath = catalogFile(home);
+		const initial = readFileSync(catalogPath, "utf8");
+		expect(JSON.parse(initial).version).toBe(2);
+		const submit = (command: string) => prompt(receiver, command, "free", "mirror-offline");
+		const preview = JSON.parse(submit(`Pharaoh handoff withdraw ${opened.pin}`).context);
+		expect(preview.status).toBe("confirm");
+		expect(readFileSync(catalogPath, "utf8")).toBe(initial);
+		const lines = preview.message.split("\n");
+		expect(lines).toEqual([
+			"Older clients won’t be able to read saved tasks on this device after this change. Update those clients first. To continue, send this command.",
+			expect.stringMatching(
+				new RegExp(`^Pharaoh handoff withdraw ${opened.pin} --upgrade [\\w-]{32}$`),
+			),
+		]);
+		const withdrawal = submit(lines[1]);
 		expect(JSON.parse(withdrawal.context).status).toBe("retired");
+		expect(JSON.parse(readFileSync(catalogPath, "utf8")).version).toBe(3);
 		expect(openPin()).toMatchObject({ status: "retired", count: 0 });
 		if (!continuingTask) {
 			const staleHosted = hosted("mirror-offline");

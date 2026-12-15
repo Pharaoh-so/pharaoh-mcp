@@ -42,7 +42,8 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as pages from "../project-memory/client-settings.mjs";
 import {
 	beginFeedSignIn,
 	commitFeedSignIn,
@@ -54,14 +55,16 @@ import { readUpdateState, writeUpdateState } from "../runtime/update-notice.mjs"
 import {
 	acquireCredentialsLock,
 	type Credentials,
+	lookupMemoryIndex,
 	mappedRepoCount,
+	publishAuthorizedCredentials,
 	readCredentials,
 	saveAuthorizedCredentials,
 	takeCredentialsForLogout,
 	writeCredentials,
 } from "../src/credentials.js";
-import { DEFAULT_SERVER } from "../src/helpers.js";
-import { updateMemoryHint } from "../src/memory-hint.js";
+import { DEFAULT_SERVER, memoryDigest, tokenToCredentials } from "../src/helpers.js";
+import { updateMemoryHint, watchMemoryHint } from "../src/memory-hint.js";
 import { loadAndRefresh, originBoundRefresh, refreshIfNeeded } from "../src/refresh.js";
 import { loadStartupSignIn, withProtectedProfile } from "../src/runtime.js";
 import { getPackageVersion } from "../src/version.js";
@@ -426,7 +429,7 @@ async function startRotatingServer(initial = 0): Promise<RotatingServer> {
 	};
 }
 
-function grant(access: string, refresh: string): Record<string, unknown> {
+function grant(access: string, refresh: string) {
 	return {
 		access_token: access,
 		refresh_token: refresh,
@@ -620,14 +623,229 @@ describe("updateMemoryHint", () => {
 		);
 	const oversizedHint = (digit: string) =>
 		Array.from({ length: 1100 }, (_, i) => ({ repo: `made-up/${i}`, revision: digit.repeat(40) }));
-	const complete = async (project_memory: Credentials["project_memory"]) => {
-		vi.stubGlobal("fetch", answer({ project_memory_checked: true, project_memory }));
+	const checkReply = (body: Record<string, unknown>) => {
+		vi.stubGlobal("fetch", answer(body));
 		return updateMemoryHint(DEFAULT_SERVER, { path, force: true });
 	};
+	const complete = (project_memory: Credentials["project_memory"]) =>
+		checkReply({ project_memory_checked: true, project_memory });
 	const capture = (saved: Credentials | null) =>
 		saved && Object.hasOwn(saved, "project_memory_capture_session")
 			? saved.project_memory_capture_session
 			: saved?.project_memory_session;
+
+	const page = (rows: (typeof a)[], prefix = 0, offset = prefix, size = 200) => {
+		const entries = rows.slice(offset, offset + size);
+		const end = offset + entries.length;
+		const digest = memoryDigest(rows);
+		const next = end < rows.length ? String(end) : null;
+		return {
+			project_memory_checked: true,
+			project_memory: rows.slice(0, prefix),
+			project_memory_index: { version: 1, total: rows.length, digest, entries, offset, next },
+		};
+	};
+	it.each([false, true])("both clients adopt one upgrade check (%#)", async (positive) => {
+		const start = seedHint({
+			project_memory: positive ? [a] : [],
+			project_memory_checked_at: new Date().toISOString(),
+		});
+		writeUpdateState({ release_checked_at: new Date().toISOString() }, dir);
+		writeFileSync(path + ".memory-check", String(Date.now() + 80));
+		const fetcher = vi.fn(answer(page([a, b], 1)));
+		vi.stubGlobal("fetch", fetcher);
+		const observed = [vi.fn(), vi.fn()];
+		for (const publish of observed)
+			onTestFinished(watchMemoryHint(DEFAULT_SERVER, publish, start, path));
+		await vi.waitFor(() => {
+			for (const publish of observed)
+				expect(publish.mock.lastCall?.[0]?.project_memory_index).toBeDefined();
+		});
+		expect(fetcher).toHaveBeenCalledOnce();
+		const current = readCredentials(path);
+		assert(current);
+		expect(lookupMemoryIndex(path, current, b.repo)).toEqual(b);
+		await saveAuthorizedCredentials({ ...start, access_token: "other" }, path);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		for (const publish of observed) expect(publish).toHaveBeenCalledTimes(1);
+	});
+	it.each([851, 4001, 4205])("resumes %i repos after batch or minute limits", async (count) => {
+		const rows = Array.from({ length: count }, (_, i) => ({ ...a, repo: `fixture/r${i}` }));
+		const requests: number[] = [];
+		const limited = count !== 851;
+		vi.stubGlobal("fetch", async (_: string, init: RequestInit) => {
+			const headers = new Headers(init.headers);
+			expect(headers.get("X-Pharaoh-Memory-Index")).toBe("1");
+			const offset = Number(headers.get("X-Pharaoh-Memory-Cursor"));
+			requests.push(offset);
+			if (limited && requests.length === 21)
+				return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+			return Response.json(page(rows, 0, offset, limited ? 200 : 70));
+		});
+		const partial = vi.fn();
+		const first = await updateMemoryHint(DEFAULT_SERVER, { path, onPartial: partial });
+		expect(requests).toHaveLength(12);
+		expect(lookupMemoryIndex(path, partial.mock.calls[0][0], rows[0].repo)).toEqual(rows[0]);
+		assert(first);
+		expect(lookupMemoryIndex(path, first, rows[count - 1].repo)).toBeFalsy();
+		const check = () => updateMemoryHint(DEFAULT_SERVER, { path, force: true });
+		if (limited) {
+			expect((await check())?.project_memory_index?.count).toBe(4000);
+			const delay = Number(readFileSync(`${path}.memory-check`, "utf8")) - Date.now();
+			expect(delay).toBeGreaterThan(55000);
+			expect(delay).toBeLessThanOrEqual(61000);
+		}
+		const last = await check();
+		if (limited) expect(requests.slice(20, 22)).toEqual([4000, 4000]);
+		else expect(requests.slice(12)).toEqual([840]);
+		assert(last);
+		expect(last.project_memory_checked_at).toBeTruthy();
+		expect(last.project_memory_index?.count).toBe(count);
+		for (const i of [0, count - 2, count - 1])
+			expect(lookupMemoryIndex(path, last, rows[i].repo)).toEqual(rows[i]);
+	});
+	it("publishes only verified additions and discards a changed continuation", async () => {
+		seedHint({ project_memory: [a], project_memory_session: randomUUID() });
+		const partial = vi.fn();
+		const firstPage = answer(page([b, a], 0, 0, 1));
+		vi.stubGlobal("fetch", vi.fn(answer(page([c]))).mockImplementationOnce(firstPage));
+		const last = await updateMemoryHint(DEFAULT_SERVER, { path, onPartial: partial });
+		const first = partial.mock.calls[0][0];
+		expect(lookupMemoryIndex(path, first, b.repo)).toEqual(b);
+		expect(lookupMemoryIndex(path, first, a.repo)).toBeUndefined();
+		const pending = { ...first, project_memory_index: first.project_memory_pending };
+		expect(lookupMemoryIndex(path, pending, a.repo)).toEqual(a);
+		assert(last);
+		expect(capture(last)).not.toBe(capture(first));
+		expect(lookupMemoryIndex(path, last, c.repo)).toEqual(c);
+		for (const row of [a, b]) expect(lookupMemoryIndex(path, last, row.repo)).toBeUndefined();
+	});
+	it.each([true, false])("repairs after renewal (watch %s)", async (available) => {
+		const start = creds("old", "old-renew", false);
+		await saveAuthorizedCredentials(start, path);
+		const request = vi.fn(answer(page([a, b])));
+		vi.stubGlobal("fetch", request);
+		const initial = await updateMemoryHint(DEFAULT_SERVER, { path });
+		assert(initial?.project_memory_index);
+		const publish = vi.fn();
+		const watch = vi.spyOn(fs, "watch");
+		if (!available)
+			watch.mockImplementationOnce(() => {
+				throw new Error("No watch available");
+			});
+		onTestFinished(watchMemoryHint(DEFAULT_SERVER, publish, initial, path));
+		watch.mockRestore();
+		const { generation, root } = initial.project_memory_index;
+		const renewed = writeCredentials({ ...initial, access_token: "renewed" }, path);
+		rmSync(join(path + ".memory-index", generation, root));
+		expect(lookupMemoryIndex(path, renewed, b.repo)).toBeUndefined();
+		await vi.waitFor(() => {
+			const saved = publish.mock.lastCall?.[0];
+			assert(saved?.project_memory_index);
+			expect(saved.project_memory_index.generation).not.toBe(generation);
+			expect(lookupMemoryIndex(path, saved, b.repo)).toEqual(b);
+		});
+		expect(request).toHaveBeenCalledTimes(2);
+		const empty = await checkReply(page([]));
+		expect(empty?.project_memory_catalog?.total).toBe(0);
+		expect(empty?.project_memory_index).toBeUndefined();
+		expect(empty?.project_memory_session).toBeUndefined();
+	});
+	it("does not publish after losing its lock just before rename", async () => {
+		const replacement = creds("replacement", "new", false);
+		const write = fs.writeFileSync;
+		const spy = vi.spyOn(fs, "writeFileSync").mockImplementation((file, data, opts) => {
+			write(file, data, opts);
+			if (String(file).startsWith(path + ".") && String(file).endsWith(".tmp")) {
+				write(path + ".lock", "replacement");
+				write(path, JSON.stringify(replacement));
+			}
+		});
+		onTestFinished(() => {
+			spy.mockRestore();
+		});
+		vi.stubGlobal("fetch", answer(page([a, b])));
+		expect(await updateMemoryHint(DEFAULT_SERVER, { path })).toBeNull();
+		expect(readCredentials(path)).toEqual(replacement);
+		expect(readFileSync(path + ".lock", "utf8")).toBe("replacement");
+	});
+	it("rejects duplicate, malformed and incomplete pages without retaining stale overflow", async () => {
+		const valid = page([a, b], 1);
+		const forgeries = [
+			{ entries: [a] },
+			{ entries: [{ ...b, revision: "bad" }] },
+			{ offset: 3 },
+			{ next: "stuck" },
+			{ digest: "a".repeat(64) },
+		];
+		for (const fields of forgeries) {
+			const old = await checkReply(valid);
+			assert(old?.project_memory_index);
+			const project_memory_index = { ...valid.project_memory_index, ...fields };
+			const next = await checkReply({ ...valid, project_memory_index });
+			expect(next?.project_memory).toEqual([a]);
+			expect(next?.project_memory_index).toBeUndefined();
+			expect(capture(next)).not.toBe(capture(old));
+		}
+	});
+	it("preserves the last inline row when larger tokens displace it", async () => {
+		const rows = Array.from({ length: 200 }, (_, i) => ({ ...a, repo: `made-up/r${i}` }));
+		vi.stubGlobal("fetch", answer(page(rows, rows.length)));
+		const before = await updateMemoryHint(DEFAULT_SERVER, { path });
+		assert(before && !before.project_memory_index);
+		vi.stubGlobal("fetch", answer(grant("t".repeat(60000), "renew")));
+		expect((await refreshIfNeeded(before, DEFAULT_SERVER, path)).ok).toBe(true);
+		const after = readCredentials(path);
+		assert(after);
+		expect(after.project_memory?.length).toBeLessThan(rows.length);
+		expect(lookupMemoryIndex(path, after, rows[199].repo)).toEqual(rows[199]);
+		expect(capture(after)).toBe(capture(before));
+	});
+	it("keeps a compact zero-prefix index at exactly 65536 bytes and retires it if renewal cannot fit", async () => {
+		vi.stubGlobal("fetch", answer(page([a, b])));
+		const initial = await updateMemoryHint(DEFAULT_SERVER, { path });
+		assert(initial);
+		const compact = { ...initial, repos: [], access_token: "" };
+		compact.access_token = "t".repeat(65536 - Buffer.byteLength(JSON.stringify(compact)));
+		const full = writeCredentials(compact, path);
+		expect(statSync(path).size).toBe(65536);
+		expect(lookupMemoryIndex(path, full, b.repo)).toEqual(b);
+		const access = compact.access_token + "new".repeat(32);
+		vi.stubGlobal("fetch", answer(grant(access, "renew")));
+		const renewed = await refreshIfNeeded(full, DEFAULT_SERVER, path);
+		expect(renewed.ok).toBe(true);
+		const stored = readCredentials(path);
+		expect(stored?.access_token === access).toBe(true);
+		expect(stored?.project_memory_index).toBeUndefined();
+		expect(stored?.project_memory_session).toBeUndefined();
+		expect(statSync(path).size).toBeLessThanOrEqual(65536);
+	});
+	it.each([100001, 200002])("retains a negotiated display total of %s", async (repo_count) => {
+		const url = DEFAULT_SERVER + "/sse";
+		const repos = [a.repo, b.repo];
+		const token = { ...grant("fake", "renew"), token_type: "Bearer", sse_url: url };
+		const data = { ...token, repos, repo_count };
+		await saveAuthorizedCredentials(tokenToCredentials(data, url, DEFAULT_SERVER), path);
+		expect(readCredentials(path)).toMatchObject({ repos, repo_count });
+	});
+	it("cancels oversized chunked optional data without losing the new grant", async () => {
+		const grant = creds("new", "new-renew", false);
+		const fresh = await publishAuthorizedCredentials(grant, path);
+		expect(grant).not.toHaveProperty("native_feed_generation");
+		expect(fresh.native_feed_generation).toBeTruthy();
+		const cancel = vi.fn();
+		const stream = new ReadableStream({
+			start(c) {
+				for (let i = 0; i < 6; i++) c.enqueue(new Uint8Array(32768));
+			},
+			cancel,
+		});
+		vi.stubGlobal("fetch", async () => new Response(stream));
+		await updateMemoryHint(DEFAULT_SERVER, { path });
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(readCredentials(path)).toEqual(fresh);
+		expect((await checkReply(page([a, b], 1)))?.project_memory_index).toBeDefined();
+	});
 
 	it.each([
 		"fresh",
@@ -666,8 +884,7 @@ describe("updateMemoryHint", () => {
 	] as const)("retires proof for a malformed incoming duplicate (complete %s, repo %s)", async (checked, repo) => {
 		const initial = await complete([a, b]);
 		const project_memory = [a, b, { repo, revision: "broken" }];
-		vi.stubGlobal("fetch", answer({ project_memory, project_memory_checked: checked }));
-		const saved = await updateMemoryHint(DEFAULT_SERVER, { path, force: true });
+		const saved = await checkReply({ project_memory, project_memory_checked: checked });
 		expect(saved?.project_memory).toEqual([a, b]);
 		expect(capture(saved)).not.toBe(capture(initial));
 		expect(capture(await complete([a, b]))).toBe(capture(saved));
@@ -690,8 +907,7 @@ describe("updateMemoryHint", () => {
 			project_memory_status: "unavailable",
 			project_memory_session: randomUUID(),
 		});
-		vi.stubGlobal("fetch", answer({ project_memory: [{ ...b, revision: "broken" }] }));
-		const next = await updateMemoryHint(DEFAULT_SERVER, { path, force: true });
+		const next = await checkReply({ project_memory: [{ ...b, revision: "broken" }] });
 		expect(next).toMatchObject({ project_memory: [a, b], project_memory_status: "unavailable" });
 		expect(capture(next)).not.toBe(capture(prior));
 		expect(next?.project_memory_undo_session).toBe(capture(prior));
@@ -843,7 +1059,9 @@ describe("updateMemoryHint", () => {
 		expect(fetch).toHaveBeenCalledTimes(1);
 		expect(fetch.mock.calls[0]).toEqual([
 			`https://mcp.pharaoh.so/device/project-memory?proxy=${getPackageVersion()}`,
-			expect.objectContaining({ headers: { Authorization: "Bearer phat_0" } }),
+			expect.objectContaining({
+				headers: { Authorization: "Bearer phat_0", "X-Pharaoh-Memory-Index": "1" },
+			}),
 		]);
 		const stored = readCredentials(path);
 		expect([stored?.access_token, stored?.refresh_token, stored?.project_memory]).toEqual([
@@ -1325,7 +1543,8 @@ describe("first cached reuse of an existing native sign-in", () => {
 		);
 	});
 
-	it.each(["due", "removed", "current"])("starts before proxy check ends (%s)", async (mode) => {
+	const reuseCases = ["due", "removed", "current", "contended"];
+	it.each(reuseCases)("starts before proxy check ends (%s)", async (mode) => {
 		vi.stubEnv("HOME", home);
 		vi.stubEnv("USERPROFILE", home);
 		vi.stubEnv("CODEX_HOME", join(home, ".codex"));
@@ -1357,7 +1576,15 @@ describe("first cached reuse of an existing native sign-in", () => {
 		vi.spyOn(proxy, "setMemoryCredentials").mockResolvedValue();
 		const ready = vi.spyOn(proxy, "waitForLifetime").mockResolvedValue();
 		const serving = vi.spyOn(servers, "startInSseMode");
-		const hint = vi.spyOn(await import("../src/memory-hint.js"), "updateMemoryHint");
+		const hints = await import("../src/memory-hint.js");
+		const watch = hints.watchMemoryHint;
+		const hint = vi.spyOn(hints, "watchMemoryHint");
+		const lock = `${path}.lock`;
+		if (mode === "contended")
+			hint.mockImplementationOnce((...args) => {
+				writeFileSync(lock, "fixture-peer", { flag: "wx", mode: 0o600 });
+				return watch(...args);
+			});
 		const notices = await import("../runtime/update-notice.mjs");
 		const now = new Date().toISOString();
 		const current = mode === "current";
@@ -1392,7 +1619,13 @@ describe("first cached reuse of an existing native sign-in", () => {
 			await import("../src/index.js");
 			await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce());
 			expect(hint).toHaveBeenCalledOnce();
-			expect(fetch).toHaveBeenCalledTimes(current ? 0 : 1);
+			if (mode === "contended") {
+				expect(fetch).not.toHaveBeenCalled();
+				rmSync(lock);
+			}
+			// The proxy is ready before the background check acquires the profile lock.
+			// Keep its response pending until both starts have been observed.
+			await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(current ? 0 : 1));
 			if (!current)
 				expect(fetch).toHaveBeenCalledWith(
 					expect.stringContaining("/device/project-memory?proxy="),
@@ -1407,8 +1640,10 @@ describe("first cached reuse of an existing native sign-in", () => {
 			held.resolve(
 				Response.json({ project_memory_checked: true, proxy_release: { latest: "0.3.133" } }),
 			);
-			await hint.mock.results[0]?.value;
+			if (!current) await vi.waitFor(() => expect(persist).toHaveBeenCalled());
+			hint.mock.results[0]?.value?.();
 		}
+		expect(fetch).toHaveBeenCalledTimes(current ? 0 : 1);
 		expect(chmod.mock.calls.some(([file]) => file === dir)).toBe(false);
 		if (current) {
 			expect(statSync(dir).mode & 0o777).toBe(0o500);
@@ -1426,5 +1661,267 @@ describe("first cached reuse of an existing native sign-in", () => {
 					release_checked_at: expect.any(String),
 				});
 		}
+	});
+});
+
+describe("private Memory index", () => {
+	let home: string;
+	let path: string;
+	beforeEach(() => {
+		home = mkdtempSync(join(tmpdir(), "pharaoh-memory-index-"));
+		path = join(home, "credentials.json");
+	});
+	afterEach(() => {
+		vi.restoreAllMocks();
+		rmSync(home, { recursive: true, force: true });
+	});
+
+	const rows = Array.from({ length: 851 }, (_, i) => ({
+		repo: `Fixture/repo-${String(851 - i).padStart(3, "0")}`,
+		revision: i % 2 ? "a".repeat(40) : null,
+	}));
+	type Snapshot = ReturnType<typeof publish>;
+	function storePending(active: Snapshot, pending: Snapshot) {
+		const project_memory_pending = pending.creds.project_memory_index;
+		writeFileSync(path, JSON.stringify({ ...active.creds, project_memory_pending }));
+	}
+	function publish(hints = rows) {
+		const profile = {
+			sse_url: "https://mcp.pharaoh.so/sse/fixture",
+			native_feed_generation: randomUUID(),
+			project_memory_session: randomUUID(),
+			project_memory_capture_session: randomUUID(),
+			project_memory_checked_at: "2026-11-01T00:00:00Z",
+			project_memory: [],
+		};
+		const staged = pages.stageMemoryIndex(path, hints);
+		const index = pages.bindMemoryIndex(path, profile, staged);
+		const creds = { ...profile, project_memory_index: index };
+		writeFileSync(path, JSON.stringify(creds), { mode: 0o600 });
+		return { creds, dir: join(`${path}.memory-index`, index.generation) };
+	}
+
+	it("keeps server rank for enrollment and refresh, with exact case-insensitive checkout lookups", () => {
+		const { creds, dir } = publish();
+		expect(statSync(dir).mode & 0o777).toBe(0o700);
+		expect(statSync(join(dir, creds.project_memory_index.root)).mode & 0o777).toBe(0o600);
+		expect(pages.firstMemoryIndexHint(path, creds)).toEqual(rows[0]);
+		expect(pages.readMemoryIndex(path, creds)).toEqual(rows);
+		for (const i of [0, 1, 127, 128, 199, 200, 849, 850])
+			expect(pages.lookupMemoryIndex(path, creds, rows[i].repo.toUpperCase())).toEqual(rows[i]);
+		for (const repo of ["Fixture/repo-00", "other/repo-001", "Fixture/repo-852", "../repo-001"])
+			expect(pages.lookupMemoryIndex(path, creds, repo)).toBeUndefined();
+		expect(pages.memoryIndexDamaged(path, creds)).toBe(false);
+	});
+
+	it("reads only the search path when the last branch has a single leaf", () => {
+		const hints = Array.from({ length: 128 ** 2 + 1 }, (_, i) => ({
+			repo: `${"a".repeat(39)}/${String(16385 - i).padStart(100, "0")}`,
+			revision: null,
+		}));
+		const { creds } = publish(hints);
+		const reads = vi.spyOn(fs, "openSync");
+		expect(pages.lookupMemoryIndex(path, creds, hints[0].repo)).toEqual(hints[0]);
+		expect(reads).toHaveBeenCalledTimes(3);
+		expect(pages.firstMemoryIndexHint(path, creds)).toEqual(hints[0]);
+		expect(pages.readMemoryIndex(path, creds)).toEqual(hints);
+	});
+
+	it("does not scan unrelated pages and coalesces a missing interior page into a private repair", () => {
+		const { creds, dir } = publish();
+		const interior = readdirSync(dir).find((name) =>
+			readFileSync(join(dir, name), "utf8").includes(rows[420].repo),
+		);
+		if (!interior) throw new Error("Missing fixture page.");
+		rmSync(join(dir, interior));
+		expect(pages.lookupMemoryIndex(path, creds, rows[850].repo)).toEqual(rows[850]);
+		expect(pages.memoryIndexDamaged(path, creds)).toBe(false);
+		expect(pages.lookupMemoryIndex(path, creds, rows[420].repo)).toBeUndefined();
+		expect(pages.memoryIndexDamaged(path, creds)).toBe(true);
+		const marker = pages.memoryRepairPath(path, creds.project_memory_index.generation);
+		expect(readFileSync(marker, "utf8")).toBe(creds.project_memory_index.generation);
+		expect(statSync(marker).mode & 0o777).toBe(0o600);
+		utimesSync(marker, 1, 1);
+		expect(pages.readMemoryIndex(path, creds)).toBeUndefined();
+		expect(statSync(marker).mtimeMs).toBe(1_000);
+		expect(pages.memoryIndexDamaged(path, publish().creds)).toBe(false);
+	});
+
+	it("a delayed hook cannot displace a new generation's repair marker", () => {
+		const { creds, dir } = publish();
+		rmSync(join(dir, creds.project_memory_index.root));
+		const next = randomUUID();
+		vi.spyOn(fs, "writeFileSync").mockImplementationOnce((...args) => {
+			writeFileSync(...args);
+			writeFileSync(path, JSON.stringify({ project_memory_index: { generation: next } }));
+			writeFileSync(pages.memoryRepairPath(path, next), next, { mode: 0o600 });
+		});
+		expect(pages.firstMemoryIndexHint(path, creds)).toBeUndefined();
+		expect(readFileSync(pages.memoryRepairPath(path, next), "utf8")).toBe(next);
+	});
+
+	it.each(["lookup", "enrollment"])("isolates repairs at %s rename", (mode) => {
+		const old = publish();
+		rmSync(join(old.dir, old.creds.project_memory_index.root));
+		let replacement: typeof old | undefined;
+		vi.spyOn(fs, "renameSync").mockImplementationOnce((from, to) => {
+			replacement = publish();
+			rmSync(join(replacement.dir, replacement.creds.project_memory_index.root));
+			pages.firstMemoryIndexHint(path, replacement.creds);
+			renameSync(from, to);
+		});
+		if (mode === "lookup") pages.lookupMemoryIndex(path, old.creds, rows[0].repo);
+		else pages.firstMemoryIndexHint(path, old.creds);
+		assert(replacement);
+		expect(pages.memoryIndexDamaged(path, replacement.creds)).toBe(true);
+	});
+
+	it.each(["alias", "real"])("shares the %s path but rejects a copy", (source) => {
+		const real = join(home, "profile");
+		const alias = join(home, "linked");
+		mkdirSync(join(real, "private"), { recursive: true, mode: 0o700 });
+		symlinkSync(real, alias);
+		path = join(source === "alias" ? alias : real, "private", "credentials.json");
+		const other = join(source === "alias" ? real : alias, "private", "credentials.json");
+		const { creds } = publish();
+		expect(pages.lookupMemoryIndex(other, creds, rows[850].repo)).toEqual(rows[850]);
+		expect(pages.firstMemoryIndexHint(other, creds)).toEqual(rows[0]);
+		expect(pages.memoryIndexDamaged(path, creds)).toBe(false);
+		const copy = join(home, "copy");
+		fs.cpSync(real, copy, { recursive: true });
+		const copied = join(copy, "private", "credentials.json");
+		expect(pages.readMemoryIndex(copied, creds)).toBeUndefined();
+	});
+
+	it("survives token renewal but refuses old-writer edits, another sign-in and a copied profile", () => {
+		const { creds } = publish();
+		const renewed = { ...creds, access_token: "rotated" };
+		expect(pages.memoryIndexBound(path, renewed)).toBe(true);
+		expect(pages.firstMemoryIndexHint(path, renewed)).toEqual(rows[0]);
+		const other = join(home, "alternate.json");
+		fs.cpSync(`${path}.memory-index`, `${other}.memory-index`, { recursive: true });
+		expect(pages.firstMemoryIndexHint(other, creds)).toBeUndefined();
+		for (const change of [
+			{ project_memory_signed_in_at: 123 },
+			{ project_memory_catalog: { total: 851, digest: "b".repeat(64) } },
+			{ project_memory_checked_at: undefined },
+			{ project_memory: [rows[0]] },
+			{ native_feed_generation: randomUUID() },
+			{ project_memory_capture_session: randomUUID() },
+			{ project_memory_session: undefined },
+			{ sse_url: "https://fixture.invalid" },
+			{ project_memory_index: { ...creds.project_memory_index, root: "../credentials.json" } },
+		])
+			expect(pages.firstMemoryIndexHint(path, { ...creds, ...change })).toBeUndefined();
+		expect(pages.memoryIndexDamaged(path, creds)).toBe(true);
+		expect(pages.readMemoryIndex(path, {})).toBeUndefined();
+	});
+
+	const damage = ["digest", "permissions", "symlink", "oversized"];
+	it.each(damage)("rejects a compromised page (%s)", (kind) => {
+		const { creds, dir } = publish();
+		const page = join(dir, creds.project_memory_index.root);
+		if (kind === "digest") writeFileSync(page, `${readFileSync(page, "utf8")} `);
+		if (kind === "permissions") chmodSync(page, 0o644);
+		if (kind === "oversized") writeFileSync(page, " ".repeat(65_537));
+		if (kind === "symlink") {
+			const copy = join(home, "page-copy");
+			fs.cpSync(page, copy);
+			rmSync(page);
+			symlinkSync(copy, page);
+		}
+		expect(pages.firstMemoryIndexHint(path, creds)).toBeUndefined();
+		expect(pages.memoryIndexDamaged(path, creds)).toBe(true);
+	});
+
+	it("never stages invalid or duplicate hints, nor follows a linked storage directory", () => {
+		for (const hints of [
+			[],
+			[rows[0], { ...rows[0], repo: rows[0].repo.toLowerCase() }],
+			[{ repo: "bad", revision: null }],
+			[{ repo: "fixture/repo", revision: "0".repeat(40) }],
+		])
+			expect(() => pages.stageMemoryIndex(path, hints)).toThrow();
+		const link = join(home, "other.json");
+		symlinkSync(home, `${link}.memory-index`);
+		expect(() => pages.stageMemoryIndex(link, rows)).toThrow();
+	});
+
+	const retirements = ["logout", "replacement", "intact logout", "inline replacement"];
+	it.each(retirements)("purges private pages and repair state immediately on %s", async (mode) => {
+		const retired = publish();
+		const old = publish();
+		const { generation, root } = old.creds.project_memory_index;
+		const marker = pages.memoryRepairPath(path, generation);
+		if (mode === "intact logout" || mode === "inline replacement")
+			writeFileSync(marker, generation, { mode: 0o600 });
+		else {
+			rmSync(join(old.dir, root));
+			pages.firstMemoryIndexHint(path, old.creds);
+		}
+		expect(existsSync(marker)).toBe(true);
+		const staged = pages.stageMemoryIndex(path, rows);
+		if (mode.endsWith("logout")) await takeCredentialsForLogout(path);
+		else if (mode === "inline replacement")
+			await saveAuthorizedCredentials(creds("other", "renew", false), path);
+		else {
+			const next = expiredAccessCreds({
+				github_login: "fixture",
+				tenant_name: "fixture",
+				repos: [],
+				project_memory_session: randomUUID(),
+				project_memory: rows,
+				project_memory_catalog: { version: 1, total: rows.length, digest: memoryDigest(rows) },
+				access_token: "x".repeat(43000),
+			});
+			await saveAuthorizedCredentials(next, path);
+			expect(pages.lookupMemoryIndex(path, readCredentials(path), rows[850].repo)).toEqual(
+				rows[850],
+			);
+		}
+		const stagedDir = join(path + ".memory-index", staged.generation);
+		for (const file of [old.dir, retired.dir, marker, stagedDir])
+			expect(existsSync(file)).toBe(false);
+		const project_memory_index = pages.bindMemoryIndex(path, old.creds, staged);
+		expect(pages.memoryIndexBound(path, { ...old.creds, project_memory_index })).toBe(false);
+	});
+
+	it("removes a half-written generation when staging fails", () => {
+		vi.spyOn(fs, "writeFileSync")
+			.mockImplementationOnce(writeFileSync)
+			.mockImplementationOnce(() => {
+				throw new Error("full");
+			});
+		expect(() => pages.stageMemoryIndex(path, rows)).toThrow("full");
+		expect(readdirSync(`${path}.memory-index`)).toEqual([]);
+	});
+
+	it("protects a newer publication during delayed cleanup of a failed stage", () => {
+		const old = publish();
+		const pending = publish();
+		const next = publish();
+		storePending(next, pending);
+		pages.purgeMemoryIndexes(path);
+		for (const { creds } of [old, pending, next])
+			pages.cleanupStagedMemoryIndex(path, creds.project_memory_index.generation);
+		expect(existsSync(old.dir)).toBe(false);
+		for (const { creds } of [pending, next])
+			expect(pages.firstMemoryIndexHint(path, creds)).toEqual(rows[0]);
+	});
+
+	it("cleans retired generations only, preserving both the current sign-in and work in progress", () => {
+		const old = publish();
+		const checkpoint = publish();
+		const active = publish();
+		storePending(active, checkpoint);
+		utimesSync(checkpoint.dir, 1, 1);
+		const pending = pages.stageMemoryIndex(path, rows);
+		utimesSync(old.dir, 1, 1);
+		utimesSync(active.dir, 1, 1);
+		pages.cleanMemoryIndexes(path, pending.generation);
+		expect(existsSync(old.dir)).toBe(false);
+		expect(existsSync(checkpoint.dir)).toBe(true);
+		expect(pages.firstMemoryIndexHint(path, active.creds)).toEqual(rows[0]);
+		expect(existsSync(join(`${path}.memory-index`, pending.generation))).toBe(true);
 	});
 });

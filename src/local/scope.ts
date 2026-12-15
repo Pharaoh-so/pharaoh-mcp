@@ -878,8 +878,12 @@ interface CheckoutInventory {
 	indexEntries: ReadonlyMap<string, string>;
 }
 
-interface ProjectWalk {
+interface InventoryWalk {
+	/** Project proofs require staged entries, regular ignore files and ignored nested checkouts. */
+	projectProof: boolean;
+	/** Record dependency directories on the first pass. A full retry walks into them. */
 	deferDependencies: boolean;
+	/** Directory names without a trailing slash, for Git's directory-level ignore check. */
 	verifyIgnored: string[];
 }
 
@@ -888,6 +892,30 @@ function underSkippedDirectory(path: string, skipped: ReadonlySet<string>): bool
 		if (skipped.has(path.slice(0, end))) return true;
 	}
 	return false;
+}
+
+/**
+ * Preserve tracked names hidden by nested checkouts or symlinks without reading through
+ * either boundary. A deferred dependency is different: a full walk can establish the
+ * actual presence and spelling of its tracked files, so one-hop must retry in that case.
+ */
+function trackedOmissions(
+	trackedFiles: readonly string[],
+	skipped: ReadonlySet<string>,
+	key: (path: string) => string,
+	walk?: InventoryWalk,
+): string[] | undefined {
+	if (!skipped.size) return [];
+	const dependencies =
+		walk && !walk.projectProof ? new Set(walk.verifyIgnored.map(key)) : undefined;
+	const omitted: string[] = [];
+	for (const path of trackedFiles) {
+		const normalized = key(path);
+		if (!underSkippedDirectory(normalized, skipped)) continue;
+		if (dependencies && underSkippedDirectory(normalized, dependencies)) return;
+		omitted.push(path);
+	}
+	return omitted.sort();
 }
 
 function projectedInventory(
@@ -900,7 +928,7 @@ function projectedInventory(
 	deadline: number,
 	runGit: (args: readonly string[], input?: Buffer) => ReturnType<typeof windowsGit>,
 	savedNames: boolean,
-	project?: ProjectWalk,
+	walk?: InventoryWalk,
 ): CheckoutInventory | undefined {
 	const gitDir = join(scratch, "git");
 	const worktree = join(scratch, "worktree");
@@ -944,7 +972,7 @@ function projectedInventory(
 	if (listing.error || listing.status !== 0) return;
 	const tracked = trackedPaths(listing.stdout, true);
 	if (!tracked) return;
-	if (project) {
+	if (walk?.projectProof) {
 		// The projection has an unborn HEAD. All index entries must appear in
 		// its staged diff except intent-to-add, which ls-files reports as empty blobs.
 		const staged = runGit([
@@ -963,7 +991,7 @@ function projectedInventory(
 		if (names.pop() !== "" || names.length !== tracked.entries.size) return;
 		for (const name of names) if (!tracked.entries.has(name)) return;
 	}
-	const deferred = project?.verifyIgnored ?? [];
+	const deferred = walk?.verifyIgnored ?? [];
 	const key = (path: string) => (settings.ignoreCase ? path.toLowerCase() : path);
 	const skipped = new Set(
 		paths.filter((path) => path.endsWith("/")).map((path) => key(path.slice(0, -1))),
@@ -979,11 +1007,8 @@ function projectedInventory(
 	const presentTracked = trackedNames
 		? observed.filter((path) => trackedNames.has(key(path)))
 		: [...tracked.files];
-	// A nested checkout or symlink boundary was never walked; only report its
-	// tracked candidate names as omissions, and never ask the reader for bytes.
-	const omitted = skipped.size
-		? trackedFiles.filter((path) => underSkippedDirectory(key(path), skipped)).sort()
-		: [];
+	const omitted = trackedOmissions(trackedFiles, skipped, key, walk);
+	if (!omitted) return;
 	const untracked = untrackedPaths(observed, tracked, settings.ignoreCase);
 	if (!untracked.length && !deferred.length)
 		return { paths: presentTracked.sort(), omitted, indexEntries: tracked.entries };
@@ -1023,7 +1048,7 @@ function posixInventoryNames(
 	layout: GitLayout,
 	deadline: number,
 	savedNames: boolean,
-	project?: ProjectWalk,
+	walk?: InventoryWalk,
 ): string[] | undefined {
 	const paths: string[] = [];
 	let entries = 0;
@@ -1046,7 +1071,7 @@ function posixInventoryNames(
 		if (!prefix && identity !== layout.rootIdentity) return;
 		if (prefix && lstatSync(join(path, ".git"), { throwIfNoEntry: false })) {
 			if (savedNames && !remember(`${prefix}/`)) return;
-			project?.verifyIgnored.push(prefix);
+			if (walk?.projectProof) walk.verifyIgnored.push(prefix);
 			continue;
 		}
 		const directory = opendirSync(path);
@@ -1063,9 +1088,9 @@ function posixInventoryNames(
 				)
 					return;
 				if (entry.isDirectory()) {
-					if (project?.deferDependencies && name === "node_modules") {
+					if (walk?.deferDependencies && name === "node_modules") {
 						if (!remember(`${relative}/`)) return;
-						project.verifyIgnored.push(relative);
+						walk.verifyIgnored.push(relative);
 						continue;
 					}
 					if (
@@ -1075,7 +1100,7 @@ function posixInventoryNames(
 							!/[-_]dist$/.test(name))
 					)
 						directories.push(relative);
-				} else if (project && name === ".gitignore" && !entry.isFile()) {
+				} else if (walk?.projectProof && name === ".gitignore" && !entry.isFile()) {
 					// Git does not read a symlink as ignore rules, but can list it as untracked.
 					return;
 				} else if (
@@ -1098,7 +1123,7 @@ function posixInventory(
 	reader: string,
 	deadline: number,
 	savedNames: boolean,
-	project?: ProjectWalk,
+	walk?: InventoryWalk,
 ): CheckoutInventory | undefined {
 	const executable = GIT_LOCATIONS.find(existsSync);
 	if (!executable) return;
@@ -1132,7 +1157,7 @@ function posixInventory(
 			exclude.status > 1
 		)
 			return;
-		const paths = posixInventoryNames(layout, deadline, savedNames, project);
+		const paths = posixInventoryNames(layout, deadline, savedNames, walk);
 		if (!paths) return;
 		const ignoreNames = paths.filter((path) => basename(path) === ".gitignore");
 		const ignores = confinedMetadata(
@@ -1155,7 +1180,7 @@ function posixInventory(
 			deadline,
 			(args, input) => posixGit(executable, privateRoot, args, MAX_GIT_INVENTORY, deadline, input),
 			savedNames,
-			project,
+			walk,
 		);
 	} catch {
 		// Never recover from an unverified metadata projection by pointing Git at the checkout.
@@ -1560,6 +1585,28 @@ export function listSavedCheckoutPaths(
 		: posixInventory(checkout, reader, deadline, true);
 }
 
+/**
+ * Inventory for direct one-hop calls. Git must ignore each deferred directory itself.
+ * If the projection cannot prove that skipping them preserves saved names, use the
+ * remaining time for the full saved walk. Handoff supplies its own inventory.
+ * @param checkout - Verified worktree for the local request
+ * @param reader - Packaged native reader for confined metadata reads
+ * @param deadline - Absolute deadline shared by both attempts
+ * @returns Saved paths and omissions, or undefined if the inventory is unavailable
+ */
+export function listOneHopCheckoutPaths(
+	checkout: VerifiedCheckout,
+	reader: string,
+	deadline = performance.now() + INVENTORY_TIMEOUT_MS,
+): CheckoutInventory | undefined {
+	if (performance.now() >= deadline) return;
+	if (process.platform === "win32") return listSavedCheckoutPaths(checkout, reader, deadline);
+	const walk: InventoryWalk = { projectProof: false, deferDependencies: true, verifyIgnored: [] };
+	const inventory = posixInventory(checkout, reader, deadline, true, walk);
+	if (inventory || !walk.verifyIgnored.length) return inventory;
+	return listSavedCheckoutPaths(checkout, reader, deadline);
+}
+
 /** Project proofs cover every tracked path even in an ignored directory.
  * Fall back to the full walk if a dependency directory could hide an untracked file.
  */
@@ -1569,10 +1616,11 @@ export function listProjectCheckoutPaths(
 	deadline: number,
 ) {
 	if (process.platform === "win32" || performance.now() >= deadline) return;
-	const walk: ProjectWalk = { deferDependencies: true, verifyIgnored: [] };
+	const walk: InventoryWalk = { projectProof: true, deferDependencies: true, verifyIgnored: [] };
 	const inventory = posixInventory(checkout, reader, deadline, true, walk);
 	if (!walk.verifyIgnored.length || (inventory && !inventory.omitted.length)) return inventory;
 	return posixInventory(checkout, reader, deadline, true, {
+		projectProof: true,
 		deferDependencies: false,
 		verifyIgnored: [],
 	});

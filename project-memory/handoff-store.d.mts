@@ -19,6 +19,16 @@ export interface HandoffScope {
 	checkout: string;
 }
 
+/** Trusted native submission metadata. Never parsed from task arguments. */
+export interface NativeHandoffPrompt {
+	client: "codex" | "claude-code";
+	sessionRef: string;
+	turnRef?: string;
+	generation: string;
+	head: string;
+	canOpen: boolean;
+}
+
 interface StoreOptions {
 	home?: string;
 }
@@ -144,6 +154,8 @@ export function catalogHandoff(
 		canOpen: boolean;
 		current(): boolean;
 		managerSelection?: boolean;
+		expectLegacy?: boolean;
+		native?: NativeHandoffPrompt;
 	},
 ): import("../runtime/handoff-tasks.mjs").HandoffTaskResult;
 
@@ -220,7 +232,7 @@ export function continueHandoff(
 		head?: string;
 		legacyEnvelope?: LegacyEnvelope;
 		installDraft?: (expected: { taskId: string; pin: string; writerRef: string }) => boolean;
-		observed?: { taskId: string; writerRef?: string };
+		observed?: { taskId: string; writerRef?: string; writerSession?: string };
 		handbackRef?: string;
 		pin: string;
 		sessionRef: string;
@@ -244,22 +256,31 @@ export function continueHandoff(
 			legacySettled?: boolean;
 	  }
 	| { status: Absent | WriteFailure | "stale" }
-	| { status: "assigned"; recoverable?: true }
+	| { status: "assigned"; recoverable?: true; writerChanged?: true }
 	| { status: "unresolved"; receipt?: string; client?: "codex" | "claude-code" };
+
+interface NativeClosure {
+	native?: NativeHandoffPrompt;
+	upgrade?: string;
+}
+
+type UpgradePreview = { status: "confirm"; continuation: string };
 
 export function retireHandoff(
 	scope: HandoffScope,
 	taskId: string,
-	options?: StoreOptions & { sessionRef?: string; observed?: { pin: string; writerRef?: string } },
-): { status: Absent | WriteFailure | "stale" };
+	options?: StoreOptions &
+		NativeClosure & { sessionRef?: string; observed?: { pin: string; writerRef?: string } },
+): { status: Absent | WriteFailure | "stale" } | UpgradePreview;
 export function finishHandoff(
 	scope: HandoffScope,
 	taskId: string,
-	options: StoreOptions & {
-		sessionRef: string;
-		observed: { pin: string; writerRef?: string };
-	},
-): { status: Absent | WriteFailure | "stale" | "finished" };
+	options: StoreOptions &
+		NativeClosure & {
+			sessionRef: string;
+			observed: { pin: string; writerRef?: string };
+		},
+): { status: Absent | WriteFailure | "stale" | "finished" } | UpgradePreview;
 
 interface DraftAuthority {
 	parentPin?: string;
@@ -335,6 +356,11 @@ export function withHandoffMoveOwnership<T>(
 		observed?: { taskId: string; currentPin: string; writerRef?: string };
 	},
 ): { value: T } | undefined;
+
+export function unmanagedHandoffReader(
+	installation: string,
+	options: { home: string; destination: string; sessionRef: string },
+): boolean;
 
 export function nativeManagerRoute(
 	scope: HandoffScope,

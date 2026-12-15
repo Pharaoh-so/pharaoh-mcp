@@ -251,7 +251,26 @@ function acquireLock(directory, path, now) {
 	}
 }
 
-function recoverLock(path, now) {
+// A waiting reader must never clean up a different owner, even one with the
+// same PID and timestamp. Keep this observation local to one acquisition.
+function observeOwner(path, owner) {
+	const marker = join(path, owner);
+	const directory = posixConversationStorage.privatePath(path, true);
+	const file = posixConversationStorage.privatePath(marker, false);
+	if (
+		(directory.mode & 0o500) !== 0o500 ||
+		!(file.mode & 0o400) ||
+		file.size > 8192 ||
+		!DIAGNOSTIC_UUID.test(owner.slice("owner-".length, -".json".length))
+	)
+		return;
+	const contents = readFileSync(marker, "utf8");
+	const identity = (info) => [info.dev, info.ino, info.ctimeMs];
+	const fingerprint = JSON.stringify([identity(directory), owner, identity(file), contents]);
+	return { fingerprint, metadata: JSON.parse(contents) };
+}
+
+function recoverLock(path, now, observation) {
 	let entries;
 	try {
 		entries = readdirSync(path);
@@ -262,13 +281,29 @@ function recoverLock(path, now) {
 	if (entries.length === 0) return true;
 	if (entries.length !== 1 || !LOCK_OWNER.test(entries[0])) return false;
 	const [owner] = entries;
-	const metadata = readJson(join(path, owner));
+	let observed;
+	if (observation) {
+		try {
+			observed = observeOwner(path, owner);
+		} catch {
+			return false;
+		}
+		if (!observed || (observation.owner && observed.fingerprint !== observation.owner))
+			return false;
+	}
+	const metadata = observed ? observed.metadata : readJson(join(path, owner));
 	if (
 		!Number.isInteger(metadata?.pid) ||
 		metadata.pid < 1 ||
 		metadata.pid > 2_147_483_647 ||
-		!Number.isFinite(metadata.createdAt) ||
-		now - metadata.createdAt < LOCK_MIN_AGE
+		!Number.isFinite(metadata.createdAt)
+	)
+		return false;
+	const age = now - metadata.createdAt;
+	if (!observation && age < LOCK_MIN_AGE) return false;
+	if (
+		observation &&
+		(!Number.isSafeInteger(metadata.createdAt) || metadata.createdAt <= 0 || age < 0)
 	)
 		return false;
 	try {
@@ -278,14 +313,22 @@ function recoverLock(path, now) {
 		// A reused PID, a live owner, or inability to confirm death keeps the lock.
 		if (error.code !== "ESRCH") return false;
 	}
+	// Report a verified death once even when the grace period is over. The
+	// reader must check its scope and capacity before the first possible debit.
+	if (observation && (!observation.owner || age < LOCK_MIN_AGE)) {
+		observation.owner = observed.fingerprint;
+		observation.readyAt = metadata.createdAt + LOCK_MIN_AGE;
+		return false;
+	}
 	releaseLock(path, owner);
 	return true;
 }
 
-function acquireLocalLock(directory, path, now) {
+function acquireLocalLock(directory, path, now, observation) {
+	if (observation) observation.readyAt = 0;
 	return (
 		acquireLock(directory, path, now) ??
-		(recoverLock(path, now) ? acquireLock(directory, path, now) : undefined)
+		(recoverLock(path, now, observation) ? acquireLock(directory, path, now) : undefined)
 	);
 }
 
@@ -295,7 +338,7 @@ export function updateWorktreeCueState(directory, update, now = Date.now()) {
 }
 
 /** Update one bounded private state file under a lock; `update` returns { state, context }. */
-export function updateLocalState(directory, name, update, now = Date.now()) {
+export function updateLocalState(directory, name, update, now = Date.now(), observation) {
 	return withLocalStateLock(
 		directory,
 		name,
@@ -313,13 +356,14 @@ export function updateLocalState(directory, name, update, now = Date.now()) {
 			return change.context;
 		},
 		now,
+		observation,
 	);
 }
 
 /** Serialize a Project Memory state update across independent native processes. */
-export function withLocalStateLock(directory, name, update, now = Date.now()) {
+export function withLocalStateLock(directory, name, update, now = Date.now(), observation) {
 	makePrivateDirectory(directory);
-	const release = acquireLocalLock(directory, join(directory, `${name}.lock`), now);
+	const release = acquireLocalLock(directory, join(directory, `${name}.lock`), now, observation);
 	if (!release) return;
 	try {
 		return update();

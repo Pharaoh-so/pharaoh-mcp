@@ -112,16 +112,23 @@ import { type Backend, type DownstreamClient, SseProxyBackend } from "../src/bac
 import { configureClients, verifiedCodingClients } from "../src/client-install.js";
 import {
 	type Credentials,
+	publishAuthorizedCredentials,
 	readCredentials,
 	saveAuthorizedCredentials,
 	writeCredentials,
 } from "../src/credentials.js";
-import { askYesNoInTerminal, tokenToCredentials } from "../src/helpers.js";
+import { askYesNoInTerminal, memoryDigest, tokenToCredentials } from "../src/helpers.js";
 import * as hints from "../src/memory-hint.js";
 import { NativeFeedRuntime } from "../src/native-feed.js";
 import * as servers from "../src/proxy-server.js";
 import * as refresh from "../src/refresh.js";
-import { activate, memoryRuntime, PACKAGE_MEMORY } from "./fixtures/memory-runtime.js";
+import { bindRuntimeSignIn } from "../src/runtime-command.js";
+import {
+	activate,
+	indexedSignIn,
+	memoryRuntime,
+	PACKAGE_MEMORY,
+} from "./fixtures/memory-runtime.js";
 import { mlDsaKeys, releaseSigner } from "./fixtures/release-signer.js";
 import {
 	server as feedServer,
@@ -277,17 +284,20 @@ function signIn(session: string = randomUUID(), capture?: string) {
 }
 
 it.each([
-	["codex", "global"],
-	["claude-code", "global"],
-	["codex", "local"],
-	["claude-code", "local"],
-] as const)("keeps %s visual recall repository-only and bound to its %s installation", async (client, kind) => {
+	["codex", "global", false],
+	["claude-code", "global", false],
+	["codex", "local", false],
+	["claude-code", "local", false],
+	["codex", "global", true],
+	["claude-code", "local", true],
+] as const)("keeps %s visual recall repository-only and bound to its %s installation, indexed=%s", async (client, kind, indexed) => {
 	const scope = kind === "local" ? { kind, root: checkout } : { kind };
 	proofBudgets.length = 0;
 	vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, ".claude"));
 	vi.stubEnv("CODEX_HOME", join(home, ".codex"));
 	const path = join(home, ".pharaoh/credentials.json");
 	credentials.project_memory_session = SESSION;
+	if (indexed) credentials = indexedSignIn(home, credentials, repo, git("rev-parse", "HEAD"));
 	writeCredentials(credentials, path);
 	configure({ enable: true, clients: [client], scope });
 	const target = "ui/Checkout.tsx";
@@ -519,6 +529,22 @@ it.each([
 		)?.hookSpecificOutput.additionalContext,
 	).toContain("From the ordinary prime.");
 	expect(launch).toHaveBeenCalledTimes(1);
+	if (indexed) {
+		if (kind === "local") {
+			send.mockClear();
+			expect(await firstPromptMemory({ ...verified, root: home }, options())).toBeUndefined();
+			expect(send).not.toHaveBeenCalled();
+		}
+		const index = readJson(path).project_memory_index;
+		const page = join(`${path}.memory-index`, index.generation, index.root);
+		const saved = readFileSync(page);
+		rmSync(page);
+		expect(render?.(design)).toBe("");
+		send.mockClear();
+		expect(await read()).toBeUndefined();
+		expect(send).not.toHaveBeenCalled();
+		writeFileSync(page, saved, { mode: 0o600 });
+	}
 	writeCredentials({ ...credentials, project_memory_session: randomUUID() }, path);
 	expect(render?.(design)).toBe("");
 	// Recorded history offers to write an answer into a commit only while capture runs.
@@ -798,6 +824,69 @@ function registeredProxy(
 	};
 }
 
+const profiles = ["legacy", "runtime", "renewed", "rebound"];
+it.each(profiles)("activates running Claude Code and Codex from one check (%s)", async (mode) => {
+	const first = managedLaunch("claude-code");
+	const clients = [first, registeredProxy("codex", first.root, first.version, false)];
+	const path = join(home, ".pharaoh/credentials.json");
+	const now = new Date().toISOString();
+	let legacy: Credentials = { ...credentials, project_memory: [], project_memory_checked_at: now };
+	if (mode === "legacy") writeCredentials(legacy, path);
+	else legacy = await publishAuthorizedCredentials(legacy, path);
+	writeUpdateState({ release_checked_at: now }, dirname(path));
+	const entries = [{ repo, revision: git("rev-parse", "HEAD") }];
+	const digest = memoryDigest(entries);
+	const project_memory_index = { version: 1, total: 1, offset: 0, entries, digest, next: null };
+	const send = vi.fn(async () =>
+		Response.json({ project_memory_checked: true, project_memory: [], project_memory_index }),
+	);
+	vi.stubGlobal("fetch", send);
+	try {
+		for (const client of clients) await client.start(legacy);
+		expect(readActiveMemoryClients(home)).toEqual({});
+		if (mode !== "legacy") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+		writeFileSync(`${path}.memory-check`, String(Date.now() + 80), { mode: 0o600 });
+		for (const { proxy, launch } of clients) proxy.startMemoryChecks(launch.server, legacy, path);
+		if (mode !== "legacy") {
+			expect(await bindRuntimeSignIn(feedServer, path)).toBe(true);
+			const bound = readCredentials(path);
+			if (!bound?.runtime_session) throw new Error("Missing runtime binding");
+			expect(hints.stillCurrent(bound, legacy)).toBe(false);
+			if (mode === "renewed")
+				writeCredentials({ ...bound, access_token: "renewed", refresh_token: "new" }, path);
+			await vi.advanceTimersByTimeAsync(300);
+		}
+		const pin = packagedMemoryBundle(packageRoot).sha256;
+		const active = { codex: pin, "claude-code": pin };
+		await vi.waitFor(() => expect(readActiveMemoryClients(home)).toEqual(active), {
+			timeout: 5000,
+		});
+		if (mode !== "legacy") {
+			const published = readCredentials(path);
+			if (!published?.project_memory_index) throw new Error("Missing publication");
+			for (const { repair } of clients) expect(repair.credentials).toEqual(published);
+			const github_login = mode === "renewed" ? credentials.github_login : "other-fixture";
+			if (mode === "rebound")
+				writeCredentials({ ...published, runtime_session: randomUUID() }, path);
+			else await saveAuthorizedCredentials({ ...credentials, github_login }, path);
+			await vi.advanceTimersByTimeAsync(30_001);
+			expect(vi.getTimerCount()).toBe(0);
+			for (const { repair } of clients) expect(repair.credentials).toEqual(published);
+		}
+		const url = `${first.launch.server}/device/project-memory`;
+		const headers = expect.objectContaining({ "X-Pharaoh-Memory-Index": "1" });
+		expect(send).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ headers }));
+		for (const name of agents)
+			expect(memoryHookStateForClient({ name }, { home })).toBe("installed");
+	} finally {
+		for (const { proxy, client } of clients) {
+			await client.close();
+			await proxy.stop();
+		}
+		vi.useRealTimers();
+	}
+});
+
 it("releases a waiting Codex prompt on HTTP 503 and never delays the next prompt", async () => {
 	const { launch, repair, version } = managedLaunch("codex");
 	const previous = installPrevious({ clients: ["codex"] });
@@ -879,7 +968,7 @@ it("initializes both Codex feeds when only the sibling receives the refreshed me
 	const { launch, create } = managedLaunch("codex");
 	installPrevious({ clients: ["codex"] });
 	const path = join(home, ".pharaoh/credentials.json");
-	await saveAuthorizedCredentials(credentials, path);
+	credentials = await publishAuthorizedCredentials(credentials, path);
 	const access = Promise.withResolvers<void>();
 	const held = () => access.promise.then(grant);
 	const send = allowRepair().mockImplementationOnce(held).mockImplementationOnce(held);
@@ -932,7 +1021,7 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 	const { repair, args } = managedLaunch("codex");
 	upgrade();
 	const path = join(home, ".pharaoh/credentials.json");
-	await saveAuthorizedCredentials(credentials, path);
+	credentials = await publishAuthorizedCredentials(credentials, path);
 	const { stdin, stdout } = proxyStreams();
 	const entered = Promise.withResolvers<void>();
 	const access = Promise.withResolvers<Response>();
@@ -946,7 +1035,7 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 	const argv = [...process.argv.slice(0, 2), ...args];
 	vi.stubGlobal("process", Object.create(process, { argv: { value: argv } }));
 	vi.spyOn(refresh, "loadAndRefresh").mockResolvedValue({ ok: true, creds: credentials });
-	const hint = vi.spyOn(hints, "updateMemoryHint").mockResolvedValue(null);
+	const hint = vi.spyOn(hints, "watchMemoryHint").mockReturnValue(() => {});
 	vi.spyOn(servers, "managedMemoryRepair").mockReturnValue(repair);
 	vi.spyOn(SseProxyBackend.prototype, "start").mockResolvedValue();
 	const start = vi.spyOn(ProxyServer.prototype, "start");
@@ -960,7 +1049,9 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 		await client.connect(new StdioServerTransport(stdout, stdin));
 		const replacement = { ...credentials, ...readCredentials(path), access_token: "replacement" };
 		writeCredentials(replacement, path);
-		hint.mock.calls[0][1]?.onPartial?.(replacement);
+		hint.mock.calls[0][1]({ ...replacement, native_feed_generation: randomUUID() });
+		expect(run).toHaveBeenCalledTimes(1);
+		hint.mock.calls[0][1](replacement);
 		access.resolve(grant());
 		await run.mock.results[0].value;
 		expect(send).toHaveBeenCalledTimes(2);
@@ -2574,6 +2665,41 @@ it("preserves setup after a temporary eligibility failure and deactivates both c
 	expect(readHookPreferences(home)).toEqual(before);
 });
 
+it("enrolls and repairs both clients from the index without extending diagnostic consent", async () => {
+	const path = join(home, ".pharaoh/credentials.json");
+	const revision = git("rev-parse", "HEAD");
+	const signedIn = indexedSignIn(home, credentials, repo, revision);
+	credentials = writeCredentials(signedIn, path);
+	const clients = [...agents];
+	const send = vi.fn(async () => Response.json({ revision, diagnosticsPolicy: diagnosticPolicy }));
+	vi.stubGlobal("fetch", send);
+	const decision = await choose({ clients });
+	expect(decision.accepted).toEqual(clients);
+	expect(decision.diagnosticClients).toEqual([]);
+	expect(send).not.toHaveBeenCalled();
+	expect(applyChoice(decision)).toEqual([]);
+	const next = upgrade("pharaoh-memory-hook.mjs");
+	const original = readActiveMemoryClients(home);
+	git("remote", "set-url", "origin", "https://github.com/other/project.git");
+	await repairInstalledMemoryRuntimes(credentials, repairOptions());
+	expect(send).not.toHaveBeenCalled();
+	expect(readActiveMemoryClients(home)).toEqual(original);
+	git("remote", "set-url", "origin", `https://github.com/${repo}.git`);
+	await repairInstalledMemoryRuntimes(credentials, repairOptions());
+	expect(send).toHaveBeenCalledTimes(1);
+	const active = { codex: next, "claude-code": next };
+	expect(readActiveMemoryClients(home)).toEqual(active);
+	await retrieval(signedIn.project_memory_session);
+	const settings = [".claude/settings.json", ".codex/hooks.json"].map((file) => join(home, file));
+	for (const file of settings) expect(prompt(file, checkout)).toContain("pharaoh_memory_recall");
+	const { generation, root } = signedIn.project_memory_index;
+	rmSync(join(`${path}.memory-index`, generation, root));
+	for (const file of settings) expect(prompt(file, checkout)).toBe("");
+	expect(readFileSync(`${path}.memory-repair.${generation}`, "utf8")).toBe(generation);
+	expect(applyChoice(await choose({ clients }))).toEqual([]);
+	expect(readActiveMemoryClients(home)).toEqual(active);
+});
+
 it("preserves declines through cleanup", async () => {
 	writeHookPreferences({ "claude-code": { memory: false, diagnostics: false } }, home);
 	await choose({ clients: ["claude-code", "codex"], ask: async () => true });
@@ -2910,7 +3036,7 @@ it("uses only readiness metadata to enable the reminder after first map", () => 
 		shim,
 		`
 		import ${JSON.stringify(TRANSPORT_FIXTURE)};
-		import { appendFileSync } from "node:fs";
+		import { appendFileSync, unlinkSync } from "node:fs";
 		const now = Date.now.bind(Date);
 		Date.now = () => now() + Number(process.env.FIXTURE_OFFSET ?? 0);
 		globalThis.fetch = async (url, options) => {
@@ -2919,6 +3045,7 @@ it("uses only readiness metadata to enable the reminder after first map", () => 
 				options.redirect !== "error" || options.body !== JSON.stringify({repo: "fixture/project"}))
 				throw new Error("Unexpected fixture request");
 			if (process.env.FIXTURE_STATUS === "denied") return new Response(null, {status: 404});
+			if (process.env.FIXTURE_SIGN_OUT) unlinkSync(process.env.FIXTURE_SIGN_OUT);
 			return new Response(JSON.stringify({revision: process.env.FIXTURE_REVISION || null}));
 		};
 	`,
@@ -2943,6 +3070,16 @@ it("uses only readiness metadata to enable the reminder after first map", () => 
 	expect(readFileSync(requests, "utf8").trim().split("\n")).toEqual(
 		Array(4).fill("https://mcp.pharaoh.so/api/project-memory/readiness"),
 	);
+	// A null revision from the index may probe, but a late response cannot outlive sign-out.
+	writeCredentials(indexedSignIn(home, signIn("indexed"), repo, null), credentialsFile);
+	expect(
+		prompt(settings, checkout, {
+			...env,
+			FIXTURE_REVISION: revision,
+			FIXTURE_SIGN_OUT: credentialsFile,
+		}),
+	).toBe("");
+	expect(existsSync(credentialsFile)).toBe(false);
 });
 
 const diagnosticPolicy = {

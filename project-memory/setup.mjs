@@ -68,9 +68,9 @@ import {
 	writeHookPreferences,
 } from "./preferences.mjs";
 import {
+	checkoutMemoryHint,
 	hasMappedCommit,
 	legacySettingsPath,
-	matchingMemoryHint,
 	projectMemoryHint,
 } from "./user-target.mjs";
 
@@ -603,7 +603,7 @@ export async function repairInstalledMemoryRuntimes(
 				Date.parse(saved.expires_at) > Date.now() &&
 				current() &&
 				performance.now() < deadline &&
-				matchingMemoryHint(target, projectMemoryHint(saved))
+				checkoutMemoryHint(target, saved, home)
 			);
 		};
 		if (!authorized()) return [];
@@ -701,10 +701,13 @@ export async function repairInstalledMemoryRuntimes(
 /**
  * A completed check that named no repo: the grant is gone. Before the first
  * check, or after an incomplete one, the hooks install and stay quiet.
+ * A referenced index can be temporarily unreadable. Only a completed empty
+ * answer removes both the prefix and the index.
  */
 function grantLost(credentials) {
 	return (
 		!projectMemoryHint(credentials).length &&
+		!credentials?.project_memory_index &&
 		Boolean(credentials?.project_memory_checked_at) &&
 		credentials?.project_memory_status !== "unavailable"
 	);
@@ -877,11 +880,9 @@ export async function chooseMemoryHooks({
 	// A policy lookup failure never prevents ordinary memory setup.
 	let diagnosticPolicy;
 	try {
-		diagnosticPolicy = await requestMemoryPolicy(
-			projectMemoryHint(credentials)[0]?.repo,
-			credentials,
-			performance.now() + 500,
-		);
+		const repo = projectMemoryHint(credentials)[0]?.repo;
+		if (repo)
+			diagnosticPolicy = await requestMemoryPolicy(repo, credentials, performance.now() + 500);
 	} catch {
 		/* Closed until the server supplies eligible disclosure policy. */
 	}
@@ -1043,7 +1044,7 @@ export function ensureMemoryHooks(info, credentials, options = {}) {
 			const { global, local } = receipts;
 			if (
 				!target ||
-				!matchingMemoryHint(target, projectMemoryHint(credentials)) ||
+				!checkoutMemoryHint(target, credentials, home) ||
 				global[client] ||
 				local[client] ||
 				!missingInstallation(client, home, env, scope) ||
@@ -1237,12 +1238,12 @@ function syncHookInstallation(
 
 	let installed;
 	let digest;
-	const hint = projectMemoryHint(credentials);
 	if (enable) {
 		if (grantLost(credentials)) return ["Pharaoh: this session has no project memory hook grant."];
 		try {
 			if (!hasMemoryGit) throw new Error("Project memory needs a POSIX client with system Git.");
-			const enrolledRoot = target && matchingMemoryHint(target, hint) ? target.root : undefined;
+			const enrolledRoot =
+				target && checkoutMemoryHint(target, credentials, home) ? target.root : undefined;
 			const bundle = packagedMemoryBundle(packageRoot);
 			digest = bundle.sha256;
 			installed = bundledHook(installMemoryBundle(root, enrolledRoot, bundle));
@@ -1431,7 +1432,7 @@ function updateChangeReview(
 		!credentials?.access_token ||
 		!(Date.parse(credentials.expires_at) > Date.now()) ||
 		!target ||
-		!matchingMemoryHint(target, projectMemoryHint(credentials)) ||
+		!checkoutMemoryHint(target, credentials, home) ||
 		memoryHookStateForClient({ name: "claude-code" }, { home, env, scope }) !== "installed"
 	)
 		throw new Error(

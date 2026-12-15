@@ -53,7 +53,6 @@ import {
 } from "./install-skills.js";
 import type { ClientId, InstallScope } from "./install-types.js";
 import { handleRefreshFailure, tryMidSessionRefresh } from "./lifecycle.js";
-import { updateMemoryHint } from "./memory-hint.js";
 import { NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import {
@@ -1017,15 +1016,7 @@ async function runProxy(
 		await serveUntilAuthorized(server, scope, nativeFeed, memoryRepair);
 		return;
 	}
-	await serveSignedIn(
-		outcome.creds,
-		server,
-		scope,
-		nativeFeed,
-		memoryRepair,
-		install,
-		protectedParent,
-	);
+	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair, install);
 }
 
 /**
@@ -1132,7 +1123,7 @@ async function serveUntilAuthorized(
 		memoryRepair,
 		onAuthorized: async (creds) => {
 			printLines("Pharaoh: authenticated — swapping to SSE backend.");
-			await useSse(proxy, creds);
+			await useSse(proxy, server, creds);
 		},
 	});
 	// Any MCP client can launch this, not only the ones the installer detects.
@@ -1151,22 +1142,12 @@ async function serveSignedIn(
 	nativeFeed: NativeFeedRuntime | undefined,
 	memoryRepair?: ReturnType<typeof managedMemoryRepair>,
 	install?: (current: () => boolean) => Promise<void>,
-	protectedParent?: string,
 ): Promise<void> {
 	printLines(`Pharaoh: token valid for ${formatTtl(creds.expires_at)} — connecting`);
 	activeCreds = creds;
 	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair, install);
 	if (!memoryRepair) await proxy.setMemoryCredentials(creds);
-	// Sign-ins from before project memory have no hint: ask once, in the background.
-	void withProtectedProfile(protectedParent, () =>
-		updateMemoryHint(server, {
-			background: true,
-			onPartial: (partial) => void proxy.setMemoryCredentials(partial),
-		}),
-	)
-		.then((updated) => (updated ? proxy.setMemoryCredentials(updated) : undefined))
-		// ALLOWED-CATCH: the memory check is optional; MCP keeps working without it
-		.catch(() => {});
+	proxy.startMemoryChecks(server, creds);
 	await waitForProxyLifetime(proxy, server);
 }
 
@@ -1251,7 +1232,7 @@ async function recoverFromTokenExpired(proxy: ProxyServer, server: string): Prom
 	const result = await tryMidSessionRefresh(rejected, server);
 	if (result.ok) {
 		printLines("Pharaoh: token refreshed mid-session — swapping SSE backend");
-		await useSse(proxy, result.creds);
+		await useSse(proxy, server, result.creds);
 		return true;
 	}
 	// Branch on the explicit classification returned by tryMidSessionRefresh
@@ -1277,11 +1258,13 @@ async function recoverFromTokenExpired(proxy: ProxyServer, server: string): Prom
 let activeCreds: Credentials | null = null;
 
 /** Point the proxy at a fresh SSE backend for `creds`, remembering which creds it uses. */
-async function useSse(proxy: ProxyServer, creds: Credentials): Promise<void> {
+async function useSse(proxy: ProxyServer, server: string, creds: Credentials): Promise<void> {
 	await proxy.setBackend(createSseBackend(creds.sse_url, creds.access_token));
 	activeCreds = creds;
 	proxy.setNativeFeedCredentials(creds);
-	await proxy.setMemoryCredentials(creds);
+	const repair = proxy.setMemoryCredentials(creds);
+	proxy.startMemoryChecks(server, creds);
+	await repair;
 }
 
 /**
@@ -1299,7 +1282,7 @@ async function swapToAuthRequired(proxy: ProxyServer, server: string): Promise<v
 			return;
 		}
 		printLines("Pharaoh: re-authenticated — swapping back to SSE backend.");
-		await useSse(proxy, fresh);
+		await useSse(proxy, server, fresh);
 	});
 	printLines("Pharaoh: re-authentication required — next tool call will surface the URL.");
 	await proxy.setBackend(authBackend);

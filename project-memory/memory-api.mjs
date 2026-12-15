@@ -71,6 +71,9 @@ export class HandoffAuthorityRevoked extends PilotError {
 	}
 }
 
+/** Local capacity alone deferred an optional publication. No request was sent. */
+export class HandoffPublicationDeferred extends Error {}
+
 async function responseJson(response) {
 	if (!response.body) throw new PilotError("Pharaoh returned an incomplete response.");
 	const chunks = [];
@@ -164,6 +167,7 @@ export async function requestHandoffAuthority(
 		canSend,
 		rateClock,
 		launchId,
+		recovery,
 	} = {},
 ) {
 	const origin = authenticatedHandoffOrigin(repo, credentials, server);
@@ -176,7 +180,7 @@ export async function requestHandoffAuthority(
 		timeoutMs,
 		origin,
 		background,
-		{ home, canSend, rateClock, launchId },
+		{ home, canSend, rateClock, launchId, recovery },
 	);
 	if (!response.ok) throw await refusal(response, operation);
 	const result = await responseJson(response).catch(() => null);
@@ -240,8 +244,10 @@ async function requestHandoffMetadata(
 		home,
 		rateClock,
 		launchId,
+		recovery,
 	} = {},
 ) {
+	const operationEnd = recovery && performance.now() + timeoutMs;
 	const scope = handoffScope(authority);
 	if (!scope) throw new PilotError("Invalid Handoff authority.", true, 400);
 	const transport = fetcher ?? (await import(TRANSPORT.href)).pharaohFetch;
@@ -257,7 +263,7 @@ async function requestHandoffMetadata(
 		timeoutMs,
 		origin,
 		background,
-		{ home, canSend, rateClock, launchId },
+		{ home, canSend, rateClock, launchId, recovery, operationEnd },
 	);
 	if (!response.ok) throw await refusal(response, operation);
 	return responseJson(response);
@@ -509,23 +515,32 @@ function consumer(launchId) {
 		return createHash("sha256").update(launchId).digest("hex");
 }
 
-function windowState({ home, rateClock }, change, readOnly = false) {
+function windowState({ home, rateClock }, change, { readOnly, observation, canDebit } = {}) {
 	let snapshot;
-	const saved = updateLocalState(memoryClientRoot(home), "request-window.json", (before) => {
-		const now = rateClock?.() ?? Date.now();
-		const recent = (values = []) => values.filter((at) => at > now - WINDOW_MS);
-		// Keep earlier releases' timestamps, including explicit traffic.
-		const state = {
-			all: recent(before?.all),
-			automatic: recent(before?.automatic),
-			hold: before?.hold?.until > now ? before.hold : undefined,
-			cooldown: before?.cooldown,
-		};
-		const context = change(state, now);
-		if (!readOnly) return { state, context };
-		snapshot = context;
-	});
-	return readOnly ? snapshot : saved;
+	const saved = updateLocalState(
+		memoryClientRoot(home),
+		"request-window.json",
+		(before) => {
+			// Refuse without rewriting even an expired hold or leasing a probe.
+			if (canDebit && !canDebit()) throw new PilotError(UNAVAILABLE, true);
+			const now = rateClock?.() ?? Date.now();
+			const recent = (values = []) => values.filter((at) => at > now - WINDOW_MS);
+			// Keep earlier releases' timestamps, including explicit traffic.
+			const state = {
+				all: recent(before?.all),
+				automatic: recent(before?.automatic),
+				hold: before?.hold?.until > now ? before.hold : undefined,
+				cooldown: before?.cooldown,
+			};
+			const context = change(state, now);
+			// Waiting for capacity also leaves the recovered window byte-for-byte intact.
+			if (!readOnly && !(canDebit && context > 0)) return { state, context };
+			snapshot = context;
+		},
+		Date.now(),
+		observation,
+	);
+	return snapshot ?? saved;
 }
 
 function slotDelay(state, now, owner, count, background) {
@@ -549,8 +564,9 @@ function slotDelay(state, now, owner, count, background) {
 export function handoffWindowDelay(pacing, count = 1, background = true) {
 	const owner = consumer(pacing.launchId);
 	return (
-		windowState(pacing, (state, now) => slotDelay(state, now, owner, count, background), true) ??
-		BUSY_MS
+		windowState(pacing, (state, now) => slotDelay(state, now, owner, count, background), {
+			readOnly: true,
+		}) ?? BUSY_MS
 	);
 }
 
@@ -579,22 +595,30 @@ export function releaseHandoffLaunch(pacing, launchId) {
 	});
 }
 
-function handoffDelay(pacing, background) {
+function handoffDelay(pacing, background, observation, canDebit) {
 	const owner = consumer(pacing.launchId);
-	return windowState(pacing, (state, now) => {
-		const wait = slotDelay(state, now, owner, 1, background);
-		if (wait) return wait;
-		// First request after a refusal is the only probe. A dead sender's
-		// lease expires even if no response is ever received.
-		if (state.cooldown) {
-			pacing.probe = { until: state.cooldown.until, lease: now + REQUEST_TIMEOUT_MS };
-			state.cooldown.probeUntil = pacing.probe.lease;
-		}
-		if (owner && state.hold?.owner === owner && --state.hold.remaining === 0) delete state.hold;
-		state.all.push(now);
-		if (background) state.automatic.push(now);
-		return 0;
-	});
+	return windowState(
+		pacing,
+		(state, now) => {
+			const wait = slotDelay(state, now, owner, 1, background);
+			if (wait) return wait;
+			// Never reserve a slot. Check the cost of this call plus the final
+			// evidence check against the same snapshot, then charge only this call.
+			if (pacing.recovery?.optional && slotDelay(state, now, owner, 2, background))
+				throw new HandoffPublicationDeferred();
+			// First request after a refusal is the only probe. A dead sender's
+			// lease expires even if no response is ever received.
+			if (state.cooldown) {
+				pacing.probe = { until: state.cooldown.until, lease: now + REQUEST_TIMEOUT_MS };
+				state.cooldown.probeUntil = pacing.probe.lease;
+			}
+			if (owner && state.hold?.owner === owner && --state.hold.remaining === 0) delete state.hold;
+			state.all.push(now);
+			if (background) state.automatic.push(now);
+			return 0;
+		},
+		{ observation, canDebit },
+	);
 }
 
 function retryDelay(response) {
@@ -635,14 +659,37 @@ async function recordHandoffResponse(pacing, response) {
 	}
 }
 
-async function paceHandoff(pacing, background, deadline, wait) {
-	for (let attempt = 0; wait; attempt++) {
-		if (attempt >= 4 || performance.now() + wait >= deadline)
+async function paceHandoff(
+	pacing,
+	background,
+	wait,
+	{ observation, canDebit, current, deadline, end },
+) {
+	let retries = 0;
+	while (wait) {
+		// Readers of the same dead owner wake together. Its grace period is
+		// separate from the four ordinary retries behind a new live owner.
+		const readyAt = observation?.readyAt;
+		if (readyAt) {
+			// An initially live sender can exit during any ordinary retry. Only a
+			// verified death permits using the remaining native recovery window.
+			if (!canDebit && !pacing.recovery.arm()) throw new PilotError(UNAVAILABLE, true);
+			canDebit = current;
+			deadline = end;
+			wait = Math.max(0, readyAt - Date.now());
+		} else retries++;
+		if (retries > 4 || performance.now() + wait >= deadline)
 			throw Object.assign(new PilotError(REFUSALS.get(429)[0], true, 429), { retryAfterMs: wait });
-		await delay(wait);
+		if (wait) await delay(wait, undefined, { signal: pacing.recovery?.signal });
 		if (performance.now() >= deadline) throw new PilotError(UNAVAILABLE);
-		wait = handoffDelay(pacing, background) ?? BUSY_MS;
+		if (canDebit && !(await pacing.recovery.refresh())) throw new PilotError(UNAVAILABLE, true);
+		// A competing reader can hold the window while rechecking its checkout.
+		// Back off only for contention. Keep the service's own wait and retry cap.
+		wait =
+			handoffDelay(pacing, background, observation, canDebit) ??
+			(canDebit ? BUSY_MS * 2 ** retries : BUSY_MS);
 	}
+	return deadline;
 }
 
 async function send(
@@ -657,14 +704,37 @@ async function send(
 ) {
 	let remaining = Math.min(REQUEST_TIMEOUT_MS, Math.max(1, timeoutMs));
 	if (pacing?.home) {
-		const deadline = performance.now() + remaining;
-		const wait = handoffDelay(pacing, background) ?? BUSY_MS;
+		const { recovery } = pacing;
+		const start = performance.now();
+		const end = Math.min(pacing.operationEnd ?? start + timeoutMs, recovery?.deadline ?? Infinity);
+		const observation = recovery?.arm ? {} : undefined;
+		const current = () =>
+			!recovery.signal.aborted &&
+			pacing.canSend?.() === true &&
+			recovery.canDebit() &&
+			Date.parse(credentials.expires_at) > Date.now() &&
+			performance.now() + 1 <= end;
+		let canDebit;
+		if (recovery && (!observation || recovery.armed)) {
+			if (!(await recovery.refresh())) throw new PilotError(UNAVAILABLE, true);
+			canDebit = current;
+		}
+		const wait = handoffDelay(pacing, background, observation, canDebit) ?? BUSY_MS;
+		// Recovered calls share the original native deadline. Bound transport
+		// separately so waiting for the dead owner cannot consume its 12s cap.
+		let deadline = canDebit ? end : start + remaining;
 		if (wait) {
-			await paceHandoff(pacing, background, deadline, wait);
+			deadline = await paceHandoff(pacing, background, wait, {
+				observation,
+				canDebit,
+				current,
+				deadline,
+				end,
+			});
 			if (pacing.canSend && !pacing.canSend())
 				throw new PilotError("Handoff no longer has a current scope.", true);
 		}
-		remaining = Math.floor(deadline - performance.now());
+		remaining = Math.min(REQUEST_TIMEOUT_MS, Math.floor(deadline - performance.now()));
 		if (remaining < 1) throw new PilotError(UNAVAILABLE);
 	}
 	let response;

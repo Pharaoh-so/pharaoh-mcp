@@ -123,7 +123,7 @@ export function readOnlyTask(request) {
 /** Fresh authority per request. No network calls while the consent or catalog lock is held. */
 export async function runHandoffTasks(
 	input,
-	{ access, current = () => true, managerSelection = false, managerRead = false },
+	{ access, current = () => true, managerSelection = false, managerRead = false, native },
 ) {
 	let committed;
 	try {
@@ -138,7 +138,7 @@ export async function runHandoffTasks(
 		const enabled = () => current() && session.current();
 		const readOnly = readOnlyTask(request);
 		if (!enabled() || (!readOnly && !(await session.confirm()))) return unavailable();
-		const evaluate = (query) =>
+		const evaluate = (query, expectLegacy = false) =>
 			session.withConsent(
 				() =>
 					enabled() &&
@@ -149,6 +149,8 @@ export async function runHandoffTasks(
 						canOpen: session.canOpen,
 						current: enabled,
 						managerSelection,
+						native,
+						expectLegacy,
 					}),
 			);
 		const result = evaluate(request);
@@ -163,7 +165,10 @@ export async function runHandoffTasks(
 		// Revalidate the version after the network wait. A selected pin can be replaced
 		// without the checkout or scope changing. Never repeat a committed mutation.
 		if (readOnly) {
-			const latest = evaluate({ ...request, version: result.version });
+			const latest = evaluate(
+				{ ...request, version: result.version },
+				Boolean(result.continuation),
+			);
 			return latest && enabled() ? visibleTasks(latest) : unavailable();
 		}
 		return visibleTasks(result);

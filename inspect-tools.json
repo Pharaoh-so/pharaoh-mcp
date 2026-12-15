@@ -42,7 +42,7 @@
     {
       "name": "pharaoh_recon",
       "title": "Codebase Recon",
-      "description": "One call.\n\nCALL THIS WHEN:\n• Planning a change or PR review\n\nblast_radius: up to 3 {entity, entity_type, format, calls_only}. dependencies: up to 3 {from, to}. Example: {\"entity\":\"resolveTenantPlan\",\"entity_type\":\"function\"}, {\"from\":\"auth\",\"to\":\"db\"}.\n\nRETURNS: Each section as its tool returns it.",
+      "description": "Max 3 function names, 5 modules per call.\n\nCALL THIS WHEN:\n• Planning a change or PR review\n\nblast_radius: up to 3 {entity, entity_type, format, calls_only}. dependencies: up to 3 {from, to}. Example: {\"entity\":\"resolveTenantPlan\",\"entity_type\":\"function\"}, {\"from\":\"auth\",\"to\":\"db\"}.\n\nRETURNS: Each section as its tool returns it.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -56,7 +56,7 @@
             "type": "boolean"
           },
           "modules": {
-            "description": "Modules to profile",
+            "description": "Profile up to 5",
             "maxItems": 5,
             "type": "array",
             "items": {
@@ -64,7 +64,7 @@
             }
           },
           "functions": {
-            "description": "Function searches",
+            "description": "Search up to 3 names",
             "maxItems": 3,
             "type": "array",
             "items": {

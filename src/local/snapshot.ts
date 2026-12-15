@@ -5,7 +5,12 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, posix } from "node:path";
 import { DesignError } from "./design-error.js";
 import type { VerifiedCheckout } from "./dispatch.js";
-import { listLocalCheckoutPaths, listSavedCheckoutPaths, sameLocalCheckout } from "./scope.js";
+import {
+	listLocalCheckoutPaths,
+	listOneHopCheckoutPaths,
+	type listSavedCheckoutPaths,
+	sameLocalCheckout,
+} from "./scope.js";
 
 const MAX_FILES = 2_048;
 const MAX_PATH_BYTES = 4_096;
@@ -314,7 +319,7 @@ export async function captureLocalSnapshot(
 ): Promise<LocalSnapshot> {
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
 	const saved =
-		mode === "one-hop" ? (savedInventory ?? listSavedCheckoutPaths(checkout, reader)) : undefined;
+		mode === "one-hop" ? (savedInventory ?? listOneHopCheckoutPaths(checkout, reader)) : undefined;
 	const inventory = mode === "one-hop" ? saved?.paths : listLocalCheckoutPaths(checkout, reader);
 	if (!inventory) throw new Error("Worktree inventory unavailable");
 	const files = candidates(inventory, mode === "design");

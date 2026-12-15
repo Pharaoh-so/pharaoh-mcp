@@ -80,7 +80,12 @@ import {
 } from "./backend.js";
 import { loadBundledCatalog } from "./catalog.js";
 import { verifiedCodingClients, verifiedRepairLauncher } from "./client-install.js";
-import { type Credentials, readCredentials } from "./credentials.js";
+import {
+	CREDENTIALS_PATH,
+	type Credentials,
+	firstMemoryIndexHint,
+	readCredentials,
+} from "./credentials.js";
 import { createGateway, type DeviceFlowGateway } from "./gateway.js";
 import { HandoffConnection, type HandoffHost, reservedHandoff } from "./handoff-tools.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
@@ -89,10 +94,11 @@ import { type LocalBlastRuntime, type LocalDelivery, localRefusal } from "./loca
 import { selectBlastRoute } from "./local/dispatch.js";
 import { createLocalBlastRuntime } from "./local/runtime.js";
 import { handoffHost, localHost, reconcileClaudeStartup } from "./local-host.js";
+import { sameSignIn, stillCurrent, watchMemoryHint } from "./memory-hint.js";
 import { NATIVE_SHARE_TOOL, type NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { sameCredentialSnapshot } from "./refresh.js";
-import { resolveLaunchNode } from "./runtime.js";
+import { markedProfileDirectory, resolveLaunchNode, withProtectedProfile } from "./runtime.js";
 import { registerTraceResource } from "./trace-resource.js";
 import { getPackageVersion, launcherInfo } from "./version.js";
 
@@ -253,6 +259,7 @@ function signalRepair(
 	const parent = join(home, ".pharaoh");
 	const directory = join(parent, "project-memory-client");
 	const key = [root, repo.toLowerCase(), version, creds.access_token, creds.project_memory];
+	if (creds.project_memory_index) key.push(creds.project_memory_index.generation);
 	const prefix = `repair-${feedHash(JSON.stringify(key))}`;
 	const name = `${prefix}.json`;
 	const path = join(directory, name);
@@ -378,17 +385,11 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 			clearSignal();
 			if (!next?.access_token) return false;
 			if (!feedClient && !identified) return true; // Wait for the MCP client identity.
-			// A partial hint refresh can change eligibility without rotating either token.
-			const hint = JSON.stringify(next.project_memory);
+			// A peer can replace eligibility without changing either token or the inline hint.
 			const savedCredentials = () => {
 				if (closed || operation !== generation) return null;
 				const saved = readCredentials(path);
-				return saved &&
-					sameCredentialSnapshot(saved, next) &&
-					saved.project_memory_session === next.project_memory_session &&
-					JSON.stringify(saved.project_memory) === hint &&
-					saved.expires_at === next.expires_at &&
-					Date.parse(saved.expires_at) > Date.now()
+				return saved && stillCurrent(saved, next) && Date.parse(saved.expires_at) > Date.now()
 					? saved
 					: null;
 			};
@@ -728,6 +729,7 @@ export class ProxyServer {
 	private downstream: DownstreamClient | null = null;
 	/** The backend sign-in whose memory hint decides startup hooks. */
 	private memoryCredentials: Credentials | null = null;
+	private stopMemoryChecks?: () => void;
 	private repairing?: Promise<boolean>;
 	private installing?: Promise<void>;
 	private installDue = false;
@@ -1059,12 +1061,40 @@ export class ProxyServer {
 		});
 	}
 
+	/** Follow this sign-in's published Memory results, including checks won by another proxy. */
+	startMemoryChecks(server: string, creds: Credentials, path = CREDENTIALS_PATH): void {
+		this.stopMemoryChecks?.();
+		if (this.stopping) return;
+		let active = true;
+		let adopted = creds;
+		const publish = (next: Credentials) => {
+			if (!active || !sameSignIn(next, adopted)) return;
+			adopted = next;
+			void this.setMemoryCredentials(next).catch(() => {
+				// ALLOWED-CATCH: a disconnected transport cannot receive hook updates.
+			});
+		};
+		try {
+			const stop = withProtectedProfile(markedProfileDirectory(creds, path), () =>
+				watchMemoryHint(server, publish, creds, path),
+			);
+			this.stopMemoryChecks = () => {
+				active = false;
+				this.stopMemoryChecks = undefined;
+				stop();
+			};
+		} catch {
+			// ALLOWED-CATCH: a profile that cannot be watched must not block MCP.
+		}
+	}
+
 	/**
 	 * Use `creds` for start-time memory hooks: at sign-in, after a swap, or once
 	 * memory-hint.ts stored a newer hint. Installs for an already-identified client.
 	 */
 	async setMemoryCredentials(creds: Credentials | null): Promise<void> {
 		if (this.stopping) return;
+		if (!creds) this.stopMemoryChecks?.();
 		this.memoryCredentials = creds;
 		// A client may have cached the list announced during recovery, before credential handback.
 		const notification =
@@ -1159,8 +1189,9 @@ export class ProxyServer {
 			if (
 				client &&
 				(state === "absent" || state === "installed") &&
-				this.memoryCredentials.project_memory?.length &&
-				!this.memoryMigrationNoticed
+				!this.memoryMigrationNoticed &&
+				(this.memoryCredentials.project_memory?.length ||
+					firstMemoryIndexHint(CREDENTIALS_PATH, this.memoryCredentials))
 			) {
 				this.memoryMigrationNoticed = true;
 				const notice =
@@ -1263,6 +1294,7 @@ export class ProxyServer {
 	private closeStartup(): void {
 		if (this.stopping) return;
 		this.stopping = true;
+		this.stopMemoryChecks?.();
 		this.handoff.adopt();
 		clearTimeout(this.idleInstall);
 		this.startupRequests.clear();
@@ -1379,6 +1411,7 @@ export class ProxyServer {
 		}
 		if (this.backend !== next) this.catalogDiscovery.reset();
 		this.backend = next;
+		if (!negotiating) this.stopMemoryChecks?.();
 		// Only a capability upgrade of this exact session keeps its authenticated binding.
 		if (!negotiating) this.handoff.adopt();
 		// Read the client after start: it may have initialized during the await.

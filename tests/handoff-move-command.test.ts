@@ -1,7 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	type HandoffManifest,
 	handoffManifest,
@@ -26,11 +33,17 @@ import {
 import { supervisorInstallation } from "../runtime/handoff-workers.mjs";
 import * as scope from "../runtime/runtime-scope.mjs";
 import * as host from "../src/local-host.js";
-import { installHandoffFixture, temporaryHome } from "./fixtures/handoff-install.js";
+import {
+	checkoutFixture,
+	installHandoffFixture,
+	temporaryHome,
+} from "./fixtures/handoff-install.js";
 
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+const reader = await import(new URL("./fixtures/handoff-hook-runner.mjs", import.meta.url).href);
 
 const authority = {
 	actor: 42,
@@ -205,6 +218,287 @@ it("shares a bounded send window across four workers, background posts and foreg
 	now += 60_001;
 	await request(true);
 	expect(calls).toHaveLength(29);
+});
+
+describe("interrupted native resume", () => {
+	const launchId = "fixture-supervisor";
+	function savedEdit(mirror: string | null = "ready") {
+		const home = temporaryHome();
+		return reader.saveFixtureEdit(home, checkoutFixture(home, "caller"), mirror);
+	}
+	async function supervisor(fixture: ReturnType<typeof checkoutFixture> & { home: string }) {
+		const release = reader.releaseFixture(
+			fixture,
+			host.handoffReleaseHost(),
+			host.worktreeHookAnalysis,
+		);
+		vi.spyOn(scope, "localHostUrl").mockReturnValue(
+			new URL("../src/local-host.ts", import.meta.url),
+		);
+		vi.spyOn(host, "handoffReleaseHost").mockReturnValue(release);
+		return (await supervisorInstallation(launchId, "codex")).access();
+	}
+
+	it.each([
+		{ mode: "fresh", age: 0 },
+		{ mode: "unlocked", age: null },
+		{ mode: "aged", age: 16_000 },
+		{ mode: "empty", age: 0 },
+		{ mode: "draft only", age: null, plan: "busy-draft-analysis" },
+		{ mode: "both locks", plan: "busy-draft-analysis" },
+		{ mode: "slow draft claim", plan: "slow-draft-analysis" },
+		{ mode: "grant lock", age: null, plan: "busy-grant-analysis" },
+		{ mode: "grant lock after crash", plan: "busy-grant-analysis" },
+		...["superseded", "withdraw", "held", "switch", "generation", "expiry"].map((cause) => ({
+			mode: `${cause} grant`,
+			age: null,
+			plan: `${cause}-grant-analysis`,
+			checks: 0,
+			refusal: "unavailable",
+		})),
+		{ mode: "revoked", plan: "confirmation-revoked", checks: 2, refusal: "revoked" },
+		{ mode: "offline", plan: "confirmation-unavailable", checks: 2, refusal: "unavailable" },
+		{ mode: "switch", plan: "mirror-switch-analysis", checks: 2, refusal: "unavailable" },
+		{ mode: "withdrawn", plan: "withdraw-draft-analysis", refusal: "unavailable" },
+		{ mode: "held", plan: "held-draft-analysis", refusal: "unavailable" },
+	])("opens only the authorized edit on first resume ($mode)", async (row) => {
+		const { mode, age = 12_000, plan = "premium", checks = 3, refusal } = row;
+		const fixture = savedEdit();
+		const initial = fixture.state().all;
+		const before = fixture.bytes();
+		expect(initial).toHaveLength(5);
+		if (age !== null) {
+			await reader.abandonLock(fixture.home, age);
+			expect(readdirSync(fixture.lock)).toHaveLength(1);
+			if (mode === "empty") unlinkSync(reader.fieldFile(fixture.lock, "owner-"));
+		}
+		const result = await reader.readOnce(fixture, { plan });
+		const hostedRequests = checks === 3 ? ["mirror"] : [];
+		expect(result.elapsed).toBeLessThan(19_000);
+		expect(result).toMatchObject({ authorityRequests: checks, hostedRequests });
+		if (!checks) expect(fixture.bytes()).toBe(before);
+		if (refusal) {
+			expect(result.reply.status).toBe(refusal);
+			expect(result.reply.pin).toBeUndefined();
+		} else expect(result.reply).toMatchObject(fixture.expected);
+		expect(fixture.state().all.slice(0, initial.length)).toEqual(initial);
+		expect(fixture.state().all).toHaveLength(initial.length + checks + hostedRequests.length);
+		expect(existsSync(fixture.lock)).toBe(false);
+		expect(existsSync(fixture.drafts)).toBe(mode === "held");
+	}, 32_000);
+
+	it.each([
+		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1 },
+		{ charges: 13, competingSends: 0, checks: 3, mirrors: 0 },
+		{ charges: 14, competingSends: 0, checks: 2, mirrors: 0 },
+		{ charges: 13, competingSends: 0, checks: 3, mirrors: 0, mode: "aged" },
+		{ charges: 14, competingSends: 0, checks: 2, mirrors: 0, mode: "aged" },
+		{ charges: 12, competingSends: 1, checks: 3, mirrors: 0 },
+		{ charges: 12, competingSends: 2, checks: 2, mirrors: 0 },
+		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "mirror-conflict" },
+		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "legacy" },
+	])("keeps eight holds with $charges charges and $competingSends competing sends (case %$)", async (row) => {
+		const { charges, competingSends, checks, mirrors, mode = "ready" } = row;
+		const fixture = savedEdit(null);
+		const { home, state } = fixture;
+		const session = await supervisor(fixture);
+		const pending = () => handoffManifest(session.taskScope, { home });
+		const manifest = pending();
+		expect(manifest?.taskIds).toHaveLength(1);
+		await reader.fillWindow(fixture, launchId, charges);
+		const initial = state();
+		expect(initial.all).toHaveLength(charges);
+		if (mode === "legacy") reader.useLegacyCatalog(fixture, session.taskScope);
+		await reader.abandonLock(home, mode === "ready" ? 0 : mode === "aged" ? 16_000 : 12_000);
+		const result = await reader.readOnce(fixture, { competingSends, hostedMode: mode });
+		expect(result.elapsed).toBeLessThan(19_000);
+		expect(result.authorityRequests).toBe(checks);
+		expect(result.hostedRequests).toEqual(mirrors ? ["mirror"] : []);
+		if (competingSends === 2) {
+			expect(result.reply.status).toBe("unavailable");
+			expect(result.reply.pin).toBeUndefined();
+		} else expect(result.reply).toMatchObject(fixture.expected);
+		expect(state().all.slice(0, charges)).toEqual(initial.all);
+		expect(state().all).toHaveLength(charges + checks + mirrors + competingSends);
+		expect(state().hold).toEqual(initial.hold);
+		if (!mirrors) {
+			expect(pending()).toEqual(manifest);
+			expect(existsSync(join(home, ".pharaoh", "fixture-handoff-hosted.json"))).toBe(false);
+		}
+		if (mode === "mirror-conflict")
+			expect(pending()?.sequence).toBe(Number(manifest?.sequence) + 1);
+		if (mode === "legacy") expect(pending()).toEqual(manifest);
+		for (let i = 0; i < 8; i++) expect(await session.confirm()).toBe(true);
+		expect(state().hold).toBeUndefined();
+		expect(state().all).toHaveLength(24);
+	}, 35_000);
+
+	type Fixture = ReturnType<typeof savedEdit>;
+	type Barrier = { when: string; run: () => unknown };
+	async function refused(fixture: Fixture, options = {}, barrier?: Barrier) {
+		const before = fixture.bytes();
+		if (barrier) await reader.abandonLock(fixture.home, 12_000);
+		const result = await reader.readOnce(fixture, options, barrier);
+		const sent = barrier?.when === "response" ? 1 : 0;
+		expect(result).toMatchObject({
+			authorityRequests: sent,
+			hostedRequests: [],
+			reply: { status: "unavailable" },
+		});
+		expect(result.reply.pin).toBeUndefined();
+		if (sent) expect(fixture.state().all).toHaveLength(JSON.parse(before).all.length + 1);
+		else expect(fixture.bytes()).toBe(before);
+		return result;
+	}
+	const interrupted = (fixture: Fixture, when: string, run: () => unknown) =>
+		refused(fixture, {}, { when, run });
+
+	function twoBranches() {
+		const fixture = savedEdit();
+		const other = reader.saveOtherBranch(fixture);
+		expect(other.status).toBe("saved");
+		expect(other.pin).not.toBe(fixture.expected.pin);
+		return fixture;
+	}
+
+	it.each(["switch", "commit"])("refuses an early %s after a busy grant", async (change) => {
+		const fixture = twoBranches();
+		const dir = join(fixture.root, "handoff-v1");
+		const name = readdirSync(dir).find((name) => /^[0-9a-f]{64}\.json$/.test(name));
+		if (!name) throw new Error("Missing fixture catalog");
+		const file = join(dir, name);
+		const catalog = readFileSync(file);
+		await refused(fixture, {
+			plan: `early-${change}-grant-analysis`,
+			...(change === "commit" && { client: "claude-code", input: { prompt_id: "changed" } }),
+		});
+		expect(fixture.git("branch", "--show-current")).toBe(change === "switch" ? "other" : "main");
+		expect(fixture.git("rev-parse", "HEAD") === fixture.headA).toBe(change === "switch");
+		expect(readFileSync(file)).toEqual(catalog);
+	});
+
+	it.each(["waiting", "response"])("rejects a same-commit branch switch (%s)", async (when) => {
+		const fixture = twoBranches();
+		await interrupted(fixture, when, () => fixture.git("switch", "-q", "other"));
+	});
+
+	it.each<string>(
+		reader.withdrawals,
+	)("preserves charges and probes after losing %s", async (guard) => {
+		const fixture = savedEdit();
+		expect(reader.prepareWithdrawal(fixture, guard)).toBe(true);
+		await interrupted(fixture, "before-debit", () => reader.withdraw(fixture, guard));
+	});
+
+	it.each(["ledger", "locator"])("rejects worker %s after route refresh", async (kind) => {
+		const fixture = savedEdit();
+		const worker = await reader.workerFixture(fixture, await supervisor(fixture));
+		expect(worker.free()).toBe(true);
+		await interrupted(fixture, "before-debit", async () => {
+			if (kind === "locator") {
+				worker.publish();
+				expect(await worker.lookup()).toMatchObject({ launchId: worker.launchId });
+			} else {
+				worker.assign();
+				expect(await worker.lookup()).toBeUndefined();
+			}
+			expect(worker.free()).toBe(kind === "locator");
+		});
+	});
+
+	it("rejects a released session, an assignment elsewhere and a damaged manager envelope", async () => {
+		const fixture = savedEdit();
+		const worker = await reader.workerFixture(fixture, await supervisor(fixture));
+		worker.assign({ released: true, expectedSession: worker.sessionRef });
+		expect(worker.free()).toBe(false);
+		worker.assign({
+			destination: join(fixture.home, "elsewhere"),
+			expectedSession: worker.sessionRef,
+		});
+		expect(worker.free()).toBe(false);
+		worker.damage();
+		expect(worker.free()).toBe(false);
+	});
+
+	it.each<string>(reader.invalidOwners)("leaves a %s owner alone", async (kind) => {
+		const fixture = savedEdit();
+		const { marker, release } = await reader.prepareOwner(fixture, kind);
+		try {
+			const result = await refused(fixture);
+			expect(result.elapsed).toBeLessThan(5_000);
+			expect(existsSync(marker)).toBe(true);
+		} finally {
+			await release?.();
+		}
+	});
+
+	it.each<string>(reader.replacements)("retains a changed lock (%s)", async (kind) => {
+		const fixture = savedEdit();
+		let expected = "";
+		await interrupted(fixture, "waiting", async () => {
+			expected = await reader.replaceOwner(fixture, kind);
+		});
+		expect(existsSync(expected)).toBe(true);
+	});
+
+	const pairModes = ["same", "different", "together", "codex", "claude-code"];
+	it.each(pairModes)("serializes two readers with %s tasks", async (mode) => {
+		const fixture = savedEdit();
+		const overlap = mode === "same" || mode === "different" ? undefined : mode;
+		const other = mode === "different" ? fixture.siblingEdit() : undefined;
+		if (other) expect(other.expected.pin).not.toBe(fixture.expected.pin);
+		await reader.abandonLock(fixture.home, 12_000);
+		const initial = fixture.state().all.length;
+		const readers = await reader.readPair(fixture, other, overlap);
+		let readOnly = 0;
+		for (const [index, result] of readers.entries()) {
+			const reply = index === 1 && other ? other.expected : fixture.expected;
+			expect(result).toMatchObject({ authorityRequests: 3, hostedRequests: ["mirror"], reply });
+			expect(result.elapsed).toBeLessThan(19_000);
+			if (mode !== "together")
+				expect(result.reply.readOnly === true).toBe(
+					index === (mode === "claude-code" ? 0 : 1) && !other,
+				);
+			if (result.reply.readOnly === true) {
+				readOnly++;
+				expect(result.reply.handbackCommand).toBeUndefined();
+			} else expect(result.reply.handbackCommand).toContain(reply.pin);
+		}
+		expect(readOnly).toBe(other ? 0 : 1);
+		expect(fixture.state().all).toHaveLength(initial + 8);
+		expect(existsSync(fixture.lock)).toBe(false);
+	});
+
+	it.each([0, 12_000])("recovers when a live sender exits during retry at %i ms", async (age) => {
+		const fixture = savedEdit();
+		const stop = await reader.lockOwner(fixture.home, age);
+		const arm = vi.fn(() => true);
+		const fetcher = vi.fn(async () => Response.json(authority));
+		const pending = reader.timedRequest(fixture.home, credentialsFor(60_000), fetcher, arm, "exit");
+		expect(arm).not.toHaveBeenCalled();
+		await stop();
+		await expect(pending).resolves.toMatchObject({ canOpen: true });
+		expect(arm).toHaveBeenCalledOnce();
+		expect(fetcher).toHaveBeenCalledOnce();
+		expect(fixture.state().all).toHaveLength(6);
+		expect(existsSync(fixture.lock)).toBe(false);
+	}, 30_000);
+
+	it.each(["abort", "deadline"])("leaves the request window untouched on %s", async (reason) => {
+		const fixture = savedEdit();
+		const before = fixture.bytes();
+		await reader.abandonLock(fixture.home);
+		const fetcher = vi.fn();
+		const arm = vi.fn(() => true);
+		const pending = reader.timedRequest(fixture.home, credentialsFor(60_000), fetcher, arm, reason);
+		await expect(pending).rejects.toMatchObject(
+			reason === "abort" ? { name: "AbortError" } : { status: 429 },
+		);
+		expect(arm).toHaveBeenCalledOnce();
+		expect(fetcher).not.toHaveBeenCalled();
+		expect(fixture.bytes()).toBe(before);
+		expect(readdirSync(fixture.lock)).toHaveLength(1);
+	});
 });
 
 function windowFixture() {

@@ -3,12 +3,12 @@
  * Separated from index.ts so tests can import without triggering main().
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { stripVTControlCharacters } from "node:util";
 import type { TokenResponse } from "./auth.js";
-import type { Credentials } from "./credentials.js";
+import type { Credentials, MemoryCatalog, MemoryRow } from "./credentials.js";
 import { isExpired } from "./credentials.js";
 
 export const DEFAULT_SERVER = "https://mcp.pharaoh.so";
@@ -700,6 +700,8 @@ export function tokenToCredentials(
 	const now = Date.now();
 	const production = server === DEFAULT_SERVER && new URL(sseUrl).origin === DEFAULT_SERVER;
 	const memory = production ? validMemoryHint(token.project_memory) : [];
+	const catalog =
+		production && !token.project_memory_status && memoryCatalog(token.project_memory_index);
 	return {
 		version: 2,
 		access_token: token.access_token,
@@ -711,11 +713,46 @@ export function tokenToCredentials(
 		github_login: token.github_login ?? null,
 		tenant_name: token.tenant_name ?? null,
 		repos: token.repos ?? [],
+		...(typeof token.repo_count === "number" &&
+		Number.isSafeInteger(token.repo_count) &&
+		token.repo_count > (token.repos?.length ?? 0)
+			? { repo_count: token.repo_count }
+			: {}),
 		...(memory.length ? { project_memory: memory, project_memory_session: randomUUID() } : {}),
+		...(catalog &&
+		memory.length === (token.project_memory?.length ?? 0) &&
+		memory.length <= 200 &&
+		new Set(memory.map((row) => row.repo.toLowerCase())).size === memory.length &&
+		catalog.total >= memory.length &&
+		(catalog.total > memory.length || memoryDigest(memory) === catalog.digest)
+			? { project_memory_catalog: catalog }
+			: {}),
 		...(production && token.project_memory_status === "unavailable"
 			? { project_memory_status: "unavailable" }
 			: {}),
 	};
+}
+
+/** Match the server's ordered repo and revision pairs, independent of JSON field order. */
+export function memoryDigest(rows: MemoryRow[]): string {
+	return createHash("sha256")
+		.update(JSON.stringify(rows.map(({ repo, revision }) => [repo, revision])))
+		.digest("hex");
+}
+
+/** Copy only the negotiated fields. Never accept a local file reference over the wire. */
+export function memoryCatalog(raw: unknown): MemoryCatalog | undefined {
+	const item = raw as Partial<MemoryCatalog> | undefined;
+	if (
+		item?.version !== 1 ||
+		typeof item.total !== "number" ||
+		!Number.isSafeInteger(item.total) ||
+		item.total < 0 ||
+		typeof item.digest !== "string" ||
+		!/^[0-9a-f]{64}$/.test(item.digest)
+	)
+		return;
+	return { version: 1, total: item.total, digest: item.digest };
 }
 
 /** The well-formed entries of a server memory hint: `owner/repo` and a 40-hex revision or null. */
