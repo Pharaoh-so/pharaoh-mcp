@@ -19,10 +19,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { installHandoffFixture } from "./fixtures/handoff-install.js";
-import { handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
+import { buildHookHost, handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
 
 const runners = fileURLToPath(new URL("./fixtures/", import.meta.url));
-const tsx = createRequire(import.meta.url).resolve("tsx");
+const hookRunner = "handoff-hook-runner.mjs";
 const clients = ["codex", "claude-code"] as const;
 type Client = (typeof clients)[number];
 type Machine = ReturnType<typeof install>;
@@ -51,7 +51,9 @@ function install(root: string, machine: "source" | "destination", proxy: string)
 	const cwd = join(home, "checkout");
 	const launcher = installHandoffFixture(home, machine);
 	expect(statSync(home).mode & 0o777).toBe(0o700);
-	return { machine, home, launcher, cwd, proxy, rateOffset: 0 };
+	const { source, installed, dist } = buildHookHost(home);
+	symlinkSync(join(source, "runtime"), join(installed, "runtime"));
+	return { machine, home, launcher, cwd, proxy, dist, rateOffset: 0 };
 }
 
 function env(home: string) {
@@ -89,8 +91,10 @@ function invoke(machine: Machine, runner: string, args: object) {
 	// Simulate the user moving between reviews and chats. Only the request
 	// window advances. An edit and its receipt stay in the same turn.
 	if ("operation" in args) machine.rateOffset += 20_000;
+	const argv = [join(runners, runner)];
+	if (runner === hookRunner) argv.push(join(machine.dist, "local-host.js"));
 	return JSON.parse(
-		execFileSync(process.execPath, ["--import", tsx, join(runners, runner)], {
+		execFileSync(process.execPath, argv, {
 			cwd: machine.cwd,
 			env: { ...env(machine.home), PHARAOH_HANDOFF_FIXTURE_PROXY: machine.proxy },
 			encoding: "utf8",
@@ -113,8 +117,7 @@ function chat(machine: Machine, client: Client, session_id: string, authorityDel
 			prompt_id: turnId,
 			...fields,
 		};
-		const runner =
-			machine.machine === "source" ? "handoff-machine-runner.mjs" : "handoff-hook-runner.mjs";
+		const runner = machine.machine === "source" ? "handoff-machine-runner.mjs" : hookRunner;
 		const args = { input, client, actor: 42, plan, hostedMode: "ready", authorityDelay };
 		const reply = invoke(machine, runner, args);
 		if (authorityDelay && hook_event_name !== "PreToolUse")
