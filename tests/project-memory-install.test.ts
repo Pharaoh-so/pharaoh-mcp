@@ -50,6 +50,7 @@ import {
 	worktreeCue,
 } from "../project-memory/graph-cues.mjs";
 import { portableHookHome, portableHookReady } from "../project-memory/hook-config.mjs";
+import { handleEvent } from "../project-memory/hook-events.mjs";
 import { setMemoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
@@ -164,16 +165,8 @@ function git(...args: string[]): string {
 }
 
 function commitFixture() {
-	git(
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=test@example.invalid",
-		"commit",
-		"--allow-empty",
-		"-qm",
-		"seed",
-	);
+	const author = ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"];
+	git(...author, "commit", "--allow-empty", "-qm", "seed");
 }
 
 beforeEach(() => {
@@ -253,6 +246,10 @@ function writeJson(path: string | URL, value: unknown) {
 	writeFileSync(path, JSON.stringify(value));
 }
 
+function localMarker(ref?: string) {
+	return join(home, ".pharaoh/local-worktree/conversation-v1", `${ref}.local`);
+}
+
 function memoryWriter() {
 	return vi.importActual<{
 		atomicWrite(path: string, value: string, before?: (path: string) => void): void;
@@ -273,6 +270,12 @@ async function retrieval(binding: string, locked = false) {
 	});
 }
 const SESSION = "5a0f3d1e-6c2b-4e8a-9f71-0b3c2d4e5f60";
+function signIn(session: string = randomUUID(), capture?: string) {
+	return writeCredentials(
+		{ ...credentials, project_memory_session: session, project_memory_capture_session: capture },
+		join(home, ".pharaoh/credentials.json"),
+	);
+}
 
 it.each([
 	["codex", "global"],
@@ -1829,17 +1832,18 @@ it("keeps Local memory active through repair without writing user-level hooks or
 	expect(readFileSync(settings, "utf8")).toContain("pharaoh-project-memory:local-v1:");
 });
 
-it("written hooks name the PATH Node that resolves to this binary, not its Cellar path", () => {
-	const bin = mkdtempSync(join(tmpdir(), "pharaoh-path-node-"));
+function nodeOnPath() {
+	const bin = mkdtempSync(join(home, "pharaoh-path-node-"));
 	symlinkSync(process.execPath, join(bin, "node"));
-	try {
-		configure({ scope: { kind: "local", root: checkout }, enable: true, env: { PATH: bin } });
-		expect(readFileSync(join(checkout, ".claude/settings.local.json"), "utf8")).toContain(
-			join(bin, "node"),
-		);
-	} finally {
-		rmSync(bin, { recursive: true, force: true });
-	}
+	return bin;
+}
+
+it("written hooks name the PATH Node that resolves to this binary, not its Cellar path", () => {
+	const bin = nodeOnPath();
+	configure({ scope: { kind: "local", root: checkout }, enable: true, env: { PATH: bin } });
+	expect(readFileSync(join(checkout, ".claude/settings.local.json"), "utf8")).toContain(
+		join(bin, "node"),
+	);
 });
 
 it("Local cleanup preserves another checkout's activation and user-level hooks", () => {
@@ -2096,11 +2100,7 @@ it("recognizes configured active reminders without asserting native trust, execu
 	expect(installed.memoryHookStateForClient(info, options)).toBe("installed");
 	expect(readFileSync(settings, "utf8")).toBe(configured);
 	const claudeSettings = join(home, ".claude/settings.json");
-	const disabled = {
-		...readJson(claudeSettings),
-		disableAllHooks: true,
-	};
-	writeJson(claudeSettings, disabled);
+	writeJson(claudeSettings, { ...readJson(claudeSettings), disableAllHooks: true });
 	expect(memoryHookStateForClient({ name: "claude-code" }, options)).toBe("absent");
 	const stale = configured.replace(active.codex, "f".repeat(64));
 	writeFileSync(settings, stale);
@@ -2220,11 +2220,19 @@ function prompt(settings: string, cwd: string, env = {}, event = "UserPromptSubm
 	);
 }
 
+const recoveryNote = {
+	id: "7f194a39-40b5-4a19-8d42-f3ed3aeb6034",
+	version: 1,
+	kind: "decision",
+	status: "approved",
+	summary: "Sessions restore only with membership proof.",
+
+	createdAt: "2026-11-04T10:00:00.000Z",
+	paths: ["src/recovery.ts"],
+};
+
 it("runs the worktree cue from the installed, activated bundle", async () => {
-	writeCredentials(
-		{ ...credentials, project_memory_session: "79d35b00-e832-4b5b-972d-acbb9ec59622" },
-		join(home, ".pharaoh/credentials.json"),
-	);
+	signIn("79d35b00-e832-4b5b-972d-acbb9ec59622");
 	writeHookPreferences({ codex: { memory: true, graph: true } }, home);
 	configure({ enable: true, clients: ["codex"], graphClients: ["codex"] });
 	const settings = join(home, ".codex/hooks.json");
@@ -2278,19 +2286,7 @@ it("runs the worktree cue from the installed, activated bundle", async () => {
 		directory: join(home, ".pharaoh/project-memory-client"),
 		binding: "79d35b00-e832-4b5b-972d-acbb9ec59622",
 		request: async () => ({
-			records: [
-				{
-					id: "7f194a39-40b5-4a19-8d42-f3ed3aeb6034",
-					version: 1,
-					kind: "decision",
-					status: "approved",
-					summary: "Sessions restore only with membership proof.",
-					client: "codex",
-					provenance: "agent_reported",
-					createdAt: "2026-11-04T10:00:00.000Z",
-					paths: ["src/recovery.ts"],
-				},
-			],
+			records: [{ ...recoveryNote, client: "codex", provenance: "agent_reported" }],
 		}),
 	});
 	for (const [index, choice] of [{ memory: true, graph: false }, { memory: true }].entries()) {
@@ -2421,14 +2417,8 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	expect(launched).toEqual([repo]);
 	const records = [
 		{
-			id: "7f194a39-40b5-4a19-8d42-f3ed3aeb6034",
-			version: 1,
-			kind: "decision",
-			status: "approved",
-			summary: "Sessions restore only with membership proof.",
+			...recoveryNote,
 			detail: "A refresh without proof kept removed members signed in. ".repeat(40),
-			createdAt: "2026-11-04T10:00:00.000Z",
-			paths: ["src/recovery.ts"],
 		},
 	];
 	// The real client: one request, to the anchored route, carrying the repo and nothing else.
@@ -2928,10 +2918,7 @@ it("opts in to one MCP reminder per client and scopes it to eligible worktrees",
 		expect(prompt(file, home)).toBe("");
 	}
 	// Once Pharaoh says the plan keeps memories without giving them back: no reminder at all.
-	writeCredentials(
-		{ ...credentials, project_memory_session: SESSION },
-		join(home, ".pharaoh/credentials.json"),
-	);
+	signIn(SESSION);
 	await retrieval(SESSION, true);
 	expect(prompt(codex, worktree)).toBe("");
 	// A similarly named origin without the mapped object must not enroll.
@@ -3100,7 +3087,7 @@ function diagnosticFixture(codexLaunch?: ReturnType<typeof codexLauncher>) {
 	configure({ clients: ["codex"], enable: true, codexLaunch });
 	const digest = readJson(join(home, ".pharaoh/project-memory-client/active.json")).codex;
 	const runtime = join(home, ".pharaoh/project-memory-client", digest);
-	const directory = join(home, ".pharaoh/project-memory-client/diagnostics/codex");
+	const directory = join(memoryClientRoot(home), "diagnostics/codex");
 	const options = {
 		client: "codex",
 		target: { root: checkout, repo },
@@ -3364,13 +3351,7 @@ it("redacts one opted-in conversation across queued delivery, restart and resume
 	expect(spooled).toContain("shell_task");
 	expect(readHookPreferences(home).codex?.diagnostics).toBe(true);
 
-	const marker = join(
-		home,
-		".pharaoh",
-		"local-worktree",
-		"conversation-v1",
-		`${binding?.sessionRef}.local`,
-	);
+	const marker = localMarker(binding?.sessionRef);
 	expect(lstatSync(marker).mode & 0o777).toBe(0o600);
 	expect(readFileSync(marker, "utf8")).toBe("local-v1\n");
 	collect({ hook_event_name: "SessionEnd" });
@@ -3403,13 +3384,7 @@ it("fences uncertain or damaged conversation state without disabling unrelated d
 	expect(memoryEgressDecision(undefined, "anchored", { home })).toBe("normal");
 	expect(memoryEgressDecision(undefined, "diagnostics", { home })).toBe("metadata");
 	expect(memoryEgressDecision(null, "recall", { home })).toBe("normal");
-	const marker = join(
-		home,
-		".pharaoh",
-		"local-worktree",
-		"conversation-v1",
-		`${binding?.sessionRef}.local`,
-	);
+	const marker = localMarker(binding?.sessionRef);
 	writeFileSync(marker, "damaged");
 	expect(sessionLocalSensitivity(binding, { home })).toBe("unknown");
 	expect(markSessionLocal(binding, { home })).toBe(false);
@@ -3463,6 +3438,64 @@ it("rechecks legacy shell turns and HTTP memory egress after asynchronous sign-i
 	).rejects.toThrow("paused for this conversation");
 	expect(read).not.toHaveBeenCalled();
 	expect(request).not.toHaveBeenCalled();
+});
+
+it.each([
+	"refresh",
+	"replacement",
+	"late replacement",
+	"memory off",
+])("checks explicit capture after %s with automatic capture off", async (change) => {
+	const path = join(home, ".pharaoh/credentials.json");
+	const readiness = randomUUID();
+	const original = signIn(readiness, SESSION);
+	setMemoryCapture(false, home);
+	await retrieval(readiness, true);
+	const target = { root: checkout, repo };
+	const event = handleEvent(
+		{
+			hook_event_name: "UserPromptSubmit",
+			cwd: checkout,
+			session_id: "fixture-explicit",
+			turn_id: "fixture-turn",
+			prompt: "Fix the rounding rule.",
+		},
+		{ ...target, home, client: "codex", credentials: original, hasBuild: true },
+	);
+	const context = event?.hookSpecificOutput.additionalContext;
+	expect(context).not.toContain("recall --turn");
+	const token = context?.match(/capture --turn ([a-f0-9]{64})/)?.[1];
+	expect(token).toBeTruthy();
+	signIn(randomUUID(), change === "replacement" ? undefined : SESSION);
+	const record = { id: randomUUID(), status: "candidate" };
+	const fetcher = vi.fn(async () => Response.json({ record }));
+	const request = vi.fn((...args: Parameters<typeof requestMemory>) => {
+		if (change === "late replacement") signIn();
+		if (change === "memory off") writeHookPreferences({ codex: { memory: false } }, home);
+		return requestMemory(args[0], args[1], { ...args[2], fetcher });
+	});
+	const options = {
+		target,
+		store: turnStore(home),
+		home,
+		request,
+		loadCaptureCredentials: async () => readCredentials(path),
+		read: async () => ({ kind: "decision", summary: "Round only after adding all items." }),
+	};
+	const capture = executeTurn("capture", token, options);
+	if (change === "refresh") {
+		await expect(capture).resolves.toBeUndefined();
+		await expect(executeTurn("receipt", token, options)).resolves.toEqual({
+			outcome: "confirmed",
+			record,
+		});
+		await expect(executeTurn("capture", token, options)).rejects.toThrow("already attempted");
+		expect(fetcher).toHaveBeenCalledTimes(1);
+	} else {
+		await expect(capture).rejects.toThrow(/stale|no longer eligible/);
+		expect(request).toHaveBeenCalledTimes(change === "replacement" ? 0 : 1);
+		expect(fetcher).not.toHaveBeenCalled();
+	}
 });
 
 it("records observed heuristic skips, suppresses opted-out turns and rechecks consent before sending", async () => {
@@ -3816,18 +3849,13 @@ it("opts one existing Claude installation into review with capture off and prese
 	rmSync(join(mod, "hooks/register.js"));
 	// Startup's rewrite names the PATH Node that resolves to this binary, never process.execPath
 	// (a Cellar path a Homebrew upgrade deletes).
-	const bin = mkdtempSync(join(tmpdir(), "pharaoh-path-node-"));
-	symlinkSync(process.execPath, join(bin, "node"));
-	try {
-		expect(
-			ensureMemoryHooks({ name: "claude-code" }, credentials, { ...options, env: { PATH: bin } }),
-		).toEqual([]);
-		expect(readFileSync(join(mod, "hooks/register.js"), "utf8")).toContain(
-			JSON.stringify(join(bin, "node")),
-		);
-	} finally {
-		rmSync(bin, { recursive: true, force: true });
-	}
+	const bin = nodeOnPath();
+	expect(
+		ensureMemoryHooks({ name: "claude-code" }, credentials, { ...options, env: { PATH: bin } }),
+	).toEqual([]);
+	expect(readFileSync(join(mod, "hooks/register.js"), "utf8")).toContain(
+		JSON.stringify(join(bin, "node")),
+	);
 	expect(changeReviewEnabled(home)).toBe(true);
 	const hooks = readJson(settings).hooks;
 	expect(hooks.Stop).toHaveLength(1);
@@ -4154,13 +4182,107 @@ it("startup does not resync a declined graph installation merely because a revie
 	}
 });
 
+function installedCapture(
+	client: "claude-code" | "codex",
+	session: string,
+	fields: object,
+	flags: string[] = [],
+) {
+	const digest = readActiveMemoryClients(home)[client];
+	if (!digest) throw new Error("Expected an installed memory hook");
+	const hook = join(memoryClientRoot(home), digest, "pharaoh-memory-hook.mjs");
+	return execFileSync(process.execPath, [...flags, hook, client, "--capture"], {
+		cwd: checkout,
+		env: { ...process.env, HOME: home },
+		encoding: "utf8",
+		input: JSON.stringify({ cwd: checkout, session_id: session, ...fields }),
+	});
+}
+
+const passingCheck = {
+	hook_event_name: "PostToolUse",
+	tool_name: "Bash",
+	tool_input: { command: "npm test" },
+	tool_response: { exit_code: 0, output: "Tests  1 passed (1)" },
+};
+
+it("counts shell edits only after the first bound observation when Codex lost its prompt", () => {
+	signIn(SESSION);
+	configure({ enable: true, clients: ["codex"] });
+	const session = randomUUID();
+	const hex = (Date.now() - 60_000).toString(16).padStart(12, "0");
+	const turn_id = `${hex.slice(0, 8)}-${hex.slice(8)}-7000-8000-000000000001`;
+	const check = () => installedCapture("codex", session, { ...passingCheck, turn_id });
+	writeFileSync(join(checkout, "before.ts"), "export const before = 1;\n");
+	expect(check()).toBe("");
+	writeFileSync(join(checkout, "after.ts"), "export const after = 2;\n");
+	const cue = check();
+	expect(cue).toContain("changed after.ts");
+	expect(cue).not.toContain("before.ts");
+});
+
+it.each([
+	"refresh",
+	"replacement before review",
+	"replacement after review",
+	"capture off",
+])("binds deferred shell edits to the original sign-in through %s", async (change) => {
+	// Keep the published file for inspection. No detached test sender contacts a service.
+	writeFileSync(new URL("project-memory/diagnostics-sender.mjs", packageRoot), "export {};\n");
+	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
+	setChangeReview(true, home);
+	await retrieval(SESSION);
+	const session = randomUUID();
+	const prompt = { prompt_id: "fixture-review" };
+	runHook(settings, "UserPromptSubmit", { ...prompt, session_id: session, prompt: "Fix totals." });
+	if (change === "replacement before review") signIn();
+	writeFileSync(join(checkout, "totals.ts"), "export const total = 1;\n");
+	const capture = (fields: object) =>
+		installedCapture("claude-code", session, { ...prompt, ...fields });
+	const stop = { hook_event_name: "Stop" };
+	const review = JSON.parse(capture(stop));
+	expect(review.decision).toBe("block");
+	expect(review.reason.includes("optional memory summary")).toBe(
+		change !== "replacement before review",
+	);
+	if (change === "refresh") signIn(randomUUID(), SESSION);
+	if (change === "replacement after review") signIn();
+	if (change === "capture off") setMemoryCapture(false, home);
+	writeFileSync(join(checkout, "rounding.ts"), "export const round = Math.round;\n");
+	expect(capture(passingCheck)).toBe("");
+	const output = capture({
+		...stop,
+		stop_hook_active: true,
+		last_assistant_message:
+			"Pharaoh memory: Decision: Round the total in rounding.ts.\nWhy: Rounding each item loses cents.",
+	});
+	const directory = join(memoryClientRoot(home), "capture");
+	const pending = readdirSync(directory).filter((name) => name.startsWith("pending-"));
+	if (change === "refresh") {
+		expect(output).toContain("Pharaoh is saving");
+		expect(pending).toHaveLength(1);
+		const saved = readJson(join(directory, pending[0]));
+		expect(saved.memorySession).toBe(SESSION);
+		expect(saved.records[0]).toMatchObject({
+			kind: "decision",
+			refs: expect.arrayContaining([{ path: "rounding.ts" }]),
+		});
+	} else {
+		expect(output).toBe("");
+		expect(pending).toEqual([]);
+	}
+});
+
 it.each([
 	{ promptId: undefined, loseResponse: false },
 	{ promptId: "classic-prompt-id", loseResponse: false },
 	{ promptId: undefined, loseResponse: true },
-])("preserves first-edit capture (classic ID $promptId, lost bind response $loseResponse)", async ({
+	{ promptId: undefined, loseResponse: true, invalid: "replacement" },
+	{ promptId: undefined, loseResponse: true, invalid: "wrong completion" },
+])("preserves first-edit capture only for the original bind (classic ID $promptId, lost response $loseResponse, invalid $invalid)", async ({
 	promptId,
 	loseResponse,
+	invalid,
 }) => {
 	if (promptId === undefined) {
 		// Let the real recovery commit, then either run out of its review slice or stall
@@ -4255,6 +4377,15 @@ export function bindCompletionTurn(input, options) {
 	if (loseResponse) {
 		expect(calls[1].error).toBe("ETIMEDOUT");
 		expect(capture).toBeUndefined();
+		if (invalid === "replacement") signIn();
+		if (invalid === "wrong completion") {
+			const directory = dirname(captureFile);
+			const marker = readdirSync(directory).find((name) => name.endsWith(".json"));
+			if (!marker) throw new Error("Missing pre-edit capture reservation");
+			const path = join(directory, marker);
+			expect(readJson(path)).toMatchObject({ retry: boundary.retryToken, native });
+			writeJson(path, { ...readJson(path), native: randomUUID() });
+		}
 	} else {
 		const binding = JSON.parse(calls[1].output);
 		expect(binding.recovered).toBe(true);
@@ -4267,38 +4398,32 @@ export function bindCompletionTurn(input, options) {
 		["-e", "require('node:fs').writeFileSync('shell-only.ts', 'export const changed = true;')"],
 		{ cwd: checkout },
 	);
-	const digest = readActiveMemoryClients(home)["claude-code"];
-	if (!digest) throw new Error("Expected an installed Claude memory hook");
 	// This breaks when capture keeps the 2.4 s self-deadline of the 3 s hooks: on a loaded machine
 	// startup alone passed it, and the check was never recorded (2026-12-10). One case starts slow.
 	const slowStart =
 		promptId === undefined
 			? []
 			: ["--import", "data:text/javascript,const t=Date.now()+2600;while(Date.now()<t);"];
-	execFileSync(
-		process.execPath,
-		[...slowStart, join(stateRoot, digest, "pharaoh-memory-hook.mjs"), "claude-code", "--capture"],
-		{
-			cwd: checkout,
-			encoding: "utf8",
-			env: { ...process.env, HOME: home },
-			input: JSON.stringify({
-				hook_event_name: "PostToolUse",
-				cwd: checkout,
-				session_id: session,
-				tool_name: "Bash",
-				tool_input: { command: "npm test" },
-				tool_response: { exit_code: 0, output: "Tests  1 passed (1)" },
-			}),
-		},
-	);
+	installedCapture("claude-code", session, passingCheck, slowStart);
 	const checked = readJson(captureFile);
+	if (invalid) {
+		// A fresh observation can establish its own start, never backdate the shell edit.
+		expect(checked.events).toEqual([expect.objectContaining({ check: "npm test" })]);
+		expect(checked.cued).toBeUndefined();
+		return;
+	}
 	if (capture) {
 		expect(checked.turn).toBe(capture.turn);
 		expect(checked.startedAt).toBe(capture.startedAt);
 	}
 	expect(checked.events).toContainEqual({ edit: expect.arrayContaining(["shell-only.ts"]) });
 	expect(checked.events.at(-1)).toMatchObject({ check: "npm test", status: "pass" });
+	if (!promptId) {
+		// Even a second missing log cannot replay the already consumed pre-edit reservation.
+		rmSync(captureFile);
+		expect(installedCapture("claude-code", session, passingCheck)).toBe("");
+		expect(readJson(captureFile).events).toEqual([expect.objectContaining({ check: "npm test" })]);
+	}
 	if (loseResponse) {
 		const final = { turnId: native, answer: "Done", reason: "answer" };
 		expect(await hooks["turn.complete"](client, final, next)).toEqual({ text: "Done" });

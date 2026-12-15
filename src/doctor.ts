@@ -225,7 +225,7 @@ export function renderLocalSetupDiagnosis(diagnosis: LocalSetupDiagnosis): strin
 		describeParallelAgents(diagnosis.parallelAgents),
 		...(diagnosis.feedHookNode ? [describeHookNode(diagnosis.feedHookNode)] : []),
 		describeFirstPrompt(diagnosis.firstPrompt),
-		...handoffGuidance(),
+		...handoffGuidance("doctor"),
 		"File presence does not establish instruction loading or compliance.",
 		"The configured package pin is not inspected. For a general instruction audit, use Claude Code's /doctor prompt-audit.",
 		...(diagnosis.client === "claude-code"

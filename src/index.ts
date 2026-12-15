@@ -62,7 +62,7 @@ import {
 	startInAuthRequiredMode,
 	startInSseMode,
 } from "./proxy-server.js";
-import { loadAndRefresh } from "./refresh.js";
+import { loadStartupSignIn, markedProfileDirectory, withProtectedProfile } from "./runtime.js";
 import { getPackageVersion, launcherInfo, runningEntry } from "./version.js";
 
 function reportMemorySetup(options?: Parameters<typeof syncMemoryHooks>[0]): boolean {
@@ -959,7 +959,15 @@ async function runProxy(
 ): Promise<void> {
 	const scope = await proxyScope(args, claudeDispatch);
 	setMemoryInstallScope(scope);
-	const outcome = await loadAndRefresh(server);
+	const outcome = await loadStartupSignIn(server);
+	// A changed sign-in or failed refresh must stop startup before optional setup writes.
+	if (outcome && !outcome.ok && outcome.action !== "reauth") {
+		handleRefreshFailure(outcome.action, outcome.message);
+		return;
+	}
+	const protectedParent = outcome?.ok ? markedProfileDirectory(outcome.creds) : undefined;
+	const setupSkills = (current?: () => boolean) =>
+		withProtectedProfile(protectedParent, () => installSkillsQuietly(args, scope, server, current));
 	// Direct registrations keep the existing single-client installer. Only
 	// the signed launcher can establish a release to repair across clients.
 	const launcher = launcherInfo();
@@ -986,7 +994,7 @@ async function runProxy(
 					runningLaunch: { command: process.execPath, args: [launcher.path, ...args] },
 					requireExactArgs: true,
 				}).includes("codex")))
-			? (current: () => boolean) => installSkillsQuietly(args, scope, server, current)
+			? setupSkills
 			: undefined;
 	if (!install) await memoryRepair?.run(outcome?.ok ? outcome.creds : null);
 	const nativeFeed =
@@ -999,25 +1007,24 @@ async function runProxy(
 					credentials: outcome?.ok ? outcome.creds : undefined,
 				})
 			: undefined;
-	if (!install) await installSkillsQuietly(args, scope, server);
+	if (!install) await setupSkills();
 
 	// Needs auth: either no creds file OR refresh token is terminally rejected.
 	// Both cases: start in auth-required mode, wait for the user to complete
 	// device flow, then swap to SSE via the onAuthorized callback.
-	if (outcome === null || (!outcome.ok && outcome.action === "reauth")) {
+	if (!outcome?.ok) {
 		await serveUntilAuthorized(server, scope, nativeFeed, memoryRepair);
 		return;
 	}
-
-	// Non-recoverable refresh failure (transient / preserve). Don't delete
-	// creds; the next spawn will retry. Match the pre-Session-C behavior for
-	// these codepaths exactly — if we can't refresh on cold start, we can't
-	// serve any tool calls, so bailing is honest.
-	if (!outcome.ok) {
-		handleRefreshFailure(outcome.action, outcome.message);
-		return; // unreachable — handleRefreshFailure calls process.exit
-	}
-	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair, install);
+	await serveSignedIn(
+		outcome.creds,
+		server,
+		scope,
+		nativeFeed,
+		memoryRepair,
+		install,
+		protectedParent,
+	);
 }
 
 /**
@@ -1143,16 +1150,19 @@ async function serveSignedIn(
 	nativeFeed: NativeFeedRuntime | undefined,
 	memoryRepair?: ReturnType<typeof managedMemoryRepair>,
 	install?: (current: () => boolean) => Promise<void>,
+	protectedParent?: string,
 ): Promise<void> {
 	printLines(`Pharaoh: token valid for ${formatTtl(creds.expires_at)} — connecting`);
 	activeCreds = creds;
 	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair, install);
 	if (!memoryRepair) await proxy.setMemoryCredentials(creds);
 	// Sign-ins from before project memory have no hint: ask once, in the background.
-	void updateMemoryHint(server, {
-		background: true,
-		onPartial: (partial) => void proxy.setMemoryCredentials(partial),
-	})
+	void withProtectedProfile(protectedParent, () =>
+		updateMemoryHint(server, {
+			background: true,
+			onPartial: (partial) => void proxy.setMemoryCredentials(partial),
+		}),
+	)
 		.then((updated) => (updated ? proxy.setMemoryCredentials(updated) : undefined))
 		// ALLOWED-CATCH: the memory check is optional; MCP keeps working without it
 		.catch(() => {});

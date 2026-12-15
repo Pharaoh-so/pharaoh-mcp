@@ -29,7 +29,7 @@ import {
 	writePortableHookShim,
 } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
-import { copyUpdateNoticeHook } from "../runtime/update-notice.mjs";
+import { copyUpdateNoticeHook, writeUpdateState } from "../runtime/update-notice.mjs";
 import {
 	authIdentity,
 	DeviceCodeExpiredError,
@@ -46,10 +46,11 @@ import {
 	restartDesktop,
 } from "./client-install.js";
 import {
+	acquireCredentialsLock,
 	bootstrapLegacyFeedSignIn,
 	type Credentials,
 	mappedRepoCount,
-	readCredentials,
+	readCredentialSnapshot,
 	saveAuthorizedCredentials,
 } from "./credentials.js";
 import {
@@ -72,8 +73,20 @@ import { askInstallPath, gitWorktreeRoot, resolveInstallScope } from "./install-
 import type { ClientId, ClientOutcome, InstallScope, LaunchConfig } from "./install-types.js";
 import { installedLocalAnalyzer } from "./local/worker-host.js";
 import { recordInstalledVersion } from "./memory-hint.js";
-import { loadAndRefresh } from "./refresh.js";
-import { adoptLauncher, ensureRuntime, RuntimeSetupError, registryKey } from "./runtime.js";
+import {
+	adoptLauncher,
+	type CachedSignIn,
+	type CredentialReader,
+	ensureRuntime,
+	loadStartupSignIn,
+	markedProfileDirectory,
+	observeSignIn,
+	RuntimeSetupError,
+	registryKey,
+	upgradeCandidate,
+	withProtectedProfile,
+	writableCredentialProfile,
+} from "./runtime.js";
 import {
 	attachInstalledRuntime,
 	describeRuntimeDisable,
@@ -495,6 +508,27 @@ interface InstallAuthResult {
 	reused?: true;
 }
 
+/** Copy and record under one lock. Client settings are synced only after its release. */
+async function prepareMarkedNotice(directory: string): Promise<string | null> {
+	const path = join(directory, "credentials.json");
+	if (!writableCredentialProfile(path)) return null;
+	const options = { existingOnly: true };
+	let release: (() => void) | undefined;
+	try {
+		release = await acquireCredentialsLock(path, options);
+		if (!writableCredentialProfile(path)) return null;
+		const hook = copyUpdateNoticeHook(directory, options);
+		if (!hook || !writeUpdateState({ version: getPackageVersion() }, directory, options))
+			return null;
+		return hook;
+	} catch {
+		// ALLOWED-CATCH: an unavailable profile skips only the optional notice.
+		return null;
+	} finally {
+		release?.();
+	}
+}
+
 /**
  * Place the session-start update notice for these clients: the hook at its
  * stable path, the installed version beside it, and one SessionStart handler per
@@ -504,6 +538,7 @@ interface InstallAuthResult {
  * @param options.home - Home directory (tests)
  * @param options.env - Environment for CLAUDE_CONFIG_DIR / CODEX_HOME (tests)
  * @param options.portable - Write Claude Code's Global handler as a portable entry
+ * @param options.existingOnly - Preserve the reused native profile's directory and permissions
  */
 export async function installUpdateNotice(
 	clients: readonly ("claude-code" | "codex")[],
@@ -513,12 +548,25 @@ export async function installUpdateNotice(
 		env = process.env,
 		scope,
 		portable,
-	}: { home?: string; env?: NodeJS.ProcessEnv; scope?: InstallScope; portable?: boolean } = {},
+		existingOnly,
+	}: {
+		home?: string;
+		env?: NodeJS.ProcessEnv;
+		scope?: InstallScope;
+		portable?: boolean;
+		existingOnly?: boolean;
+	} = {},
 ): Promise<void> {
+	if (!clients.length) return;
 	const directory = join(home, ".pharaoh");
-	const hook = clients.length ? copyUpdateNoticeHook(directory) : null;
+	const hook = existingOnly
+		? await withProtectedProfile(directory, () => prepareMarkedNotice(directory))
+		: copyUpdateNoticeHook(directory);
 	if (!hook) return;
-	if (!(await recordInstalledVersion(getPackageVersion(), join(directory, "credentials.json"))))
+	if (
+		!existingOnly &&
+		!(await recordInstalledVersion(getPackageVersion(), join(directory, "credentials.json")))
+	)
 		return;
 	for (const client of clients) {
 		try {
@@ -530,14 +578,16 @@ export async function installUpdateNotice(
 }
 
 /** Keep working credentials until a new device authorization has actually succeeded. */
-async function authenticateInstall(
+export async function authenticateInstall(
 	server: string,
 	runtimeInstallations: readonly RuntimeEnrollmentIntent[],
 	ui: InstallUi,
+	{ read = readCredentialSnapshot, expected }: CachedSignIn = {},
 ): Promise<InstallAuthResult> {
-	const existing = readCredentials();
-	if (existing && sameOrigin(existing.sse_url, server)) {
-		const current = await loadAndRefresh(server, undefined, true);
+	const existing = observeSignIn(read);
+	expected ??= upgradeCandidate(existing, server);
+	if (expected || (existing && sameOrigin(existing.creds.sse_url, server))) {
+		const current = await loadStartupSignIn(server, undefined, true, { read, expected });
 		if (current?.ok) {
 			// Which repos have memory is checked in the background at the next session start.
 			return { credentials: current.creds, reused: true };
@@ -587,6 +637,7 @@ interface InstallDependencies {
 		onInstall: (version: string) => void,
 		onDiagnostic: (message: string) => void,
 		signal: AbortSignal,
+		protectedParent?: string,
 	) => Promise<LaunchConfig>;
 	/** A transient progress line naming the current step. */
 	progress: () => InstallUi["progress"];
@@ -626,7 +677,7 @@ interface InstallDependencies {
 	probeHookNode: typeof probeHookNode;
 	bootstrapFeed: typeof bootstrapLegacyFeedSignIn;
 	/** The sign-in saved on this computer, if any. */
-	savedCredentials: () => Credentials | null;
+	savedCredentials: CredentialReader;
 	localAnalyzer: typeof installedLocalAnalyzer;
 	freshRuntimeClients: typeof freshRuntimeClients;
 	verifiedRuntimeClients: typeof verifiedCodingClients;
@@ -752,8 +803,8 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		discover: discoverClients,
 		migrations: legacyMigrations,
 		authenticate: authenticateInstall,
-		runtime: (onInstall, onDiagnostic, signal) =>
-			ensureRuntime({ onDiagnostic, onInstall, signal }),
+		runtime: (onInstall, onDiagnostic, signal, protectedParent) =>
+			ensureRuntime({ onDiagnostic, onInstall, signal, protectedParent }),
 		progress: () =>
 			options.branded && canDrawInstall()
 				? showProgress()
@@ -785,7 +836,7 @@ function installDependencies(options: InstallOptions): InstallDependencies {
 		foreignHooks: guardedPharaohHooks,
 		probeHookNode,
 		bootstrapFeed: bootstrapLegacyFeedSignIn,
-		savedCredentials: readCredentials,
+		savedCredentials: readCredentialSnapshot,
 		localAnalyzer: installedLocalAnalyzer,
 		freshRuntimeClients,
 		verifiedRuntimeClients: verifiedCodingClients,
@@ -881,8 +932,17 @@ async function reportConflicts({
  */
 async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> {
 	const { options, dependencies, scope, targets, ui } = plan;
+	// Keep the first oversized sign-in as the identity to verify, even if setup outlives it.
+	const read = dependencies.savedCredentials;
+	const initial = observeSignIn(read);
+	const cached: CachedSignIn = { read, expected: upgradeCandidate(initial, options.server) };
 	// The runtime and the newest version start now; the install waits only for what's left.
-	const runtime = startRuntime(dependencies, ui, signal);
+	const runtime = startRuntime(
+		dependencies,
+		ui,
+		signal,
+		markedProfileDirectory(initial?.creds ?? null),
+	);
 	const latestVersion = dependencies.latest();
 	if (options.skipRuntime && !(await disableRuntimeAnalytics(dependencies))) return 1;
 	const migrateLegacy = await legacyMigrationConsent(plan);
@@ -904,9 +964,11 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 	// Registrations come before sign-in only for Pharaoh's own server, with no other origin's
 	// sign-in saved: a registration naming another server beside saved credentials would send
 	// their refresh token there if this sign-in failed.
-	const saved = dependencies.savedCredentials();
+	const saved = observeSignIn(read);
+	cached.expected ??= upgradeCandidate(saved, options.server);
 	const early =
-		options.server === DEFAULT_SERVER && (!saved || sameOrigin(saved.sse_url, options.server));
+		options.server === DEFAULT_SERVER &&
+		(!saved || sameOrigin(saved.creds.sse_url, options.server));
 	let outcomes = early ? await register() : [];
 	if (!outcomes) return 1;
 	ui.progress.stop();
@@ -918,7 +980,7 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 			"https://pharaoh.so/docs/use-pharaoh/what-we-measure#optional-runtime-analytics",
 		);
 	}
-	const signedIn = await signIn(plan, outcomes, runtimeInstallations);
+	const signedIn = await signIn(plan, outcomes, runtimeInstallations, cached);
 	if (!signedIn) return 1;
 	const { credentials, runtimeApprovals, reused } = signedIn;
 	if (options.branded || dependencies.authenticate === authenticateInstall)
@@ -940,14 +1002,17 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 	);
 	const codingClients = codingClientsOf(outcomes);
 	const portable = portableHooks(plan, launcher, configuredLaunch.command, codingClients);
-	const extras = await runAfterConfigure(
-		plan,
-		credentials,
-		codingClients,
-		portable.ready,
-		launch,
-		configuredLaunch,
-		launcher,
+	const protectedParent = reused ? markedProfileDirectory(credentials) : undefined;
+	const extras = await withProtectedProfile(protectedParent, () =>
+		runAfterConfigure(
+			plan,
+			credentials,
+			codingClients,
+			portable.ready,
+			launch,
+			configuredLaunch,
+			launcher,
+		),
 	);
 	const run: ConnectedInstall = {
 		...plan,
@@ -997,6 +1062,7 @@ function startRuntime(
 	dependencies: InstallDependencies,
 	ui: InstallUi,
 	signal: AbortSignal,
+	protectedParent?: string,
 ): Promise<LaunchConfig> {
 	const write = dependencies.write;
 	const runtime = dependencies.runtime(
@@ -1010,6 +1076,7 @@ function startRuntime(
 			} else ui.held.push(message);
 		},
 		signal,
+		protectedParent,
 	);
 	// Awaited once the questions are done; a failure before then must not go unhandled.
 	runtime.then(
@@ -1031,9 +1098,10 @@ async function signIn(
 	{ options, dependencies, ui }: InstallPlan,
 	outcomes: ClientOutcome[],
 	runtimeInstallations: RuntimeEnrollmentIntent[],
+	cached: CachedSignIn,
 ): Promise<InstallAuthResult | null> {
 	try {
-		return await dependencies.authenticate(options.server, runtimeInstallations, ui);
+		return await dependencies.authenticate(options.server, runtimeInstallations, ui, cached);
 	} catch (error) {
 		const write = dependencies.write;
 		write(
@@ -1357,6 +1425,7 @@ async function installHooks(run: ConnectedInstall): Promise<void> {
 		await dependencies.updateNotice(codingClients, configuredLaunch.command, {
 			scope,
 			portable: run.portable,
+			...(run.reused && markedProfileDirectory(run.credentials) ? { existingOnly: true } : {}),
 		});
 	if (analyzer) syncWorktreeHooks(run, managedProxyRoot);
 	// The feed is independent of analyzer, memory, and runtime-analytics enrollment.
@@ -1503,7 +1572,7 @@ async function installFeedHook(
 ): Promise<DelegationTarget | undefined> {
 	const { options, dependencies, scope, launcher, configuredLaunch } = run;
 	const credentialsPath = join(feed.home, ".pharaoh", "credentials.json");
-	if (run.reused && !bootstrapped.has(credentialsPath)) {
+	if (run.reused && !run.credentials.native_feed_generation && !bootstrapped.has(credentialsPath)) {
 		await dependencies.bootstrapFeed(run.credentials, options.server, credentialsPath);
 		bootstrapped.add(credentialsPath);
 	}

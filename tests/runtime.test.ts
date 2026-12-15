@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -37,15 +38,21 @@ function write(file: string, contents = ""): void {
 	writeFileSync(file, contents);
 }
 
+function writeJson(file: string, value: object): void {
+	write(file, JSON.stringify(value));
+}
+
+function releaseLockfile(version: string, integrity: string): Buffer {
+	const packages = { "": {}, "node_modules/@pharaoh-so/mcp": { version, integrity } };
+	return Buffer.from(JSON.stringify({ lockfileVersion: 3, packages }));
+}
+
 function npmFixture(root: string): string {
-	write(
-		join(root, "package.json"),
-		JSON.stringify({
-			name: "npm",
-			version: "10.9.0",
-			bin: { npm: "bin/npm-cli.js", npx: "bin/npx-cli.js" },
-		}),
-	);
+	writeJson(join(root, "package.json"), {
+		name: "npm",
+		version: "10.9.0",
+		bin: { npm: "bin/npm-cli.js", npx: "bin/npx-cli.js" },
+	});
 	write(join(root, "bin", "npm-cli.js"));
 	write(join(root, "bin", "npx-cli.js"));
 	return join(root, "bin", "npm-cli.js");
@@ -53,25 +60,19 @@ function npmFixture(root: string): string {
 
 function installedFixture(prefix: string, version = VERSION, sdk = true): void {
 	const root = join(prefix, "node_modules", "@pharaoh-so", "mcp");
-	write(
-		join(root, "package.json"),
-		JSON.stringify({
-			name: "@pharaoh-so/mcp",
-			version,
-			bin: { "pharaoh-mcp": "./dist/index.js" },
-		}),
-	);
+	writeJson(join(root, "package.json"), {
+		name: "@pharaoh-so/mcp",
+		version,
+		bin: { "pharaoh-mcp": "./dist/index.js" },
+	});
 	write(join(root, "dist", "index.js"), "// Fixture entry, never executed.\n");
 	if (sdk) {
 		const sdkRoot = join(prefix, "node_modules", "@modelcontextprotocol", "sdk");
-		write(
-			join(sdkRoot, "package.json"),
-			JSON.stringify({
-				name: "@modelcontextprotocol/sdk",
-				version: "1.26.0",
-				exports: { "./client/index.js": "./client.js" },
-			}),
-		);
+		writeJson(join(sdkRoot, "package.json"), {
+			name: "@modelcontextprotocol/sdk",
+			version: "1.26.0",
+			exports: { "./client/index.js": "./client.js" },
+		});
 		write(join(sdkRoot, "client.js"), "module.exports = {};\n");
 	}
 }
@@ -88,10 +89,7 @@ describe("managed exact-version runtime", () => {
 		const root = runtimes(home);
 		const prefix = join(root, version);
 		installedFixture(prefix, version);
-		write(
-			join(prefix, ".pharaoh-runtime.json"),
-			JSON.stringify({ package: "@pharaoh-so/mcp", version }),
-		);
+		writeJson(join(prefix, ".pharaoh-runtime.json"), { package: "@pharaoh-so/mcp", version });
 		const shipped = readFileSync(new URL("../runtime/launcher-v1.mjs", import.meta.url), "utf8");
 		const path = join(root, launcher.LAUNCHER_NAME);
 		const run = (...args: string[]) =>
@@ -102,7 +100,7 @@ describe("managed exact-version runtime", () => {
 		const { root, prefix, shipped, path, version } = recoveryFixture();
 		const source = join(prefix, "node_modules/@pharaoh-so/mcp/runtime/launcher-v1.mjs");
 		write(path, "old");
-		write(join(root, "current.json"), JSON.stringify({ version }));
+		writeJson(join(root, "current.json"), { version });
 		const verified = vi.spyOn(launcher, "stagedReleaseVerified").mockReturnValue(true);
 		try {
 			write(source, "mismatch");
@@ -111,7 +109,7 @@ describe("managed exact-version runtime", () => {
 			write(source, shipped);
 			expect(await recoveryLauncher(root)).toBe(path);
 			expect(readFileSync(path, "utf8")).toBe(shipped);
-			write(join(root, "current.json"), JSON.stringify({ version: "99.0.0" }));
+			writeJson(join(root, "current.json"), { version: "99.0.0" });
 			expect(await recoveryLauncher(root)).toBeUndefined();
 		} finally {
 			verified.mockRestore();
@@ -132,18 +130,13 @@ describe("managed exact-version runtime", () => {
 			);
 			const signer = releaseSigner(),
 				integrity = `sha512-${"A".repeat(86)}==`;
-			const lock = Buffer.from(
-				JSON.stringify({
-					lockfileVersion: 3,
-					packages: { "": {}, "node_modules/@pharaoh-so/mcp": { version, integrity } },
-				}),
-			);
+			const lock = releaseLockfile(version, integrity);
 			write(join(prefix, "package-lock.json"), lock.toString());
 			write(
 				join(prefix, launcher.RELEASE_MANIFEST),
 				signer.sign({ version, integrity, lock, sourceRevision: "b".repeat(40) }).toString(),
 			);
-			write(join(prefix, ".pharaoh-verified.json"), JSON.stringify({ version }));
+			writeJson(join(prefix, ".pharaoh-verified.json"), { version });
 			// Only the throwaway launcher trusts the fixture's test keys.
 			let source = shipped;
 			for (const alg of ["ed25519", "mlDsa65"] as const)
@@ -151,11 +144,11 @@ describe("managed exact-version runtime", () => {
 			write(path, source);
 			const checkout = join(home, "link");
 			for (const elsewhere of [false, true]) {
-				write(join(root, "current.json"), JSON.stringify({ version: "0.3.124" }));
-				write(
-					join(root, "pending.json"),
-					JSON.stringify({ version, receiptDigest: launcher.receiptDigest(root, version) }),
-				);
+				writeJson(join(root, "current.json"), { version: "0.3.124" });
+				writeJson(join(root, "pending.json"), {
+					version,
+					receiptDigest: launcher.receiptDigest(root, version),
+				});
 				expect(run("hook", "local-worktree", "claude-code").stdout).toBe("");
 				expect(launcher.readPointer(root, "current.json")?.version).toBe("0.3.124");
 				if (elsewhere) expect(run("claude-worktree").status).toBe(0);
@@ -169,7 +162,7 @@ describe("managed exact-version runtime", () => {
 	it("never imports an old or unsigned fallback for Claude recovery", () => {
 		const { root, prefix, path, shipped, run: launch } = recoveryFixture(VERSION);
 		write(join(prefix, "node_modules/@pharaoh-so/mcp/dist/index.js"), 'console.log("imported")');
-		write(join(root, "current.json"), JSON.stringify({ version: VERSION }));
+		writeJson(join(root, "current.json"), { version: VERSION });
 		write(path, shipped);
 		expect(launch().stdout.trim()).toBe("imported");
 		for (const version of ["1.2.4", VERSION]) {
@@ -213,6 +206,35 @@ describe("managed exact-version runtime", () => {
 	});
 
 	const runtimes = (home: string) => join(realpathSync(home), ".pharaoh", "runtimes", "mcp");
+
+	function installLock(token: string, pid = process.pid): string {
+		const owner = join(runtimes(home), ".install-lock", "owner.json");
+		writeJson(owner, { pid, token });
+		return owner;
+	}
+
+	function mockInstall(install: (prefix: string) => void): RuntimeRunner {
+		return (_file, args) => {
+			if (args[1] === "--version") return "10.9.0";
+			if (args[1] === "config") return join(home, "global-npmrc");
+			install(args[args.indexOf("--prefix") + 1]);
+			return "";
+		};
+	}
+
+	async function inspectInstallConfig() {
+		let config = "";
+		let installEnv: NodeJS.ProcessEnv | undefined;
+		options.run = (file, args, settings) => {
+			if (args[1] === "install") {
+				config = readFileSync(args[args.indexOf("--userconfig") + 1], "utf8");
+				installEnv = settings.env;
+			}
+			return run(file, args, settings);
+		};
+		const launch = await ensureRuntime(options);
+		return { launch, config, installEnv };
+	}
 
 	it("recognizes npm 12 refusing a tarball off the registry, and nothing else", () => {
 		// Breaks if npm's refusal stops reading as off-registry: the update would report
@@ -268,12 +290,7 @@ describe("managed exact-version runtime", () => {
 		async () => {
 			const signer = releaseSigner();
 			const integrity = `sha512-${"A".repeat(86)}==`;
-			const lock = Buffer.from(
-				JSON.stringify({
-					lockfileVersion: 3,
-					packages: { "": {}, "node_modules/@pharaoh-so/mcp": { version: VERSION, integrity } },
-				}),
-			);
+			const lock = releaseLockfile(VERSION, integrity);
 			const release = { version: VERSION, sourceRevision: "c".repeat(40), integrity, lock };
 			const github = (manifest: Buffer) =>
 				(async (url: string) =>
@@ -347,16 +364,7 @@ describe("managed exact-version runtime", () => {
 			npm_config_registry: "https://registry.example/",
 			npm_config_cache: "npx-cache",
 		};
-		let config = "";
-		let installEnv: NodeJS.ProcessEnv | undefined;
-		options.run = (file, args, settings) => {
-			if (args[1] === "install") {
-				config = readFileSync(args[args.indexOf("--userconfig") + 1], "utf8");
-				installEnv = settings.env;
-			}
-			return run(file, args, settings);
-		};
-		const launch = await ensureRuntime(options);
+		const { launch, config, installEnv } = await inspectInstallConfig();
 		expect(config).toContain(":_authToken=${NPM_TOKEN}");
 		expect(config).toContain(":_authToken=${NPM_PRIVATE_TOKEN}");
 		expect(config).toContain("proxy=http://proxy.example/");
@@ -403,31 +411,76 @@ describe("managed exact-version runtime", () => {
 		expect(installs).toBe(1);
 	});
 
+	it("reuses the cached runtime through a home alias without widening a protected profile", async () => {
+		const launch = await ensureRuntime(options);
+		const parent = join(home, ".pharaoh");
+		const file = join(parent, "credentials.json");
+		const contents = JSON.stringify({ native_feed_generation: "fixture" });
+		writeFileSync(file, contents, { mode: 0o600 });
+		const alias = join(home, "home alias");
+		symlinkSync(home, alias, "dir");
+		chmodSync(parent, 0o500);
+		try {
+			// A temporary chmod followed by restoring 0500 would still change ctime.
+			const before = statSync(parent, { bigint: true }).ctimeNs;
+			for (const protectedParent of [join(alias, ".pharaoh"), realpathSync(parent)]) {
+				expect(await ensureRuntime({ ...options, home: alias, protectedParent })).toEqual(launch);
+				expect(statSync(parent).mode & 0o777).toBe(0o500);
+				expect(statSync(parent, { bigint: true }).ctimeNs).toBe(before);
+				expect(readFileSync(file, "utf8")).toBe(contents);
+			}
+			expect(installs).toBe(1);
+		} finally {
+			chmodSync(parent, 0o700);
+		}
+	});
+
+	it("does not recreate, follow or normalize an unsafe protected profile", async () => {
+		const parent = join(home, ".pharaoh");
+		const guarded = { ...options, protectedParent: parent };
+		await expect(ensureRuntime(guarded)).rejects.toThrow(RuntimeSetupError);
+		expect(existsSync(parent)).toBe(false);
+		mkdirSync(parent, { mode: 0o700 });
+		chmodSync(parent, 0o755);
+		await expect(ensureRuntime(guarded)).rejects.toThrow(RuntimeSetupError);
+		expect(statSync(parent).mode & 0o777).toBe(0o755);
+		const target = join(home, "other profile");
+		renameSync(parent, target);
+		chmodSync(target, 0o700);
+		symlinkSync(target, parent, "dir");
+		await expect(ensureRuntime(guarded)).rejects.toThrow(RuntimeSetupError);
+		expect(readdirSync(target)).toEqual([]);
+		expect(installs).toBe(0);
+	});
+
+	it("keeps concurrent runtime preparation separate by protected parent", async () => {
+		const ordinary = ensureRuntime(options);
+		const guarded = { ...options, protectedParent: join(home, ".pharaoh") };
+		const protectedRun = ensureRuntime(guarded);
+		expect(ensureRuntime(guarded)).toBe(protectedRun);
+		const mismatch = ensureRuntime({ ...options, protectedParent: join(home, "other") });
+		await expect(mismatch).rejects.toThrow(RuntimeSetupError);
+		expect(await protectedRun).toEqual(await ordinary);
+		expect(protectedRun).not.toBe(ordinary);
+		expect(installs).toBe(1);
+	});
+
 	it("reclaims a dead install and deletes its marked credential staging", async () => {
 		const root = runtimes(home);
 		const abandoned = join(root, ".stage-old-interrupted");
-		write(
-			join(root, ".install-lock", "owner.json"),
-			JSON.stringify({ pid: 99_999_999, token: "dead" }),
-		);
-		write(join(abandoned, ".runtime-stage.json"), JSON.stringify({ pid: 99_999_999 }));
+		installLock("dead", 99_999_999);
+		writeJson(join(abandoned, ".runtime-stage.json"), { pid: 99_999_999 });
 		write(join(abandoned, ".npmrc"), "fixture-private-token");
 		await ensureRuntime(options);
 		expect(readdirSync(root)).toEqual([VERSION]);
 	});
 
 	it("does not disturb an installer whose process is alive", async () => {
-		const root = runtimes(home);
-		write(
-			join(root, ".install-lock", "owner.json"),
-			JSON.stringify({ pid: process.pid, token: "other" }),
-		);
+		const owner = installLock("other");
 		await expect(ensureRuntime({ ...options, lockTimeoutMs: 1 })).rejects.toThrow(
 			"Another Pharaoh installation",
 		);
-		expect(JSON.parse(readFileSync(join(root, ".install-lock", "owner.json"), "utf8")).token).toBe(
-			"other",
-		);
+		expect(JSON.parse(readFileSync(owner, "utf8")).token).toBe("other");
 		expect(installs).toBe(0);
 	});
 
@@ -441,17 +494,12 @@ describe("managed exact-version runtime", () => {
 
 	it("removes credential staging and partial output on install failure", async () => {
 		const old = await ensureRuntime(options);
-		options.run = (_file, args) => {
-			if (args[1] === "--version") return "10.9.0";
-			if (args[1] === "config") return join(home, "global-npmrc");
+		options.run = mockInstall(() => {
 			throw new Error("do-not-display registry-password or private npm diagnostics");
-		};
-		await expect(ensureRuntime({ ...options, version: "1.2.4" })).rejects.toThrow(
-			RuntimeSetupError,
-		);
-		await expect(ensureRuntime({ ...options, version: "1.2.4" })).rejects.not.toThrow(
-			"registry-password",
-		);
+		});
+		const next = { ...options, version: "1.2.4" };
+		await expect(ensureRuntime(next)).rejects.toThrow(RuntimeSetupError);
+		await expect(ensureRuntime(next)).rejects.not.toThrow("registry-password");
 		expect(existsSync(old.args[0])).toBe(true);
 		expect(readdirSync(runtimes(home))).toEqual([VERSION]);
 	});
@@ -491,27 +539,13 @@ describe("managed exact-version runtime", () => {
 			npm_config_userconfig: npmrc,
 			npm_config_cache: "${PHARAOH_FIXTURE_UNSET}",
 		};
-		let config = "";
-		let installEnv: NodeJS.ProcessEnv | undefined;
-		options.run = (file, args, settings) => {
-			if (args[1] === "install") {
-				config = readFileSync(args[args.indexOf("--userconfig") + 1], "utf8");
-				installEnv = settings.env;
-			}
-			return run(file, args, settings);
-		};
-		await ensureRuntime(options);
+		const { config, installEnv } = await inspectInstallConfig();
 		expect(config).toBe("registry=https://registry.example/\n");
 		expect(installEnv).not.toHaveProperty("npm_config_cache");
 	});
 
 	it("stops waiting for another installer's lock when the caller gives up", async () => {
-		const root = runtimes(home);
-		mkdirSync(join(root, ".install-lock"), { recursive: true });
-		writeFileSync(
-			join(root, ".install-lock", "owner.json"),
-			JSON.stringify({ pid: process.pid, token: "other installer" }),
-		);
+		installLock("other installer");
 		const preparation = new AbortController();
 		setTimeout(() => preparation.abort(), 50);
 		const started = Date.now();
@@ -525,13 +559,11 @@ describe("managed exact-version runtime", () => {
 	it("does not start the online install once the time budget is spent", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		try {
-			options.run = (_file, args) => {
-				if (args[1] === "--version") return "10.9.0";
-				if (args[1] === "config") return join(home, "global-npmrc");
+			options.run = mockInstall(() => {
 				installs++;
 				vi.setSystemTime(Date.now() + 119_500);
 				throw new Error("npm timed out");
-			};
+			});
 			await expect(ensureRuntime(options)).rejects.toThrow(RuntimeSetupError);
 			expect(installs).toBe(1);
 		} finally {
@@ -544,23 +576,16 @@ describe("managed exact-version runtime", () => {
 		"missing-sdk",
 		"outside-entry",
 	])("rejects %s before publishing", async (fault) => {
-		options.run = (_file, args) => {
-			if (args[1] === "--version") return "10.9.0";
-			if (args[1] === "config") return join(home, "global-npmrc");
-			const prefix = args[args.indexOf("--prefix") + 1];
-			installedFixture(
-				prefix,
-				fault === "wrong-version" ? "9.9.9" : VERSION,
-				fault !== "missing-sdk",
-			);
+		options.run = mockInstall((prefix) => {
+			const version = fault === "wrong-version" ? "9.9.9" : VERSION;
+			installedFixture(prefix, version, fault !== "missing-sdk");
 			if (fault === "outside-entry") {
 				const entry = join(prefix, "node_modules", "@pharaoh-so", "mcp", "dist", "index.js");
 				rmSync(entry);
 				write(join(home, "outside.js"));
 				symlinkSync(join(home, "outside.js"), entry);
 			}
-			return "";
-		};
+		});
 		await expect(ensureRuntime(options)).rejects.toThrow(RuntimeSetupError);
 		expect(readdirSync(runtimes(home))).toEqual([]);
 	});
@@ -622,30 +647,25 @@ describe("managed exact-version runtime", () => {
 		}
 	});
 
-	it("keeps a damaged runtime in place when its replacement cannot be installed", async () => {
+	it.each([
+		["install", "damaged old entry"],
+		["atomic replacement", "old entry retained"],
+	])("keeps the damaged runtime when %s fails", async (failure, entry) => {
 		const launch = await ensureRuntime(options);
-		write(launch.args[0], "damaged old entry");
+		write(launch.args[0], entry);
 		write(launch.args[0].replace(/dist[/\\]index\.js$/, "package.json"), '{"name":"different"}');
-		options.run = (_file, args) => {
-			if (args[1] === "--version") return "10.9.0";
-			if (args[1] === "config") return join(home, "global-npmrc");
-			throw new Error("install failed");
-		};
+		if (failure === "install") {
+			options.run = mockInstall(() => {
+				throw new Error("install failed");
+			});
+		} else {
+			options.rename = (from, to) => {
+				if (from.includes(".stage-")) throw new Error("publication failure");
+				renameSync(from, to);
+			};
+		}
 		await expect(ensureRuntime(options)).rejects.toThrow(RuntimeSetupError);
-		expect(readFileSync(launch.args[0], "utf8")).toBe("damaged old entry");
-		expect(readdirSync(runtimes(home))).toEqual([VERSION]);
-	});
-
-	it("restores the damaged runtime when atomic replacement fails", async () => {
-		const launch = await ensureRuntime(options);
-		write(launch.args[0], "old entry retained");
-		write(launch.args[0].replace(/dist[/\\]index\.js$/, "package.json"), '{"name":"different"}');
-		options.rename = (from, to) => {
-			if (from.includes(".stage-")) throw new Error("publication failure");
-			renameSync(from, to);
-		};
-		await expect(ensureRuntime(options)).rejects.toThrow(RuntimeSetupError);
-		expect(readFileSync(launch.args[0], "utf8")).toBe("old entry retained");
+		expect(readFileSync(launch.args[0], "utf8")).toBe(entry);
 		expect(readdirSync(runtimes(home))).toEqual([VERSION]);
 	});
 

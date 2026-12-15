@@ -18,6 +18,7 @@ import {
 	writeCredentials,
 } from "./credentials.js";
 import { DEFAULT_SERVER, validMemoryHint } from "./helpers.js";
+import { sameCredentialSnapshot } from "./refresh.js";
 import { getPackageVersion } from "./version.js";
 
 /** Re-check a complete hint once a day; after a failed or incomplete check, wait an hour. */
@@ -26,6 +27,7 @@ const RETRY_MS = 3_600_000;
 /** How long a check in flight holds off other proxies; one cut short by its session ending frees up after it. */
 const CLAIM_MS = 3 * 60_000;
 const TIMEOUT_MS = 5_000;
+const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 /** The time before which no proxy sharing this file starts another check (recorded beside it). */
 function blockedUntil(path: string): number {
@@ -136,9 +138,9 @@ export async function updateMemoryHint(
 		const wait = Number(body?.project_memory_retry_after_ms);
 		if (body?.project_memory_checked === true) break;
 		// Proven repos turn their hooks on now; the check carries on for the rest.
-		const proven = validMemoryHint(body?.project_memory);
-		if (proven.length) {
-			const stored = await store(path, before, proven, false, now);
+		const incoming = body?.project_memory;
+		if (Array.isArray(incoming) && incoming.length) {
+			const stored = await store(path, partial ?? before, incoming, false, now);
 			if (stored) {
 				partial = stored;
 				onPartial?.(stored);
@@ -154,7 +156,7 @@ export async function updateMemoryHint(
 		});
 	}
 	if (body?.project_memory_checked !== true) return failed();
-	return store(path, before, validMemoryHint(body.project_memory), true, now);
+	return store(path, partial ?? before, body.project_memory, true, now);
 }
 
 /**
@@ -172,6 +174,22 @@ export async function recordInstalledVersion(
 	return (await withLock(path, () => writeUpdateState({ version }, dirname(path)))) === true;
 }
 
+/** A late response must not restore a repo removed by another check, even for the same login. */
+function stillCurrent(current: Credentials, before: Credentials): boolean {
+	return (
+		sameCredentialSnapshot(current, before) &&
+		current.github_login === before.github_login &&
+		current.native_feed_generation === before.native_feed_generation &&
+		current.runtime_session === before.runtime_session &&
+		current.project_memory_session === before.project_memory_session &&
+		current.project_memory_capture_session === before.project_memory_capture_session &&
+		current.project_memory_undo_session === before.project_memory_undo_session &&
+		current.project_memory_signed_in_at === before.project_memory_signed_in_at &&
+		current.project_memory_checked_at === before.project_memory_checked_at &&
+		JSON.stringify(current.project_memory) === JSON.stringify(before.project_memory)
+	);
+}
+
 /**
  * Write the memory fields only. A complete check replaces the hint (an empty one
  * clears it) and records the check; an incomplete one adds the repos it proved.
@@ -179,42 +197,84 @@ export async function recordInstalledVersion(
 function store(
 	path: string,
 	before: Credentials,
-	hint: Array<{ repo: string; revision: string | null }>,
+	incoming: unknown,
 	complete: boolean,
 	now: number,
 ): Promise<Credentials | null> {
 	return withLock(path, () => {
 		const current = readCredentials(path);
-		// A different sign-in replaced the file meanwhile; its own check comes later.
-		if (!current || current.github_login !== before.github_login) return null;
-		// A check that completed after this one started is newer: a late partial answer
-		// must not re-add a repo it removed.
-		if (!complete && (Date.parse(current.project_memory_checked_at ?? "") || 0) >= now) return null;
+		if (!current || !stillCurrent(current, before)) return null;
+		// A newer check may have finished while this one was waiting for the initial lock.
+		if (Date.parse(current.project_memory_checked_at ?? "") > now) return null;
 		const {
-			project_memory: previous,
-			project_memory_status: _status,
+			project_memory: stored,
+			project_memory_status: status,
 			project_memory_session: session,
+			project_memory_capture_session: capture = session,
 			...rest
 		} = current;
+		const hint = validMemoryHint(incoming);
+		const previous = validMemoryHint(stored);
+		if (!complete && !hint.length && !previous.length) return null;
+		const key = (entry: { repo: string }) => entry.repo.toLowerCase();
+		const prior = new Set(previous.map(key));
 		const known = complete
 			? hint
-			: [
-					...(previous ?? []),
-					...hint.filter((entry) => !previous?.some((kept) => kept.repo === entry.repo)),
-				];
-		const same = JSON.stringify(previous ?? []) === JSON.stringify(known);
+			: [...previous, ...hint.filter((entry) => !prior.has(key(entry)))];
+		const positions = new Map(known.map((entry, i) => [key(entry), i + 1]));
+		const validBinding =
+			typeof session === "string" &&
+			SESSION.test(session) &&
+			typeof capture === "string" &&
+			SESSION.test(capture);
+		// Every raw row must contribute a distinct, valid repository. Checking only
+		// filtered rows would hide a duplicate whose revision was malformed.
+		const continuous =
+			validBinding &&
+			Array.isArray(incoming) &&
+			new Set(hint.map(key)).size === incoming.length &&
+			previous.length === stored?.length &&
+			prior.size === previous.length &&
+			positions.size === known.length;
+		// Readiness includes revisions. Capture depends only on continuous membership.
+		// The last previously known position must still fit after serialization.
+		let retained = 0;
+		for (const repo of prior) {
+			const index = positions.get(repo);
+			if (!index) {
+				retained = 0;
+				break;
+			}
+			retained = Math.max(index, retained);
+		}
+		const same = continuous && JSON.stringify(previous) === JSON.stringify(known);
+		const readiness = same && session ? session : randomUUID();
+		// Older grants used capture as their sole identity. Retain it for undo
+		// before retiring proof, including when no repositories remain.
+		if (
+			validBinding &&
+			!(retained && continuous) &&
+			rest.native_feed_generation === undefined &&
+			rest.runtime_session === undefined &&
+			rest.project_memory_undo_session === undefined
+		) {
+			rest.project_memory_undo_session = capture;
+		}
 		const next: Credentials = {
 			...rest,
+			...(!complete && !hint.length && status ? { project_memory_status: status } : {}),
 			...(known.length
 				? {
 						project_memory: known,
-						project_memory_session: same && session ? session : randomUUID(),
+						project_memory_session: readiness,
+						...(retained && continuous && capture !== readiness
+							? { project_memory_capture_session: capture }
+							: {}),
 					}
 				: {}),
 			...(complete ? { project_memory_checked_at: new Date(now).toISOString() } : {}),
 		};
-		writeCredentials(next, path);
-		return next;
+		return writeCredentials(next, path, undefined, retained);
 	});
 }
 

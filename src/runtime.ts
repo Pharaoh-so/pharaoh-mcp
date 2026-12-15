@@ -20,6 +20,8 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { feedHash, privateFeedPath, readFeedJSON } from "../runtime/feed-io.mjs";
+import { feedRootForCredentials, readFeedSignIn } from "../runtime/feed-signin.mjs";
 import {
 	LAUNCHER_NAME,
 	newerVersion,
@@ -37,8 +39,30 @@ import {
 } from "../runtime/launcher-v1.mjs";
 import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
 import { fetchReleaseEvidence, stagePackageJson } from "../runtime/release-evidence.mjs";
+import {
+	isProtectedDirectory,
+	withProtectedDirectory,
+	writableProfileDirectory,
+} from "../runtime/update-notice.mjs";
+import {
+	acquireCredentialsLock,
+	CREDENTIALS_PATH,
+	CREDENTIALS_READ_LIMIT,
+	type CredentialSnapshot,
+	type Credentials,
+	isExpired,
+	profileWrites,
+	readCredentialSnapshot,
+	writeCredentials,
+} from "./credentials.js";
 import type { LaunchConfig } from "./install-types.js";
 import { localAnalyzerInstallStatus } from "./local/worker-host.js";
+import {
+	loadAndRefresh,
+	matchesOrigin,
+	type RefreshOutcome,
+	sameCredentialSnapshot,
+} from "./refresh.js";
 import { getPackageVersion, PACKAGE_NAME } from "./version.js";
 
 const RECOVERY = "npx @pharaoh-so/mcp@latest install";
@@ -86,6 +110,8 @@ export type RuntimeRunner = (
 
 export interface RuntimeOptions {
 	home?: string;
+	/** Reused sign-in's existing .pharaoh directory. Never create it or change its mode. */
+	protectedParent?: string;
 	env?: NodeJS.ProcessEnv;
 	execPath?: string;
 	platform?: NodeJS.Platform;
@@ -336,20 +362,34 @@ export async function resolveNpmCli(options: RuntimeOptions = {}): Promise<strin
 	);
 }
 
-function privateDirectory(directory: string): void {
-	if (!existsSync(directory)) mkdirSync(directory, { mode: 0o700 });
-	const stat = lstatSync(directory);
-	if (!stat.isDirectory() || stat.isSymbolicLink()) fail("Pharaoh's runtime directory is unsafe.");
+function privateDirectory(directory: string, preserve = false): void {
+	if (!preserve && !existsSync(directory)) mkdirSync(directory, { mode: 0o700 });
+	const stat = lstatSync(directory, { throwIfNoEntry: false });
+	if (!stat?.isDirectory() || stat.isSymbolicLink()) fail("Pharaoh's runtime directory is unsafe.");
 	if (process.getuid && stat.uid !== process.getuid())
 		fail("Pharaoh's runtime directory has another owner.");
+	if (preserve) {
+		const mode = stat.mode & 0o777;
+		if (!process.getuid || (mode !== 0o500 && mode !== 0o700))
+			fail("Pharaoh's runtime directory is unsafe.");
+		return;
+	}
 	if (process.platform !== "win32") chmodSync(directory, 0o700);
 }
 
-function runtimeRoot(home: string): string {
+function runtimeRoot(home: string, protectedParent?: string): string {
 	if (!isAbsolute(home) || !statSync(home).isDirectory())
 		fail("Pharaoh could not access the home directory.");
-	let directory = realpathSync(home);
-	for (const name of [".pharaoh", "runtimes", "mcp"]) {
+	// Only the home may be aliased. Check .pharaoh itself before preparing any descendants.
+	let directory = join(realpathSync(home), ".pharaoh");
+	if (
+		protectedParent !== undefined &&
+		protectedParent !== directory &&
+		protectedParent !== join(home, ".pharaoh")
+	)
+		fail("Pharaoh's runtime directory is unsafe.");
+	privateDirectory(directory, protectedParent !== undefined);
+	for (const name of ["runtimes", "mcp"]) {
 		directory = join(directory, name);
 		privateDirectory(directory);
 	}
@@ -621,7 +661,7 @@ async function installEvidence(
 }
 
 async function prepareRuntime(options: RuntimeOptions, version: string): Promise<LaunchConfig> {
-	const root = runtimeRoot(options.home ?? homedir());
+	const root = runtimeRoot(options.home ?? homedir(), options.protectedParent);
 	const command = resolveLaunchNode(options);
 	const lock = await acquireLock(root, options.lockTimeoutMs ?? LOCK_TIMEOUT_MS, options.signal);
 	let staging: string | undefined;
@@ -748,7 +788,11 @@ export function ensureRuntime(options: RuntimeOptions = {}): Promise<LaunchConfi
 			new RuntimeSetupError(`Pharaoh could not read its package version. Run ${RECOVERY} again.`),
 		);
 	}
-	const key = `${resolve(options.home ?? homedir())}\0${version}`;
+	const key = JSON.stringify([
+		resolve(options.home ?? homedir()),
+		version,
+		options.protectedParent,
+	]);
 	const active = pending.get(key);
 	if (active) return active;
 	const preparation = prepareRuntime(
@@ -825,7 +869,7 @@ export async function stageVerifiedRuntime(
 	const { version } = options;
 	if (!SEMVER.test(version) || version === "0.0.0") fail("Pharaoh could not read the version.");
 	const registry = options.registry ?? NPM_REGISTRY;
-	const root = runtimeRoot(options.home ?? homedir());
+	const root = runtimeRoot(options.home ?? homedir(), options.protectedParent);
 	const command = resolveLaunchNode(options);
 	const lock = await acquireLock(root, options.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
 	const destination = join(root, version);
@@ -1011,4 +1055,238 @@ export async function adoptLauncher(
 	);
 	if (!adopted.held) fail("Another Pharaoh update is being applied.");
 	return launcher;
+}
+
+/**
+ * Notice hooks and the pinned credential helpers each run independently of the CLI.
+ * Supply the same directory check to both for the duration of this installation,
+ * including work resumed after a network response or a deferred plugin check.
+ */
+export function withProtectedProfile<T>(directory: string | undefined, work: () => T): T {
+	if (!directory) return work();
+	return withProtectedDirectory(directory, () => profileWrites.run(checkProfileWrite, work));
+}
+
+function checkProfileWrite(directory: string, file?: string): boolean {
+	if (!isProtectedDirectory(directory)) return false;
+	if (file ? !writableCredentialProfile(file) : !writableProfileDirectory(directory))
+		throw new Error("Saved profile is unavailable for writes.");
+	return true;
+}
+
+/** Protect an existing native profile throughout setup, even when it needs no repair. */
+export function markedProfileDirectory(
+	creds: Credentials | null,
+	path = CREDENTIALS_PATH,
+): string | undefined {
+	return process.platform !== "win32" &&
+		creds?.native_feed_generation &&
+		!creds.designScope &&
+		basename(path) === "credentials.json"
+		? dirname(path)
+		: undefined;
+}
+
+/** Refuse less private files and owner-only files whose stricter mode would be lost on rename. */
+export function writableCredentialProfile(path: string): boolean {
+	try {
+		return (
+			writableProfileDirectory(dirname(path)) && (privateFeedPath(path).mode & 0o7777) === 0o600
+		);
+	} catch {
+		return false;
+	}
+}
+
+type FeedPublication = "active" | "unpublished" | "invalid";
+
+/**
+ * readFeedSignIn rejects oversized files before reaching their markers. Check the same
+ * identity here, distinguishing a missing optional publication from a contradictory one.
+ * A withdrawn lifecycle must still win when its sign-in marker has been removed.
+ */
+function feedPublication(creds: Credentials, path: string): FeedPublication {
+	const generation = creds.native_feed_generation;
+	if (
+		typeof generation !== "string" ||
+		!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(generation)
+	)
+		return "invalid";
+	try {
+		const root = feedRootForCredentials(path);
+		if (!privateFeedPath(dirname(root), true, true) || !privateFeedPath(root, true, true))
+			return "unpublished";
+		const server = new URL(creds.sse_url).origin;
+		const credentialPath = feedHash(resolve(path));
+		let publication: FeedPublication = "active";
+		for (const name of ["signin.json", "lifecycle.json"]) {
+			const file = join(root, name);
+			if (!privateFeedPath(file, false, true)) {
+				publication = "unpublished";
+				continue;
+			}
+			const record = readFeedJSON(file, 2048) as Record<string, unknown> | null;
+			if (
+				record?.version !== 1 ||
+				record.generation !== generation ||
+				record.server !== server ||
+				record.credentialPath !== credentialPath
+			)
+				return "invalid";
+			if (name === "lifecycle.json" && record.state !== "active") {
+				if (record.state !== "pending") return "invalid";
+				publication = "unpublished";
+			}
+		}
+		return publication;
+	} catch {
+		return "invalid";
+	}
+}
+
+interface UpgradeCandidate {
+	creds: Credentials;
+	publication: FeedPublication;
+}
+
+/** Older injected readers know the credentials but have no evidence of their size. */
+export type CredentialReader = () => CredentialSnapshot | Credentials | null;
+export interface CachedSignIn {
+	read?: CredentialReader;
+	expected?: UpgradeCandidate;
+}
+
+/** Preserve a missing result from the selected reader, including an injected one. */
+export function observeSignIn(read: CredentialReader): CredentialSnapshot | null {
+	const saved = read();
+	return saved && "version" in saved ? { creds: saved } : saved;
+}
+
+/** Remember an oversized sign-in across setup. Ordinary sign-ins can still adopt a peer refresh. */
+export function upgradeCandidate(
+	snapshot: CredentialSnapshot | null,
+	server: string,
+	path = CREDENTIALS_PATH,
+): UpgradeCandidate | undefined {
+	if (!snapshot?.bytes || snapshot.bytes <= CREDENTIALS_READ_LIMIT) return;
+	const { creds } = snapshot;
+	if (markedProfileDirectory(creds, path) && matchesOrigin(creds, server) && !isExpired(creds))
+		return {
+			creds,
+			publication: writableCredentialProfile(path) ? feedPublication(creds, path) : "invalid",
+		};
+}
+
+function signInChanged(): RefreshOutcome {
+	return {
+		ok: false,
+		action: "transient",
+		message: "Could not verify the saved sign-in during upgrade. Try again.",
+	};
+}
+
+function matchesUpgrade(
+	snapshot: CredentialSnapshot | null,
+	original: UpgradeCandidate,
+	server: string,
+	path: string,
+): snapshot is CredentialSnapshot & { bytes: number } {
+	if (!snapshot?.bytes || !writableCredentialProfile(path)) return false;
+	const { creds } = snapshot;
+	return (
+		!!markedProfileDirectory(creds, path) &&
+		sameCredentialSnapshot(creds, original.creds) &&
+		creds.native_feed_generation === original.creds.native_feed_generation &&
+		!isExpired(creds) &&
+		matchesOrigin(creds, server) &&
+		original.publication !== "invalid" &&
+		feedPublication(creds, path) === original.publication
+	);
+}
+
+/** A failed local write is optional only while the verified sign-in still exists. */
+function survivingSignIn(
+	read: CredentialReader,
+	original: UpgradeCandidate,
+	server: string,
+	path: string,
+): RefreshOutcome {
+	const surviving = observeSignIn(read);
+	return matchesUpgrade(surviving, original, server, path)
+		? { ok: true, creds: surviving.creds }
+		: signInChanged();
+}
+
+/** Compact only local hints. Never publish a generation, renew tokens or reauthorize here. */
+async function repairSignIn(
+	read: CredentialReader,
+	original: UpgradeCandidate,
+	server: string,
+	path: string,
+): Promise<RefreshOutcome> {
+	let release: () => void;
+	try {
+		release = await acquireCredentialsLock(path, { existingOnly: true });
+	} catch (error) {
+		// A busy lock or failed guard gives no permission to proceed. A filesystem
+		// error creating the lock leaves the read path available for verification.
+		if (!(error as NodeJS.ErrnoException)?.code) return signInChanged();
+		return survivingSignIn(read, original, server, path);
+	}
+	try {
+		const current = observeSignIn(read);
+		if (!matchesUpgrade(current, original, server, path)) return signInChanged();
+		if (current.bytes > CREDENTIALS_READ_LIMIT) {
+			try {
+				writeCredentials(current.creds, path, () => {
+					const latest = observeSignIn(read);
+					return (
+						matchesUpgrade(latest, original, server, path) &&
+						JSON.stringify(latest.creds) === JSON.stringify(current.creds)
+					);
+				});
+			} catch {
+				return survivingSignIn(read, original, server, path);
+			}
+		}
+		const saved = observeSignIn(read);
+		const feed = readFeedSignIn(path);
+		if (
+			!matchesUpgrade(saved, original, server, path) ||
+			feed?.generation !== original.creds.native_feed_generation ||
+			feed?.server !== new URL(server).origin
+		)
+			return signInChanged();
+		return { ok: true, creds: saved.creds };
+	} catch {
+		return signInChanged();
+	} finally {
+		release();
+	}
+}
+
+/**
+ * Both setup and ordinary proxy startup use the first verified snapshot. Only the CLI
+ * owns upgrade policy. The standalone memory hook still uses the base refresh loader.
+ */
+export function loadStartupSignIn(
+	server: string,
+	path = CREDENTIALS_PATH,
+	strictOrigin = false,
+	{ read = () => readCredentialSnapshot(path), expected }: CachedSignIn = {},
+): Promise<RefreshOutcome | null> {
+	return loadAndRefresh(server, path, strictOrigin, () => {
+		const snapshot = observeSignIn(read);
+		const original = expected ?? upgradeCandidate(snapshot, server, path);
+		if (!original) return { creds: snapshot?.creds ?? null };
+		if (!matchesUpgrade(snapshot, original, server, path)) return { upgrade: signInChanged() };
+		// Authorization succeeds even when publishing the optional feed fails.
+		// Never turn a missing first marker into a new generation or a forced login.
+		if (original.publication === "unpublished") return { creds: snapshot.creds };
+		return {
+			upgrade: withProtectedProfile(dirname(path), () =>
+				repairSignIn(read, original, server, path),
+			),
+		};
+	});
 }

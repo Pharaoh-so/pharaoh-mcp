@@ -7,19 +7,11 @@
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-	existsSync,
-	lstatSync,
-	readdirSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	statSync,
-} from "node:fs";
+import { existsSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { memoryClientRoot } from "./client-settings.mjs";
+import { memoryClientRoot, projectMemoryUndoSession } from "./client-settings.mjs";
 import { citeRefs, safeRecap } from "./execute-turn.mjs";
 import { editedPaths } from "./graph-cues.mjs";
 import {
@@ -31,8 +23,26 @@ import {
 	sessionKey,
 	updateLocalState,
 } from "./local.mjs";
-import { requestMemory } from "./memory-api.mjs";
-import { projectMemorySession, readMemoryCredentials } from "./user-target.mjs";
+import { PilotError, requestMemory } from "./memory-api.mjs";
+import {
+	boundCaptureReceipt,
+	captureMarker,
+	captureReceipt,
+	confirmedPair,
+	keepCaptureMarker,
+	PENDING,
+	pendingReceipt,
+	readCaptureFile,
+	readHookPreferences,
+	rememberCapture,
+	sameCapture,
+	withCaptureLocks,
+} from "./preferences.mjs";
+import {
+	captureGuard,
+	projectMemoryCaptureSession,
+	readPrivateMemoryCredentials,
+} from "./user-target.mjs";
 
 // Only the local change-review runtime can add this property to a native JSON event.
 export const RECOVERED_CAPTURE_START = Symbol("recovered capture start");
@@ -166,23 +176,81 @@ function turnId(input) {
 	return typeof id === "string" && id.length <= 256 ? id : undefined;
 }
 
-/** A recovered pre-edit bind and a Codex UUIDv7 can establish the start of a missing log. */
-function turnStart(input, now) {
-	const recovered = input[RECOVERED_CAPTURE_START];
+function sameOwner(state, { target, memorySession, installRoot }) {
+	return (
+		memorySession &&
+		state?.memorySession === memorySession &&
+		Number.isFinite(state.expires) &&
+		state.root === target.root &&
+		state.repo === target.repo &&
+		state.installRoot === installRoot
+	);
+}
+
+// A cold Claude bind can commit its review baseline and then lose its reply. Keep
+// one separate, expiring entry per conversation, swept with the other turn files.
+function bindName(input, { client, installRoot, target }) {
+	return stateName(JSON.stringify(["bind", client, installRoot, target.root, target.repo]), input);
+}
+
+const NONCE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+export function reserveCapture(input, options) {
+	const { directory, target, memorySession, installRoot } = options;
+	const { completion_turn_id: native, retry_token: retry } = input;
+	const name = bindName(input, options);
 	if (
-		!input.turn_id &&
-		Number.isFinite(recovered) &&
-		recovered >= 0 &&
-		recovered <= now &&
-		now - recovered < TURN_TTL
+		!name ||
+		!memorySession ||
+		input.previous_review_turn !== null ||
+		![native, retry].every((id) => typeof id === "string" && NONCE.test(id))
 	)
-		return recovered;
-	const id = input.turn_id;
-	if (typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-7/i.test(id)) {
-		const time = Number.parseInt(id.replace(/-/g, "").slice(0, 12), 16);
-		if (time <= now && now - time < TURN_TTL) return time;
-	}
-	return now;
+		return;
+	const startedAt = Date.now();
+	updateLocalState(directory, name, (prior) => {
+		if (prior?.retry === retry) return;
+		return {
+			state: {
+				root: target.root,
+				repo: target.repo,
+				memorySession,
+				installRoot,
+				native,
+				retry,
+				startedAt,
+				expires: startedAt + TURN_TTL,
+			},
+		};
+	});
+}
+
+function recoveredStart(input, options, now) {
+	const start = options.bound ? now : input[RECOVERED_CAPTURE_START];
+	if (input.turn_id || !Number.isFinite(start) || start > now || now - start >= TURN_TTL) return;
+	return updateLocalState(
+		options.directory,
+		bindName(input, options),
+		(marker) => {
+			if (
+				!sameOwner(marker, options) ||
+				!Number.isFinite(marker.startedAt) ||
+				marker.expires !== marker.startedAt + TURN_TTL ||
+				marker.startedAt > now ||
+				marker.expires <= now ||
+				!NONCE.test(marker.native) ||
+				!NONCE.test(marker.retry)
+			)
+				return;
+			const matched = options.bound
+				? marker.native === input.completion_turn_id && marker.retry === input.retry_token
+				: options.rebind(marker.native, marker.retry)?.reviewTurn === input.prompt_id;
+			return {
+				state: { retry: marker.retry, expires: marker.expires },
+				context: matched ? Math.max(start, marker.startedAt) : undefined,
+			};
+		},
+		now,
+	);
 }
 
 /**
@@ -227,31 +295,34 @@ function withWorktreeEdits(state, entry, now) {
 	return { events: entry ? [...events, entry] : events, scannedAt: now };
 }
 
-function freshState(input, target, turn, now) {
-	const startedAt = turnStart(input, now);
+function freshState({ target, memorySession, installRoot }, turn, startedAt) {
 	return {
 		turn,
+		memorySession,
+		installRoot,
 		repo: target.repo,
 		root: target.root,
 		events: [],
 		startedAt,
 		scannedAt: startedAt,
-		expires: (startedAt === input[RECOVERED_CAPTURE_START] ? startedAt : now) + TURN_TTL,
+		expires: startedAt + TURN_TTL,
 	};
 }
 
 /** At a prompt, open the turn's log so a later check can see what the turn changed. */
-export function beginTurn(input, { client, target, directory, now = Date.now() }) {
+export function beginTurn(input, options) {
+	const { client, directory, memorySession, now = Date.now() } = options;
 	const name = stateName(client, input);
 	const turn = turnId(input);
-	if (!name || !turn) return;
+	if (!name || !turn || !memorySession) return;
 	updateLocalState(
 		directory,
 		name,
-		(previous) =>
-			previous?.turn === turn && previous.expires > now
-				? undefined
-				: { state: freshState(input, target, turn, now) },
+		(previous) => {
+			if (previous?.turn === turn && previous.expires > now) return;
+			const start = options.rebind || options.bound ? recoveredStart(input, options, now) : now;
+			if (start !== undefined) return { state: freshState(options, turn, start) };
+		},
 		now,
 	);
 }
@@ -265,13 +336,11 @@ function stateName(client, input) {
  * Log one code edit or check command for the turn. The first check that proves the turn
  * returns the ask as agent context; Stop asks only if the ask missed the final reply.
  */
-export function recordToolEvent(
-	input,
-	{ client, target, directory, memorySession, binding, now = Date.now() },
-) {
+export function recordToolEvent(input, options) {
+	const { client, target, directory, memorySession, binding, now = Date.now() } = options;
 	const name = stateName(client, input);
 	const turn = turnId(input);
-	if (!name || !turn) return;
+	if (!name || !turn || !memorySession) return;
 	let entry;
 	let canAsk = false;
 	if (DIAGNOSTIC_SHELL_TOOLS.has(input.tool_name)) {
@@ -291,8 +360,7 @@ export function recordToolEvent(
 		// Ask only where the answer could be saved: a sign-in, outside a fenced conversation.
 		canAsk =
 			status === "pass" &&
-			Boolean(memorySession) &&
-			memoryEgressDecision(binding, "capture") === "normal";
+			memoryEgressDecision(binding, "capture", { home: options.home }) === "normal";
 	} else {
 		const paths = editedPaths(input, client, target.root, true)
 			.map((path) => path.split("\\").join("/"))
@@ -304,9 +372,14 @@ export function recordToolEvent(
 		directory,
 		name,
 		(previous) => {
-			const fresh = !previous || previous.turn !== turn || previous.expires <= now;
-			const state = fresh ? freshState(input, target, turn, now) : previous;
-			if (state.repo !== target.repo) return;
+			const fresh =
+				!previous ||
+				previous.turn !== turn ||
+				previous.expires <= now ||
+				!Object.hasOwn(previous, "memorySession");
+			// A turn ID alone cannot prove which sign-in saw earlier shell edits.
+			const state = fresh ? freshState(options, turn, now) : previous;
+			if (!sameOwner(state, options)) return;
 			// A check also looks at the worktree, for edits made without an edit tool.
 			const scanned = entry.check ? withWorktreeEdits(state, entry, now) : null;
 			const events = (scanned?.events ?? [...state.events, entry]).slice(-MAX_EVENTS);
@@ -337,11 +410,13 @@ export function turnProof(events) {
 }
 
 /** Defer the optional memory summary until review finishes; it must never add a second Stop block. */
-export function deferCaptureForReview(
-	input,
-	{ client, target, directory, memorySession, binding, now = Date.now() },
-) {
-	if (!memorySession || memoryEgressDecision(binding, "capture") !== "normal") return;
+export function deferCaptureForReview(input, options) {
+	const { client, target, directory, memorySession, binding, now = Date.now() } = options;
+	if (
+		!memorySession ||
+		memoryEgressDecision(binding, "capture", { home: options.home }) !== "normal"
+	)
+		return;
 	const name = stateName(client, input);
 	const turn = turnId(input);
 	if (!name || !turn) return;
@@ -349,10 +424,9 @@ export function deferCaptureForReview(
 		directory,
 		name,
 		(state) => {
-			if (!state || state.turn !== turn || state.repo !== target.repo || state.expires <= now)
-				return;
+			if (!sameOwner(state, options) || state.turn !== turn || state.expires <= now) return;
 			return {
-				state: { ...state, asked: true },
+				state: { ...state, asked: true, deferred: true },
 				context: !state.cued && !state.asked,
 			};
 		},
@@ -448,13 +522,37 @@ function launchSender(path) {
 export const UNDO_COMMAND = "npx @pharaoh-so/mcp --undo-memory";
 export const OFF_COMMAND = "npx @pharaoh-so/mcp --disable-memory-capture";
 
+function captureHome(directory) {
+	return dirname(dirname(dirname(directory)));
+}
+
 /**
  * At Stop: ask once when the turn proved a change, then save the agent's answer. Returns
  * the hook output, or nothing. Never blocks twice for one turn.
  */
-export function stopDecision(
-	input,
-	{
+export function stopDecision(input, options) {
+	const home = captureHome(options.directory);
+	if (captureDirectory(memoryClientRoot(home)) !== options.directory) return;
+	const { client, memorySession, binding } = options;
+	return withCaptureLocks(
+		home,
+		() => {
+			const choice = readHookPreferences(home)[client];
+			if (
+				choice?.capture === false ||
+				choice?.memory === false ||
+				memoryEgressDecision(binding, "capture", { home }) !== "normal" ||
+				projectMemoryCaptureSession(readPrivateMemoryCredentials(home)) !== memorySession
+			)
+				return;
+			return finishTurn(input, options);
+		},
+		150,
+	); // The foreground hook cannot wait out a full credential renewal.
+}
+
+function finishTurn(input, options) {
+	const {
 		client,
 		target,
 		directory,
@@ -463,24 +561,22 @@ export function stopDecision(
 		now = Date.now(),
 		launch = launchSender,
 		verifiedCheck,
-	},
-) {
+	} = options;
 	const name = stateName(client, input);
 	const turn = turnId(input);
 	if (!name || !turn || !memorySession) return;
-	if (memoryEgressDecision(binding, "capture") !== "normal") return;
 	let save;
 	const output = updateLocalState(
 		directory,
 		name,
 		(state) => {
-			if (!state || state.turn !== turn || state.expires <= now || state.repo !== target.repo)
-				return;
+			if (!sameOwner(state, options) || state.turn !== turn || state.expires <= now) return;
 			// An edit after the last check, by any means, leaves the turn unproven.
 			let events = withWorktreeEdits(state, null, now).events;
 			// Only the local review verifier can supply this after revalidating the final tree.
 			if (
 				verifiedCheck &&
+				state.deferred === true &&
 				Array.isArray(verifiedCheck.paths) &&
 				verifiedCheck.paths.length &&
 				verifiedCheck.paths.length <= MAX_PATHS &&
@@ -525,7 +621,7 @@ export function stopDecision(
 				})),
 			};
 			return {
-				state: { ...state, events: [], asked: true },
+				state: { ...state, events: [], asked: true, deferred: false },
 				context: {
 					systemMessage: `Pharaoh is saving this to project memory for ${target.repo}: ${note.summary} Undo: ${UNDO_COMMAND}. Stop automatic saving: ${OFF_COMMAND}.`,
 				},
@@ -542,7 +638,6 @@ export function stopDecision(
 	return output;
 }
 
-const PENDING = /^pending-[a-f0-9-]{36}\.json$/;
 /** Refusals that can pass later: a stale sign-in and the rate limit. */
 const RETRYABLE = [401, 429];
 const TURN_FILE = /^turn-[a-f0-9]{64}\.json$/;
@@ -560,162 +655,316 @@ export function retryPendingCaptures(directory, { now = Date.now(), launch = lau
 	}
 	// A turn log lives at most 12 hours.
 	for (const name of names.filter((entry) => TURN_FILE.test(entry)).slice(0, 20)) {
-		try {
-			if (!(readPrivate(join(directory, name)).expires > now))
-				rmSync(join(directory, name), { force: true });
-		} catch {
+		if (!(readCaptureFile(join(directory, name))?.expires > now))
 			rmSync(join(directory, name), { force: true });
-		}
+	}
+	for (const name of names
+		.filter((name) => name.startsWith("marker-") && PENDING.test(name.slice(7)))
+		.slice(0, 20)) {
+		if (!captureMarker(directory, name.slice(7))) rmSync(join(directory, name), { force: true });
 	}
 	names = names.filter((name) => PENDING.test(name));
+	const undo = captureReceipt(directory, "undo.json");
 	for (const name of names.slice(0, 3)) {
 		try {
-			const pending = readPrivate(join(directory, name));
+			const pending = readCaptureFile(join(directory, name));
+			if (!pending || (undo && sameCapture(undo, pendingReceipt(name, pending)))) continue;
 			// A fresh save is still with its first sender; retry after the backoff.
 			const due = pending.retryAt ?? (pending.createdAt ?? 0) + 30_000;
-			if (due <= now && (pending.claimedUntil ?? 0) <= now) launch(join(directory, name));
+			if (due <= now && !busy(pending, now)) launch(join(directory, name));
 		} catch {
 			// Another sender may have finished it.
 		}
 	}
 }
 
-function readPrivate(path, limit = 16_384) {
-	const file = lstatSync(path);
-	if (!file.isFile() || file.uid !== process.getuid?.() || file.mode & 0o077 || file.size > limit)
-		throw new Error("Expected an owner-private capture file.");
-	return JSON.parse(readFileSync(path, "utf8"));
+const terminal = (error) => error?.rejected && !RETRYABLE.includes(error.status);
+
+function busy(data, now) {
+	return data.claimedUntil > now || (data.inFlight && data.confirmUntil > now);
 }
 
-/**
- * Detached sender: save a pending capture, then keep a receipt for --undo-memory. The first
- * attempt pins revision and refs, so a retry resends the same payload and operation ID and
- * gets the saved record back. A refusal drops a record; an unconfirmed send retries at a
- * later Stop, five attempts a day at most.
- */
-export async function sendCapture(
-	path,
-	{ request = requestMemory, credentials, now = Date.now() } = {},
-) {
-	let pending;
-	try {
-		pending = readPrivate(path);
-	} catch {
-		return;
-	}
-	if ((pending.claimedUntil ?? 0) > now) return;
-	// The sign-in that saw the turn is the one that saves it. Without explicit credentials
-	// the request loads them and refreshes an expired token.
-	const current = credentials ?? (await readMemoryCredentials());
-	if (
-		!current ||
-		projectMemorySession(current) !== pending.memorySession ||
-		now - (pending.createdAt ?? 0) > PENDING_TTL
-	)
-		return rmSync(path, { force: true });
-	atomicWrite(path, JSON.stringify({ ...pending, claimedUntil: now + CLAIM_MS }));
+// Selection is durable even if Undo exited before unlinking the queue. Under both locks,
+// retire only the exact save it selected. A matching marker can still receive a late answer.
+function retireSelected(directory, name, data, undo = captureReceipt(directory, "undo.json")) {
+	if (!undo || !sameCapture(undo, pendingReceipt(name, data))) return false;
+	rmSync(join(directory, name), { force: true });
+	return true;
+}
+
+// A terminal refusal stores just the operation ID. Older releases also wrote successes
+// without a version: replay those pinned operations to obtain the missing Undo pair.
+function settled(done, operationId) {
+	const entry = done?.find((item) => item.operationId === operationId);
+	return entry && (!Object.hasOwn(entry, "id") || confirmedPair(entry));
+}
+
+/** Claim first, prepare references without locks, then persist the exact replay before dispatch. */
+export async function sendCapture(path, { request = requestMemory, credentials, now } = {}) {
+	const directory = dirname(path);
+	const name = basename(path);
+	const home = captureHome(directory);
+	if (!PENDING.test(name) || captureDirectory(memoryClientRoot(home)) !== directory) return;
+	const clock = () => now ?? Date.now();
+	const locked = (work) => withCaptureLocks(home, work);
+	const current = () => readPrivateMemoryCredentials(home);
+	const claim = randomUUID();
+	// A successor, changed pin, or cancellation invalidates this sender after any await.
+	let snapshot;
+	const checkpoint = (data) => {
+		const next = JSON.stringify(data);
+		atomicWrite(path, next);
+		snapshot = next;
+	};
+	const pending = locked(() => {
+		const data = readCaptureFile(path);
+		const time = clock();
+		if (!data || retireSelected(directory, name, data) || busy(data, time) || data.retryAt > time)
+			return;
+		const active = current();
+		const ownerSession = projectMemoryUndoSession(active);
+		if (
+			!data.memorySession ||
+			!ownerSession ||
+			(data.ownerSession && data.ownerSession !== ownerSession) ||
+			!pendingReceipt(name, data) ||
+			time - data.createdAt > PENDING_TTL ||
+			data.attempts >= MAX_ATTEMPTS
+		)
+			return rmSync(path, { force: true });
+		if (projectMemoryCaptureSession(active) !== data.memorySession) {
+			if (data.ownerSession === ownerSession)
+				rememberCapture(directory, pendingReceipt(name, data));
+			return rmSync(path, { force: true });
+		}
+		const claimed = {
+			...data,
+			ownerSession,
+			claim,
+			claimedUntil: time + CLAIM_MS,
+			inFlight: undefined,
+			confirmUntil: undefined,
+		};
+		checkpoint(claimed);
+		return claimed;
+	});
+	if (!pending) return;
+	const { memorySession, ownerSession, repo, client, root, binding } = pending;
+	const owned = (confirming) => {
+		const data = readCaptureFile(path);
+		if (!data || JSON.stringify(data) !== snapshot || retireSelected(directory, name, data)) return;
+		const until =
+			confirming && data.inFlight === confirming ? data.confirmUntil : data.claimedUntil;
+		if (!(until > clock())) return;
+		const active = current();
+		if (projectMemoryUndoSession(active) !== ownerSession || clock() - data.createdAt > PENDING_TTL)
+			return rmSync(path, { force: true });
+		if (!confirming && projectMemoryCaptureSession(active) !== memorySession) {
+			rememberCapture(directory, pendingReceipt(name, data));
+			return rmSync(path, { force: true });
+		}
+		return data;
+	};
+	const complete = (data) => {
+		rememberCapture(directory, pendingReceipt(name, data));
+		rmSync(path, { force: true });
+	};
 	if (!pending.gitRev) {
-		const gitRev = git(pending.root, "rev-parse", "HEAD");
-		if (!/^[a-f0-9]{40}$/i.test(gitRev)) return rmSync(path, { force: true });
+		const gitRev = git(root, "rev-parse", "HEAD");
+		if (!/^[a-f0-9]{40}$/i.test(gitRev))
+			return locked(() => {
+				const data = owned();
+				if (data) complete(data);
+			});
 		const records = [];
 		for (const { refs, ...record } of pending.records)
 			records.push({
 				...record,
-				refs: refs?.length ? await citeRefs(pending.root, gitRev, refs) : undefined,
+				refs: refs?.length ? await citeRefs(root, gitRev, refs) : undefined,
 			});
-		pending = { ...pending, gitRev, records };
+		if (
+			!locked(() => {
+				if (!owned()) return false;
+				Object.assign(pending, { gitRev, records });
+				checkpoint(pending);
+				return true;
+			})
+		)
+			return;
 	}
-	const done = pending.done ?? [];
+	const guard = captureGuard({ root, repo, client, memorySession, home, automatic: true });
 	for (const record of pending.records) {
-		if (done.some((entry) => entry.operationId === record.operationId)) continue;
+		const { operationId } = record;
+		if (settled(pending.done, operationId)) continue;
+		const dispatch = (creds) => {
+			const data = owned();
+			if (!data || (data.inFlight && data.inFlight !== operationId))
+				throw new PilotError("This sender no longer owns the save.", true);
+			guard(creds);
+			if (memoryEgressDecision(binding, "capture", { home }) !== "normal")
+				throw new PilotError("Project memory capture is paused.", true);
+			// The 12s request and any lock wait can outlast the original claim.
+			// This separate window permits acknowledgement of this operation only.
+			if (!data.inFlight)
+				checkpoint({ ...data, inFlight: operationId, confirmUntil: clock() + CLAIM_MS });
+		};
+		let pair;
+		let refused = false;
 		try {
+			// An injected transport may not implement requestMemory's pre-dispatch callback.
+			if (request !== requestMemory) locked(() => dispatch(readPrivateMemoryCredentials(home)));
 			const result = await request(
 				"capture",
-				{ repo: pending.repo, ...record, gitRev: pending.gitRev, client: pending.client },
-				{ ...(credentials && { credentials }), client: pending.client, binding: pending.binding },
+				{ repo, ...record, gitRev: pending.gitRev, client },
+				{ ...(credentials && { credentials }), client, binding, home, guard: dispatch },
 			);
-			const { id, version } = result?.record ?? {};
-			done.push({ operationId: record.operationId, ...(id && { id, version }) });
+			pair = confirmedPair(result?.record);
 		} catch (error) {
-			// Only RETRYABLE refusals can pass later; the rest are final.
-			if (error?.rejected && !RETRYABLE.includes(error.status)) {
-				done.push({ operationId: record.operationId });
-				continue;
-			}
-			const attempts = (pending.attempts ?? 0) + 1;
-			if (attempts >= MAX_ATTEMPTS) break;
-			atomicWrite(
-				path,
-				JSON.stringify({
-					...pending,
-					done,
-					attempts,
-					retryAt: now + 30_000 * attempts,
-					claimedUntil: 0,
-				}),
-			);
-			return;
+			refused = terminal(error);
 		}
+		const more = locked(() => {
+			const data = owned(operationId);
+			if (!data) {
+				// Off and direct Undo discard content. The original claim may still confirm its one save.
+				const marker = captureMarker(directory, name);
+				if (marker?.claim !== claim || marker.inFlight !== operationId) return;
+				if (
+					pair &&
+					projectMemoryUndoSession(current()) === ownerSession &&
+					marker.ownerSession === ownerSession &&
+					sameCapture(marker, pendingReceipt(name, pending))
+				)
+					rememberCapture(directory, { ...pendingReceipt(name, pending), records: [pair] });
+				rmSync(join(directory, `marker-${name}`), { force: true });
+				return;
+			}
+			delete data.inFlight;
+			delete data.confirmUntil;
+			if (!pair && !refused) {
+				const attempts = (data.attempts ?? 0) + 1;
+				if (attempts >= MAX_ATTEMPTS) return complete(data);
+				checkpoint({ ...data, attempts, retryAt: clock() + 30_000 * attempts, claimedUntil: 0 });
+				return;
+			}
+			data.done ??= [];
+			const previous = data.done.findIndex((item) => item.operationId === operationId);
+			data.done[previous < 0 ? data.done.length : previous] = { operationId, ...pair };
+			if (data.records.every((item) => settled(data.done, item.operationId))) return complete(data);
+			checkpoint(data);
+			return data.claimedUntil > clock();
+		});
+		if (!more) return;
 	}
-	const saved = done.filter((entry) => entry.id).map(({ id, version }) => ({ id, version }));
-	if (saved.length)
-		atomicWrite(
-			join(dirname(path), "last.json"),
-			JSON.stringify({ repo: pending.repo, records: saved, at: pending.createdAt ?? now }),
-		);
-	rmSync(path, { force: true });
+	locked(() => {
+		const data = owned();
+		if (data) complete(data);
+	});
 }
 
-/**
- * Undo the most recent automatic save: cancel what it has not sent and delete what it
- * saved, while each record is still an unchanged candidate of yours. Progress is kept, so
- * an undo cut off by the network can run again.
- */
+/** Select once before any request. A retry belongs to this sign-in, independently of newer saves. */
+function selectUndo(directory, credentials) {
+	const ownerSession = projectMemoryUndoSession(credentials);
+	if (!ownerSession) return;
+	const session = projectMemoryCaptureSession(credentials);
+	const retry = captureReceipt(directory, "undo.json");
+	if (retry && retry.ownerSession === ownerSession) {
+		retireSelected(
+			directory,
+			retry.pending,
+			readCaptureFile(join(directory, retry.pending)),
+			retry,
+		);
+		if (sameCapture(retry, captureMarker(directory, retry.pending)))
+			throw new PilotError("This save is still in flight. Retry undo.");
+		if (!retry.records.length) {
+			rmSync(join(directory, "undo.json"), { force: true });
+			return;
+		}
+		return { receipt: retry, undone: 0 };
+	}
+
+	const last = boundCaptureReceipt(directory, credentials);
+	let latest = last;
+	let queued;
+	for (const name of existsSync(directory) ? readdirSync(directory) : []) {
+		const pending = PENDING.test(name);
+		if (!pending && !(name.startsWith("marker-") && PENDING.test(name.slice(7)))) continue;
+		const data = pending && readCaptureFile(join(directory, name));
+		const receipt = pending
+			? pendingReceipt(
+					name,
+					data,
+					data?.ownerSession ??
+						(session && data?.memorySession === session ? ownerSession : undefined),
+				)
+			: captureMarker(directory, name.slice(7));
+		if (receipt?.ownerSession !== ownerSession || (latest && latest.at >= receipt.at)) continue;
+		latest = receipt;
+		queued = data;
+	}
+	if (!latest) return;
+	const { repo, at } = latest;
+	const receipt = {
+		repo,
+		at,
+		records: latest.records ?? [],
+		pending: latest.pending,
+		memorySession: latest.memorySession,
+		ownerSession,
+	};
+	const marker = queued
+		? keepCaptureMarker(directory, receipt, queued)
+		: captureMarker(directory, receipt.pending);
+	const waiting = sameCapture(marker, receipt);
+	if (waiting || receipt.records.length) {
+		const retryPath = join(directory, "undo.json");
+		if (latest === last) {
+			renameSync(join(directory, "last.json"), retryPath);
+		} else atomicWrite(retryPath, JSON.stringify(receipt));
+	}
+	if (queued) rmSync(join(directory, receipt.pending), { force: true });
+	if (waiting) throw new PilotError("This save is still in flight. Retry undo.");
+	return { receipt, undone: queued ? queued.records.length - (queued.done?.length ?? 0) : 0 };
+}
+
 export async function undoLastCapture({ request = requestMemory, home = homedir(), helper } = {}) {
 	const directory = captureDirectory(memoryClientRoot(home));
-	const receipt = join(directory, "last.json");
-	const saves = [];
-	for (const name of existsSync(directory) ? readdirSync(directory) : []) {
-		if (name !== "last.json" && !PENDING.test(name)) continue;
+	const locked = (work) => withCaptureLocks(home, work);
+	const selected = locked(() => selectUndo(directory, readPrivateMemoryCredentials(home)));
+	if (!selected) return { undone: 0, repo: undefined };
+	const { receipt } = selected;
+	let { undone } = selected;
+	const { repo, records } = receipt;
+	const path = join(directory, "undo.json");
+	const guard = () => {
+		const saved = captureReceipt(directory, "undo.json");
+		if (
+			projectMemoryUndoSession(readPrivateMemoryCredentials(home)) !== receipt.ownerSession ||
+			saved?.ownerSession !== receipt.ownerSession ||
+			!sameCapture(saved, receipt) ||
+			JSON.stringify(saved.records) !== JSON.stringify(records)
+		)
+			throw new PilotError("The sign-in or selected save changed. Retry undo.");
+	};
+	while (records.length) {
 		try {
-			const data = readPrivate(join(directory, name));
-			saves.push({ path: join(directory, name), data, at: data.createdAt ?? data.at ?? 0 });
-		} catch {
-			// A sender finished it meanwhile.
-		}
-	}
-	const latest = saves.sort((a, b) => b.at - a.at)[0];
-	if (!latest) return { undone: 0, repo: undefined };
-	const { data } = latest;
-	let undone = 0;
-	let records = data.records ?? [];
-	if (latest.path !== receipt) {
-		rmSync(latest.path, { force: true });
-		const done = data.done ?? [];
-		undone = records.filter(
-			(record) => !done.some((entry) => entry.operationId === record.operationId),
-		).length;
-		records = done.filter((entry) => entry.id).map(({ id, version }) => ({ id, version }));
-	}
-	for (const record of [...records]) {
-		try {
-			// The undo comes from the user's terminal, not from a conversation.
+			if (request !== requestMemory) locked(guard);
 			const result = await request(
 				"forget",
-				{ repo: data.repo, id: record.id, version: record.version },
-				{ binding: null, home, helper },
+				{ repo, ...records[0] },
+				{ binding: null, home, helper, guard },
 			);
 			if (result?.forgotten) undone += 1;
 		} catch (error) {
-			// Unconfirmed or RETRYABLE: keep the rest for a retry.
-			if (!error?.rejected || RETRYABLE.includes(error.status)) {
-				atomicWrite(receipt, JSON.stringify({ repo: data.repo, records, at: latest.at }));
-				throw error;
-			}
-			// Already deleted, approved or changed by someone: nothing of it left to undo.
+			// A terminal refusal means the record is already gone or no longer ours to undo.
+			if (!terminal(error)) throw error;
 		}
-		records = records.filter((entry) => entry !== record);
+		locked(() => {
+			guard();
+			records.shift();
+			if (records.length) atomicWrite(path, JSON.stringify(receipt));
+			else rmSync(path, { force: true });
+		});
 	}
-	if (latest.path === receipt) rmSync(receipt, { force: true });
-	return { undone, repo: data.repo };
+	return { undone, repo };
 }

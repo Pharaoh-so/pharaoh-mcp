@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.133] - 2026-12-15 (prepared)
+## [0.3.134] - 2026-12-15 (prepared)
+
+### Changed
+- Updated `project-memory/bundle.mjs`, `project-memory/capture.mjs`, `project-memory/client-settings.mjs`, `project-memory/execute-turn.mjs`, `project-memory/hook-events.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `project-memory/pharaoh-memory-hook.mjs`, `project-memory/preferences.mjs`, `project-memory/user-target.mjs`, `runtime/update-notice.d.mts`, `runtime/update-notice.mjs`, `src/credentials.ts`, `src/doctor.ts`, `src/helpers.ts`, `src/index.ts`, `src/install.ts`, `src/install-skills.ts`, `src/memory-hint.ts`, `src/refresh.ts`, `src/runtime-command.ts`, `src/runtime.ts`.
+
+## [0.3.133] - 2026-12-15
 
 ### Changed
 - Updated `src/auth.ts`, `src/client-install.ts`, `src/helpers.ts`, `src/index.ts`, `src/install.ts`, `src/install-types.ts`, `src/install-skills.ts`.
