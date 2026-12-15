@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.134] - 2026-12-15 (prepared)
+## [0.3.135] - 2026-12-15 (prepared)
+
+### Changed
+- This release includes changes to CLI setup code.
+- A package input changed. No more specific release note was recorded for it.
+
+## [0.3.134] - 2026-12-15
 
 ### Fixed
 - After an upgrade, the CLI can repair an oversized saved sign-in the next time you use it.
