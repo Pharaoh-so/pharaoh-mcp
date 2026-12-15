@@ -79,6 +79,28 @@ export function ensureMemoryHooks(
 	options?: MemoryHookSetup & { onlyIfAbsent?: (projectRoot: string) => boolean },
 ): string[];
 
+/** Check an existing portable Claude installation and publish only its selected bundle. */
+export function refreshInstalledClaudeMemory(
+	credentials: MemoryCredentials,
+	options: Pick<CodexMemoryLaunch, "selectVersion" | "stagedReleaseVerified"> & {
+		home: string;
+		env?: NodeJS.ProcessEnv;
+		node: string;
+		packageRoot: URL;
+		recheck: () => void;
+		verifyRelease: (
+			version: string,
+			digest: (packageRoot: URL) => string,
+		) => Promise<{
+			version: string;
+			entry: string;
+			integrity: string;
+			sha256: string;
+			recheck: () => void;
+		}>;
+	},
+): Promise<void>;
+
 /** Returns only verified clients with no existing installation. */
 export function repairInstalledMemoryRuntimes(
 	credentials: MemoryCredentials,

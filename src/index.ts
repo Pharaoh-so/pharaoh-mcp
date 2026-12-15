@@ -817,6 +817,7 @@ async function runInteractiveInstall(
 	const selectedScope = installScopeArguments(args);
 	process.exitCode = await runInstall({
 		branded: true,
+		explicitInstall,
 		server,
 		serverArgv,
 		scope: selectedScope.kind,

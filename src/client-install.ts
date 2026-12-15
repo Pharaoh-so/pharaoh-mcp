@@ -2479,10 +2479,57 @@ function plainClaudeProject(target: LocalClaude, value: unknown, options: Client
 	);
 }
 
+interface ConfigureOptions extends ClientInstallOptions {
+	migrateLegacy?: boolean;
+	/** Explicit install can refresh an existing bundle without taking over a kept registration. */
+	onPreservedClaudeMemory?: (recheck: () => void, home: string) => void;
+}
+
+/** A key-order change loses the raw receipt. Prove the writer's exact entry for memory only. */
+function retainedClaudeMemory(
+	target: ClientTarget,
+	current: unknown,
+	launch: LaunchConfig,
+	data: Provenance,
+	options: ConfigureOptions,
+) {
+	if (
+		!options.onPreservedClaudeMemory ||
+		target.client !== "claude-code" ||
+		target.scope?.kind === "local" ||
+		target.path !== claudeProfile(options) ||
+		!persistentLaunch(current)
+	)
+		return;
+	const home = realpathSync(settings(options).home);
+	const expected = { command: launch.command, args: [...launch.args] };
+	const matches = (records: Provenance) => {
+		const receipt = owned(target, expected, records);
+		return receipt && !Object.hasOwn(receipt, "scope") && currentFeed(expected, home);
+	};
+	if (
+		expected.args[0] !== join(home, ".pharaoh", "runtimes", "mcp", LAUNCHER_NAME) ||
+		canonical(current) !== canonical(expected) ||
+		!matches(data)
+	)
+		return;
+	options.onPreservedClaudeMemory(() => {
+		const profile = json(snapshot(target.path).text);
+		const saved = entry(profile, target.client);
+		if (
+			target.path !== claudeProfile(options) ||
+			disabled(profile, saved) ||
+			JSON.stringify(saved) !== JSON.stringify(current) ||
+			!matches(readProvenance(options).data)
+		)
+			throw new Error("The Claude registration changed.");
+	}, home);
+}
+
 function configureJson(
 	target: ClientTarget,
 	launch: LaunchConfig,
-	options: ClientInstallOptions & { migrateLegacy?: boolean },
+	options: ConfigureOptions,
 ): ClientOutcome {
 	if (localClaude(target) && !plainClaudeProject(target, launch, options))
 		return configureClaude(target, launch, options);
@@ -2494,14 +2541,17 @@ function configureJson(
 		return result(target, "preserved-disabled", "The disabled registration was kept.");
 	if (localClaude(target) && current !== undefined && canonical(current) !== canonical(launch))
 		return result(target, "preserved-custom", "The existing project registration was kept.");
-	const receipt = owned(target, current, readProvenance(options).data);
-	if (!replaceable(current, receipt, launch, options) && !adoptableLocal(target, current, launch))
+	const { data } = readProvenance(options);
+	const receipt = owned(target, current, data);
+	if (!replaceable(current, receipt, launch, options) && !adoptableLocal(target, current, launch)) {
+		retainedClaudeMemory(target, current, launch, data, options);
 		return result(
 			target,
 			"preserved-custom",
 			"The existing registration was kept.",
 			legacy(current) ? RECOVERY : undefined,
 		);
+	}
 	const notices: NonNullable<ClientOutcome["notices"]> = [];
 	if (target.scope?.kind !== "local") {
 		const overrides = projectOverrides(document);
@@ -2723,7 +2773,7 @@ function configureCursor(
 export function configureClients(
 	targets: readonly ClientTarget[],
 	launch: LaunchConfig,
-	options: ClientInstallOptions & { migrateLegacy?: boolean } = {},
+	options: ConfigureOptions = {},
 ): ClientOutcome[] {
 	const scoped = options.scope ? scopeInstallTargets(targets, options.scope) : targets;
 	const needsLaunch = scoped.some(
