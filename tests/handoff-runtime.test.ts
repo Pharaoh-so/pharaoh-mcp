@@ -21,6 +21,7 @@ import {
 	type PortableBrief,
 	savedWorkState,
 } from "../project-memory/handoff-portable.mjs";
+import * as handoffStore from "../project-memory/handoff-store.mjs";
 import {
 	activeHandoffTask,
 	describeHandoff,
@@ -48,6 +49,7 @@ import { runHandoffMove } from "../runtime/handoff-move.mjs";
 import { createHandoffMoveAccess } from "../runtime/handoff-move-command.mjs";
 import { pendingHandoffTurn } from "../runtime/handoff-pending.mjs";
 import * as handoffTasks from "../runtime/handoff-tasks.mjs";
+import { syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
 import { readProjectEditProof } from "../src/handoff-project-edits.js";
 import { captureHandoffEvidence, type HandoffEvidence } from "../src/local/handoff-evidence.js";
 import { resolveLocalCheckout } from "../src/local/scope.js";
@@ -328,6 +330,312 @@ function guardFixture(server = origin) {
 	const store = { root, installation, path, requests, turn, prompt, catalog, edit };
 	return { ...store, move, options, baseline, identity, verifySource, protect, gaps };
 }
+
+const noopFixtures = await import(
+	new URL("./fixtures/handoff-hook-runner.mjs", import.meta.url).href
+);
+
+// Real sealed draft, private catalog and quota ledger. Only the native callbacks,
+// Git reads and service responses are simulated.
+async function globalTurn(count = 2) {
+	const fixture = guardFixture();
+	const { options, baseline, requests, installation } = fixture;
+	const client = "claude-code";
+	const session_id = "made-up-edit-session";
+	const binding = conversationMemoryBinding(client, session_id);
+	assert.isDefined(binding);
+	const grant = { id: "first", disk: "a" };
+	const fileState = {
+		path: "target.ts",
+		functions: null,
+		staged: false,
+		unstaged: true,
+		untracked: false,
+	};
+	const managedEdit = vi.fn();
+	const mirror = vi.fn(async () => ({ status: "mirrored" as const }));
+	const fingerprints = () => [["target.ts", grant.disk.repeat(64)]] as const;
+	const base = {
+		...options,
+		client,
+		binding,
+		rawGlobal: () => true,
+		globalGrant: () => grant.id,
+		completeEdit: () => "original",
+		analysis: {
+			...options.analysis,
+			captureHandoffEvidence: async () => ({
+				...baseline,
+				dirty: [{ ...fileState, digest: grant.disk.repeat(64) }],
+			}),
+			handoffMirror: mirror,
+		},
+		deferResume: true,
+		managedEdit,
+		editFingerprints: fingerprints,
+		pendingFingerprints: fingerprints,
+	} as const;
+	await runHandoff(
+		{ hook_event_name: "UserPromptSubmit", prompt: fixtureObjective },
+		{ ...base, automaticPrompt: fixtureObjective },
+	);
+	const tool = async (hook_event_name: string, n: number) => {
+		const input = {
+			session_id,
+			hook_event_name,
+			tool_use_id: "call-" + n,
+			tool_name: "Edit",
+			tool_response: { success: true },
+		};
+		const reply = await runHandoff(input, {
+			...base,
+			automaticEdit: true,
+			eligibleCheckpoint: true,
+		});
+		return typeof reply === "function" ? reply() : reply;
+	};
+	const pre = (n: number) => tool("PreToolUse", n);
+	const post = (n: number) => tool("PostToolUse", n);
+	for (let n = 0; n < count; n++) {
+		await pre(n);
+		await post(n);
+	}
+	const storage = noopFixtures.savedTurn(options.home, installation, options.checkout);
+	const resets_at = Math.ceil(Date.now() / 1000) + 600;
+	const quota = (window = "five_hour") =>
+		runHandoff(
+			{
+				session_id,
+				hook_event_name: "Quota",
+				cwd: options.home,
+				rate_limits: { [window]: { used_percentage: 96, resets_at } },
+			},
+			{ ...base, quota: true },
+		);
+	const latch = async (n = 3) => {
+		await pre(n);
+		grant.disk = "b";
+		requests
+			.mockResolvedValueOnce(authority)
+			.mockRejectedValueOnce(new Error("confirmation refused"));
+		await post(n);
+		expect(storage.state().edits).toContainEqual(
+			expect.objectContaining({ local: true, after: fingerprints() }),
+		);
+	};
+	const hooks = { pre, post, grant, mirror, quota, latch, managedEdit };
+	return { ...fixture, ...storage, ...hooks, binding };
+}
+
+it("keeps the original grant across pair boundaries, funded retries and quota selection", async () => {
+	const { pre, post, grant, catalog, draft, latch, quota, state } = await globalTurn(1);
+	for (const n of [2, 3]) {
+		grant.id = "other";
+		const bytes = readFileSync(draft);
+		await pre(n);
+		expect(readFileSync(draft)).toEqual(bytes);
+		grant.id = "first";
+		await pre(n);
+		grant.id = "other";
+		const admitted = catalog();
+		await pre(n);
+		await post(n);
+		expect(catalog()).toEqual(admitted);
+		grant.id = "first";
+		await post(n);
+	}
+	expect(state()?.credit).toBe(2);
+	await latch(4);
+	grant.id = "other";
+	await quota();
+	await post(4);
+	expect(catalog().tasks).toHaveLength(0);
+	grant.id = "first";
+	grant.disk = "a";
+	await post(4);
+	expect(state()).toMatchObject({ edits: [{ conflicted: true, local: true }] });
+	expect(catalog().reservations).toHaveLength(1);
+});
+
+it.each([
+	"five_hour",
+	"seven_day",
+])("requires the sealed acknowledgment after a %s quota mirror", async (window) => {
+	for (const fault of ["grant", "unreadable", "interrupted"]) {
+		const { grant, mirror, draft, latch, ledger, quota, catalog, file, state, pre, post } =
+			await globalTurn();
+		await latch();
+		let backup = Buffer.alloc(0);
+		mirror.mockImplementationOnce(async () => {
+			if (fault === "grant") grant.id = "replacement";
+			else {
+				const path = fault === "unreadable" ? draft : file("quota-");
+				backup = readFileSync(path);
+				writeFileSync(path, "invalid");
+				if (fault === "interrupted") {
+					rmSync(path);
+					mkdirSync(path);
+				}
+			}
+			return { status: "mirrored" };
+		});
+		await quota(window);
+		if (fault === "interrupted") {
+			const path = file("quota-");
+			rmSync(path, { recursive: true });
+			writeFileSync(path, backup, { mode: 0o600 });
+		}
+		if (fault === "unreadable") writeFileSync(draft, backup);
+		expect(ledger()).toMatchObject([
+			{ window, completed: false, receiptId: expect.stringMatching(/^q[a-f0-9]{63}$/) },
+		]);
+		grant.id = "replacement";
+		await quota(window);
+		expect(ledger()[0].completed).toBe(false);
+		grant.id = "first";
+		if (fault === "interrupted") {
+			for (let n = 4; n < 30; n++) {
+				await pre(n);
+				await post(n);
+			}
+			expect(state()?.archived).toBeDefined();
+		}
+		await quota(window);
+		await quota(window);
+		expect(ledger()[0].completed).toBe(true);
+		expect(catalog().tasks[0].revisions).toHaveLength(1);
+		expect(mirror).toHaveBeenCalledTimes(1);
+	}
+});
+
+it("preserves 24 local reservations through reverse-order promotion", async () => {
+	const { requests, pre, post, grant, catalog, mirror, state } = await globalTurn();
+	requests.mockClear();
+	for (let n = 3; n <= 26; n++) await pre(n);
+	expect(requests).not.toHaveBeenCalled();
+	expect(catalog().reservations).toHaveLength(24);
+	for (let n = 26; n >= 3; n--) {
+		grant.disk = (n % 10).toString();
+		expect(await post(n), String(n)).toContain('"saved"');
+	}
+	expect(state()?.proofs).toHaveLength(24);
+	expect(catalog().reservations).toHaveLength(0);
+	expect(mirror).toHaveBeenCalledTimes(24);
+});
+
+it("returns the committed pin on repair and advances the other receipt to the current writer head", async () => {
+	const { latch, pre, post, grant, catalog, draft, mirror, state } = await globalTurn();
+	await pre(5);
+	await pre(4);
+	await latch();
+	const unacknowledged = readFileSync(draft);
+	const first = JSON.parse(String(await post(3)));
+	grant.disk = "c";
+	const second = JSON.parse(String(await post(4)));
+	expect(second.pin).not.toBe(first.pin);
+	writeFileSync(draft, unacknowledged);
+	grant.disk = "a";
+	expect(JSON.parse(String(await post(3)))).toEqual(first);
+	expect(state()?.expected).toMatchObject({ pin: second.pin });
+	expect(mirror).toHaveBeenCalledTimes(2);
+	grant.disk = "d";
+	expect(await post(5)).toContain('"saved"');
+	expect(catalog().tasks[0].revisions).toHaveLength(3);
+});
+
+it.each([
+	"false",
+	"null",
+	"throw",
+])("leaves a repairable quota latch on %s draft acknowledgment", async (fault) => {
+	const { latch, quota, ledger, mirror, catalog, state, grant } = await globalTurn();
+	await latch();
+	const original = handoffStore.handoffDraftCipher;
+	const spy = vi.spyOn(handoffStore, "handoffDraftCipher").mockImplementation((...args) => {
+		if (args[1] && "create" in args[1] && catalog().tasks.length) {
+			if (fault === "throw") throw Error("Interrupted draft");
+			return fault === "null" ? null : undefined;
+		}
+		return original(...args);
+	});
+	try {
+		await quota();
+		expect(ledger()[0].completed).toBe(false);
+		expect(state()?.proofs).toBeUndefined();
+		expect(catalog().tasks[0].revisions).toHaveLength(1);
+		expect(mirror).toHaveBeenCalledTimes(1);
+	} finally {
+		spy.mockRestore();
+	}
+	grant.id = "replacement";
+	await quota();
+	expect(ledger()[0].completed).toBe(false);
+	grant.id = "first";
+	await quota();
+	expect(ledger()[0].completed).toBe(true);
+	expect(mirror).toHaveBeenCalledTimes(1);
+});
+
+it("keeps missing, expired, busy, corrupt and full drafts out of local admission", async () => {
+	for (const fault of ["missing", "expired", "busy", "corrupt", "mismatch", "full"]) {
+		const { requests, pre, draft, replace, catalog, state } = await globalTurn();
+		const valid = readFileSync(draft);
+		if (fault === "busy") mkdirSync(draft + ".lock", { mode: 0o700 });
+		if (fault === "corrupt") writeFileSync(draft, "invalid");
+		if (fault === "expired")
+			writeFileSync(draft, JSON.stringify({ ...JSON.parse(valid.toString()), expiresAt: 0 }));
+		if (fault === "missing") replace({ locator: undefined });
+		if (fault === "mismatch") replace({ locator: { ...authority, actor: 43 } });
+		if (fault === "full") replace({ padding: "x".repeat(47400) });
+		requests.mockClear();
+		await pre(3);
+		expect(requests).toHaveBeenCalledTimes(1);
+		if (fault === "busy") rmSync(draft + ".lock", { recursive: true });
+		if (["expired", "busy", "corrupt"].includes(fault))
+			expect(catalog().reservations).toHaveLength(0);
+		else expect(state()?.edits).toMatchObject([{ call: "call-3" }]);
+	}
+});
+
+it.each(["Pre", "Post"])("re-enters managed routing on publication during %s", async (phase) => {
+	const { pre, post, options, scope, binding, requests, catalog, managedEdit } = await globalTurn();
+	if (phase === "Post") await pre(3);
+	const assignment = {
+		id: "made-up",
+		pin: "made-up",
+		generation: 1,
+		launchId: "made-up",
+		expectedSession: binding.sessionRef,
+		destination: options.home,
+		released: false,
+		provider: "claude",
+	};
+	const before = catalog().reservations;
+	const publish = () =>
+		handoffStore.withHandoffManagerState(
+			scope,
+			{ ...options, generation: "fixture", canOpen: true },
+			true,
+			(ledger, store) => {
+				ledger.runs.push({ id: "fixture", authority: store.authority, assignments: [assignment] });
+			},
+		);
+	const locate = handoffStore.handoffDraftLocator;
+	const spy = vi.spyOn(handoffStore, "handoffDraftLocator").mockImplementationOnce((...args) => {
+		publish();
+		return locate(...args);
+	});
+	requests.mockClear().mockRejectedValue(new HandoffAuthorityRevoked());
+	try {
+		await (phase === "Pre" ? pre : post)(3);
+		expect(spy).toHaveBeenCalled();
+		if (phase === "Pre") expect(managedEdit).toHaveBeenCalledWith(false);
+		expect(catalog().reservations).toEqual(before);
+		expect(catalog().tasks).toHaveLength(0);
+	} finally {
+		spy.mockRestore();
+	}
+});
 
 function takeover(options: ReturnType<typeof guardFixture>["options"]) {
 	const input = {
@@ -821,6 +1129,141 @@ const denied = guidance(/check.*account.*access/i);
 const revoked = guidance(/revoked.*access/i, "revoked");
 
 const clients = ["claude-code", "codex"];
+const installedTurn = (client: string, plan = "trial", sync = true) =>
+	noopFixtures.editDriver({ ...editSetup(client), plan, sync });
+
+it.each(clients)("checks %s access before saving or repairing", (client) => {
+	for (const deny of [1, 2]) {
+		const { qualify, pre, post, events, catalog, write } = installedTurn(client);
+		qualify();
+		pre(25);
+		write(25);
+		const withheld = (options: object, count: number) => {
+			expect(post(25, options)).toEqual({});
+			const calls = events.at(-1).traffic;
+			expect(calls).toHaveLength(count);
+			return calls.at(-1).op;
+		};
+		expect(withheld({ deny }, deny)).toBe("authority");
+		expect(catalog().tasks).toHaveLength(0);
+		expect(catalog().reservations).toHaveLength(1);
+		expect(withheld({ loseAck: true }, 3)).toBe("mirror");
+		const [first] = catalog().tasks[0].revisions;
+		write(1);
+		expect(withheld({ deny }, deny)).toBe("authority");
+		expect(withheld({ loseAck: true }, 2)).toBe("authority");
+		expect(post(25)).toEqual({ status: "saved", pin: first.pin });
+		expect(events.at(-1).traffic).toHaveLength(2);
+		expect(catalog().tasks[0].revisions).toEqual([first]);
+	}
+}, 60000);
+
+it.each(clients)("checks consent again after %s mirror and before delivering a pin", (client) => {
+	for (const revoke of ["off", "cycle"]) {
+		const { qualify, pre, post, events, catalog, write } = installedTurn(client, "premium");
+		qualify();
+		pre(3);
+		write(3);
+		expect(post(3, { revoke })).toEqual({});
+		expect(events.at(-1).traffic.map(({ op }: { op: string }) => op)).toEqual([
+			"authority",
+			"authority",
+			"mirror",
+		]);
+		expect(catalog().tasks[0].revisions).toHaveLength(1);
+	}
+}, 45000);
+
+it.each(clients)("matches complete %s input before settling or saving", (client) => {
+	for (const count of [1, 2]) {
+		const { qualify, events, send, edit, success, pre, post, catalog, write } = installedTurn(
+			client,
+			"trial",
+			false,
+		);
+		qualify(count);
+		pre(3);
+		expect(events.at(-1).traffic).toHaveLength(2 - count);
+		const admission = catalog();
+		const other = edit(3, 8);
+		send("PreToolUse", other);
+		expect(send("PostToolUse", { ...other, tool_response: success })).toEqual({});
+		expect(catalog()).toEqual(admission);
+		write(3);
+		expect(send("PostToolUse", { ...other, tool_response: success })).toEqual({});
+		expect(catalog()).toEqual(admission);
+		expect(post(3).status).toBe("saved");
+	}
+}, 45000);
+it.each(clients)("never credits failed or ambiguous %s callbacks", (client) => {
+	for (const count of [1, 2]) {
+		const { qualify, pre, post, events, edit, send, write, catalog } = installedTurn(client);
+		qualify(count);
+		pre(4);
+		send("PostToolUse", { ...edit(4), tool_response: { success: false } });
+		expect(catalog().reservations).toHaveLength(0);
+		pre(5);
+		expect(events.at(-1).traffic).toHaveLength(2 - count);
+		send("PostToolUse", edit(5));
+		write(5);
+		expect(post(5).pin).toBeUndefined();
+		expect(catalog().reservations).toHaveLength(1);
+	}
+}, 45000);
+
+function editSetup(client: string, upgraded = false) {
+	const home = temporaryHome();
+	const { launcher, cwd, host, proxyRoot, headA } = checkoutFixture(
+		home,
+		upgraded ? "linked" : "caller",
+	);
+	if (upgraded)
+		for (const target of ["codex", "claude-code"] as const)
+			syncLocalWorktreeHooks(target, launcher, { home, env: {}, viaLauncher: true });
+	return { home, launcher, cwd, host, proxyRoot, headA, client };
+}
+
+it.each(clients)("keeps the %s draft after a commit on the same branch", async (client) => {
+	for (const pairs of [0, 2]) {
+		const config = editSetup(client, pairs === 2);
+		expect(await noopFixtures.commitDuringTurn(config, pairs)).toBe(true);
+	}
+}, 45000);
+
+it.each(clients)("opens the first real %s edit after 24 no-ops and a crash", async (client) => {
+	const config = editSetup(client, client === "codex");
+	const { reply, events, reader, opened, catalog, saved, draft, digest } =
+		await noopFixtures.crashAfterPost({
+			...config,
+			count: 24,
+			sync: true,
+			plan: "premium",
+		});
+	expect(events).toHaveLength(51);
+	for (const [i, event] of events.entries()) {
+		const ops = event.traffic.map(({ op }: { op: string }) => op);
+		expect(ops).toEqual(
+			i < 5 ? ["authority"] : i === 50 ? ["authority", "authority", "mirror"] : [],
+		);
+	}
+	expect(reply.status).toBe("saved");
+	expect(draft.proofs).toHaveLength(1);
+	expect(Object.keys(catalog.noChange)).toHaveLength(24);
+	expect(catalog.tasks).toHaveLength(1);
+	expect(catalog.tasks[0].revisions).toHaveLength(1);
+	expect(saved).toMatchObject({
+		pin: reply.pin,
+		checkpoint: { baseline: { head: config.headA, dirty: [{ path: "target.ts", digest }] } },
+	});
+	expect(reader).toHaveLength(1);
+	expect(opened).toMatchObject({
+		status: "opened",
+		pin: reply.pin,
+		observedChanges: [{ path: "target.ts", change: "modified" }],
+		evidence: { baselineHead: config.headA, changedFunctions: ["target.ts:target"] },
+	});
+}, 60000);
+
 const proSetup = "For Pro, open https://mcp.pharaoh.so/setup with the account that saved the work.";
 const migration = {
 	migrationRequired: true,

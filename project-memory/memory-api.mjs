@@ -5,8 +5,10 @@ import { fileURLToPath } from "node:url";
 import {
 	memoryClientRoot,
 	PROJECT_MEMORY_ORIGIN,
+	projectMemorySession,
 	readPrivateMemoryCredentials,
 } from "./client-settings.mjs";
+import { recordMemoryLock } from "./graph-cues.mjs";
 import {
 	diagnosticEventForEgress,
 	memoryEgressDecision,
@@ -430,6 +432,8 @@ export async function requestMemory(
 	)
 		throw new PilotError("Unknown memory request.");
 	const privacy = { home };
+	const anchored = operation === "anchored" && guard;
+	const deadline = anchored ? performance.now() + timeoutMs : undefined;
 	requireMemoryEgress(binding, operation, privacy);
 	const session = await signedIn(credentials, helper);
 	payload = await withClientDiagnostics(operation, payload, client, home);
@@ -438,7 +442,13 @@ export async function requestMemory(
 		payload = diagnosticsForEgress(payload, privacy);
 		if (!payload) return { acceptedEventIds: [], rejectedEventIds: [] };
 	}
-	const dispatch = (transport, current) => send(transport, operation, payload, current, timeoutMs);
+	let dispatched;
+	const dispatch = (transport, current) => {
+		const remaining = anchored ? Math.floor(deadline - performance.now()) : timeoutMs;
+		if (anchored && remaining < 1) throw new PilotError(UNAVAILABLE);
+		dispatched = projectMemorySession(current);
+		return send(transport, operation, payload, current, remaining);
+	};
 	let response;
 	if (guard) {
 		// Resolve all async dependencies before the final check. send() invokes the
@@ -446,18 +456,32 @@ export async function requestMemory(
 		const { withCaptureLocks } = await import("./preferences.mjs");
 		const transport =
 			fetcher === pharaohFetch ? (await import(TRANSPORT.href)).pharaohFetch : fetcher;
-		response = await withCaptureLocks(home, () => {
-			const current = readPrivateMemoryCredentials(home);
-			if (!current) throw new PilotError("The previous Pharaoh sign-in is unavailable.", true, 401);
-			if (!(Date.parse(current.expires_at) > Date.now())) throw new PilotError(UNAVAILABLE);
-			requireMemoryEgress(binding, operation, privacy);
-			guard(current);
-			return dispatch(transport, current);
-		});
+		response = await withCaptureLocks(
+			home,
+			() => {
+				const current = readPrivateMemoryCredentials(home);
+				if (!current)
+					throw new PilotError("The previous Pharaoh sign-in is unavailable.", true, 401);
+				if (!(Date.parse(current.expires_at) > Date.now())) throw new PilotError(UNAVAILABLE);
+				requireMemoryEgress(binding, operation, privacy);
+				guard(current);
+				return dispatch(transport, current);
+			},
+			anchored ? Math.min(500, Math.max(0, deadline - performance.now())) : undefined,
+		);
 	} else {
 		response = await dispatch(fetcher, session);
 	}
-	if (!response.ok) throw await refusal(response, operation);
+	if (!response.ok) {
+		const error = await refusal(response, operation);
+		if (error.status === 403 && ["recall", "expand", "anchored"].includes(operation))
+			recordMemoryLock(error, {
+				repo: payload.repo,
+				session: dispatched,
+				directory: memoryClientRoot(home),
+			});
+		throw error;
+	}
 	const result = await answer(response, operation);
 	return checkedAnswer(operation, payload, result, () =>
 		memoryEgressDecision(binding, operation, privacy),

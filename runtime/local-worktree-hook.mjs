@@ -12,7 +12,7 @@ import {
 	readMemoryActivations,
 } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
-import { nativeEditPaths } from "../project-memory/graph-cues.mjs";
+import { memoryLockGeneration, nativeEditPaths } from "../project-memory/graph-cues.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
 import { installCheckout, memoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
@@ -1789,6 +1789,9 @@ export async function firstPromptMemory(
 			readWindow?.addEventListener("abort", cancel, { once: true });
 			timer = setTimeout(cancel, remaining);
 		});
+		const generation = () =>
+			memoryLockGeneration(memoryClientRoot(home), hint.repo, projectMemorySession(credentials));
+		const before = generation();
 		const packet = await Promise.race([
 			firstPromptPacket(hint.repo, credentials.access_token, abort.signal, send),
 			timeout,
@@ -1797,10 +1800,11 @@ export async function firstPromptMemory(
 		const proofDeadline = Math.min(deadline, performance.now() + 100);
 		if (!packet || abort.signal.aborted || !hasMappedCommit(target, packet.revision, proofDeadline))
 			return;
-		return (design) =>
-			current() && checkoutMemoryHint(target, credentials, home)
-				? promptReasons(design, packet)
-				: "";
+		return (design) => {
+			if (!current() || !checkoutMemoryHint(target, credentials, home)) return "";
+			const authorized = before !== undefined && before === generation();
+			return promptReasons(design, authorized ? packet : { ...packet, records: [] });
+		};
 	} catch {
 		// Refusal, an unavailable host or an incomplete response leaves local evidence available.
 	} finally {
@@ -2087,12 +2091,19 @@ async function handoffTurn(input, options) {
 		}
 		const grant = readGrants(directory, Date.now()).find(matchesTurn);
 		if (!grant) return;
-		const current = (recovering = Boolean(grantOrigin)) => {
+		const current = (recovering = Boolean(grantOrigin), exact = false) => {
 			if (grant.expiresAt <= Date.now() || !runtimeCurrent(recovering)) return false;
 			const latest = currentEpoch(directory, session);
 			if (latest?.epoch !== grant.epoch || (recovering && latest.turn !== turn)) return false;
 			const retained = readGrants(directory, Date.now()).find((item) => item.token === grant.token);
 			if (!retained || (retained.attachment && !attachmentAlive(retained.attachment))) return false;
+			if (
+				exact &&
+				(retained.expiresAt !== grant.expiresAt ||
+					retained.attachment?.generation !== grant.attachment?.generation ||
+					retained.attachment?.pid !== grant.attachment?.pid)
+			)
+				return false;
 			return (
 				!recovering ||
 				(retained.client === client &&
@@ -2142,7 +2153,60 @@ async function handoffTurn(input, options) {
 			].sort();
 			return pendingFingerprints(paths);
 		};
+		// Tie the sealed turn to the retained native grant, including sign-in rotations
+		// that leave the checkout and the native turn ID unchanged.
+		const globalGrant = () => {
+			if (!current(true, true)) return;
+			const at = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+			if (
+				at.kind !== "checkout" ||
+				!sameCheckout(at.checkout, checkout) ||
+				at.checkout.device !== checkout.device ||
+				at.checkout.inode !== checkout.inode
+			)
+				return;
+			const saved = readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65536);
+			if (
+				!saved ||
+				saved.runtime_session !== credentials.runtime_session ||
+				saved.project_memory_session !== credentials.project_memory_session
+			)
+				return;
+			return hash(
+				JSON.stringify([
+					client,
+					grant.token,
+					binding,
+					checkout.device,
+					checkout.inode,
+					checkout.root,
+					checkout.repoSlug,
+					saved.runtime_session,
+					saved.project_memory_session,
+				]),
+			);
+		};
+		const completeEdit = () => {
+			const all = nativeEditPaths(input, client, false);
+			if (!all.length || all.length > MAX_EDIT_FILES) return;
+			const accepted = savePaths(
+				input,
+				{ client, isSourcePath: analysis.isLocalSourcePath },
+				checkout,
+				grant,
+				new Map(),
+				false,
+			);
+			if (accepted.size !== all.length) return;
+			return hash(
+				JSON.stringify([input.cwd, input.tool_name, input.tool_input, [...accepted.keys()]]),
+			);
+		};
 		const message = await runHandoff(input, {
+			globalGrant,
+			rawGlobal: options.rawGlobal,
+			completeEdit,
+			validEditResponse: () => confirmedEdit(input, client, nativeEditPaths(input, client)),
 			deferResume: true,
 			grantOrigin,
 			client,
@@ -2442,7 +2506,16 @@ export async function runHook(
 			: undefined;
 	const automaticEdit = save || editFailure;
 	const handoffBoundary = ["Stop", "PreCompact", "PostCompact"].includes(input.hook_event_name);
+	const rawGlobal = () => {
+		if (scope?.kind !== "global" || route) return false;
+		const args = [
+			...(quotaCurrent ? [] : [client, MARKER]),
+			...(server ? ["--server", server] : []),
+		];
+		return !argv.length || (argv.length === args.length && args.every((arg, i) => argv[i] === arg));
+	};
 	const handoffOptions = {
+		rawGlobal,
 		client,
 		home,
 		env,

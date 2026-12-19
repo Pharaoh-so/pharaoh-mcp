@@ -4,7 +4,11 @@ import { readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
-import { handoffDraftCipher, legacyDraftPruner } from "../project-memory/handoff-store.mjs";
+import {
+	handoffDraftCipher,
+	handoffDraftLocator,
+	legacyDraftPruner,
+} from "../project-memory/handoff-store.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
 import {
 	ensurePrivateDirectory,
@@ -401,6 +405,44 @@ function atRevision(state, { taskId, pin }) {
 	return { ...state, expected, edits: state.edits.map((edit) => ({ ...edit, expected })) };
 }
 
+/** A locator lets us reconstruct the usual draft binding, never authorize a save. */
+export function pendingHandoffLocator(home, installation, sessionRef, epoch) {
+	try {
+		const directory = memoryClientRoot(home);
+		privatePath(dirname(directory), true);
+		privatePath(directory, true);
+		const ref = draftRef(sessionRef, epoch);
+		const envelope = readRuntimeJSON(join(directory, draftFile(`v2-${ref}`)), MAX_BYTES);
+		if (envelope?.ref === ref) return handoffDraftLocator(installation, envelope, home);
+	} catch {
+		// Unreadable or expired drafts take ordinary admission.
+	}
+}
+
+function fresh(state) {
+	return state?.source && state.authored?.task && !state.authored.parentTaskId && !state.expected;
+}
+
+// Budget for the current callback, a bounded tool transcript and advancement of all
+// siblings. Each acknowledged local receipt replaces a larger reservation.
+function fits(state) {
+	const size = Buffer.byteLength(JSON.stringify(state));
+	const growth = state.edits.reduce(
+		(bytes, edit) =>
+			bytes +
+			(edit.expected ? 0 : 180) +
+			(edit.input && !edit.after
+				? Buffer.byteLength(JSON.stringify(edit.before)) + edit.before.length * 66 + 800
+				: 0),
+		0,
+	);
+	return 512 + Math.ceil(((size + growth + 28) * 4) / 3) <= MAX_BYTES;
+}
+
+function withoutCredit(state) {
+	return { ...state, locator: undefined, credit: undefined, creditHead: undefined };
+}
+
 /** Store a sealed draft and exact edit receipts for one live, consented native turn. */
 export function pendingHandoffTurn({
 	home,
@@ -411,6 +453,9 @@ export function pendingHandoffTurn({
 	expiresAt,
 	consentGeneration,
 	current,
+	source,
+	head,
+	checkSource,
 }) {
 	if (!SESSION.test(sessionRef)) throw new Error("Invalid Handoff draft session.");
 	const directory = memoryClientRoot(home);
@@ -423,6 +468,10 @@ export function pendingHandoffTurn({
 		group: draftGroup(scope.localInstallation, scope.checkout),
 		ref: draftRef(sessionRef, epoch),
 	};
+	// Recheck under the draft lock. A funded pair on a new commit can replace
+	// the locator between the caller's probe and the synchronous catalog update.
+	const qualified = (draft) =>
+		draft?.locator && draft.credit === 2 && head && draft.creditHead === head;
 	const read = () => {
 		try {
 			if (!current() || expiresAt <= Date.now()) return;
@@ -440,7 +489,14 @@ export function pendingHandoffTurn({
 			)
 				return;
 			const header = { ...identity, expiresAt: value.expiresAt };
-			const draft = handoffDraftCipher(scope, { home })?.open(header, value.sealed);
+			const cipher = handoffDraftCipher(scope, { home });
+			const draft = cipher?.open(header, value.sealed);
+			if (
+				draft?.source &&
+				checkSource &&
+				(draft.source !== source || cipher.scopeDigest !== value.scope)
+			)
+				return;
 			if (draft) return { ...draft, expiresAt: header.expiresAt };
 		} catch {
 			// An unavailable or invalid draft never authorizes an automatic capture.
@@ -464,7 +520,8 @@ export function pendingHandoffTurn({
 					scope: cipher.scopeDigest,
 					sealed: cipher.seal(header, draft),
 				};
-				if (Buffer.byteLength(JSON.stringify(envelope)) > MAX_BYTES) return false;
+				if (Buffer.byteLength(JSON.stringify(envelope)) > MAX_BYTES)
+					return draft.locator || draft.credit ? write(withoutCredit(record)) : false;
 				writeRuntimeJSON(directory, file, envelope, MAX_BYTES);
 				return true;
 			};
@@ -474,6 +531,12 @@ export function pendingHandoffTurn({
 	return {
 		start(authored, expected, origin, authorize) {
 			return update((previous, write) => {
+				if (
+					checkSource &&
+					!previous &&
+					readRuntimeJSON(path, MAX_BYTES)?.binding === identity.binding
+				)
+					return false;
 				if (previous)
 					return previous.origin === origin && sameExpected(previous.expected, expected);
 				return catalogLock(directory, () => {
@@ -482,6 +545,7 @@ export function pendingHandoffTurn({
 					const install = (parentTaskId) =>
 						write({
 							expiresAt,
+							source: authored?.task && !expected && !parentTaskId ? source : undefined,
 							authored: parentTaskId ? { ...authored, parentTaskId } : authored,
 							expected,
 							origin,
@@ -511,18 +575,23 @@ export function pendingHandoffTurn({
 			);
 		},
 		read,
-		observe(call, before, { tool, patchDigest } = {}, reserve) {
+		observe(call, before, { tool, patchDigest, input, local } = {}, reserve) {
 			return update((previous, write) => {
+				if (local && (!fresh(previous) || !qualified(previous) || !input)) return;
 				const existing = previous?.edits.find((item) => item.call === call);
 				if (existing) {
 					if (
 						existing.conflicted ||
+						(existing.input && existing.input !== input) ||
+						(local && !existing.local) ||
 						existing.tool !== tool ||
 						existing.patchDigest !== patchDigest ||
 						JSON.stringify(existing.before) !== JSON.stringify(before)
 					)
 						return false;
-					return !reserve || reserve(previous)?.status === "admitted";
+					if (!reserve) return true;
+					const result = reserve(previous);
+					return result?.status === "managed" ? result : result?.status === "admitted";
 				}
 				if (
 					!previous ||
@@ -531,18 +600,62 @@ export function pendingHandoffTurn({
 					previous.archived?.includes(callFingerprint(call))
 				)
 					return;
-				const stored = write({
-					...previous,
-					edits: [
-						...previous.edits,
-						{ call, before, tool, patchDigest, expected: previous.expected },
-					],
-				});
+				const receipt = { call, before, tool, patchDigest, expected: previous.expected };
+				if (input && fresh(previous)) Object.assign(receipt, { input, local, head });
+				let next = { ...previous, edits: [...previous.edits, receipt] };
+				if (receipt.input && !fits(next)) {
+					if (local) return;
+					next = withoutCredit(next);
+					if (!fits(next)) {
+						receipt.input = undefined;
+						receipt.head = undefined;
+					}
+				}
+				if (local) {
+					let installed = false;
+					const result = reserve(previous, () => {
+						installed = write(next) === true;
+						return installed;
+					});
+					if (result?.status === "admitted") return installed;
+					if (installed) write(previous);
+					return result;
+				}
+				const stored = write(next);
 				if (!stored || !reserve) return stored;
 				const admission = reserve(previous);
 				if (admission?.status === "admitted") return true;
 				write(previous);
 				return admission?.status === "completed" || admission;
+			});
+		},
+		settle(call, input, locator, settle) {
+			return update((previous, write) => {
+				const receipt = previous?.edits.find((edit) => edit.call === call);
+				if (
+					!fresh(previous) ||
+					!receipt ||
+					receipt.conflicted ||
+					receipt.after ||
+					!input ||
+					receipt.input !== input ||
+					receipt.head !== head ||
+					(receipt.local && !qualified(previous))
+				)
+					return;
+				const result = settle(receipt, previous);
+				if (result?.status !== "settled") return result;
+				let next = finish(previous, call);
+				if (!receipt.local && locator) {
+					// Both proofs must have been earned on the same commit. Preserve
+					// outstanding siblings even when the new HEAD has no credit yet.
+					next.creditHead = head;
+					next.credit = previous.creditHead === head && previous.credit ? 2 : 1;
+					next.locator = next.credit === 2 ? locator : undefined;
+					if (!fits(next)) next = withoutCredit(next);
+				}
+				write(next);
+				return true;
 			});
 		},
 		stale(call) {
@@ -597,7 +710,7 @@ export function pendingHandoffTurn({
 				return result;
 			});
 		},
-		promote(call, expected, after, save) {
+		promote(call, expected, after, save, markedId) {
 			return update((previous, write) => {
 				const edit = previous?.edits.find((item) => item.call === call);
 				if (
@@ -609,8 +722,25 @@ export function pendingHandoffTurn({
 					return;
 				if (!sameExpected(previous.expected, expected)) return;
 				const result = save();
-				if (result?.status === "saved" || result?.status === "unchanged")
-					write({ ...atRevision(finish(previous, call), result), authored: undefined });
+				if (result?.status === "saved" || result?.status === "unchanged") {
+					const next = { ...atRevision(finish(previous, call), result), authored: undefined };
+					if (edit.local) {
+						// The catalog is durable even if the sealed acknowledgment fails. Keep
+						// the latch for repair and let the caller mirror only the first commit.
+						if (!markedId || !SESSION.test(markedId)) return;
+						next.proofs = [...(previous.proofs ?? []), markedId];
+						try {
+							return {
+								...result,
+								acknowledged:
+									next.proofs.length <= MAX_IN_FLIGHT && write(withoutCredit(next)) === true,
+							};
+						} catch {
+							return { ...result, acknowledged: false };
+						}
+					}
+					write(next);
+				} else if (result?.status === "reverted" && edit.local) write(conflict(previous, call));
 				else if (result?.status === "limit" && result.settled) write(finish(previous, call));
 				return result;
 			});

@@ -368,6 +368,24 @@ function draftContext(scopeDigest, { binding, group, ref, expiresAt }) {
 	);
 }
 
+/** Open only the addressed session envelope. Its locator still needs a live scope match. */
+export function handoffDraftLocator(installation, envelope, home) {
+	if (
+		!token(envelope?.scope, DIGEST) ||
+		!Number.isSafeInteger(envelope.expiresAt) ||
+		envelope.expiresAt <= Date.now()
+	)
+		return;
+	const paths = installationPaths(installation, home);
+	const plaintext = openPayload(
+		readKey(paths),
+		draftContext(envelope.scope, envelope),
+		envelope.sealed,
+	);
+	const { locator } = JSON.parse(plaintext);
+	if (locator) return locator;
+}
+
 /** Drafts use the same installation key with a distinct, expiring scope. */
 export function handoffDraftCipher(scope, { home = homedir(), create = false } = {}) {
 	try {
@@ -715,12 +733,12 @@ export function committedHandoffEdit(
 	id,
 	sessionRef,
 	turnRef,
-	{ home = homedir(), grantRef } = {},
+	{ home = homedir(), grantRef, outstanding } = {},
 ) {
 	if (!token(id, DIGEST)) return;
-	try {
-		const paths = storePaths(scope, home);
-		for (const task of scopedTasks(readCatalog(paths), paths)) {
+	const lookup = (paths, catalog) => {
+		const tasks = scopedTasks(catalog, paths);
+		for (const task of tasks) {
 			const committed = editReceipt(task, id);
 			if (
 				!active(task) ||
@@ -736,6 +754,27 @@ export function committedHandoffEdit(
 			if (writer.ref === committed.writerRef && writer.sessionRef === sessionRef)
 				return { ...receipt("unchanged", task), committedPin: committed.pin };
 		}
+		if (
+			outstanding &&
+			!tasks.some((task) => editReceipt(task, id)) &&
+			catalog.reservations?.some(
+				(row) =>
+					row.scope === paths.scopeDigest &&
+					row.id === id &&
+					row.expiresAt > Date.now() &&
+					row.sessionRef === sessionRef &&
+					row.turnRef === turnRef &&
+					row.grantRef === grantRef &&
+					row.writerRef === outstanding.writerRef &&
+					row.patchDigest === outstanding.patchDigest,
+			)
+		)
+			return { status: outstanding.reverted() ? "reverted" : "outstanding" };
+	};
+	try {
+		if (outstanding) return updateStore(scope, home, lookup);
+		const paths = storePaths(scope, home);
+		return lookup(paths, readCatalog(paths));
 	} catch {
 		// An unavailable receipt cannot acknowledge a save.
 	}
@@ -886,11 +925,19 @@ export function initializeHandoffDraft(scope, authority, install, { home = homed
 	});
 }
 
+// Run the same destination and displaced-session fences as reader recovery, inside
+// the reservation transaction. A managed assignment must re-enter native routing.
+function editGuard(paths, catalog, guard) {
+	if (!guard) return;
+	if (!unmanagedLedger(paths, guard, catalog) || !guard.unrouted()) return { status: "managed" };
+	if (!guard.current()) return { status: "stale" };
+}
+
 /** Serialize native edit admission with both checkpoint updates and writer transfer. */
 export function reserveHandoffEdit(
 	scope,
 	{ id, origin, sessionRef, turnRef, expected, client, grantRef, expiresAt, patchDigest },
-	{ home = homedir() } = {},
+	{ home = homedir(), guard } = {},
 ) {
 	if (
 		![id, origin, sessionRef, turnRef].every((value) => token(value, DIGEST)) ||
@@ -898,6 +945,16 @@ export function reserveHandoffEdit(
 	)
 		return { status: "invalidated" };
 	return updateStore(scope, home, (paths, catalog) => {
+		const blocked = editGuard(paths, catalog, guard);
+		if (blocked) return blocked;
+		if (
+			guard &&
+			(origin !== guard.origin ||
+				sessionRef !== guard.sessionRef ||
+				client !== guard.client ||
+				expected)
+		)
+			return { status: "stale" };
 		if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()))
 			return { status: "stale" };
 		if (!prepareAdmission(paths, catalog)) return { status: "limit" };
@@ -937,6 +994,7 @@ export function reserveHandoffEdit(
 			return { status: same ? "admitted" : "stale" };
 		}
 		if (rows.length >= MAX_PENDING_EDITS) return { status: "limit" };
+		if (guard?.install && !guard.install()) return { status: "limit" };
 		// A no-op settlement can erase all evidence of admission during review.
 		// projected() returns copies. Record activity on the actual task or,
 		// for an ambiguous first edit, the one affected scope.
@@ -971,9 +1029,11 @@ export function reserveHandoffEdit(
 export function settleHandoffEdit(
 	scope,
 	{ id, sessionRef, turnRef, grantRef, writerRef, patchDigest },
-	{ home = homedir() } = {},
+	{ home = homedir(), guard } = {},
 ) {
 	return updateStore(scope, home, (paths, catalog) => {
+		const blocked = editGuard(paths, catalog, guard);
+		if (blocked) return blocked;
 		const row = catalog.reservations?.find(
 			(row) => row.scope === paths.scopeDigest && row.id === id,
 		);
@@ -985,6 +1045,15 @@ export function settleHandoffEdit(
 			row.grantRef !== grantRef ||
 			row.patchDigest !== patchDigest ||
 			row.writerRef !== writerRef
+		)
+			return { status: "stale" };
+		if (
+			guard &&
+			(!draftAuthority(projected(catalog, paths), catalog, paths, row) ||
+				row.origin !== guard.origin ||
+				row.client !== guard.client ||
+				row.taskId ||
+				row.writerRef)
 		)
 			return { status: "stale" };
 		catalog.reservations = catalog.reservations.filter((item) => item !== row);
@@ -2773,8 +2842,7 @@ export function nativeManagerLaunch(installation, { home, destination, client, s
 	}
 }
 
-function readManagerLedger(paths) {
-	const { manager } = readCatalog(paths);
+function readManagerLedger(paths, { manager } = readCatalog(paths)) {
 	if (manager === undefined) return;
 	return JSON.parse(openPayload(readKey(paths), managerContext(paths), manager));
 }
@@ -2787,8 +2855,12 @@ export function unmanagedHandoffReader(installation, { home, destination, sessio
 	} catch (error) {
 		return error.code === "ENOENT";
 	}
+	return unmanagedLedger(paths, { destination, sessionRef });
+}
+
+function unmanagedLedger(paths, { destination, sessionRef }, catalog) {
 	try {
-		const ledger = readManagerLedger(paths);
+		const ledger = readManagerLedger(paths, catalog);
 		if (ledger === undefined) return true;
 		return ledger.runs.every((run) =>
 			run.assignments.every(

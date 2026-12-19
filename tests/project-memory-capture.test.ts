@@ -11,8 +11,15 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as capture from "../project-memory/capture.mjs";
 import * as turn from "../project-memory/execute-turn.mjs";
-import { memoryCue, refreshAnchoredMemory } from "../project-memory/graph-cues.mjs";
-import { requestMemory } from "../project-memory/memory-api.mjs";
+import {
+	memoryCue,
+	memoryLockGeneration,
+	primeAnchoredMemory,
+	recordMemoryLock,
+	refreshAnchoredMemory,
+	retrievalLocked,
+} from "../project-memory/graph-cues.mjs";
+import { PilotError, requestMemory } from "../project-memory/memory-api.mjs";
 import * as preferences from "../project-memory/preferences.mjs";
 import { captureGuard, checkoutMemoryHint } from "../project-memory/user-target.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
@@ -32,7 +39,7 @@ const undo = (request: ReturnType<typeof vi.fn>) => capture.undoLastCapture({ re
 const captureOff = () => preferences.setMemoryCapture(false, home);
 const memorySession = "8b24e18d-4541-4da3-941e-ce145b7cb53e";
 let credentials: ReturnType<typeof signIn>;
-const binding = { client: "codex", sessionRef: "a".repeat(64) };
+const binding = { client: "codex", sessionRef: "a".repeat(64) } as const;
 let home: string;
 let root: string;
 let directory: string;
@@ -306,6 +313,107 @@ type QueueState = "single" | "pair" | "partial";
 const refs = [{ path: "src/math.js" }];
 const target = (memorySession: string) => ({ root, repo, client: "codex", binding, memorySession });
 const summary = "Fixture summary.";
+
+it.each([
+	false,
+	true,
+])("a delayed fetch cannot overwrite recovery (sign-in changed: %s)", async (change) => {
+	const stateDirectory = join(home, ".pharaoh/project-memory-client");
+	const now = Date.now();
+	const session = change ? randomUUID() : memorySession;
+	const launch = vi.fn();
+	const options = { binding: session, stateDirectory, launch, now };
+	const records = [{ ...recordA, summary, paths: ["src/math.js"], kind: "decision" }];
+	const fetchList = (request: () => Promise<unknown>, binding = session) =>
+		refreshAnchoredMemory(repo, { directory: stateDirectory, binding, now, request });
+	const refresh = () => fetchList(async () => ({ records }));
+	const cue = (session_id: string = randomUUID()) =>
+		memoryCue(
+			{ ...edit("src/math.js"), session_id },
+			{ ...options, client: "claude-code", target: { repo, root } },
+		);
+	const owner = { directory: stateDirectory, repo, session };
+	const lock = () => recordMemoryLock(new PilotError("Fixture", true, 403), owner);
+	const generation = () => memoryLockGeneration(stateDirectory, repo, session);
+	const files = () =>
+		fs.readdirSync(stateDirectory).filter((n) => n.startsWith("anchored-memory-"));
+	primeAnchoredMemory(repo, { ...options, binding: memorySession });
+	const [listName] = files();
+	const delayed = fetchList(async () => {
+		if (change) primeAnchoredMemory(repo, options);
+		else lock();
+		await refresh();
+		expect(cue(recordA.id)).toBeDefined();
+		return { records: [] };
+	}, memorySession);
+	await delayed;
+	expect(cue(recordA.id)).toBeUndefined();
+	expect(cue()).toBeDefined();
+	expect(launch).toHaveBeenCalledTimes(change ? 2 : 1);
+	const list = join(stateDirectory, listName);
+	const before = fs.readFileSync(list);
+	signIn(session);
+	const fetcher = vi.fn(async () =>
+		Response.json({ error: "locked", message: "Fixture" }, { status: 403 }),
+	);
+	const send = (op: string) =>
+		requestMemory(op, { repo }, { home, binding, credentials, guard: () => {}, fetcher });
+	for (const status of [401, 403, 404, 429, 503]) {
+		fetcher.mockResolvedValueOnce(Response.json({ error: "locked" }, { status }));
+		await expect(send("recall")).rejects.toThrow();
+	}
+	fetcher.mockRejectedValueOnce(new Error("timeout"));
+	await expect(send("expand")).rejects.toThrow();
+	await expect(send("capture")).rejects.toThrow();
+	expect(cue(recordA.id)).toBeUndefined();
+	expect(retrievalLocked(repo, options)).toBe(false);
+	const prior = generation();
+	await expect(send("recall")).rejects.toMatchObject({ status: 403 });
+	expect(generation()).not.toBe(prior);
+	expect(memoryLockGeneration(stateDirectory, "fictional/other", session)).toBeNull();
+	if (change) expect(memoryLockGeneration(stateDirectory, repo, memorySession)).toBeNull();
+	expect(fs.readFileSync(list)).toEqual(before);
+	expect(cue()).toBeUndefined();
+	expect(retrievalLocked(repo, options)).toBe(true);
+	// The same refusal crosses the REST and injected refresh handlers.
+	const refusal = await send("anchored").catch((error) => error);
+	expect(refusal).toMatchObject({ status: 403 });
+	const recorded = generation();
+	await fetchList(() => Promise.reject(refusal));
+	expect(generation()).toBe(recorded);
+	const [markerName] = files().filter((n) => n !== listName);
+	const marker = join(stateDirectory, markerName);
+	fs.writeFileSync(marker, "invalid");
+	fs.chmodSync(marker, 0o400);
+	await refresh();
+	expect(generation()).toBeUndefined();
+	fs.chmodSync(marker, 0o600);
+	await fetchList(async () => {
+		lock();
+		return { records: [] };
+	});
+	expect(retrievalLocked(repo, options)).toBe(true);
+	const held = `${list}.lock`;
+	fs.mkdirSync(held);
+	fs.writeFileSync(join(held, "held"), "fixture");
+	const pending = refresh();
+	await new Promise((resolve) => setTimeout(resolve, 40));
+	if (change) lock();
+	fs.rmSync(held, { recursive: true });
+	await pending;
+	expect(Boolean(cue())).toBe(!change);
+	lock();
+	primeAnchoredMemory(repo, { ...options, now: now + 299999 });
+	expect(launch).toHaveBeenCalledTimes(change ? 2 : 1);
+	for (let i = 0; i < 2; i++) primeAnchoredMemory(repo, { ...options, now: now + 300000 });
+	expect(launch).toHaveBeenCalledTimes(change ? 3 : 2);
+	await fetchList(async () => Promise.reject(new Error("offline")));
+	expect(retrievalLocked(repo, options)).toBe(true);
+	recordMemoryLock(new PilotError("Fixture", true, 403), { ...owner, session: randomUUID() });
+	expect(files()).toHaveLength(3);
+	preferences.resetHookPreferences(false, home);
+	expect(files()).toEqual([]);
+});
 
 function queued(state: QueueState = "single", createdAt = Date.now(), session = memorySession) {
 	const record = (kind: string) => ({ operationId: randomUUID(), kind, summary, refs });

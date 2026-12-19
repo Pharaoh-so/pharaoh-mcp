@@ -99,6 +99,10 @@ interface NativeTurn extends NativeCheckout {
 	automaticPrompt?: string;
 	directPrompt?: boolean;
 	automaticEdit?: boolean;
+	globalGrant?(): string | undefined;
+	rawGlobal?(): boolean;
+	completeEdit?(): string | undefined;
+	validEditResponse?(): boolean;
 	managedEdit?(admitted: boolean): void;
 	quota?: boolean;
 	editFingerprints?(successful: boolean): Fingerprints;
