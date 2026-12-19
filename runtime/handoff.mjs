@@ -48,6 +48,7 @@ import { readHookPreferences } from "../project-memory/preferences.mjs";
 import {
 	discardHandoffCheckoutDrafts,
 	isHandoffContinuation,
+	pendingHandoffLocator,
 	pendingHandoffTurn,
 	screenHandoffPrompt,
 	withLegacyHandoffDraft,
@@ -955,6 +956,157 @@ export async function runHandoff(input, options) {
 			return respond({ status: "consent_required", message: SETUP });
 		const signal = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
 		const background = request === undefined;
+		const turnRef = digest([binding.sessionRef, options.turnRef]);
+		const grantRef = digest([epoch, turnRef]);
+		const draftOrigin = digest([
+			client,
+			binding.sessionRef,
+			options.nativeTurn,
+			"automatic-checkpoint",
+		]);
+		const nativeCall = automaticEdit && nativeIdentifier(input.tool_use_id);
+		const failedPost =
+			input.hook_event_name === "PostToolUseFailure" ||
+			input.tool_response?.success === false ||
+			input.tool_response?.is_error === true ||
+			input.tool_response?.isError === true;
+		const eligibleGlobal = () => scope?.kind === "global" && options.rawGlobal?.() === true;
+		const inputRef = nativeCall && eligibleGlobal() && options.completeEdit?.();
+		const originalGrant =
+			scope?.kind === "global" &&
+			(nativeCall || quota || (!request && screened?.task && eligibleGlobal())) &&
+			options.globalGrant?.();
+		const draftOptions = {
+			home,
+			sessionRef: binding.sessionRef,
+			epoch,
+			nativeTurn: options.turnRef,
+			expiresAt,
+			checkSource: Boolean(nativeCall || quota),
+		};
+		// A commit on this branch does not end a prompt. Keep the turn readable for
+		// ordinary admission, and bind local comparisons to their exact HEAD separately.
+		const sourceFor = (at) =>
+			originalGrant && at?.branch && FULL_HEAD.test(at.head)
+				? digest([originalGrant, at.branch, at.worktreeId])
+				: undefined;
+		const liveGrant = (at) => {
+			if (!originalGrant || options.globalGrant() !== originalGrant) return false;
+			const now = analysis.readHandoffCheckout(checkout, analyzer, signal);
+			return (
+				now?.worktreeId === checkout.worktreeId && now.branch === at.branch && now.head === at.head
+			);
+		};
+		const editId = (origin, call) => digest([binding.sessionRef, turnRef, origin, call]);
+		const reserve = (pending, taskScope, before, guard) =>
+			pending.observe(
+				nativeCall,
+				before,
+				{ tool: input.tool_name, patchDigest, input: inputRef, local: guard ? true : undefined },
+				({ origin, expected, expiresAt }, install) =>
+					reserveHandoffEdit(
+						taskScope,
+						{
+							id: editId(origin, nativeCall),
+							patchDigest,
+							expiresAt,
+							origin,
+							expected,
+							turnRef,
+							sessionRef: binding.sessionRef,
+							client,
+							grantRef,
+						},
+						{ home, guard: guard && { ...guard, install } },
+					),
+			);
+		const settle = (taskScope, id, receipt, guard) =>
+			settleHandoffEdit(
+				taskScope,
+				{
+					id,
+					patchDigest,
+					grantRef,
+					sessionRef: binding.sessionRef,
+					turnRef,
+					writerRef: receipt.expected?.writerRef,
+				},
+				{ home, guard },
+			);
+		const guardFor = (at, valid, match) => ({
+			...routeOptions,
+			origin: draftOrigin,
+			unrouted: () => noManagerLocator(home, checkout.root),
+			current: () => eligibleGlobal() && valid() && liveGrant(at) && match(),
+		});
+
+		// Only a local reservation or an exact unchanged pair can finish here.
+		// A changed Post always enters the normal two independent checks below.
+		const probe = () => {
+			if (
+				options.skipProbe ||
+				!originalGrant ||
+				!inputRef ||
+				!activeChoice(saved) ||
+				(!beforeEdit && (failedPost || !eligibleCheckpoint || !input.tool_response))
+			)
+				return;
+			const locator = pendingHandoffLocator(home, localInstallation, binding.sessionRef, epoch);
+			if (!locator || consentOwner(locator) !== saved.owner) return;
+			const at = analysis.readHandoffCheckout(checkout, analyzer, signal);
+			const source = sourceFor(at);
+			if (!source) return;
+			const taskScope = scopeFor(locator, localInstallation, checkout, at.branch);
+			const valid = () =>
+				!signal.aborted &&
+				current() &&
+				allowed() &&
+				choice.read()?.status === saved.status &&
+				enabled(choice, saved.owner, saved.generation);
+			const pending = pendingHandoffTurn({
+				...draftOptions,
+				scope: taskScope,
+				source,
+				head: at.head,
+				current: valid,
+				consentGeneration: saved.generation,
+			});
+			return choice.update(() => {
+				const draft = pending.read();
+				if (
+					!draft?.locator ||
+					draft.creditHead !== at.head ||
+					draft.origin !== draftOrigin ||
+					draft.source !== source ||
+					draft.expected
+				)
+					return;
+				const files = editFingerprints(!beforeEdit);
+				if (!files?.length) return;
+				const guard = guardFor(
+					at,
+					valid,
+					() => quoted(files) === quoted(editFingerprints(!beforeEdit)),
+				);
+				if (beforeEdit) return reserve(pending, taskScope, files, guard);
+				return pending.settle(nativeCall, inputRef, undefined, (receipt) => {
+					if (
+						receipt.local &&
+						receipt.tool === input.tool_name &&
+						receipt.patchDigest === patchDigest &&
+						quoted(files) === quoted(receipt.before)
+					)
+						return settle(taskScope, editId(draft.origin, nativeCall), receipt, guard);
+				});
+			});
+		};
+		const probed = probe();
+		if (probed === true) return;
+		if (probed?.status === "managed") {
+			if (beforeEdit && hasNativeManagerSession(lookup, routeOptions)) options.managedEdit?.(false);
+			return runHandoff(input, { ...options, skipProbe: true });
+		}
+
 		// A private locator can point to another installation. Only a matching
 		// assignment in its encrypted ledger can use reserved request capacity.
 		const lookupLaunch = () =>
@@ -1186,7 +1338,7 @@ export async function runHandoff(input, options) {
 			!nativeManagerRoute({ ...taskScope, localInstallation: lookup }, routeOptions)
 		)
 			return unavailable();
-		const turnRef = digest([binding.sessionRef, options.turnRef]);
+
 		const matchesCheckout = (identity, expectedHead) =>
 			identity?.worktreeId === checkout.worktreeId &&
 			identity.branch === live.branch &&
@@ -1521,8 +1673,12 @@ export async function runHandoff(input, options) {
 				undefined
 			);
 		}
+		let mirrorGuard;
 		const canSend = () =>
-			stillEnabled() && sameCheckout() && sessionLocalSensitivity(binding, { home }) !== "unknown";
+			(!mirrorGuard || mirrorGuard()) &&
+			stillEnabled() &&
+			sameCheckout() &&
+			sessionLocalSensitivity(binding, { home }) !== "unknown";
 		const metadataOptions = (optional = false) => ({
 			server: configuredServer,
 			home,
@@ -1668,25 +1824,17 @@ export async function runHandoff(input, options) {
 				cardCursor,
 			});
 		const admissionCursor = () => (client === "claude-code" ? readTranscript().cursor : undefined);
-		const pendingTurn = () =>
+		const source = sourceFor(live);
+		const pendingTurn = (startSource = source) =>
 			pendingHandoffTurn({
-				home,
+				...draftOptions,
 				scope: taskScope,
-				sessionRef: binding.sessionRef,
-				epoch,
-				nativeTurn: options.turnRef,
-				expiresAt,
+				source: startSource,
+				head: live.head,
 				consentGeneration: record.generation,
 				current: stillEnabled,
 			});
-		const grantRef = digest([epoch, turnRef]);
 		let assignedObjective = false;
-		const draftOrigin = digest([
-			client,
-			binding.sessionRef,
-			options.nativeTurn,
-			"automatic-checkpoint",
-		]);
 		const startDraft = (authored, expected) => {
 			const origin = draftOrigin;
 			const authority = {
@@ -1701,7 +1849,7 @@ export async function runHandoff(input, options) {
 			return (
 				stillEnabled() &&
 				sameCheckout() &&
-				pendingTurn().start(authored, expected, origin, (install) => {
+				pendingTurn(active ? null : source).start(authored, expected, origin, (install) => {
 					const result = initializeHandoffDraft(taskScope, authority, install, { home });
 					assignedObjective = result?.status === "assigned";
 					return result?.status === "busy" ? null : result === true;
@@ -2173,7 +2321,7 @@ export async function runHandoff(input, options) {
 			}
 			return;
 		}
-		const nativeCall = automaticEdit && nativeIdentifier(input.tool_use_id);
+
 		const pending = nativeCall || quota ? pendingTurn() : undefined;
 		let pendingEdit = pending?.read();
 		const editFailure = input.hook_event_name === "PostToolUseFailure";
@@ -2205,6 +2353,36 @@ export async function runHandoff(input, options) {
 		const verified = quota
 			? (pendingEdit?.edits.filter((entry) => entry.after && !entry.conflicted) ?? [])
 			: [];
+		const liveSource = () =>
+			stillEnabled() && choice.read()?.status === record.status && liveGrant(live);
+		const deliverPin = (pin) => {
+			const deliver = () =>
+				eligibleGlobal() && liveSource() ? quoted({ status: "saved", pin }) : undefined;
+			return options.deferResume ? deliver : deliver();
+		};
+		const markedQuotaId = (raw) =>
+			"q" +
+			digest(["handoff-quota-v1", raw, source, taskScope, binding.sessionRef, turnRef]).slice(1);
+		const committedQuota = (id) => {
+			if (typeof id !== "string" || !stillEnabled() || !sameCheckout()) return false;
+			let raw = id;
+			if (id.startsWith("q")) {
+				if (!/^q[a-f0-9]{63}$/.test(id) || !eligibleGlobal() || !source || !liveSource())
+					return false;
+				const latest = pending.read();
+				const matches =
+					latest?.source === source &&
+					latest.proofs?.filter((proof) => markedQuotaId(proof) === id);
+				if (matches?.length !== 1) return false;
+				raw = matches[0];
+			}
+			return (
+				/^[a-f0-9]{64}$/.test(raw) &&
+				Boolean(
+					committedHandoffEdit(taskScope, raw, binding.sessionRef, turnRef, { home, grantRef }),
+				)
+			);
+		};
 		const runQuota = async (receiptId, checkpoint) => {
 			const { advanceClaudeQuota } = await import("./handoff-quota.mjs");
 			return advanceClaudeQuota(input, {
@@ -2213,10 +2391,7 @@ export async function runHandoff(input, options) {
 				scopeRef: digest(["claude-quota", taskScope]),
 				receiptId,
 				checkpoint,
-				committed: (id) =>
-					stillEnabled() &&
-					sameCheckout() &&
-					committedHandoffEdit(taskScope, id, binding.sessionRef, turnRef, { home, grantRef }),
+				committed: committedQuota,
 			});
 		};
 		if (quota && verified.length !== 1) {
@@ -2226,36 +2401,18 @@ export async function runHandoff(input, options) {
 		const call = quota ? verified[0].call : nativeCall;
 		const checkpointEvent = quota ? "PostToolUse" : input.hook_event_name;
 
-		const receiptId = call && digest([binding.sessionRef, turnRef, pendingEdit?.origin, call]);
+		const receiptId = call && editId(pendingEdit?.origin, call);
+		const selected = pendingEdit?.edits.find((item) => item.call === call);
+		const marked = selected?.local;
+		if (marked && (!eligibleGlobal() || !source || pendingEdit.source !== source)) return;
+		const quotaId = marked ? markedQuotaId(receiptId) : receiptId;
+		if (pendingEdit?.source && !liveSource()) return;
 		if (input.hook_event_name === "PreToolUse") {
 			if (pendingEdit && !pendingEdit.completed.includes(call)) {
 				const before = editFingerprints(false);
 				if (before?.length) {
 					const admission = choice.update(
-						() =>
-							stillEnabled() &&
-							sameCheckout() &&
-							pending.observe(
-								call,
-								before,
-								{ tool: input.tool_name, patchDigest },
-								({ origin, expected }) =>
-									reserveHandoffEdit(
-										taskScope,
-										{
-											id: receiptId,
-											patchDigest,
-											expiresAt: pendingEdit.expiresAt,
-											origin,
-											expected,
-											turnRef,
-											sessionRef: binding.sessionRef,
-											client,
-											grantRef,
-										},
-										{ home },
-									),
-							),
+						() => stillEnabled() && sameCheckout() && reserve(pending, taskScope, before),
 					);
 					if (admission !== true)
 						return quoted({
@@ -2270,6 +2427,7 @@ export async function runHandoff(input, options) {
 		// Rebuild evidence on the successor only if this sealed admission was carried
 		// there by its writer. A different grant, task or generation cannot authorize a retry.
 		const advancedReceipt = (expected) => {
+			if (pendingEdit?.source && !liveSource()) return false;
 			if (quota || !stillEnabled() || performance.now() >= deadline) return false;
 			const latest = pending.read();
 			const edit = latest?.edits.find((item) => item.call === call);
@@ -2288,12 +2446,79 @@ export async function runHandoff(input, options) {
 		let readAfter;
 		let matchedTranscript;
 		if (pendingEdit) {
-			let receipt = pendingEdit.edits.find((edit) => edit.call === call);
+			let receipt = selected;
+			if (
+				receipt?.input &&
+				!quota &&
+				(receipt.input !== inputRef || receipt.tool !== input.tool_name)
+			)
+				return;
 			if (!receipt || receipt.conflicted || (editFailure && receipt.after)) return;
 			const samePatch = receipt.patchDigest === patchDigest;
 			if (!samePatch && receipt.patchDigest !== undefined) return;
 			// The catalog write may have committed just before the draft acknowledgment was lost.
-			if (receipt.after) {
+			if (receipt.after && marked) {
+				// A prior attempt may have died on either side of the catalog commit.
+				// Confirm independently before acknowledging or returning any saved pin.
+				if (
+					!quota &&
+					(failedPost ||
+						!eligibleCheckpoint ||
+						!input.tool_response ||
+						options.validEditResponse?.() === false)
+				)
+					return;
+				const priorCommit = committedHandoffEdit(
+					taskScope,
+					receiptId,
+					binding.sessionRef,
+					turnRef,
+					{ home, grantRef },
+				);
+				if (priorCommit && (!(await confirm(false, live.head)) || !liveSource())) return;
+				const repair = choice.update(
+					() =>
+						liveSource() &&
+						pending.promote(
+							call,
+							receipt.expected,
+							receipt.after,
+							() => {
+								const found = committedHandoffEdit(
+									taskScope,
+									receiptId,
+									binding.sessionRef,
+									turnRef,
+									{
+										home,
+										grantRef,
+										outstanding: {
+											writerRef: receipt.expected?.writerRef,
+											patchDigest,
+											reverted: () => {
+												const disk = quota
+													? pendingFingerprints(receipt.before.map(([path]) => path))
+													: editFingerprints(true);
+												return quoted(disk) === quoted(receipt.before);
+											},
+										},
+									},
+								);
+								if (found?.committedPin && priorCommit?.committedPin !== found.committedPin) return;
+								return found;
+							},
+							receiptId,
+						),
+				);
+				if (repair?.acknowledged) {
+					if (quota) {
+						await runQuota(quotaId, () => false);
+						return;
+					}
+					return deliverPin(repair.committedPin);
+				}
+				if (repair?.status !== "outstanding") return;
+			} else if (receipt.after) {
 				const committed = committedHandoffEdit(taskScope, receiptId, binding.sessionRef, turnRef, {
 					home,
 					grantRef,
@@ -2314,21 +2539,7 @@ export async function runHandoff(input, options) {
 			const consumeReceipt = () => {
 				// Settle the exact admission before removing the draft's evidence. A late
 				// successful callback cannot save against a consumed reservation.
-				if (
-					settleHandoffEdit(
-						taskScope,
-						{
-							id: receiptId,
-							patchDigest,
-							grantRef,
-							sessionRef: binding.sessionRef,
-							turnRef,
-							writerRef: receipt.expected?.writerRef,
-						},
-						{ home },
-					).status === "settled"
-				)
-					pending.stale(call);
+				if (settle(taskScope, receiptId, receipt).status === "settled") pending.stale(call);
 			};
 			if (
 				!quota &&
@@ -2395,6 +2606,28 @@ export async function runHandoff(input, options) {
 			}
 			changes = observedChanges(before, after);
 			if (!changes.length) {
+				if (marked && receipt.after) {
+					return;
+				}
+				if (
+					receipt.input &&
+					receipt.head === live.head &&
+					!receipt.local &&
+					!expected &&
+					!receipt.after &&
+					source &&
+					pendingEdit.origin === draftOrigin
+				) {
+					const { actor, tenantId, installationId, githubRepoId, repoAccessEpoch } = authority;
+					const locator = { actor, tenantId, installationId, githubRepoId, repoAccessEpoch };
+					const guard = guardFor(live, stillEnabled, () => quoted(readAfter()) === quoted(before));
+					choice.update(() =>
+						pending.settle(call, inputRef, locator, (item) =>
+							settle(taskScope, receiptId, item, guard),
+						),
+					);
+					return;
+				}
 				consumeReceipt();
 				return;
 			}
@@ -2475,7 +2708,7 @@ export async function runHandoff(input, options) {
 			)
 				return;
 			if (
-				!(await confirm(false, imported ? live.head : undefined)) ||
+				!(await confirm(false, imported || marked ? live.head : undefined)) ||
 				Date.now() >= quotaExpiresAt ||
 				// A background save returns at most an opaque pin. Only conversations
 				// receiving private evidence must stay local for subsequent memory calls.
@@ -2551,6 +2784,18 @@ export async function runHandoff(input, options) {
 					},
 					{ home },
 				);
+				// An idempotent store return can also describe an origin replay. Only the
+				// exact receipt can remove a local latch or leave a quota proof.
+				if (marked && result.status === "unchanged") {
+					const committed = committedHandoffEdit(
+						taskScope,
+						receiptId,
+						binding.sessionRef,
+						turnRef,
+						{ home, grantRef },
+					);
+					if (!committed || committed.committedPin !== result.pin) return { status: "stale" };
+				}
 				// A matched, verified edit that hit storage limits is settled, but never saved.
 				// Keep its grant available for a new edit without carrying this admission forward.
 				if (
@@ -2578,19 +2823,30 @@ export async function runHandoff(input, options) {
 					Date.now() < quotaExpiresAt &&
 					stillEnabled() &&
 					sameCheckout(imported ? live.head : undefined) &&
-					(draft ? pending.promote(call, draft.expected, after, save) : save()),
+					(!pendingEdit?.source || liveSource()) &&
+					(draft
+						? pending.promote(call, draft.expected, after, save, marked ? receiptId : undefined)
+						: save()),
 			);
-			if (savedRevision?.status === "saved") await mirror({ afterConfirmedWrite: true });
+			if (savedRevision?.status === "saved") {
+				if (marked) mirrorGuard = liveSource;
+				await mirror({ afterConfirmedWrite: true });
+			}
 			return savedRevision;
 		};
 		if (quota) {
-			await runQuota(receiptId, async ({ expiresAt }) => {
+			await runQuota(quotaId, async ({ expiresAt }) => {
 				const result = await persist(expiresAt);
+				if (marked) return committedQuota(quotaId);
 				return result?.status === "saved" || result?.status === "unchanged";
 			});
 			return;
 		}
 		const savedRevision = await persist();
+		if (marked && savedRevision?.acknowledged !== undefined) {
+			if (!savedRevision.acknowledged || savedRevision.status !== "saved") return;
+			return deliverPin(savedRevision.pin);
+		}
 		if (
 			!savedRevision &&
 			draft &&

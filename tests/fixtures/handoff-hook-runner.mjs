@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, fork } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import {
+import fs, {
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -13,11 +13,13 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { memoryClientRoot } from "../../project-memory/client-settings.mjs";
+import { handoffDraftCipher, openHandoff } from "../../project-memory/handoff-store.mjs";
 import { conversationMemoryBinding, withLocalStateLock } from "../../project-memory/local.mjs";
 import {
 	requestHandoffAuthority,
@@ -32,24 +34,6 @@ import {
 	runHook,
 	runQuotaCommand,
 } from "../../runtime/local-worktree-hook.mjs";
-
-// Importing the fixture provides the process drivers without reading stdin or starting a hook.
-if (import.meta.main) {
-	if (process.argv[2] === "--hold-window") {
-		// Die in the real critical section. The parent waits for exit before starting the reader.
-		const [, , , home, age] = process.argv;
-		assert(process.send && home && home === process.env.HOME);
-		withLocalStateLock(
-			memoryClientRoot(home),
-			"request-window.json",
-			() => {
-				process.send("locked");
-				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
-			},
-			Date.now() - Number(age),
-		);
-	} else await runHookEvent();
-}
 
 async function runHookEvent() {
 	const { worktreeHookAnalysis } = process.argv[2]
@@ -889,4 +873,380 @@ export async function readPair(fixture, other, overlap) {
 		overlap ? opened(1) : other ? undefined : { when: "response", run: () => first },
 	);
 	return Promise.all([first, second]);
+}
+
+// Made-up global install. The registered launcher invokes a fresh native hook per event.
+const json = (path) => JSON.parse(readFileSync(path, "utf8"));
+const marker = "--pharaoh-local-worktree-v1";
+const text = (n) => "export function target() { return " + n + "; }\n";
+const hash = (value) => createHash("sha256").update(value).digest("hex");
+
+export async function launchEditHook() {
+	const [, launcher, ...args] = process.argv;
+	if (args[0] === "hook") assert.deepEqual(args.splice(0, 2), ["hook", "local-worktree"]);
+	const [client, ...argv] = args;
+	assert.deepEqual(argv, [marker]);
+	const home = process.env.HOME;
+	const { host, proxyRoot, plan, sync, deny, revoke, loseAck } = json(join(home, "made-up.json"));
+	const { worktreeHookAnalysis: analysis } = await import(pathToFileURL(host));
+	const analyzer = analysis.installedLocalAnalyzer(proxyRoot);
+	assert(analyzer);
+	globalThis[Symbol.for("pharaoh.launcher")] = { path: launcher };
+	if (loseAck) {
+		const rename = fs.renameSync;
+		// Simulate a failing atomic replacement only after the catalog has committed.
+		fs.renameSync = (from, to) => {
+			if (to.includes("handoff-turn-v2-")) {
+				const directory = join(memoryClientRoot(home), "handoff-v1");
+				if (
+					readdirSync(directory).some(
+						(name) => name.endsWith(".json") && json(join(directory, name)).tasks.length,
+					)
+				)
+					throw Error("Made-up interrupted acknowledgment");
+			}
+			return rename(from, to);
+		};
+		syncBuiltinESMExports();
+	}
+	const traffic = [];
+	const fetcher = async (url, request) => {
+		const op = new URL(url).pathname.split("/").pop();
+		assert(["authority", "count", "mirror"].includes(op));
+		const sent = JSON.parse(request.body);
+		assert.equal(sent.repo, "example/handoff-fixture");
+		const denied = op === "authority" && traffic.length + 1 === deny;
+		if (op === "mirror" && revoke) {
+			const directory = memoryClientRoot(home);
+			const path = fieldFile(directory, "handoff-choice-");
+			const before = json(path);
+			writeFileSync(path, JSON.stringify({ status: "off" }));
+			if (revoke === "cycle")
+				writeFileSync(path, JSON.stringify({ ...before, generation: crypto.randomUUID() }));
+		}
+		const data = denied
+			? { error: "access_revoked" }
+			: op === "authority"
+				? {
+						...authority,
+						canOpen: plan !== "free",
+					}
+				: op === "mirror"
+					? { status: "mirrored" }
+					: { count: sent.localTaskIds.length, overlap: sent.localTaskIds.length };
+		const body = JSON.stringify(data);
+		traffic.push({ op, sent: Buffer.byteLength(request.body), received: Buffer.byteLength(body) });
+		return new Response(body, { status: denied ? 404 : 200 });
+	};
+	const metered = (fn) => (repo, scope, data, credentials, options) =>
+		fn(repo, scope, data, credentials, { ...options, fetcher });
+	const result = await runHook(
+		client,
+		async () => ({
+			...analysis,
+			installedLocalAnalyzer: () => analyzer,
+			handoffMirror: sync ? metered(requestHandoffMirror) : undefined,
+			handoffCount: sync ? metered(requestHandoffCount) : undefined,
+		}),
+		{
+			home,
+			env: {},
+			argv: [client, ...argv],
+			handoffFetch: fetcher,
+			readInput: async () => json(0),
+		},
+	);
+	const output = result?.hookSpecificOutput;
+	const context = output?.additionalContext ?? "";
+	process.stdout.write(
+		JSON.stringify({
+			traffic,
+			reply: context.startsWith("{") ? JSON.parse(context) : {},
+			denied: output?.permissionDecisionReason,
+		}),
+	);
+}
+
+const installationId = (launcher) =>
+	hash(JSON.stringify(["handoff-v1", launcher, "https://mcp.pharaoh.so", { kind: "global" }]));
+
+export function savedTurn(home, localInstallation, checkout) {
+	const scope = {
+		localInstallation,
+		actorId: 42,
+		tenantId: "fixture-tenant",
+		installationId: 3,
+		githubRepoId: 7,
+		repoAccessEpoch: 1,
+		repo: checkout.repoSlug,
+		branch: "main",
+		checkout: checkout.worktreeId,
+	};
+	const root = memoryClientRoot(home);
+	const file = (prefix) => fieldFile(root, "handoff-" + prefix);
+	const draft = file("turn-v2-");
+	const cipher = handoffDraftCipher(scope, { home });
+	assert(cipher);
+	const state = () => {
+		const header = json(draft);
+		return cipher.open(header, header.sealed);
+	};
+	const replace = (fields) => {
+		const header = json(draft);
+		header.sealed = cipher.seal(header, { ...state(), ...fields });
+		writeFileSync(draft, JSON.stringify(header));
+	};
+	return { scope, draft, state, replace, file, ledger: () => json(file("quota-")) };
+}
+
+// Windows handlers use a direct script invocation. Verify the complete registration
+// in each format before running it, including the client and the terminal marker.
+function editArgs(handler, launcher, client) {
+	const direct = [launcher, client, marker];
+	if (handler.args) {
+		assert.equal(client, "claude-code");
+		assert.equal(handler.command, process.execPath);
+		assert.deepEqual(handler.args, direct);
+		return handler.args;
+	}
+	if (handler.commandWindows) {
+		assert.equal(client, "codex");
+		const words = [process.execPath, launcher, client].map(
+			(word) => "'" + word.replaceAll("'", "''") + "'",
+		);
+		assert.equal(handler.commandWindows, "& " + words.join(" ") + " " + marker);
+		return direct;
+	}
+	const words = [process.execPath, launcher, "hook", "local-worktree", client];
+	const command = words.map((word) => "'" + word.replaceAll("'", "'\\''") + "'").join(" ");
+	assert.equal(handler.command, command + " " + marker);
+	return [...words.slice(1), marker];
+}
+
+export function editDriver(config) {
+	writeFileSync(
+		config.launcher,
+		`import {launchEditHook} from "${import.meta.url}";await launchEditHook();`,
+	);
+	const { home, launcher, cwd, client } = config;
+	const events = [];
+	const file = join(cwd, "target.ts");
+	const codex = client === "codex";
+	const send = (hook_event_name, fields = {}, options = {}, reader = false) => {
+		const name = reader ? (codex ? "claude-code" : "codex") : client;
+		const path =
+			name === "codex"
+				? join(home, ".codex", "hooks.json")
+				: join(home, ".claude", "settings.json");
+		const input = {
+			cwd,
+			session_id: reader ? "made-up-reader" : "made-up-writer",
+			[name === "codex" ? "turn_id" : "prompt_id"]: "fixture-turn",
+			hook_event_name,
+			...fields,
+		};
+		const registered = json(path).hooks[hook_event_name].find(
+			(group) => !group.matcher || new RegExp(group.matcher).test(input.tool_name),
+		);
+		const handler = registered.hooks.find((hook) => JSON.stringify(hook).includes(marker));
+		assert(handler);
+		const registeredArgs = editArgs(handler, launcher, name);
+		// Exercise both Windows argv forms on POSIX too, keeping the installed
+		// registration intact for the runtime's independent check.
+		let args = registeredArgs;
+		if (config.windowsArgs) {
+			const direct =
+				name === "claude-code"
+					? { command: process.execPath, args: [launcher, name, marker] }
+					: { commandWindows: `& '${process.execPath}' '${launcher}' 'codex' ${marker}` };
+			args = editArgs(direct, launcher, name);
+		}
+		writeFileSync(join(home, "made-up.json"), JSON.stringify({ ...config, ...options }));
+		const start = performance.now();
+		const result = JSON.parse(
+			execFileSync(process.execPath, args, {
+				cwd,
+				input: JSON.stringify(input),
+				encoding: "utf8",
+				timeout: 20000,
+				env: {
+					HOME: home,
+					PATH: process.env.PATH,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+				},
+			}),
+		);
+		assert(!result.denied);
+		events.push({
+			hook_event_name,
+			reader,
+			call: input.tool_use_id,
+			ms: Math.round(performance.now() - start),
+			traffic: result.traffic,
+			status: result.reply.status,
+		});
+		return result.reply;
+	};
+	const prompt = () =>
+		send("UserPromptSubmit", { prompt: "Fix the target function's return value." });
+	const edit = (n, replacement = n) => ({
+		tool_use_id: "made-up-" + n,
+		...(codex
+			? {
+					tool_name: "apply_patch",
+					tool_input: {
+						command:
+							"*** Begin Patch\n*** Update File: target.ts\n@@\n-" +
+							text(1) +
+							"+" +
+							text(replacement) +
+							"*** End Patch",
+					},
+				}
+			: {
+					tool_name: "Edit",
+					tool_input: {
+						file_path: file,
+						old_string: "return 1",
+						new_string: "return " + replacement,
+					},
+				}),
+	});
+	const pre = (n, options) => send("PreToolUse", edit(n), options);
+	const success = codex ? "Success. Updated the following files:\nM target.ts" : { filePath: file };
+	const post = (n, options) => send("PostToolUse", { ...edit(n), tool_response: success }, options);
+	const directory = join(memoryClientRoot(home), "handoff-v1");
+	const installation = installationId(launcher);
+	const catalog = () => json(join(directory, installation + ".json"));
+	const qualify = (count = 2) => {
+		prompt();
+		writeFileSync(
+			join(directory, "f".repeat(64) + ".json"),
+			JSON.stringify({ version: 1, sequence: 0, tasks: [] }),
+			{ mode: 0o600 },
+		);
+		for (let n = 1; n <= count; n++) {
+			pre(n);
+			assert(!post(n).pin);
+		}
+		assert.equal(catalog().tasks.length, 0);
+	};
+	return {
+		send,
+		events,
+		prompt,
+		edit,
+		pre,
+		post,
+		success,
+		qualify,
+		catalog,
+		write: (n) => writeFileSync(file, text(n)),
+	};
+}
+
+export async function commitDuringTurn(config, pairs) {
+	const { cwd, home } = config;
+	const { qualify, pre, post, write, events, catalog } = editDriver({
+		...config,
+		plan: "trial",
+		sync: false,
+		windowsArgs: pairs === 2,
+	});
+	qualify(pairs);
+	const git = (...args) =>
+		execFileSync("git", args, { cwd, encoding: "utf8", env: environment(home) }).trim();
+	git("commit", "--allow-empty", "-qm", "Advance the made-up branch");
+	const head = git("rev-parse", "HEAD");
+	assert.notEqual(head, config.headA);
+	if (pairs) {
+		// Previous proofs cannot fund a shortcut on another commit.
+		for (const n of [3, 4]) {
+			pre(n);
+			assert.equal(events.at(-1).traffic.length, 1);
+			assert(!post(n).pin);
+			assert.equal(events.at(-1).traffic.length, 1);
+		}
+	}
+	pre(5);
+	assert.equal(events.at(-1).traffic.length, pairs ? 0 : 1);
+	write(5);
+	const reply = post(5);
+	assert.equal(reply.status, "saved");
+	assert.equal(events.at(-1).traffic.length, 2);
+	assert.equal(catalog().tasks[0].revisions.length, 1);
+	const { worktreeHookAnalysis: analysis } = await import(pathToFileURL(config.host));
+	const analyzer = analysis.installedLocalAnalyzer(config.proxyRoot);
+	const { checkout } = analysis.resolveLocalCheckout(cwd, analyzer.reader);
+	const { scope } = savedTurn(home, installationId(config.launcher), checkout);
+	const saved = openHandoff(scope, { home, pin: reply.pin });
+	assert.equal(saved.checkpoint.baseline.head, head);
+	return saved.pin === reply.pin;
+}
+
+export async function crashAfterPost(config) {
+	const { home, cwd, launcher } = config;
+	const child = fork(new URL(import.meta.url), ["--first-edit", JSON.stringify(config)], {
+		cwd,
+		execArgv: [],
+		env: { HOME: home, PATH: process.env.PATH },
+	});
+	const exit = once(child, "exit");
+	const { reply, events } = await Promise.race([
+		once(child, "message").then(([result]) => result),
+		exit.then(() => {
+			throw Error("Sender exited before Post");
+		}),
+	]);
+	assert(child.kill("SIGKILL"));
+	const [code, signal] = await exit;
+	if (process.platform === "win32" && signal === null) assert.equal(code, 1);
+	else assert.equal(signal, "SIGKILL");
+	const reader = editDriver(config);
+	const catalog = reader.catalog();
+	const { worktreeHookAnalysis: analysis } = await import(pathToFileURL(config.host));
+	const analyzer = analysis.installedLocalAnalyzer(config.proxyRoot);
+	const { checkout } = analysis.resolveLocalCheckout(cwd, analyzer.reader);
+	const { scope, state } = savedTurn(home, installationId(launcher), checkout);
+	const saved = openHandoff(scope, { home, pin: reply.pin });
+	reader.write(811);
+	const opened = reader.send("UserPromptSubmit", { prompt: "Pharaoh handoff resume" }, {}, true);
+	return {
+		reply,
+		events,
+		reader: reader.events,
+		opened,
+		catalog,
+		saved,
+		draft: state(),
+		digest: hash(text(25)),
+	};
+}
+
+// Importing the fixture provides the process drivers without reading stdin or starting a hook.
+if (import.meta.main) {
+	if (process.argv[2] === "--first-edit") {
+		const config = JSON.parse(process.argv[3]);
+		const { qualify, pre, post, events, write } = editDriver(config);
+		qualify(config.count);
+		pre(25);
+		write(25);
+		const reply = post(25);
+		process.send({ reply, events });
+		process.on("message", () => assert.fail("No Stop"));
+	} else if (process.argv[2] === "--hold-window") {
+		// Die in the real critical section. The parent waits for exit before starting the reader.
+		const [, , , home, age] = process.argv;
+		assert(process.send && home && home === process.env.HOME);
+		withLocalStateLock(
+			memoryClientRoot(home),
+			"request-window.json",
+			() => {
+				process.send("locked");
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+			},
+			Date.now() - Number(age),
+		);
+	} else await runHookEvent();
 }

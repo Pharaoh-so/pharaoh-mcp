@@ -299,7 +299,13 @@ it.each([
 	credentials.project_memory_session = SESSION;
 	if (indexed) credentials = indexedSignIn(home, credentials, repo, git("rev-parse", "HEAD"));
 	writeCredentials(credentials, path);
-	configure({ enable: true, clients: [client], scope });
+	const install = { enable: true, clients: [client], scope };
+	if (indexed) {
+		installPrevious(install);
+		expect(localWorktreeDiagnosticsReady(home, scope)).toBe(false);
+	}
+	configure(install);
+	expect(localWorktreeDiagnosticsReady(home, scope)).toBe(true);
 	const target = "ui/Checkout.tsx";
 	const reference = { file: "ui/Button.tsx", name: "Button", direct: true };
 	const design = { target, representative: false, text: "local", references: [reference] };
@@ -522,12 +528,40 @@ it.each([
 					tool_response: "Success. Updated the following files:",
 				}
 			: { tool_name: "Edit", tool_input: { file_path: reference.file } };
-	expect(
+	const nextEdit = (session_id: string = randomUUID()) =>
 		memoryCue(
-			{ ...edit, hook_event_name: "PostToolUse", session_id: "turn-one", cwd: checkout },
+			{ ...edit, hook_event_name: "PostToolUse", session_id, cwd: checkout },
 			{ client, binding: SESSION, stateDirectory, launch, target: { root: checkout, repo } },
-		)?.hookSpecificOutput.additionalContext,
-	).toContain("From the ordinary prime.");
+		)?.hookSpecificOutput.additionalContext;
+	expect(nextEdit("turn-one")).toContain("From the ordinary prime.");
+	expect(launch).toHaveBeenCalledTimes(1);
+	const prepared = await read();
+	const pin = readActiveMemoryClients(home, scope)[client];
+	const api = await import(pathToFileURL(join(stateDirectory, pin, "memory-api.mjs")).href);
+	const binding = conversationMemoryBinding(client, "locked");
+	const fetcher = vi.fn(async () =>
+		Response.json({ error: "locked", message: "Fixture" }, { status: 403 }),
+	);
+	const optionsForLock = { home, credentials: readJson(path), binding, fetcher };
+	const refusal = (op: string) =>
+		expect(api.requestMemory(op, { repo }, optionsForLock)).rejects.toMatchObject({ status: 403 });
+	await refusal("recall");
+	const overtaken = prepared?.(design);
+	expect(overtaken).toContain("Contrast on dark surfaces.");
+	expect(overtaken).not.toContain("Keyboard focus remains visible.");
+	expect(nextEdit()).toBeUndefined();
+	expect(retrievalLocked(repo, { binding: SESSION, stateDirectory })).toBe(true);
+	expect((await read())?.(design)).toContain("Keyboard focus remains visible.");
+	expect(nextEdit()).toBeUndefined();
+	await refreshAnchoredMemory(repo, {
+		directory: stateDirectory,
+		binding: SESSION,
+		request: async () => ({ records: [learned] }),
+	});
+	expect(nextEdit()).toContain(learned.summary);
+	await refusal("expand");
+	expect(fetcher).toHaveBeenCalledTimes(2);
+	expect(nextEdit()).toBeUndefined();
 	expect(launch).toHaveBeenCalledTimes(1);
 	if (indexed) {
 		if (kind === "local") {
@@ -2454,6 +2488,7 @@ it.each([false, true])("advises safely after a map with short request=%s", (shor
 });
 
 it("shows kept memory about an edited file once, with its reason, and nothing otherwise", async () => {
+	signIn(SESSION);
 	mkdirSync(join(checkout, "src"));
 	const stateDirectory = join(home, ".pharaoh/project-memory-client");
 	mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
@@ -2472,7 +2507,7 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 			{
 				client: "claude-code",
 				target: { root: checkout, repo },
-				binding: "fixture",
+				binding: SESSION,
 				stateDirectory,
 				launch: (name: string) => launched.push(name),
 				...overrides,
@@ -2495,10 +2530,20 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	const refresh = () =>
 		refreshAnchoredMemory(repo, {
 			directory: stateDirectory,
-			binding: "fixture",
-			request: (operation: string, payload: object) =>
-				requestMemory(operation, payload, { credentials, fetcher }),
+			binding: SESSION,
+			request: (operation: string, payload: object, options: Parameters<typeof requestMemory>[2]) =>
+				requestMemory(operation, payload, { ...options, home, credentials, fetcher }),
 		});
+	signIn(randomUUID());
+	await refresh();
+	writeJson(join(home, ".pharaoh/credentials.json"), {});
+	await refresh();
+	signIn(SESSION);
+	const busy = join(home, ".pharaoh/credentials.json.lock");
+	writeFileSync(busy, "fixture");
+	await refresh();
+	rmSync(busy);
+	expect(fetcher).not.toHaveBeenCalled();
 	await refresh();
 	expect(fetcher.mock.calls[0][0]).toBe("https://mcp.pharaoh.so/api/project-memory/anchored");
 	expect(fetcher.mock.calls[0][1].body).toBe(JSON.stringify({ repo }));
@@ -2530,7 +2575,7 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	expect(launched).toHaveLength(4);
 	// A locked plan keeps nothing to show and silences the reminder. Its answer outlives the
 	// placeholder that replaces a stale list and a failed check; only Pharaoh's next answer changes it.
-	const locked = () => retrievalLocked(repo, { binding: "fixture", stateDirectory });
+	const locked = () => retrievalLocked(repo, { binding: SESSION, stateDirectory });
 	const answer = async (response: Response) => {
 		fetcher.mockResolvedValueOnce(response);
 		await refresh();
@@ -2984,6 +3029,10 @@ it("opts in to one MCP reminder per client and scopes it to eligible worktrees",
 	signIn(SESSION);
 	await retrieval(SESSION, true);
 	expect(prompt(codex, worktree)).toBe("");
+	expect(prompt(claude, worktree)).toBe("");
+	await retrieval(SESSION);
+	for (const file of [claude, codex])
+		expect(prompt(file, worktree)).toContain("pharaoh_memory_recall");
 	// A similarly named origin without the mapped object must not enroll.
 	const spoof = join(home, "spoof");
 	execFileSync("git", ["init", "-q", spoof]);

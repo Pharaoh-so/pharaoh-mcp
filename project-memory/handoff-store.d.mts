@@ -44,6 +44,16 @@ interface DraftHeader {
 	expiresAt: number;
 }
 
+export function handoffDraftLocator(
+	installation: string,
+	envelope: DraftHeader & { scope: string; sealed: string },
+	home: string,
+):
+	| (Pick<HandoffScope, "tenantId" | "installationId" | "githubRepoId" | "repoAccessEpoch"> & {
+			actor: string | number;
+	  })
+	| undefined;
+
 /** Returns null for a busy store lock and undefined for an unavailable cipher. */
 export function handoffDraftCipher(
 	scope: HandoffScope,
@@ -316,11 +326,28 @@ export function handoffRetirementTarget(
 	options?: StoreOptions,
 ): { pin: string; writerRef?: string } | undefined;
 
+interface EditOptions extends StoreOptions {
+	guard?: {
+		destination: string;
+		sessionRef: string;
+		origin: string;
+		client: "codex" | "claude-code";
+		current(): boolean;
+		unrouted(): boolean;
+		install?(): boolean;
+	};
+}
+
 export function reserveHandoffEdit(
 	scope: HandoffScope,
-	admission: DraftAuthority & { id: string; client?: "codex" | "claude-code"; expiresAt?: number },
-	options?: StoreOptions,
-): { status: "admitted" | "completed" | "invalidated" | "stale" | WriteFailure };
+	admission: DraftAuthority & {
+		id: string;
+		patchDigest?: string;
+		client?: "codex" | "claude-code";
+		expiresAt?: number;
+	},
+	options?: EditOptions,
+): { status: "admitted" | "managed" | "completed" | "invalidated" | "stale" | WriteFailure };
 
 export function settleHandoffEdit(
 	scope: HandoffScope,
@@ -330,9 +357,24 @@ export function settleHandoffEdit(
 		turnRef: string;
 		grantRef?: string;
 		writerRef?: string;
+		patchDigest?: string;
 	},
-	options?: StoreOptions,
-): { status: "settled" | "stale" | "invalidated" | WriteFailure };
+	options?: EditOptions,
+): { status: "settled" | "managed" | "stale" | "invalidated" | WriteFailure };
+
+export function committedHandoffEdit(
+	scope: HandoffScope,
+	id: string,
+	sessionRef: string,
+	turnRef: string,
+	options: StoreOptions & {
+		grantRef: string;
+		outstanding: { writerRef?: string; patchDigest?: string; reverted(): boolean };
+	},
+):
+	| { status: "unchanged"; pin: string; taskId: string; committedPin: string }
+	| { status: "busy" | "invalidated" | "outstanding" | "reverted" }
+	| undefined;
 
 export function committedHandoffEdit(
 	scope: HandoffScope,

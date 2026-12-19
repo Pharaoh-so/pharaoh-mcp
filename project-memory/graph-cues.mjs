@@ -1,19 +1,27 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	closeSync,
 	constants,
 	fstatSync,
 	lstatSync,
+	mkdirSync,
 	openSync,
 	readFileSync,
 	readSync,
 	realpathSync,
-	rmSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { atomicWrite, gitBefore, sessionKey, updateWorktreeCueState } from "./local.mjs";
+import { projectMemorySession } from "./client-settings.mjs";
+import {
+	atomicWrite,
+	gitBefore,
+	sessionKey,
+	updateWorktreeCueState,
+	withLocalStateLock,
+} from "./local.mjs";
 
 const MAP_TOOL = "mcp__pharaoh__get_codebase_map";
 const SHA = /^(?!0{40}$)[a-f0-9]{40}$/i;
@@ -301,6 +309,71 @@ const ROUTES = {
 	manual: "revised by a person",
 };
 
+// A refusal can overtake an edit or a fetch. Only refusals replace this marker.
+// Keep it separate from the shared list so even an old writer cannot undo a lock.
+const handledLocks = new WeakSet();
+const markerFor = (directory, repo, session) => {
+	const key = digest(`lock\0${repo.toLowerCase()}\0${session}`);
+	return join(directory, `anchored-memory-${key}.json`);
+};
+
+function privateMarker(directory, path) {
+	const root = lstatSync(directory, { throwIfNoEntry: false });
+	if (!root) return false;
+	if (!root.isDirectory() || root.uid !== process.getuid?.() || (root.mode & 0o777) !== 0o700)
+		return false;
+	const file = lstatSync(path, { throwIfNoEntry: false });
+	if (!file) return null;
+	return file.isFile() && file.nlink === 1 && file.uid === root.uid && (file.mode & 0o777) === 0o600
+		? file
+		: false;
+}
+
+/** null means no lock yet (including old installs). Undefined means unsafe state. */
+export function memoryLockGeneration(directory, repo, session, repair = false) {
+	try {
+		const path = markerFor(directory, repo, session);
+		const file = privateMarker(directory, path);
+		if (file === false) return;
+		if (!file) return null;
+		if (file.size <= 128) {
+			const value = JSON.parse(readFileSync(path, "utf8"));
+			if (typeof value === "string" && DIGEST.test(value)) return value;
+		}
+	} catch {
+		// Malformed private markers may be replaced only before a new authorized fetch.
+	}
+	if (repair) return rotateLock(directory, repo, session);
+}
+
+function rotateLock(directory, repo, session) {
+	try {
+		const path = markerFor(directory, repo, session);
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		if (privateMarker(directory, path) === false) return;
+		const generation = randomBytes(32).toString("hex");
+		atomicWrite(path, JSON.stringify(generation));
+		return generation;
+	} catch {
+		// Keep the original refusal even if local state cannot be written.
+	}
+}
+
+/** The injected anchored transport can throw the same classified error as requestMemory. */
+export function recordMemoryLock(error, { repo, session, directory }) {
+	if (error?.status !== 403 || handledLocks.has(error)) return;
+	handledLocks.add(error);
+	if (session && typeof repo === "string" && repo) rotateLock(directory, repo, session);
+}
+
+function locked(cache, generation) {
+	return (
+		generation === undefined ||
+		(cache?.generation ?? null) !== generation ||
+		cache?.retrieval === "locked"
+	);
+}
+
 function anchoredMemory(directory, repo, binding, now) {
 	try {
 		const path = memoryCache(directory, repo);
@@ -312,16 +385,21 @@ function anchoredMemory(directory, repo, binding, now) {
 			file.size > MAX_MEMORY_BYTES
 		)
 			return;
-		const cache = JSON.parse(readFileSync(path, "utf8"));
+		const contents = readFileSync(path, "utf8");
+		const cache = JSON.parse(contents);
 		if (
 			cache?.version === 1 &&
 			cache.repo === repo.toLowerCase() &&
-			cache.binding === binding &&
+			(binding === undefined || cache.binding === binding) &&
 			Array.isArray(cache.records) &&
 			cache.shown &&
 			typeof cache.shown === "object"
 		)
-			return { ...cache, fresh: cache.fetchedAt <= now && now - cache.fetchedAt < MEMORY_TTL };
+			return {
+				...cache,
+				revision: digest(contents),
+				fresh: cache.fetchedAt <= now && now - cache.fetchedAt < MEMORY_TTL,
+			};
 	} catch {
 		// No private cache for this repo and sign-in.
 	}
@@ -331,7 +409,12 @@ function anchoredMemory(directory, repo, binding, now) {
 const ANCHORED_TIMEOUT_MS = 8_000;
 
 /** The verdict a kept list carries forward: what Pharaoh last said about giving memories back. */
-const verdictOf = (cache) => (cache?.retrieval ? { retrieval: cache.retrieval } : {});
+const verdictOf = (cache) =>
+	cache?.retrieval ? { retrieval: cache.retrieval, generation: cache.generation } : {};
+
+function withListLock(directory, repo, work) {
+	return withLocalStateLock(directory, basename(memoryCache(directory, repo)), work);
+}
 
 function writeAnchoredMemory(directory, repo, binding, records, shown, now, verdict) {
 	atomicWrite(
@@ -350,33 +433,58 @@ function writeAnchoredMemory(directory, repo, binding, records, shown, now, verd
 
 /**
  * Keep the records that cite a file, owner-private, for five minutes; the request names
- * the repo only. A refusal or failure keeps an empty list, so a repo without access is
- * not asked again until it expires. The list keeps Pharaoh's last answer about giving
- * memories back ("allowed", or "locked" for a plan that keeps them without giving them
- * back); a failed request keeps the answer before it.
+ * the repo only. A refusal invalidates the records without advancing their expiry.
+ * Only a new authorized answer can match the new generation. A failed refresh
+ * leaves the placeholder and its previous verdict alone.
  */
 export async function refreshAnchoredMemory(
 	repo,
 	{ directory, binding, request, now = Date.now() },
 ) {
-	let records = [];
-	let retrieval = "allowed";
+	if (!binding) return;
+	const deadline = performance.now() + 9_500;
+	const generation = memoryLockGeneration(directory, repo, binding, true);
+	if (generation === undefined) return;
+	let records;
+	const initial = anchoredMemory(directory, repo, undefined, now);
 	try {
-		({ records } = await request("anchored", { repo }, { timeoutMs: ANCHORED_TIMEOUT_MS }));
+		({ records } = await request(
+			"anchored",
+			{ repo },
+			{
+				timeoutMs: ANCHORED_TIMEOUT_MS,
+				guard(current) {
+					if (projectMemorySession(current) !== binding || performance.now() >= deadline)
+						throw new Error("Stale Memory refresh.");
+				},
+			},
+		));
 	} catch (error) {
-		// Keep the empty list.
-		retrieval = error?.status === 403 ? "locked" : undefined;
+		recordMemoryLock(error, { repo, session: binding, directory });
+		if (error?.status !== 403 || initial) return;
 	}
-	const kept = anchoredMemory(directory, repo, binding, now);
-	writeAnchoredMemory(
-		directory,
-		repo,
-		binding,
-		records,
-		kept?.shown ?? {},
-		now,
-		retrieval ? { retrieval } : verdictOf(kept),
-	);
+	const publish = () => {
+		const kept = anchoredMemory(directory, repo, undefined, now);
+		// Do not restore a cleared list or evict a newer sign-in's claim.
+		if (initial && !kept) return true;
+		if (kept && (!records || (kept.binding !== binding && kept.revision !== initial?.revision)))
+			return true;
+		if (records && memoryLockGeneration(directory, repo, binding) !== generation) return true;
+		writeAnchoredMemory(
+			directory,
+			repo,
+			binding,
+			records ?? [],
+			kept?.binding === binding ? kept.shown : {},
+			now,
+			records ? { retrieval: "allowed", generation } : {},
+		);
+		return true;
+	};
+	while (performance.now() < deadline) {
+		if (withListLock(directory, repo, publish)) return;
+		await delay(25);
+	}
 }
 
 /**
@@ -390,7 +498,11 @@ export async function refreshAnchoredMemory(
  */
 export function retrievalLocked(repo, { binding, stateDirectory, now = Date.now() }) {
 	return (
-		Boolean(binding) && anchoredMemory(stateDirectory, repo, binding, now)?.retrieval === "locked"
+		Boolean(binding) &&
+		locked(
+			anchoredMemory(stateDirectory, repo, binding, now),
+			memoryLockGeneration(stateDirectory, repo, binding),
+		)
 	);
 }
 
@@ -417,21 +529,26 @@ export function primeAnchoredMemory(
 	},
 ) {
 	if (!binding) return;
-	const cache = anchoredMemory(stateDirectory, repo, binding, now);
-	if (cache?.fresh) return cache;
 	try {
-		rmSync(memoryCache(stateDirectory, repo), { force: true });
-		// An empty placeholder stops later hook events from starting a second fetch.
-		writeAnchoredMemory(
-			stateDirectory,
-			repo,
-			binding,
-			[],
-			cache?.shown ?? {},
-			now,
-			verdictOf(cache),
-		);
-		launch(repo);
+		const usable = (cache) =>
+			locked(cache, memoryLockGeneration(stateDirectory, repo, binding)) ? undefined : cache;
+		const before = anchoredMemory(stateDirectory, repo, binding, now);
+		if (before?.fresh) return usable(before);
+		return withListLock(stateDirectory, repo, () => {
+			const cache = anchoredMemory(stateDirectory, repo, binding, now);
+			if (cache?.fresh) return usable(cache);
+			// An empty placeholder stops later hook events from starting a second fetch.
+			writeAnchoredMemory(
+				stateDirectory,
+				repo,
+				binding,
+				[],
+				cache?.shown ?? {},
+				now,
+				verdictOf(cache),
+			);
+			launch(repo);
+		});
 	} catch {
 		// Memory cues are advisory.
 	}
@@ -488,15 +605,25 @@ export function memoryCue(
 		].slice(0, MAX_SHOWN_SESSIONS),
 	);
 	try {
-		writeAnchoredMemory(
-			stateDirectory,
-			target.repo,
-			binding,
-			cache.records,
-			shown,
-			cache.fetchedAt,
-			verdictOf(cache),
-		);
+		const saved = withListLock(stateDirectory, target.repo, () => {
+			const current = anchoredMemory(stateDirectory, target.repo, binding, now);
+			if (
+				current?.revision !== cache.revision ||
+				locked(current, memoryLockGeneration(stateDirectory, target.repo, binding))
+			)
+				return false;
+			writeAnchoredMemory(
+				stateDirectory,
+				target.repo,
+				binding,
+				cache.records,
+				shown,
+				cache.fetchedAt,
+				verdictOf(cache),
+			);
+			return true;
+		});
+		if (!saved || locked(cache, memoryLockGeneration(stateDirectory, target.repo, binding))) return;
 	} catch {
 		return;
 	}
