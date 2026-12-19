@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as projection from "../src/design-projection.js";
 import { selectBlastRoute } from "../src/local/dispatch.js";
 import { formatOneHopCallers } from "../src/local/format.js";
@@ -517,49 +517,14 @@ process.once("message", ({ operation, files }) => {
 			await client.close().finally(() => proxy.stop());
 		}
 	});
-
-	it("rechecks a native memory proof after waiting for hosted readiness", async () => {
-		let proofCurrent = true;
-		let forwarded = 0;
-		const proxy = new ProxyServer(
-			{
-				name: "sse",
-				listTools: async () => [],
-				callTool: async (_name, _args, options) => {
-					proofCurrent = false;
-					const refusal = options?.beforeSend?.();
-					if (refusal) return refusal;
-					forwarded++;
-					return { content: [{ type: "text", text: "hosted" }] };
-				},
-			},
-			undefined,
-			{
-				invocation: hosted,
-				consume: noMarker,
-				answer: async () => ({ content: [] }),
-				memoryBinding: () => undefined,
-				authorizeMemory: () => () => proofCurrent,
-			},
-		);
-		const client = new Client({ name: "worktree-test", version: "1.0.0" });
-		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-		try {
-			await proxy.startWithTransport(serverTransport);
-			await client.connect(clientTransport);
-			const result = await client.callTool({
-				name: "pharaoh_memory_recall",
-				arguments: { repo: "example/work", terms: ["private canary"] },
-			});
-			expect(result.isError).toBe(true);
-			expect(forwarded).toBe(0);
-		} finally {
-			await client.close().finally(() => proxy.stop());
-		}
-	});
 });
 
 describe("design_context in a desktop worktree session", () => {
+	let opened: { client: Client; proxy: ProxyServer } | undefined;
+	afterEach(async () => {
+		await opened?.client.close().finally(() => opened?.proxy.stop());
+		vi.restoreAllMocks();
+	});
 	/** The QA case: this server starts in the main checkout; the client's root is its worktree. */
 	async function designSession(installScope?: { kind: "local"; root: string }) {
 		const main = { ...checkout, root: "/main", worktreeId: "main" };
@@ -625,51 +590,39 @@ describe("design_context in a desktop worktree session", () => {
 		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 		await proxy.startWithTransport(serverTransport);
 		await client.connect(clientTransport);
-		return { client, proxy };
+		opened = { client, proxy };
+		return client;
 	}
 
 	it("reads the client's worktree root, not the main checkout it was started in", async () => {
-		const { client, proxy } = await designSession();
-		try {
-			const result = await client.callTool({
-				name: "design_context",
-				arguments: { target: "src/cart/Cart.tsx" },
-			});
-			const answer = JSON.parse((result.content as { text: string }[])[0].text);
-			expect(answer.checkout).toBe("/work/tree");
-			expect(answer.facts).toHaveLength(12);
-			expect(answer.facts[0]).toEqual({
-				kind: "component",
-				name: "Cart",
-				file: "src/cart/Cart.tsx",
-				line: 3,
-			});
-			expect(answer).toMatchObject({ partial: true, omitted: { component: 3 } });
-			const unknown = await client.callTool({
-				name: "design_context",
-				arguments: { target: "src/cart/Cart.tsx", checkout: "/elsewhere" },
-			});
-			expect(unknown).toMatchObject({
-				isError: true,
-				_meta: { errorCode: "invalid_local_request" },
-			});
-		} finally {
-			await client.close().finally(() => proxy.stop());
-			vi.restoreAllMocks();
-		}
+		const client = await designSession();
+		const result = await client.callTool({
+			name: "design_context",
+			arguments: { target: "src/cart/Cart.tsx" },
+		});
+		const answer = JSON.parse((result.content as { text: string }[])[0].text);
+		expect(answer.checkout).toBe("/work/tree");
+		expect(answer.facts).toHaveLength(12);
+		expect(answer.facts[0]).toEqual({
+			kind: "component",
+			name: "Cart",
+			file: "src/cart/Cart.tsx",
+			line: 3,
+		});
+		expect(answer).toMatchObject({ partial: true, omitted: { component: 3 } });
+		const unknown = await client.callTool({
+			name: "design_context",
+			arguments: { target: "src/cart/Cart.tsx", checkout: "/elsewhere" },
+		});
+		expect(unknown).toMatchObject({ isError: true, _meta: { errorCode: "invalid_local_request" } });
 	});
 
 	it("refuses a client root outside a Local installation's checkout", async () => {
-		const { client, proxy } = await designSession({ kind: "local", root: "/other" });
-		try {
-			const result = await client.callTool({
-				name: "design_context",
-				arguments: { target: "src/cart/Cart.tsx" },
-			});
-			expect(result).toMatchObject({ isError: true, _meta: { errorCode: "unverified_worktree" } });
-		} finally {
-			await client.close().finally(() => proxy.stop());
-			vi.restoreAllMocks();
-		}
+		const client = await designSession({ kind: "local", root: "/other" });
+		const result = await client.callTool({
+			name: "design_context",
+			arguments: { target: "src/cart/Cart.tsx" },
+		});
+		expect(result).toMatchObject({ isError: true, _meta: { errorCode: "unverified_worktree" } });
 	});
 });

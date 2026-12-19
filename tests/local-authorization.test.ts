@@ -153,21 +153,6 @@ it("sends neither an invalid slug nor a permit minted for a different invocation
 	expect(fetchReceipt).toHaveBeenCalledTimes(1);
 });
 
-it("reconfirms the exact reservation without committing usage", async () => {
-	const fetchReceipt = vi
-		.fn<typeof fetch>()
-		.mockResolvedValueOnce(reservation())
-		.mockResolvedValueOnce(reservation());
-	const client = authorize(fetchReceipt);
-	const permit = await client.reserve("team/project");
-	await client.confirm(permit);
-	expect(fetchReceipt).toHaveBeenCalledTimes(2);
-	const [[reserveUrl, reserve], [confirmUrl, confirm]] = fetchReceipt.mock.calls;
-	expect(String(reserveUrl)).toBe(`${SERVER}/api/local/v1/reserve`);
-	expect(String(confirmUrl)).toBe(String(reserveUrl));
-	expect(confirm?.body).toBe(reserve?.body);
-});
-
 it.each([
 	[
 		"a replaced permit",
@@ -203,7 +188,7 @@ it("refuses a confirmation after permit expiry before sending", async () => {
 	expect(fetchReceipt).toHaveBeenCalledTimes(1);
 });
 
-it("refuses delivery when sign-in changed after a successful confirmation", async () => {
+it("reconfirms the exact reservation without committing usage, then refuses delivery after a sign-in change", async () => {
 	const fetchReceipt = vi
 		.fn<typeof fetch>()
 		.mockResolvedValueOnce(reservation())
@@ -211,6 +196,10 @@ it("refuses delivery when sign-in changed after a successful confirmation", asyn
 	const client = authorize(fetchReceipt);
 	const permit = await client.reserve("team/project");
 	await client.confirm(permit);
+	const [[reserveUrl, reserve], [confirmUrl, confirm]] = fetchReceipt.mock.calls;
+	expect(String(reserveUrl)).toBe(`${SERVER}/api/local/v1/reserve`);
+	expect(String(confirmUrl)).toBe(String(reserveUrl));
+	expect(confirm?.body).toBe(reserve?.body);
 	expect(() => client.assertCurrentSignIn()).not.toThrow();
 
 	writeCredentials(

@@ -33,6 +33,14 @@ function snapshot(caller: string): LocalSnapshot {
 	};
 }
 
+const checkout = {
+	repoSlug: "example/work",
+	root: "/checkouts/work",
+	worktreeId: "verified-source",
+	device: "1",
+	inode: "2",
+};
+
 const directTarget = {
 	uid: "example/work:src/saved.ts:target",
 	name: "target",
@@ -74,32 +82,42 @@ it("formats complete invocation evidence and withholds incomplete caller rows", 
 	expect(JSON.stringify(incomplete.content)).not.toContain('"name":"caller"');
 });
 
-it("refuses one-hop requests for an older verified analyzer before authorization", async () => {
-	vi.clearAllMocks();
-	vi.mocked(installedLocalAnalyzer).mockReturnValue({
-		root: "/analyzer",
-		entry: "worker",
-		reader: "reader",
-		designAnalysisV1: true,
-	});
+type Route = Parameters<NonNullable<ReturnType<typeof createLocalBlastRuntime>>["answer"]>[0];
+const oneHop = {
+	entity: "src/saved.ts:target",
+	entityType: "function",
+	depth: 1,
+	oneHop: true,
+} as const;
+const analyzer = { root: "/analyzer", entry: "worker", reader: "reader" };
+const capable = { ...analyzer, oneHopCallersV1: true } as const;
+
+/** One local answer through mocked authorization; `confirm` runs where the recapture does. */
+async function answer(
+	query: Route["query"],
+	confirm = async () => {},
+	installed: object = capable,
+) {
+	const permit = { requestId: "request", permitId: "permit", expiresAt: Date.now() + 60_000 };
+	const commit = vi.fn().mockResolvedValue(undefined);
+	const abort = vi.fn().mockResolvedValue(undefined);
+	const reserve = vi.fn().mockResolvedValue(permit);
+	const recapture = vi.fn(confirm);
+	const auth = { assertCurrentSignIn: vi.fn(), reserve, confirm: recapture, commit, abort };
+	vi.mocked(createLocalAuthorization).mockReturnValue(auth);
+	vi.mocked(installedLocalAnalyzer).mockReturnValue(installed as typeof capable);
 	const runtime = createLocalBlastRuntime("https://mcp.example.com", host);
 	if (!runtime) throw new Error("Missing staged local runtime");
-	const answer = await runtime.answer(
-		{
-			kind: "local",
-			checkout: {
-				repoSlug: "example/work",
-				root: "/checkouts/work",
-				worktreeId: "verified-source",
-				device: "1",
-				inode: "2",
-			},
-			query: { entity: "src/saved.ts:target", entityType: "function", depth: 1, oneHop: true },
-		},
-		new AbortController().signal,
-		vi.fn(),
-	);
-	expect(answer._meta).toMatchObject({
+	const onDelivery = vi.fn<(settle: LocalDelivery) => void>();
+	const route = { kind: "local" as const, checkout, query };
+	const result = await runtime.answer(route, new AbortController().signal, onDelivery);
+	return { result, onDelivery, permit, confirm: recapture, commit, abort };
+}
+
+it("refuses one-hop requests for an older verified analyzer before authorization", async () => {
+	vi.clearAllMocks();
+	const { result } = await answer(oneHop, undefined, { ...analyzer, designAnalysisV1: true });
+	expect(result._meta).toMatchObject({
 		errorCode: "local_analyzer_upgrade_required",
 		pharaohScope: { scope: "local", status: "refused" },
 	});
@@ -113,33 +131,7 @@ describe("saved-worktree delivery freshness", () => {
 		"answered",
 		"empty",
 	] as const)("withdraws an %s result if the recapture can no longer prove coverage", async (status) => {
-		const checkout = {
-			repoSlug: "example/work",
-			root: "/checkouts/work",
-			worktreeId: "verified-source",
-			device: "1",
-			inode: "2",
-		};
-		const permit = { requestId: "request", permitId: "permit", expiresAt: Date.now() + 60_000 };
 		let current = snapshot("same captured bytes");
-		const confirm = vi.fn(async () => {
-			current = { ...current, incomplete: true };
-		});
-		const commit = vi.fn().mockResolvedValue(undefined);
-		const abort = vi.fn().mockResolvedValue(undefined);
-		vi.mocked(createLocalAuthorization).mockReturnValue({
-			assertCurrentSignIn: vi.fn(),
-			reserve: vi.fn().mockResolvedValue(permit),
-			confirm,
-			commit,
-			abort,
-		});
-		vi.mocked(installedLocalAnalyzer).mockReturnValue({
-			root: "/analyzer",
-			entry: "worker",
-			reader: "reader",
-			oneHopCallersV1: true,
-		});
 		vi.mocked(captureLocalSnapshot).mockImplementation(async () => current);
 		vi.mocked(runLocalAnalyzer).mockResolvedValue({
 			status,
@@ -149,17 +141,11 @@ describe("saved-worktree delivery freshness", () => {
 			callers:
 				status === "answered" ? [{ ...directTarget, depth: 1, line: 1, callLines: [1] }] : [],
 		});
-		const runtime = createLocalBlastRuntime("https://mcp.example.com", host);
-		if (!runtime) throw new Error("Missing staged local runtime");
-		const onDelivery = vi.fn<(settle: LocalDelivery) => void>();
-		const result = await runtime.answer(
-			{
-				kind: "local",
-				checkout,
-				query: { entity: "src/saved.ts:target", entityType: "function", depth: 1, oneHop: true },
+		const { result, onDelivery, permit, confirm, commit, abort } = await answer(
+			oneHop,
+			async () => {
+				current = { ...current, incomplete: true };
 			},
-			new AbortController().signal,
-			onDelivery,
 		);
 		expect(result.structuredContent).toMatchObject({
 			coverage: "incomplete",
@@ -173,34 +159,8 @@ describe("saved-worktree delivery freshness", () => {
 	});
 
 	it.each([1, 2])("handles %i saves while authorization is in flight", async (changes) => {
-		const checkout = {
-			repoSlug: "example/work",
-			root: "/checkouts/work",
-			worktreeId: "verified-1",
-			device: "1",
-			inode: "2",
-		};
-		const permit = { requestId: "request", permitId: "permit", expiresAt: Date.now() + 60_000 };
 		let current = snapshot("callerBefore");
 		let edits = 0;
-		const confirm = vi.fn(async () => {
-			await Promise.resolve();
-			if (edits < changes) current = snapshot(`callerAfter${++edits}`);
-		});
-		const commit = vi.fn().mockResolvedValue(undefined);
-		const abort = vi.fn().mockResolvedValue(undefined);
-		vi.mocked(createLocalAuthorization).mockReturnValue({
-			assertCurrentSignIn: vi.fn(),
-			reserve: vi.fn().mockResolvedValue(permit),
-			confirm,
-			commit,
-			abort,
-		});
-		vi.mocked(installedLocalAnalyzer).mockReturnValue({
-			root: "/analyzer",
-			entry: "worker",
-			reader: "reader",
-		});
 		vi.mocked(captureLocalSnapshot).mockImplementation(async () => current);
 		vi.mocked(runLocalAnalyzer).mockImplementation(async (_analyzer, captured) => ({
 			status: "answered",
@@ -217,19 +177,11 @@ describe("saved-worktree delivery freshness", () => {
 				},
 			],
 		}));
-
-		const runtime = createLocalBlastRuntime("https://mcp.example.com", host);
-		if (!runtime) throw new Error("Missing staged local runtime");
-		const onDelivery = vi.fn<(settle: LocalDelivery) => void>();
-		const result = await runtime.answer(
-			{
-				kind: "local",
-				checkout,
-				query: { entity: "target", entityType: "function", depth: 1 },
-			},
-			new AbortController().signal,
-			onDelivery,
-		);
+		const query = { entity: "target", entityType: "function", depth: 1 } as const;
+		const { result, onDelivery, permit, confirm, commit, abort } = await answer(query, async () => {
+			await Promise.resolve();
+			if (edits < changes) current = snapshot(`callerAfter${++edits}`);
+		});
 		expect(confirm).toHaveBeenCalledTimes(2);
 		expect(commit).not.toHaveBeenCalled();
 		if (changes === 1) {

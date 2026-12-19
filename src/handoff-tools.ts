@@ -439,9 +439,12 @@ export class HandoffConnection {
 	) {
 		this.adopt(initial);
 		if (host)
-			server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
-				this.epoch++;
-			});
+			server.setNotificationHandler(RootsListChangedNotificationSchema, () => this.rootsChanged());
+	}
+
+	/** The client's roots changed: a pending root answer or edit no longer applies. */
+	rootsChanged(): void {
+		if (this.host) this.epoch++;
 	}
 
 	/** A hint refresh for the same credentials must not invalidate an active request. */

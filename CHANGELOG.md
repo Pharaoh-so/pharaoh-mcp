@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- In Claude Code desktop worktree sessions, local caller analysis and project memory now work instead of being refused.
+
 ## [0.3.137] - 2026-12-15 (prepared)
 
 ### Changed
