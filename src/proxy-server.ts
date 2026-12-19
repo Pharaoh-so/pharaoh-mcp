@@ -40,6 +40,7 @@ import {
 	type JSONRPCMessage,
 	ListToolsRequestSchema,
 	type RequestId,
+	RootsListChangedNotificationSchema,
 	type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { memoryScopeMatches } from "../project-memory/install-scope.mjs";
@@ -756,6 +757,8 @@ export class ProxyServer {
 	private transportClosedResolve!: () => void;
 	private readonly deferHosted: boolean;
 	private readonly handoff: HandoffConnection;
+	/** The latest roots request for local scope; a newer one aborts it. */
+	private localRoots?: AbortController;
 
 	constructor(
 		initialBackend: Backend,
@@ -788,6 +791,11 @@ export class ProxyServer {
 			this.transportClosedResolve = resolve;
 		});
 		this.handoff = new HandoffConnection(this.server, () => this.backend, handoff, credentials);
+		// One handler per method: this replaces HandoffConnection's own and keeps its effect.
+		this.server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
+			this.handoff.rootsChanged();
+			this.followLocalRoots();
+		});
 		this.registerHandlers();
 		registerTraceResource(this.server, () => this.handoff.available());
 		this.server.oninitialized = () => {
@@ -807,6 +815,7 @@ export class ProxyServer {
 			this.downstream = downstream;
 			if (this.transport instanceof StdioServerTransport) {
 				this.localBlast?.connect?.(info?.name);
+				this.followLocalRoots();
 				this.connectFeed();
 			}
 			this.clientCapabilities = this.server.getClientCapabilities() ?? {};
@@ -836,6 +845,27 @@ export class ProxyServer {
 			});
 			this.backendSwappedSignal();
 		};
+	}
+
+	/**
+	 * Ask the client which folders this session works in, without waiting: the answer binds local
+	 * scope only inside a later readiness, memory or local call (LocalBlastRuntime.settle). No
+	 * roots, a failed request or the 2 s timeout leave the start folder, as before.
+	 */
+	private followLocalRoots(): void {
+		const local = this.localBlast;
+		if (this.stopping || !local?.useRoots || !local.followsRoots?.()) return;
+		if (!this.server.getClientCapabilities()?.roots) return;
+		this.localRoots?.abort();
+		const controller = new AbortController();
+		this.localRoots = controller;
+		local.useRoots(
+			this.server.listRoots(undefined, { signal: controller.signal, timeout: 2_000 }).then(
+				({ roots }) => roots.map(({ uri }) => uri),
+				// ALLOWED-CATCH: a client that can't list its roots keeps the start folder.
+				() => undefined,
+			),
+		);
 	}
 
 	/** The client's one verified checkout root, when it shares its roots (rootCheckoutDirectory). */
@@ -947,14 +977,17 @@ export class ProxyServer {
 			}
 			if (name === NATIVE_SHARE_TOOL.name)
 				return this.nativeFeed?.share(args) ?? localRefusal("local_unavailable");
-			if (name === LOCAL_READINESS.name)
+			if (name === LOCAL_READINESS.name) {
+				await this.localBlast?.settle?.(extra.signal);
 				return this.localBlast?.checkReadiness?.(args) ?? localRefusal("unverified_worktree");
+			}
 			// The hosted tool describes; this proxy verifies and stages the update itself (update.ts).
 			if (name === "pharaoh_update") {
 				const { updateFromTool } = await import("./update.js");
 				const { text, isError } = await updateFromTool(extra.signal);
 				return { isError, content: [{ type: "text", text }] };
 			}
+			if (Object.hasOwn(args, "local_context")) await this.localBlast?.settle?.(extra.signal);
 			const route = selectBlastRoute(
 				name,
 				args,
@@ -973,6 +1006,8 @@ export class ProxyServer {
 			await this.capabilityUpdate;
 			extra.signal.throwIfAborted();
 			const operation = MEMORY_OPERATIONS.get(name);
+			// Bind the session's folder first, so the native proof is checked against its checkout.
+			if (operation) await this.localBlast?.settle?.(extra.signal);
 			const nativeProof =
 				operation && this.localBlast?.memoryBinding && this.localBlast.memoryBinding() === undefined
 					? this.localBlast.authorizeMemory?.(name, args)
@@ -980,7 +1015,9 @@ export class ProxyServer {
 			const allowMemory = () => {
 				if (!operation || !this.localBlast?.memoryBinding) return true;
 				const binding = this.localBlast.memoryBinding();
-				if (binding === undefined && nativeProof) return nativeProof();
+				// A call the native proof admitted keeps needing it at every send and replay.
+				if (nativeProof && !nativeProof()) return false;
+				if (binding === undefined && nativeProof) return true;
 				return (
 					memoryEgressDecision(binding, operation, {
 						storage: WORKTREE_STORAGE,
@@ -1301,6 +1338,7 @@ export class ProxyServer {
 		this.memoryRepair?.close();
 		this.catalogDiscovery.reset();
 		this.nativeFeed?.close();
+		this.localRoots?.abort();
 		this.localBlast?.disconnect?.();
 	}
 

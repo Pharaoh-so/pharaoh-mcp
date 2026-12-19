@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { CheckoutEvidence, VerifiedCheckout } from "./dispatch.js";
 import { installedLocalAnalyzer } from "./worker-host.js";
 
@@ -696,6 +697,47 @@ export function resolveLocalCheckout(
 		// Git, filesystem and configuration errors do not establish a hosted route.
 		return unavailable;
 	}
+}
+
+/** The most MCP roots a lookup reads. Clients list a handful: the session folder and added ones. */
+const MAX_CLIENT_ROOTS = 16;
+
+/**
+ * The distinct checkouts an MCP client's roots name, read within one shared time limit.
+ * @param uris - The client's root URIs (`roots/list`); only file: roots name folders
+ * @param reader - Verified packed reader supplied by the installed analyzer
+ * @param known - Folders whose checkout is already verified, read without a lookup
+ * @returns The verified checkouts by root, and whether every file root could be read: false for
+ *   a root that can't be decoded or verified, roots past the cap, or the time limit
+ */
+export function rootCheckouts(
+	uris: readonly string[],
+	reader: string,
+	known?: { directories: readonly string[]; checkout: VerifiedCheckout },
+): { checkouts: VerifiedCheckout[]; complete: boolean } {
+	const until = performance.now() + SCOPE_TIMEOUT_MS;
+	const found = new Map<string, VerifiedCheckout>();
+	let complete = uris.length <= MAX_CLIENT_ROOTS;
+	for (const uri of uris.slice(0, MAX_CLIENT_ROOTS)) {
+		if (!URL.canParse(uri) || new URL(uri).protocol !== "file:") continue;
+		let directory: string;
+		try {
+			directory = fileURLToPath(uri);
+		} catch {
+			// A file root on another host or with an invalid path names no folder here.
+			complete = false;
+			continue;
+		}
+		if (known?.directories.includes(directory)) {
+			found.set(known.checkout.root, known.checkout);
+			continue;
+		}
+		const evidence = resolveLocalCheckout(directory, reader, until);
+		if (evidence.kind === "checkout") found.set(evidence.checkout.root, evidence.checkout);
+		// A folder outside Git (or without one GitHub origin) holds no saved worktree files.
+		else if (evidence.kind !== "hosted-only") complete = false;
+	}
+	return { checkouts: [...found.values()], complete };
 }
 
 /** Verify that the same checkout identity still owns the selected root.
