@@ -1198,8 +1198,9 @@ describe("updateMemoryHint", () => {
 				.mockImplementationOnce(() => new Promise<Response>((resolve) => (finish = resolve))),
 		);
 		const done = updateMemoryHint(DEFAULT_SERVER, { path, onPartial: partial });
-		// On disk while the rest of the check is still pending, and not marked done.
-		await vi.waitFor(() => expect(partial).toHaveBeenCalledOnce());
+		// On disk, not marked done, while the second call (which sets `finish`) is still pending.
+		await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+		expect(partial).toHaveBeenCalledOnce();
 		const midway = readCredentials(path);
 		expect([
 			midway?.project_memory,

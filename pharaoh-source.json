@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "b98ccad9b6b459a14ec938dbf10a7c142101b77a",
-  "payloadSha256": "2b7e32515af53aec83de413c1e9a5285339494931f21c190ac72b2c56669d090",
+  "commit": "706621b1034fb9d01065aa783f4f645c4eeac5cc",
+  "payloadSha256": "5e4b728108e42f35f4411f04e65086934019f4b4ab75a4c13fa4df96146442d6",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -21,12 +21,12 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "03b9b096d17df60637207586f23cfb31353e94b238f555d83a46fc391bf4f67f",
+      "sha256": "098650f74e512e9b4cdb264fe0c01da25f6b946aac917cba0fd55363d4a93f1b",
       "mode": "100644"
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "fc50a33ee0181afa557e11461c72ad24c014c36de5cd852a8d8f73abb13cab32",
+      "sha256": "40e7ec0057daebc0645d7d2b371b1114e0ed305f29db858c5df034caa8c33691",
       "mode": "100644"
     },
     {
@@ -56,7 +56,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "01c65f3bdd3f4a15a9e4ed9177a2be07fbe520fa37a01752b4f9efcaf8447d43",
+      "sha256": "8e2d20645a2c6c79a20e40cabd1af04f237c31cda053156484151a34cd180d17",
       "mode": "100644"
     },
     {
@@ -91,7 +91,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "eb741a60ac67321cd68b79fd29d6a56a9ab5b82066d013b8c41b72c3e2aca02b",
+      "sha256": "7fab4d6b6dfd824c138440ed667e9f034f738b3e7acaa27a66eacbbd5b26088d",
       "mode": "100644"
     },
     {
@@ -666,7 +666,7 @@
     },
     {
       "path": "src/backend.ts",
-      "sha256": "ae2e1a3781fae2434a9cbc91e7047b212918bf3d7fe3b9c636e3b9705b5002fc",
+      "sha256": "382dd4a51e44b30864e87eb295f9bbef140162967db1432b9d373c83544e22f2",
       "mode": "100644"
     },
     {
@@ -941,7 +941,7 @@
     },
     {
       "path": "tests/backend-reconnect.test.ts",
-      "sha256": "f12572ad0aebf1f78f712066367e07bab4628d7c457d40aa88a5a0c1f250b0b5",
+      "sha256": "deb3d59808c7c2ab079ba0ddd23dcc9c9e3c101df74aa3ff718b1c6a8d8e127a",
       "mode": "100644"
     },
     {
@@ -1271,7 +1271,7 @@
     },
     {
       "path": "tests/refresh.integration.test.ts",
-      "sha256": "662af2c313aeccbd5bed92ab1e1d6cda1fe7391d9023a60574a76609e9d127c3",
+      "sha256": "1c7b7073f7d8a23022abbc0ec892376366862845bc9fe05ccaff62c980c3f976",
       "mode": "100644"
     },
     {
