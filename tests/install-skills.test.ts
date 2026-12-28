@@ -752,37 +752,27 @@ describe("mergeOpenClawConfig", () => {
 		expect(config.mcpServers.pharaoh).toEqual({ command: "npx", args: [PINNED_SPEC] });
 	});
 
-	it("SC-2: re-pins an entry an earlier version wrote, so an upgrade moves OpenClaw with it", () => {
+	it.each([
+		{
+			why: "SC-2: re-pins an entry an earlier version wrote",
+			repinned: true,
+			command: "npx",
+			args: ["@pharaoh-so/mcp"],
+		},
+		{
+			why: "leaves a person's own pharaoh entry alone",
+			repinned: false,
+			command: "node",
+			args: ["custom.js"],
+		},
+	])("$why", ({ repinned, command, args }) => {
 		const configPath = join(home, ".openclaw", "openclaw.json");
-		writeFileSync(
-			configPath,
-			JSON.stringify({ mcpServers: { pharaoh: { command: "npx", args: ["@pharaoh-so/mcp"] } } }),
-		);
+		writeFileSync(configPath, JSON.stringify({ mcpServers: { pharaoh: { command, args } } }));
 
-		expect(mergeOpenClawConfig(home)).toBe(true);
+		expect(mergeOpenClawConfig(home)).toBe(repinned);
 
-		const config = JSON.parse(readFileSync(configPath, "utf-8")) as {
-			mcpServers: Record<string, unknown>;
-		};
-		expect(config.mcpServers.pharaoh).toEqual({ command: "npx", args: [PINNED_SPEC] });
-	});
-
-	it("does not overwrite existing pharaoh entry and returns false", () => {
-		const configPath = join(home, ".openclaw", "openclaw.json");
-		const existing = {
-			mcpServers: {
-				pharaoh: { command: "node", args: ["custom.js"] },
-			},
-		};
-		writeFileSync(configPath, JSON.stringify(existing));
-
-		const updated = mergeOpenClawConfig(home);
-		expect(updated).toBe(false);
-
-		const config = JSON.parse(readFileSync(configPath, "utf-8")) as {
-			mcpServers: Record<string, unknown>;
-		};
-		expect(config.mcpServers.pharaoh).toEqual({ command: "node", args: ["custom.js"] });
+		const { mcpServers } = JSON.parse(readFileSync(configPath, "utf-8"));
+		expect(mcpServers.pharaoh).toEqual({ command, args: repinned ? [PINNED_SPEC] : args });
 	});
 
 	it("refuses to overwrite corrupted openclaw.json and returns false", () => {

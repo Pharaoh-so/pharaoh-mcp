@@ -89,6 +89,13 @@ const STATE_BYTES = 262_144;
 const MAX_HOOK_BYTES = 1_048_576;
 const GRANT_MS = 5 * 60_000;
 const APPROVAL_MS = 30 * 60_000;
+// Clocks step back a little when they are corrected, most often in virtual machines. A record
+// written just before then isn't damaged. Its stored expiry stays put, so nothing lasts longer.
+const CLOCK_STEP_MS = 5_000;
+const withinApproval = (expiresAt, now) =>
+	Number.isSafeInteger(expiresAt) &&
+	expiresAt > now &&
+	expiresAt <= now + APPROVAL_MS + CLOCK_STEP_MS;
 const consumedClaims = new WeakMap();
 const consumedMemoryCalls = new WeakMap();
 const observedRuntimes = new WeakMap();
@@ -217,9 +224,7 @@ function readGrants(directory, now) {
 			(grant.probe === undefined || SHA.test(grant.probe)) &&
 			(grant.attachment === undefined || validAttachment(grant.attachment)) &&
 			validCheckout(grant.checkout) &&
-			Number.isSafeInteger(grant.expiresAt) &&
-			grant.expiresAt > now &&
-			grant.expiresAt <= now + APPROVAL_MS &&
+			withinApproval(grant.expiresAt, now) &&
 			Array.isArray(grant.markers) &&
 			grant.markers.length <= MAX_MARKERS &&
 			grant.markers.every(validMarker),
@@ -263,13 +268,7 @@ function readRechecks(directory, now) {
 	if (data?.version !== 2 || !Array.isArray(data.records) || data.records.length > MAX_GRANTS)
 		return [];
 	return data.records.filter((record) => {
-		if (
-			!record ||
-			!SHA.test(record.key ?? "") ||
-			!Number.isSafeInteger(record.expiresAt) ||
-			record.expiresAt <= now ||
-			record.expiresAt > now + APPROVAL_MS
-		)
+		if (!record || !SHA.test(record.key ?? "") || !withinApproval(record.expiresAt, now))
 			return false;
 		if (record.cued === true) return true;
 		return (
@@ -662,9 +661,7 @@ function mutateMemoryCalls(directory, now, update) {
 							SHA.test(call.call ?? "") &&
 							SHA.test(call.digest ?? "") &&
 							typeof call.consumed === "boolean" &&
-							Number.isSafeInteger(call.expiresAt) &&
-							call.expiresAt > now &&
-							call.expiresAt <= now + APPROVAL_MS,
+							withinApproval(call.expiresAt, now),
 					)
 				: [];
 		const result = update(calls);

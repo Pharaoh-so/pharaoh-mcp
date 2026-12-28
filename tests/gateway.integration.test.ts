@@ -190,39 +190,22 @@ describe("gateway state machine (real HTTP)", () => {
 		expect(response.isError).toBe(true);
 	});
 
-	it("second call inside interval window does NOT poll — cached response returned", async () => {
+	it.each([
+		["inside the interval does NOT poll", 100, 0],
+		["after the interval polls /token once", 6000, 1],
+	])("second call %s — pending keeps same URL", async (_when, elapsed, polls) => {
 		server.setTokenHandler(PENDING);
-		// Freeze time so elapsed < interval (5s) on the second call.
+		// Freeze time, then move it to either side of the 5s interval.
 		const { gateway, clock } = clockedGateway();
 
 		const first = await gateway.handleToolCall();
 		expect(server.deviceCallCount()).toBe(1);
 		expect(server.tokenCallCount()).toBe(0);
 
-		clock.now += 100; // 100ms — well under 5s interval
+		clock.now += elapsed;
 		const second = await gateway.handleToolCall();
 
-		// No /token call issued because we're inside the interval window.
-		expect(server.tokenCallCount()).toBe(0);
-		// Same response (auth URL unchanged).
-		expect(second).not.toBeNull();
-		if (second === null || first === null) throw new Error("unreachable");
-		expect(second._meta.auth_url).toBe(first._meta.auth_url);
-	});
-
-	it("second call after interval polls /token once — pending keeps same URL", async () => {
-		server.setTokenHandler(PENDING);
-		const { gateway, clock } = clockedGateway();
-
-		const first = await gateway.handleToolCall();
-		expect(server.tokenCallCount()).toBe(0);
-
-		// Jump past the 5s interval.
-		clock.now += 6000;
-		const second = await gateway.handleToolCall();
-
-		// Exactly one /token call.
-		expect(server.tokenCallCount()).toBe(1);
+		expect(server.tokenCallCount()).toBe(polls);
 		// Still pending — URL unchanged.
 		expect(second).not.toBeNull();
 		if (second === null || first === null) throw new Error("unreachable");

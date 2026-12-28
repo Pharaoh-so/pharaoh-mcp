@@ -864,7 +864,7 @@ async function planInstall(
 ): Promise<InstallPlan | number> {
 	const write = dependencies.write;
 	// Nothing here to connect (an agent's cloud sandbox, say): stop before sign-in and before
-	// any download, and say so in words the agent relays (VISION.md § Two screens).
+	// any download, and say so in words the agent relays (VISION.md § Setup ends).
 	const discovered = dependencies.discover();
 	if (!discovered.length) {
 		write(...noAgentHere(options.server));
