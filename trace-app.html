@@ -61,13 +61,15 @@
     .action { display:flex; align-items:center; gap:4px; border:0; background:none; padding:2px 0; color:var(--gold); font:var(--regular) var(--type-caption) var(--sans); cursor:pointer; white-space:nowrap; }
     .action:hover { color:var(--ink); }
     .action:focus-visible,summary:focus-visible { outline:2px solid var(--focus); outline-offset:2px; border-radius:var(--radius-small); }
-    .setup-next { margin:10px 0 0; }
-    .setup-next p { margin:4px 0; overflow-wrap:anywhere; font-size:var(--type-caption); }
-    .setup-choice + .setup-choice { margin-top:8px; }
-    .setup-next .action { padding:6px 10px; border:var(--line); border-radius:var(--radius); white-space:normal; }
-    .setup-next .recommended { border:1px solid var(--gold); }
-    .setup-recommended { color:var(--muted); margin-inline-start:6px; }
-    .setup-next .action:disabled { cursor:default; opacity:.7; }
+    /* Setup is one headline, one bar and one button. Each keeps its room while empty, so the card keeps one height. */
+    .setup { display:flex; align-items:center; gap:8px; margin-top:10px; min-height:33px; }
+    #trace[data-setup]:not([data-state="ready"]) > .setup { visibility:hidden; }
+    .setup .action { padding:6px 10px; border:1px solid var(--gold); border-radius:var(--radius); }
+    .setup .action[aria-disabled] { cursor:default; opacity:.7; }
+    #trace[data-setup] .num { color:inherit; font:inherit; }
+    #setup-address { flex:1; min-width:96px; padding:6px 10px; border:var(--line); border-radius:var(--radius); background:none; color:var(--text); font:var(--regular) var(--type-caption) var(--mono); }
+    #setup-status { margin:0; font-size:var(--type-caption); overflow-wrap:anywhere; }
+    #setup-status[data-spoken] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
     .chev { display:inline-block; }
     .action[aria-expanded="true"] .chev { transform:rotate(90deg); }
     .caveat { margin:6px 0 0; color:var(--amber); font-size:var(--type-caption); overflow-wrap:anywhere; }
@@ -159,8 +161,9 @@
       @keyframes activity-label-in { from { opacity:0; visibility:hidden; } to { opacity:1; visibility:visible; } }
     }
     @media(max-width:400px) { #trace { padding:8px 10px; } #summary { margin-left:0; } #summary:not([hidden]) { display:block; } .tree summary,.leaf { grid-template-columns:minmax(0,1fr); gap:0; } .badge { text-align:left; } }
+    @media(max-width:520px) { #trace[data-setup] #summary { display:block; margin-left:0; } #trace[data-setup] #summary:empty::before { content:"\a0"; } }
     /* A finger needs 44pt: the MCP Apps minimum for anything tappable. */
-    @media(pointer:coarse) { .action { min-height:44px; min-width:44px; justify-content:center; } .tree summary { min-height:44px; align-items:center; } .foot { gap:8px; } }
+    @media(pointer:coarse) { .action { min-height:44px; min-width:44px; justify-content:center; } .setup,#setup-address { min-height:44px; } .tree summary { min-height:44px; align-items:center; } .foot { gap:8px; } }
     /* Inline cards can't scroll, so full screen is where long Details go: the page scrolls and they stay open. */
     :root[data-display="fullscreen"],:root[data-display="fullscreen"] body { height:100%; }
     :root[data-display="fullscreen"] body { overflow-y:auto; }
@@ -208,18 +211,10 @@
     <p id="legend" class="legend"></p>
     <p id="caveat" class="caveat" hidden></p>
     <ul id="rows" class="rows" hidden></ul>
-    <div id="setup-next" class="setup-next" hidden>
-      <div class="setup-choice">
-        <button id="setup-explore" class="action recommended" type="button" aria-describedby="setup-recommended setup-explore-note">Find something worth building</button>
-        <span id="setup-recommended" class="setup-recommended">Recommended</span>
-        <p id="setup-explore-note">Get one idea you could ship with the code you already have.</p>
-      </div>
-      <div class="setup-choice">
-        <button id="setup-audit" class="action" type="button" aria-describedby="setup-audit-note">Run a codebase audit</button>
-        <p id="setup-audit-note">See what to fix first and how to track your Codebase Health.</p>
-      </div>
-      <p id="setup-explore-status" role="status" hidden></p>
-      <p id="setup-explore-fallback" hidden>Ask in chat: <q id="setup-fallback-request"></q></p>
+    <div id="setup" class="setup" hidden>
+      <input id="setup-address" type="text" aria-label="Page to open" readonly hidden>
+      <button id="setup-action" class="action" type="button"></button>
+      <p id="setup-status" role="status"></p>
     </div>
     <div id="foot" class="foot" hidden>
       <button id="toggle" class="action" type="button" aria-expanded="false" aria-controls="drawer" hidden><span id="toggle-label">Details</span><span class="chev" aria-hidden="true">▸</span></button>
@@ -241,18 +236,12 @@
       const SETUP_OPPORTUNITY_KEY = "so.pharaoh/setup-opportunity";
       const SETUP_LIMITS =
         "Stay read-only. Make no edits, memory saves, or messages to others. Use at most six Pharaoh graph calls and six focused source reads. Respect freshness, access, and plan limits.";
-      const SETUP_REQUESTS = {
-        "setup-explore": "Use Pharaoh to find one thing worth building in this repo. Start with its codebase map. " +
+      const SETUP_REQUEST =
+        "Use Pharaoh to find one thing worth building in this repo. Start with its codebase map. " +
           "If you know what I am working on, use it to find a feature that helps. Otherwise, surprise me with one useful idea. " +
           "Use the graph and focused source reads to verify existing capabilities. Explain who it helps and the smallest useful version. " +
           "Separate what exists from what you would add and link up to three verified source locations. " +
-          "If evidence is thin, say what you could verify. End by inviting me to build the first version.",
-        "setup-audit": "Use Pharaoh to run a codebase audit. Start with get_codebase_map for this repo with include_health: true. " +
-          "Use the mapped commit's Codebase Health baseline when available. Follow the strongest signals with targeted graph calls and verify them in source. " +
-          "Give up to three findings in priority order, with verified code links, practical impact, and a next step for each. " +
-          "Explain which findings affect measured Health drivers (exact clones, dependency cycles, or complexity). Treat other risks separately. " +
-          "Say what you covered and what to recheck after remapping. If the baseline is unavailable or evidence is thin, say so. Do not predict a score change."
-      };
+          "If evidence is thin, say what you could verify. End by inviting me to build the first version.";
       const PROTOCOL_VERSION = "2026-01-26";
       // Kept in parity with TRACE_LIMITS in trace-contract.ts by the resource test.
       const LIMITS = { bytes:65536, nodes:120, depth:6, label:512, detail:2048, badge:128, summary:1024, notes:16, note:1024, repo:256, segments:8, valueText:256, valueScope:1024, valueUrl:2048 };
@@ -289,12 +278,18 @@
       const activityValueScope = document.getElementById("activity-value-scope");
       const activityValueMethod = document.getElementById("activity-value-method");
       const activityValueStatus = document.getElementById("activity-value-status");
-      const fields = Object.fromEntries(["kind","target","title","summary","verdict","sha","bar","caveat","rows","foot","legend","toggle","toggle-label","expand","drawer","tree","fallback","notes","provenance","setup-next","setup-explore","setup-audit","setup-explore-status","setup-explore-fallback","setup-fallback-request"].map(id => [id,document.getElementById(id)]));
+      const fields = Object.fromEntries(["kind","target","title","summary","verdict","sha","bar","caveat","rows","foot","legend","toggle","toggle-label","expand","drawer","tree","fallback","notes","provenance","setup","setup-address","setup-action","setup-status"].map(id => [id,document.getElementById(id)]));
       const compact = new Intl.NumberFormat("en",{notation:"compact",maximumFractionDigits:1});
       const initId = "pharaoh-trace-initialize";
       const displayId = "pharaoh-trace-display-";
       const methodId = "pharaoh-value-method-";
-      const setupExploreId = "pharaoh-setup-explore";
+      const setupAskId = "pharaoh-setup-ask";
+      const setupRefreshId = "pharaoh-setup-refresh-";
+      const REFRESH_MS = 20000;
+      const FOLLOW_MS = 15 * 60000;
+      const OPEN_MS = 5000;
+      const REPO_SLUG = /^[\w.-]+\/[\w.-]+$/;
+      const setupLinkId = "pharaoh-setup-link";
       let tool = "";
       let hostTool = "";
       let ready = false;
@@ -308,10 +303,18 @@
       let displayMode = "inline";
       let hostModes = [];
       let displayRequests = 0;
-      let setupExploreSent = false;
-      let setupExploreAcknowledged = false;
-      let setupExploreTimeout = 0;
-      let setupExploreRepo = "";
+      let setupClick = null;
+      let setupCheck = () => {};
+      let setupOpened = null;
+      let openTimer = 0;
+      let setupAsked = "";
+      let setupAnswered = false;
+      let setupTimeout = 0;
+      let canRefresh = false;
+      let refreshes = 0;
+      let refreshTimer = 0;
+      let followUntil = 0;
+      let onScreen = true;
       let inputComplete = false;
       let resultReceived = false;
       let activityTarget = "";
@@ -670,7 +673,7 @@
         fields.caveat.hidden = items.length === 0;
       }
       function fallback(title,text,notice,state="neutral") {
-        fields["setup-next"].hidden = true;
+        setupMode(false);
         activityEntities = [];
         clearResult();
         root.dataset.state = state === "error" ? "error" : "ready";
@@ -718,6 +721,15 @@
         if (glance.verdict !== undefined && (!record(glance.verdict) || !string(glance.verdict.label,LIMITS.badge) || (glance.verdict.status !== undefined && !["ok","warning","error"].includes(glance.verdict.status)))) return false;
         return glance.caveat === undefined || string(glance.caveat,LIMITS.note);
       }
+      function validSetup(setup) {
+        if (setup === undefined) return true;
+        if (!record(setup)) return false;
+        if (setup.repo !== undefined && !string(setup.repo,LIMITS.repo)) return false;
+        const {link,progress,building} = setup;
+        if (building !== undefined && building !== true) return false;
+        if (link !== undefined && !(record(link) && string(link.label,LIMITS.badge) && valueString(link.url,LIMITS.valueUrl) && /^https:\/\/(github\.com|mcp\.pharaoh\.so)\//.test(link.url))) return false;
+        return progress === undefined || (record(progress) && Number.isFinite(progress.done) && Number.isFinite(progress.total) && progress.total > 0 && progress.done >= 0 && progress.done <= progress.total);
+      }
       function validView(view) {
         try {
           if (!record(view) || view.version !== 1 || !string(view.title,LIMITS.label) || !view.title.trim() || !Array.isArray(view.nodes)) return false;
@@ -726,7 +738,7 @@
           if (new TextEncoder().encode(JSON.stringify(facts)).byteLength > LIMITS.bytes) return false;
           if (view.repo !== undefined && !string(view.repo,LIMITS.repo)) return false;
           if (view.summary !== undefined && !string(view.summary,LIMITS.summary)) return false;
-          if (!validGlance(view.glance)) return false;
+          if (!validGlance(view.glance) || !validSetup(view.setup)) return false;
           if (view.notes !== undefined && (!Array.isArray(view.notes) || view.notes.length > LIMITS.notes || !view.notes.every(note => string(note,LIMITS.note)))) return false;
           if (view.freshness !== undefined) {
             const value = view.freshness;
@@ -778,10 +790,11 @@
           const tone = item.tone || `s${Math.min(shade++,4)}`;
           for (let count = counts[position]; count > 0; count--) cell(target,tone,blockFor(item));
         });
-        while (target.childElementCount < bar.cols) cell(target);
+        const filled = Math.round(bar.done * bar.cols);
+        while (target.childElementCount < bar.cols) cell(target,"",target.childElementCount < filled ? "█" : "");
       }
-      function addBar(target,items) {
-        const bar = {target,shown:items.filter(item => item.value > 0)};
+      function addBar(target,items,done = 0) {
+        const bar = {target,done,shown:items.filter(item => item.value > 0)};
         bars.push(bar);
         drawBar(bar,head.clientWidth);
       }
@@ -873,6 +886,74 @@
         item.append(details);
         return item;
       }
+      // Only pharaoh_setup draws this card, so a host that doesn't name the tool gets setup's shape too.
+      const isSetup = () => tool === "pharaoh_setup" || tool === "";
+      function setupMode(on) {
+        root.toggleAttribute("data-setup",on);
+        fields.setup.hidden = !on;
+      }
+      function setupLoading() {
+        setupMode(true);
+        fields["setup-address"].hidden = true;
+        setupButton("Check again",null);
+        headline("Checking…","");
+      }
+      // The card's one button, and what its next click does.
+      function setupButton(label,click) {
+        fields["setup-action"].hidden = false;
+        fields["setup-action"].textContent = label;
+        fields["setup-action"].toggleAttribute("aria-disabled",!click);
+        fields["setup-status"].textContent = "";
+        setupClick = click;
+      }
+      // Each step ends with the same button: open a page, look at the map again, or ask the first question.
+      function fillSetup(setup,question) {
+        const {repo = "",link,progress} = setup;
+        const check = () => askAgent(REPO_SLUG.test(repo) ? `Check my Pharaoh map for ${repo}.` : "Check my Pharaoh setup.");
+        setupCheck = () => setupButton("Check again",check);
+        setupOpened = null;
+        clearTimeout(openTimer);
+        fields["setup-address"].hidden = true;
+        if (follow(setup)) {
+          setupButton("",null);
+          fields["setup-action"].hidden = true;
+        }
+        else if (question) setupButton("Find something worth building",() => askAgent(question));
+        else if (!link) setupCheck();
+        else if (!canOpenLinks) setupContinue(link.url,check);
+        else setupButton(link.label,() => {
+          setupClick = null;
+          setupOpened = failed => {
+            setupContinue(link.url,check);
+            fields["setup-address"].hidden = !failed;
+          };
+          // No word from the chat: the address shows, and a late answer still counts.
+          openTimer = setTimeout(() => { setupOpened?.(true); size(); },OPEN_MS);
+          send({id:setupLinkId,method:"ui/open-link",params:{url:link.url}});
+        });
+        fields.bar.hidden = false;
+        addBar(fields.bar,[],progress ? progress.done / progress.total : question ? 1 : 0);
+      }
+      // While a map builds and the card is on screen, it asks its own setup tool how far the map is.
+      // It calls no other tool, and no look counts as the person's own setup check.
+      function follow(setup) {
+        clearTimeout(refreshTimer);
+        if (!canRefresh || setup.building !== true || !REPO_SLUG.test(setup.repo ?? "any/repo")) return false;
+        followUntil ||= Date.now() + FOLLOW_MS;
+        if (Date.now() >= followUntil) return false;
+        refreshTimer = setTimeout(() => {
+          if (closed || cancelled || setupAsked || currentView?.setup !== setup) return;
+          if (!follow(setup)) return setupCheck();
+          if (onScreen && !document.hidden) send({id:setupRefreshId + ++refreshes,method:"tools/call",params:{name:"pharaoh_setup",arguments:{...(setup.repo ? {repo:setup.repo} : {}),refresh:true}}});
+        },REFRESH_MS);
+        return true;
+      }
+      // A chat that can't open the page shows its address to copy, beside the same button.
+      function setupContinue(url,check) {
+        setupButton("Continue",check);
+        fields["setup-address"].value = url;
+        fields["setup-address"].hidden = false;
+      }
       function renderView(view,previousTool = tool) {
         tool = toolForView(view);
         if (currentView && previousTool !== tool) {
@@ -928,7 +1009,6 @@
         const args = record(params.arguments) ? params.arguments : {};
         const target = ["entity","query","module","repo"].map(key => args[key]).find(value => string(value,LIMITS.repo) && value.trim()) || "";
         const preservePath = activityLayout && !resultReceived && activityTarget === target;
-        fields["setup-next"].hidden = true;
         cancelled = false;
         clearResult();
         if (!partial) {
@@ -943,6 +1023,8 @@
         display("kind",target ? `${verb} ` : `${verb}…`);
         display("target",target ? `${target}…` : "");
         showTrack();
+        setupMode(false);
+        if (isSetup()) setupLoading();
         showActivity("working",undefined,!preservePath);
       }
       function result(params) {
@@ -956,9 +1038,12 @@
         }
         const view = record(params._meta) ? params._meta[META_KEY] : undefined;
         if (validView(view)) {
-          renderView(view);
-          setupExploreRepo = params._meta[SETUP_OPPORTUNITY_KEY] === true && /^[\w.-]+(?:\/[\w.-]+)?$/.test(view.repo || "") ? view.repo : "";
-          fields["setup-next"].hidden = !setupExploreRepo;
+          const offered = params._meta[SETUP_OPPORTUNITY_KEY] === true && /^[\w.-]+(?:\/[\w.-]+)?$/.test(view.repo || "");
+          const onSetup = Boolean(view.setup || offered);
+          // Setup shows its own words only, whatever else came along: no Details, commit or notes.
+          renderView(onSetup ? {version:view.version,title:view.title,summary:view.summary,setup:view.setup,nodes:[]} : view);
+          setupMode(onSetup);
+          if (onSetup) fillSetup(view.setup || {},offered ? `${SETUP_REQUEST} ${SETUP_LIMITS} The repo is ${view.repo}.` : "");
         }
         else fallback("Tool response",text.text,[view === undefined ? "" : "Trace metadata could not be displayed; showing the tool's text response.",omission].filter(Boolean).join(" "));
       }
@@ -986,6 +1071,7 @@
         } else {
           delete root.dataset.activity;
           activity.hidden = true;
+          if (root.dataset.state === "waiting") isSetup() ? setupLoading() : setupMode(false);
         }
         showActions();
       }
@@ -1013,6 +1099,7 @@
       }
       const observer = typeof ResizeObserver === "function" ? new ResizeObserver(size) : null;
       observer?.observe(root);
+      if (typeof IntersectionObserver === "function") new IntersectionObserver(([seen]) => { onScreen = seen.isIntersecting; }).observe(root);
       root.addEventListener("toggle",size,true);
       root.addEventListener("transitionend",size);
       window.addEventListener("resize",size);
@@ -1026,28 +1113,31 @@
         send({id:methodRequestId,method:"ui/open-link",params:{url:valueMethodUrl}});
         size();
       });
-      function setupExploreFallback(message) {
-        display("setup-explore-status",message);
-        fields["setup-explore-fallback"].hidden = false;
+      // One request per card. If the chat doesn't take it, the person can send the same words.
+      function askAgent(text) {
+        if (setupAsked) return;
+        setupAsked = text;
+        setupOpened = null;
+        clearTimeout(openTimer);
+        setupButton("Sending…",null);
+        setupTimeout = setTimeout(() => setupSent(true),10000);
+        send({id:setupAskId,method:"ui/message",params:{role:"user",content:[{type:"text",text}]}});
+      }
+      function setupSent(failed) {
+        clearTimeout(setupTimeout);
+        setupButton("Sent",null);
+        fields["setup-action"].hidden = failed;
+        // An address stays until the chat has the message.
+        if (!failed) fields["setup-address"].hidden = true;
+        fields["setup-status"].toggleAttribute("data-spoken",!failed);
+        fields["setup-status"].textContent = failed ? `Ask in chat: “${setupAsked}”` : "Sent";
         size();
       }
-      function sendSetupRequest(request) {
-        if (!ready || closed || cancelled || fields["setup-next"].hidden || setupExploreSent) return;
-        setupExploreSent = true;
-        fields["setup-explore"].disabled = true;
-        fields["setup-audit"].disabled = true;
-        const text = `${request} ${SETUP_LIMITS} The repo is ${setupExploreRepo}.`;
-        fields["setup-fallback-request"].textContent = text;
-        display("setup-explore-status","Sending request to your agent…");
-        setupExploreTimeout = setTimeout(() => {
-          setupExploreFallback("Check whether your agent started before asking again.");
-        },10000);
-        send({id:setupExploreId,method:"ui/message",params:{role:"user",content:[{type:"text",text}]}});
+      fields["setup-action"].addEventListener("click",() => {
+        if (ready && !closed && !cancelled && setupClick) setupClick();
         size();
-      }
-      for (const [id,request] of Object.entries(SETUP_REQUESTS)) {
-        fields[id].addEventListener("click",() => sendSetupRequest(request));
-      }
+      });
+      fields["setup-address"].addEventListener("focus",() => fields["setup-address"].select());
       function receive(event) {
         if (closed || event.source !== window.parent || !record(event.data) || event.data.jsonrpc !== "2.0") return;
         const message = event.data;
@@ -1061,7 +1151,8 @@
           ready = true;
           clearTimeout(initTimeout);
           canOpenLinks = record(message.result.hostCapabilities) && record(message.result.hostCapabilities.openLinks);
-          if (record(message.result.hostContext)) context(message.result.hostContext);
+          canRefresh = record(message.result.hostCapabilities) && record(message.result.hostCapabilities.serverTools);
+          context(record(message.result.hostContext) ? message.result.hostContext : {});
           send({method:"ui/notifications/initialized",params:{}});
           size();
           return;
@@ -1081,17 +1172,27 @@
           size();
           return;
         }
-        if (message.id === setupExploreId && message.method === undefined) {
-          if (!setupExploreSent || setupExploreAcknowledged) return;
-          setupExploreAcknowledged = true;
-          clearTimeout(setupExploreTimeout);
-          if (message.error || !record(message.result) || message.result.isError === true) {
-            setupExploreFallback("This chat couldn't send the request.");
-          } else {
-            display("setup-explore-status","Request sent to your agent.");
-            fields["setup-explore-fallback"].hidden = true;
-            size();
-          }
+        if (message.id === setupLinkId && message.method === undefined) {
+          clearTimeout(openTimer);
+          setupOpened?.(Boolean(message.error) || !record(message.result) || message.result.isError === true);
+          setupOpened = null;
+          size();
+          return;
+        }
+        if (typeof message.id === "string" && message.id.startsWith(setupRefreshId) && message.method === undefined) {
+          if (setupAsked || currentView?.setup?.building !== true) return;
+          const view = !message.error && message.result?.isError !== true && message.result?._meta?.[META_KEY];
+          // Until a look works again, the person can check for themselves.
+          if (!validView(view) || !view.setup) return setupCheck();
+          result(message.result);
+          root.dataset.settled = "";
+          size();
+          return;
+        }
+        if (message.id === setupAskId && message.method === undefined) {
+          if (!setupAsked || setupAnswered) return;
+          setupAnswered = true;
+          setupSent(Boolean(message.error) || !record(message.result) || message.result.isError === true);
           return;
         }
         const request = typeof message.id === "string" || typeof message.id === "number";
@@ -1101,7 +1202,9 @@
             send({id:message.id,result:{}});
             closed = true;
             clearTimeout(initTimeout);
-            clearTimeout(setupExploreTimeout);
+            clearTimeout(setupTimeout);
+            clearTimeout(refreshTimer);
+            clearTimeout(openTimer);
             cancelAnimationFrame(resizeFrame);
             observer?.disconnect();
             root.dataset.state = "ready";
@@ -1126,7 +1229,7 @@
       const initTimeout = setTimeout(() => {
         if (!ready && !closed) fallback("Text response available","Read the tool response in chat.","Trace has not received a host connection.");
       },10000);
-      send({id:initId,method:"ui/initialize",params:{appInfo:{name:"Pharaoh Trace",version:"1.7.1"},appCapabilities:{availableDisplayModes:DISPLAY_MODES},protocolVersion:PROTOCOL_VERSION}});
+      send({id:initId,method:"ui/initialize",params:{appInfo:{name:"Pharaoh Trace",version:"1.10.0"},appCapabilities:{availableDisplayModes:DISPLAY_MODES},protocolVersion:PROTOCOL_VERSION}});
     })();
   </script>
 </body>
