@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.141] - 2026-12-28 (prepared)
+## [0.3.142] - 2026-12-28 (prepared)
+
+### Changed
+- This release includes changes to CLI setup code.
+- A package input changed. No more specific release note was recorded for it.
+
+## [0.3.141] - 2026-12-28
 
 ### Fixed
 - A tool call made just after a Pharaoh server update now waits for the reconnect and completes instead of failing with "Connection closed". A call that may already have run is never sent twice.
