@@ -2,19 +2,23 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { expect, onTestFinished } from "vitest";
+import { expect, onTestFinished, type TestContext } from "vitest";
 import { syncLocalWorktreeHooks } from "../../runtime/runtime-hooks.mjs";
 import { configureClients } from "../../src/client-install.js";
 import { handoffHookFixture } from "./memory-runtime.js";
 
-export function temporaryHome() {
+export function temporaryHome(finish = onTestFinished) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-handoff-")));
-	onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+	finish(() => rmSync(home, { recursive: true, force: true }));
 	return home;
 }
 
 /** Made-up managed installation for both clients. No Handoff commands or checkout state. */
-export function installHandoffFixture(home: string, machine?: "source" | "destination") {
+export function installHandoffFixture(
+	home: string,
+	machine?: "source" | "destination",
+	check = expect,
+) {
 	const launcher = join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
 	mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
 	writeFileSync(launcher, "// Synthetic fixture launch identity.\n", { mode: 0o700 });
@@ -25,7 +29,7 @@ export function installHandoffFixture(home: string, machine?: "source" | "destin
 	] as const;
 	const launch = { command: process.execPath, args: [launcher] };
 	const configured = configureClients([...clients], launch, options);
-	expect(configured.map(({ status }) => status)).toEqual(["configured", "configured"]);
+	check(configured.map(({ status }) => status)).toEqual(["configured", "configured"]);
 	for (const { client } of clients)
 		syncLocalWorktreeHooks(client, launcher, { ...options, viaLauncher: true });
 	const credentials = {
@@ -41,9 +45,14 @@ export function installHandoffFixture(home: string, machine?: "source" | "destin
 }
 
 /** Same made-up repo for a first edit in a linked tree or a later edit in the main checkout. */
-export function checkoutFixture(home: string, mode: "linked" | "caller", turnSpacingMs = 0) {
-	const { run, ...host } = handoffHookFixture(home);
-	const launcher = installHandoffFixture(home);
+export function checkoutFixture(
+	home: string,
+	mode: "linked" | "caller",
+	turnSpacingMs = 0,
+	test?: TestContext,
+) {
+	const { run, ...host } = handoffHookFixture(home, test?.onTestFinished);
+	const launcher = installHandoffFixture(home, undefined, test?.expect);
 	const sibling = join(home, "checkout");
 	const cwd = mode === "linked" ? join(home, "linked") : sibling;
 	mkdirSync(sibling);

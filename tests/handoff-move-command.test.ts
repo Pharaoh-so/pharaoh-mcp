@@ -1,14 +1,8 @@
 import { execFileSync } from "node:child_process";
-import {
-	existsSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	unlinkSync,
-	writeFileSync,
-} from "node:fs";
+import * as fs from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { setImmediate } from "node:timers/promises";
+import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import {
 	type HandoffManifest,
 	handoffManifest,
@@ -33,17 +27,14 @@ import {
 import { supervisorInstallation } from "../runtime/handoff-workers.mjs";
 import * as scope from "../runtime/runtime-scope.mjs";
 import * as host from "../src/local-host.js";
-import {
-	checkoutFixture,
-	installHandoffFixture,
-	temporaryHome,
-} from "./fixtures/handoff-install.js";
+import * as install from "./fixtures/handoff-install.js";
 
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
 const reader = await import(new URL("./fixtures/handoff-hook-runner.mjs", import.meta.url).href);
+const localHost = () => new URL("../src/local-host.ts", import.meta.url);
 
 const authority = {
 	actor: 42,
@@ -67,8 +58,8 @@ function checkoutAnalysis(root: string, repoSlug = "fixture/project") {
 }
 
 function mirrorFixture() {
-	const home = temporaryHome();
-	const entry = installHandoffFixture(home);
+	const home = install.temporaryHome();
+	const entry = install.installHandoffFixture(home);
 	const sent: HandoffManifest[] = [];
 	const replies: Array<() => Response> = [];
 	const head = "a".repeat(40);
@@ -174,7 +165,7 @@ it("refuses another repository or changed credentials during a shared preflight"
 	expect(fetcher).toHaveBeenCalledTimes(1);
 	const original = access();
 	const path = join(deps.home, ".pharaoh", "credentials.json");
-	writeFileSync(path, JSON.stringify(credentialsFor(180_000)));
+	fs.writeFileSync(path, JSON.stringify(credentialsFor(180_000)));
 	const results = await Promise.allSettled([original, access()]);
 	expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
 	expect(fetcher).toHaveBeenCalledTimes(2);
@@ -197,7 +188,7 @@ it("shares a bounded send window across four workers, background posts and foreg
 			? requestHandoffMirror("fixture/project", authority, manifest, credentials, options)
 			: requestHandoffAuthority("fixture/project", credentials, options);
 	};
-	vi.spyOn(scope, "localHostUrl").mockReturnValue(new URL("../src/local-host.ts", import.meta.url));
+	vi.spyOn(scope, "localHostUrl").mockReturnValue(localHost());
 	const release = { ...host.handoffReleaseHost(), ...transport, fetcher };
 	vi.spyOn(host, "handoffReleaseHost").mockReturnValue(release);
 	await Promise.all(
@@ -222,19 +213,18 @@ it("shares a bounded send window across four workers, background posts and foreg
 
 describe("interrupted native resume", () => {
 	const launchId = "fixture-supervisor";
-	function savedEdit(mirror: string | null = "ready") {
-		const home = temporaryHome();
-		return reader.saveFixtureEdit(home, checkoutFixture(home, "caller"), mirror);
+	function savedEdit(mirror: string | null = "ready", test?: TestContext) {
+		const home = install.temporaryHome(test?.onTestFinished);
+		return reader.saveFixtureEdit(home, install.checkoutFixture(home, "caller", 0, test), mirror);
 	}
-	async function supervisor(fixture: ReturnType<typeof checkoutFixture> & { home: string }) {
+	type Checkout = ReturnType<typeof install.checkoutFixture>;
+	async function supervisor(fixture: Checkout & { home: string }) {
 		const release = reader.releaseFixture(
 			fixture,
 			host.handoffReleaseHost(),
 			host.worktreeHookAnalysis,
 		);
-		vi.spyOn(scope, "localHostUrl").mockReturnValue(
-			new URL("../src/local-host.ts", import.meta.url),
-		);
+		vi.spyOn(scope, "localHostUrl").mockReturnValue(localHost());
 		vi.spyOn(host, "handoffReleaseHost").mockReturnValue(release);
 		return (await supervisorInstallation(launchId, "codex")).access();
 	}
@@ -242,8 +232,7 @@ describe("interrupted native resume", () => {
 	// A dead sender's lock is left alone for 15 s. An expired one goes through the same checks with
 	// no wait. Tests that need the wait give the lock's age, and age 0 keeps the full 15 s.
 	const EXPIRED = 16_000;
-	it.each([
-		{ mode: "fresh", age: 0 },
+	const serialResumes = [
 		{ mode: "unlocked", age: null },
 		{ mode: "aged" },
 		{ mode: "empty", age: 0 },
@@ -264,16 +253,26 @@ describe("interrupted native resume", () => {
 		{ mode: "switch", plan: "mirror-switch-analysis", checks: 2, refusal: "unavailable" },
 		{ mode: "withdrawn", plan: "withdraw-draft-analysis", refusal: "unavailable" },
 		{ mode: "held", plan: "held-draft-analysis", refusal: "unavailable" },
-	])("opens only the authorized edit on first resume ($mode)", async (row) => {
+	];
+	const resumeTitle = "opens only the authorized edit on first resume ($mode)";
+	const exitTitle = "recovers when a live sender exits during retry at %i ms";
+	// Overlap only the two independent 15 s waits. Both synchronous saves must
+	// finish before either owner starts aging. Supervisor spies stay serial.
+	it.concurrent.for([{ mode: "fresh", age: 0 }])(resumeTitle, { timeout: 32_000 }, firstResume);
+	it.concurrent.for([0])(exitTitle, { timeout: 30_000 }, liveSenderExit);
+	it.for(serialResumes)(resumeTitle, { timeout: 32_000 }, firstResume);
+	async function firstResume(row: (typeof serialResumes)[number], test: TestContext) {
 		const { mode, age = EXPIRED, plan = "premium", checks = 3, refusal } = row;
-		const fixture = savedEdit();
+		const { expect } = test;
+		const fixture = savedEdit("ready", test);
+		if (mode === "fresh") await setImmediate();
 		const initial = fixture.state().all;
 		const before = fixture.bytes();
 		expect(initial).toHaveLength(5);
 		if (age !== null) {
 			await reader.abandonLock(fixture.home, age);
-			expect(readdirSync(fixture.lock)).toHaveLength(1);
-			if (mode === "empty") unlinkSync(reader.fieldFile(fixture.lock, "owner-"));
+			expect(fs.readdirSync(fixture.lock)).toHaveLength(1);
+			if (mode === "empty") fs.unlinkSync(reader.fieldFile(fixture.lock, "owner-"));
 		}
 		const result = await reader.readOnce(fixture, { plan });
 		const hostedRequests = checks === 3 ? ["mirror"] : [];
@@ -286,9 +285,9 @@ describe("interrupted native resume", () => {
 		} else expect(result.reply).toMatchObject(fixture.expected);
 		expect(fixture.state().all.slice(0, initial.length)).toEqual(initial);
 		expect(fixture.state().all).toHaveLength(initial.length + checks + hostedRequests.length);
-		expect(existsSync(fixture.lock)).toBe(false);
-		expect(existsSync(fixture.drafts)).toBe(mode === "held");
-	}, 32_000);
+		expect(fs.existsSync(fixture.lock)).toBe(false);
+		expect(fs.existsSync(fixture.drafts)).toBe(mode === "held");
+	}
 
 	it.each([
 		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, age: 0 },
@@ -326,7 +325,7 @@ describe("interrupted native resume", () => {
 		expect(state().hold).toEqual(initial.hold);
 		if (!mirrors) {
 			expect(pending()).toEqual(manifest);
-			expect(existsSync(join(home, ".pharaoh", "fixture-handoff-hosted.json"))).toBe(false);
+			expect(fs.existsSync(join(home, ".pharaoh", "fixture-handoff-hosted.json"))).toBe(false);
 		}
 		if (mode === "mirror-conflict")
 			expect(pending()?.sequence).toBe(Number(manifest?.sequence) + 1);
@@ -368,17 +367,17 @@ describe("interrupted native resume", () => {
 	it.each(["switch", "commit"])("refuses an early %s after a busy grant", async (change) => {
 		const fixture = twoBranches();
 		const dir = join(fixture.root, "handoff-v1");
-		const name = readdirSync(dir).find((name) => /^[0-9a-f]{64}\.json$/.test(name));
+		const name = fs.readdirSync(dir).find((name) => /^[0-9a-f]{64}\.json$/.test(name));
 		if (!name) throw new Error("Missing fixture catalog");
 		const file = join(dir, name);
-		const catalog = readFileSync(file);
+		const catalog = fs.readFileSync(file);
 		await refused(fixture, {
 			plan: `early-${change}-grant-analysis`,
 			...(change === "commit" && { client: "claude-code", input: { prompt_id: "changed" } }),
 		});
 		expect(fixture.git("branch", "--show-current")).toBe(change === "switch" ? "other" : "main");
 		expect(fixture.git("rev-parse", "HEAD") === fixture.headA).toBe(change === "switch");
-		expect(readFileSync(file)).toEqual(catalog);
+		expect(fs.readFileSync(file)).toEqual(catalog);
 	});
 
 	it.each(["waiting", "response"])("rejects a same-commit branch switch (%s)", async (when) => {
@@ -431,7 +430,7 @@ describe("interrupted native resume", () => {
 		try {
 			const result = await refused(fixture);
 			expect(result.elapsed).toBeLessThan(5_000);
-			expect(existsSync(marker)).toBe(true);
+			expect(fs.existsSync(marker)).toBe(true);
 		} finally {
 			await release?.();
 		}
@@ -443,7 +442,7 @@ describe("interrupted native resume", () => {
 		await interrupted(fixture, "waiting", async () => {
 			expected = await reader.replaceOwner(fixture, kind);
 		});
-		expect(existsSync(expected)).toBe(true);
+		expect(fs.existsSync(expected)).toBe(true);
 	});
 
 	const pairModes = ["same", "different", "together", "codex", "claude-code"];
@@ -471,11 +470,14 @@ describe("interrupted native resume", () => {
 		}
 		expect(readOnly).toBe(other ? 0 : 1);
 		expect(fixture.state().all).toHaveLength(initial + 8);
-		expect(existsSync(fixture.lock)).toBe(false);
+		expect(fs.existsSync(fixture.lock)).toBe(false);
 	});
 
-	it.each([0, 12_000])("recovers when a live sender exits during retry at %i ms", async (age) => {
-		const fixture = savedEdit();
+	it.for([12_000])(exitTitle, { timeout: 30_000 }, liveSenderExit);
+	async function liveSenderExit(age: number, test: TestContext) {
+		const { expect } = test;
+		const fixture = savedEdit("ready", test);
+		if (age === 0) await setImmediate();
 		const stop = await reader.lockOwner(fixture.home, age);
 		const arm = vi.fn(() => true);
 		const fetcher = vi.fn(async () => Response.json(authority));
@@ -486,8 +488,8 @@ describe("interrupted native resume", () => {
 		expect(arm).toHaveBeenCalledOnce();
 		expect(fetcher).toHaveBeenCalledOnce();
 		expect(fixture.state().all).toHaveLength(6);
-		expect(existsSync(fixture.lock)).toBe(false);
-	}, 30_000);
+		expect(fs.existsSync(fixture.lock)).toBe(false);
+	}
 
 	it.each(["abort", "deadline"])("leaves the request window untouched on %s", async (reason) => {
 		const fixture = savedEdit();
@@ -502,7 +504,7 @@ describe("interrupted native resume", () => {
 		expect(arm).toHaveBeenCalledOnce();
 		expect(fetcher).not.toHaveBeenCalled();
 		expect(fixture.bytes()).toBe(before);
-		expect(readdirSync(fixture.lock)).toHaveLength(1);
+		expect(fs.readdirSync(fixture.lock)).toHaveLength(1);
 	});
 });
 
@@ -533,10 +535,10 @@ it("keeps prior sends on upgrade and protects the assigned launch through its ed
 	const path = join(root, "request-window.json");
 	const launchId = "made-up-private-consumer";
 	const initial = JSON.stringify({ all: Array(18).fill(clock.now), automatic: [clock.now] });
-	mkdirSync(root, { recursive: true, mode: 0o700 });
-	writeFileSync(path, initial, { mode: 0o600 });
+	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path, initial, { mode: 0o600 });
 	expect(handoffWindowDelay(pacing, 7)).toBe(60_000);
-	expect(readFileSync(path, "utf8")).toBe(initial);
+	expect(fs.readFileSync(path, "utf8")).toBe(initial);
 	expect(reserveHandoffLaunch(pacing, launchId, 7)).toBe(false);
 	expect(reserveHandoffLaunch(pacing, launchId, 6)).toBe(true);
 	expect(reserveHandoffLaunch(pacing, launchId, 6)).toBe(true);
@@ -559,7 +561,7 @@ it("keeps prior sends on upgrade and protects the assigned launch through its ed
 	expect(execFileSync(process.execPath, args, { encoding: "utf8" })).toBe("deferred");
 	await request(launchId);
 	expect(fetcher).toHaveBeenCalledTimes(6);
-	expect(readFileSync(path, "utf8")).not.toContain(launchId);
+	expect(fs.readFileSync(path, "utf8")).not.toContain(launchId);
 	await expect(request(launchId)).rejects.toMatchObject({ status: 429 });
 	expect(handoffWindowDelay(pacing, 4, false)).toBe(0);
 	expect(handoffWindowDelay(pacing, 5, false)).toBe(60_000);
@@ -710,22 +712,22 @@ it("requires a verified checkout before requesting Handoff authority", async () 
 });
 
 it("resolves the active installed launcher and requires a choice for mixed preferences", async () => {
-	const home = temporaryHome();
+	const home = install.temporaryHome();
 	const root = join(home, ".pharaoh", "runtimes", "mcp");
 	const version = "1.0.0";
 	const pkg = join(root, version, "node_modules", "@pharaoh-so", "mcp");
 	const launcher = join(root, "launcher-v1.mjs");
-	mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-	mkdirSync(join(pkg, "dist"), { recursive: true });
-	mkdirSync(join(pkg, "runtime"));
+	fs.mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
+	fs.mkdirSync(join(pkg, "dist"), { recursive: true });
+	fs.mkdirSync(join(pkg, "runtime"));
 	const name = "@pharaoh-so/mcp";
-	writeFileSync(
+	fs.writeFileSync(
 		join(root, version, ".pharaoh-runtime.json"),
 		JSON.stringify({ package: name, version }),
 	);
-	writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, version }));
-	writeFileSync(join(pkg, "dist", "index.js"), "");
-	writeFileSync(join(pkg, "runtime", "handoff-move-command.mjs"), "");
+	fs.writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, version }));
+	fs.writeFileSync(join(pkg, "dist", "index.js"), "");
+	fs.writeFileSync(join(pkg, "runtime", "handoff-move-command.mjs"), "");
 	writeHookPreferences({ codex: { capture: false }, "claude-code": { capture: true } }, home);
 	const fetcher = vi.fn();
 	const access = createHandoffMoveAccess({
@@ -741,7 +743,7 @@ it("resolves the active installed launcher and requires a choice for mixed prefe
 		},
 	});
 	await expect(access()).rejects.toThrow("Premium");
-	writeFileSync(join(root, "current.json"), JSON.stringify({ version }));
+	fs.writeFileSync(join(root, "current.json"), JSON.stringify({ version }));
 	await expect(access()).rejects.toMatchObject({ code: "choose-client" });
 	expect(fetcher).not.toHaveBeenCalled();
 });

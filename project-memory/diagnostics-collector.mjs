@@ -173,7 +173,12 @@ function toolPayload(input, target) {
 		: undefined;
 	if (operation) {
 		const args = input.tool_input ?? input.tool_arguments;
-		if (typeof args?.repo === "string" && args.repo.toLowerCase() !== target.repo.toLowerCase())
+		// The memory tools take the repo's short name as well as owner/name.
+		const own = target.repo.toLowerCase();
+		if (
+			typeof args?.repo === "string" &&
+			![own, own.split("/")[1]].includes(args.repo.toLowerCase())
+		)
 			return;
 		return {
 			kind: operation === "recall" ? "recall_observed" : "tool_observed",
