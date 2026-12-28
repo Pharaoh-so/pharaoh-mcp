@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The progress bar in Pharaoh's card is now a mesh without gaps. Its color alone shows how far along it is.
+- A button in Pharaoh's card that opens a page outside Claude now has an external link icon on its right.
+
 ## [0.3.143] - 2026-12-28 (prepared)
 
 ### Changed
