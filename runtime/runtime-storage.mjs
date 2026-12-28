@@ -116,14 +116,17 @@ export function ensureRuntimeRoot(home = homedir()) {
 	return runtimeRoot(home);
 }
 
-/** Read a bounded private JSON file; absent/unsafe/invalid input is unavailable. */
-export function readRuntimeJSON(path, limit = 16_384) {
+/** Read a bounded private JSON file; absent/unsafe/invalid input is unavailable, a replaced one reread. */
+export function readRuntimeJSON(path, limit = 16_384, retries = 3) {
 	let fd;
 	try {
 		const stat = privatePath(path);
 		if (stat.size > limit) return null;
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		const opened = fstatSync(fd);
+		// Another chat replaced the file between the check and the open. Check the new one.
+		if (retries && (opened.ino !== stat.ino || opened.dev !== stat.dev))
+			return readRuntimeJSON(path, limit, retries - 1);
 		if (
 			!opened.isFile() ||
 			opened.ino !== stat.ino ||

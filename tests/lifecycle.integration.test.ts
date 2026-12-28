@@ -209,25 +209,18 @@ describe("handleRefreshFailure", () => {
 		expect(output).toContain("npx @pharaoh-so/mcp");
 	});
 
-	it("preserve action prints diagnostic + 'Credentials preserved' line", async () => {
+	it.each([
+		["preserve", "network blip"],
+		["transient", "unknown error"],
+	] as const)("%s action prints diagnostic + 'Credentials preserved' line", async (action, reason) => {
 		const { handleRefreshFailure } = await import("../src/lifecycle.js");
 
-		expect(() => handleRefreshFailure("preserve", "network blip")).toThrow("process.exit(1)");
+		expect(() => handleRefreshFailure(action, reason)).toThrow("process.exit(1)");
 
 		const output = captured.join("");
-		expect(output).toContain("refresh failed (preserve) — network blip");
+		expect(output).toContain(`refresh failed (${action}) — ${reason}`);
 		// Fix 2.4 regression — the "preserved" guidance must appear so the user
 		// knows their creds are intact and the next startup will retry
-		expect(output).toContain("Credentials preserved; next startup will retry.");
-	});
-
-	it("transient action prints diagnostic + 'Credentials preserved' line", async () => {
-		const { handleRefreshFailure } = await import("../src/lifecycle.js");
-
-		expect(() => handleRefreshFailure("transient", "unknown error")).toThrow("process.exit(1)");
-
-		const output = captured.join("");
-		expect(output).toContain("refresh failed (transient) — unknown error");
 		expect(output).toContain("Credentials preserved; next startup will retry.");
 	});
 });

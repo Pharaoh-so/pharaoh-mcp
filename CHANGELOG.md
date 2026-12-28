@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A tool call made just after a Pharaoh server update now waits for the reconnect and completes instead of failing with "Connection closed". A call that may already have run is never sent twice.
+- Two chats working on the same machine no longer lose a Handoff save, or have a resume refused, when one updates a shared Pharaoh file while the other is reading it.
+- A local query is no longer refused with "Verify Pharaoh scope again" when the computer's clock is corrected backwards by a few seconds just after it was approved.
 
 ## [0.3.140] - 2026-12-28
 

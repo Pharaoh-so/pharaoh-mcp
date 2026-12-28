@@ -22,7 +22,7 @@ export function remoteMcpUrl(server = DEFAULT_SERVER): string {
 	return base.endsWith("/mcp") ? base : `${base}/mcp`;
 }
 
-/** Hosted Streamable HTTP MCP URL Cursor and other remote clients use (VISION.md § Two screens). */
+/** Hosted Streamable HTTP MCP URL Cursor and other remote clients use (VISION.md § Setup ends). */
 export const DEFAULT_MCP_URL = remoteMcpUrl();
 
 /** The npx command users run to set up Pharaoh. Single source of truth for all output. */

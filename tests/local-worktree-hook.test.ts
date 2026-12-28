@@ -54,7 +54,7 @@ import {
 	verifyRuntimeSession,
 } from "../runtime/local-worktree-hook.mjs";
 import { handoffDeadline, syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
-import { runtimeLock } from "../runtime/runtime-storage.mjs";
+import { readRuntimeJSON, runtimeLock } from "../runtime/runtime-storage.mjs";
 import { configureClients } from "../src/client-install.js";
 import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
@@ -807,26 +807,29 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		const edit = (
 			id: string,
 			file = path,
-			{ post = false, add = false, fail = false, cwd = checkout.root } = {},
+			{ post = false, add = false, fail = false, cwd = checkout.root, now = START } = {},
 		) =>
-			handle({
-				cwd,
-				hook_event_name: post ? "PostToolUse" : "PreToolUse",
-				tool_use_id: id,
-				...(client === "claude-code"
-					? {
-							tool_name: add ? "Write" : "Edit",
-							tool_input: { file_path: file },
-							tool_response: { success: !fail },
-						}
-					: {
-							tool_name: "apply_patch",
-							tool_input: {
-								command: `*** Begin Patch\n*** ${add ? "Add" : "Update"} File: ${file}\n*** End Patch\n`,
-							},
-							tool_response: fail ? "Patch failed" : "Success. Updated the following files:",
-						}),
-			});
+			handle(
+				{
+					cwd,
+					hook_event_name: post ? "PostToolUse" : "PreToolUse",
+					tool_use_id: id,
+					...(client === "claude-code"
+						? {
+								tool_name: add ? "Write" : "Edit",
+								tool_input: { file_path: file },
+								tool_response: { success: !fail },
+							}
+						: {
+								tool_name: "apply_patch",
+								tool_input: {
+									command: `*** Begin Patch\n*** ${add ? "Add" : "Update"} File: ${file}\n*** End Patch\n`,
+								},
+								tool_response: fail ? "Patch failed" : "Success. Updated the following files:",
+							}),
+				},
+				now,
+			);
 		const claimAgain = () => {
 			const approval = handle({ ...tool, tool_use_id: "another-native-call", tool_input: args });
 			expect(approval).toBeUndefined();
@@ -1013,6 +1016,30 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(edit("new-call", file, { post: true })?.hookSpecificOutput.additionalContext).toContain(
 			"Saved source changed",
 		);
+	});
+
+	it.each([
+		{ why: "one swap", swaps: 1, mode: 0o600, opens: 2, read: { left: 0 } },
+		{ why: "three swaps", swaps: 3, mode: 0o600, opens: 4, read: { left: 0 } },
+		{ why: "gives up after the last try", swaps: 9, mode: 0o600, opens: 4, read: null },
+		{ why: "refuses a readable-by-others swap", swaps: 1, mode: 0o644, opens: 1, read: null },
+	])("rereads a shared file replaced mid-read: $why", (row) => {
+		const file = join(home, "shared.json");
+		const replace = (left: number, mode: number) => {
+			writeFileSync(`${file}.next`, JSON.stringify({ left }), { mode });
+			renameSync(`${file}.next`, file);
+		};
+		replace(row.swaps, 0o600);
+		let left = row.swaps;
+		const original = fs.openSync;
+		const open = vi.spyOn(fs, "openSync").mockImplementation((...args) => {
+			if (left > 0) replace(--left, row.mode);
+			return original(...args);
+		});
+		const read = readRuntimeJSON(file);
+		const opens = open.mock.calls.length;
+		open.mockRestore();
+		expect({ read, opens }).toEqual({ read: row.read, opens: row.opens });
 	});
 
 	it("separates cue writes from live grants and reports a busy recorder without private details", () => {
@@ -1507,6 +1534,33 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		});
 		expect(ready?.memoryBinding).toEqual(prior.memoryBinding);
 		expect(ready?.token).not.toEqual(prior.token);
+	});
+
+	it.each([
+		[5_000, true],
+		[5_001, false],
+	])("keeps approvals when the clock steps back %i ms: %s", (back, kept) => {
+		const now = START - back;
+		const args = { ...query, local_context: attach().token };
+		expect(preTool(args, now) === undefined).toBe(kept);
+		const input = { repo: checkout.repoSlug, terms: ["x"] };
+		const signedIn = {
+			...options(),
+			memoryRuntime: nativeMemoryRuntimeBinding("claude-code", launch),
+		};
+		const connection = observeRuntimeGeneration("claude-code", undefined, checkout, signedIn);
+		const identity = { ...turn, session_id: "memory-session" };
+		handleLocalWorktreeHook({ ...identity, hook_event_name: "UserPromptSubmit" }, signedIn);
+		const mcp_server = { name: "pharaoh", source: "user" };
+		const request = { ...identity, ...memoryTool, mcp_server, tool_input: input };
+		expect(handleLocalWorktreeHook(request, signedIn)).toBeUndefined();
+		const call = consumeNativeMemoryCall(connection, "pharaoh_memory_recall", input, { now });
+		expect(Boolean(call)).toBe(kept);
+		const { after, path, fingerprints, deliver, edit } = recheckFixture("claude-code");
+		expect(deliver()).toBe("recorded");
+		edit("save");
+		fingerprints.set(path, after);
+		expect(Boolean(edit("save", path, { post: true, now }))).toBe(kept);
 	});
 
 	it("refuses approval after expiry or a worktree identity change", () => {
