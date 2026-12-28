@@ -65,8 +65,6 @@ export interface TokenResponse {
 	project_memory?: Array<{ repo: string; revision: string | null }>;
 	project_memory_index?: unknown;
 	project_memory_status?: "unavailable";
-	provisional?: boolean;
-	install_url?: string;
 	/** One-use, installation-scoped tickets returned only on an eligible device grant. */
 	runtime_approvals?: RuntimeDeviceApproval[];
 }
@@ -369,7 +367,7 @@ export function printAuthSuccess(
 	process.stderr.write(`${authIdentity(login, tenant, repoCount)}\n${privacyLine()}\n`);
 }
 
-/** Format the signed-in account and mapped repo count for both CLI presentations. */
+/** Format the signed-in account and any mapped repo count for both CLI presentations. */
 export function authIdentity(
 	login: string | null,
 	tenant: string | null,
@@ -379,7 +377,8 @@ export function authIdentity(
 	if (login) parts.push(`as ${login}`);
 	// A personal account is named after its login; say it once.
 	if (tenant && tenant.toLowerCase() !== login?.toLowerCase()) parts.push(`(${tenant})`);
-	parts.push(`· ${repoCount} mapped repo${repoCount === 1 ? "" : "s"}`);
+	// None yet: the browser is still on GitHub's page for picking them.
+	if (repoCount > 0) parts.push(`· ${repoCount} mapped repo${repoCount === 1 ? "" : "s"}`);
 	return parts.join(" ");
 }
 

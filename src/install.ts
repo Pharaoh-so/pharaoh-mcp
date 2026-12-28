@@ -503,7 +503,6 @@ function sameOrigin(left: string, right: string): boolean {
 }
 
 interface InstallAuthResult {
-	provisionalAction?: string;
 	credentials: Credentials;
 	runtimeApprovals?: RuntimeDeviceApproval[];
 	/** The saved sign-in was still good, so this run updates an existing setup. */
@@ -623,9 +622,6 @@ export async function authenticateInstall(
 	return {
 		credentials: await publishAuthorizedCredentials(credentials),
 		runtimeApprovals,
-		provisionalAction: token.provisional
-			? `Pharaoh: install the GitHub App to map your repos: ${token.install_url ?? ""}`
-			: undefined,
 	};
 }
 
@@ -1007,7 +1003,6 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 	const { credentials, runtimeApprovals, reused } = signedIn;
 	if (options.branded || dependencies.authenticate === authenticateInstall)
 		ui.signedIn(credentials);
-	if (signedIn.provisionalAction) dependencies.write(signedIn.provisionalAction);
 	// The hooks and instruction line need the sign-in.
 	ui.progress = dependencies.progress();
 	ui.progress.step(`Connecting ${listClients(targets)}`);
