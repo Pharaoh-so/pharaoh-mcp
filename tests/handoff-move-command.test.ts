@@ -239,10 +239,13 @@ describe("interrupted native resume", () => {
 		return (await supervisorInstallation(launchId, "codex")).access();
 	}
 
+	// A dead sender's lock is left alone for 15 s. An expired one goes through the same checks with
+	// no wait. Tests that need the wait give the lock's age, and age 0 keeps the full 15 s.
+	const EXPIRED = 16_000;
 	it.each([
 		{ mode: "fresh", age: 0 },
 		{ mode: "unlocked", age: null },
-		{ mode: "aged", age: 16_000 },
+		{ mode: "aged" },
 		{ mode: "empty", age: 0 },
 		{ mode: "draft only", age: null, plan: "busy-draft-analysis" },
 		{ mode: "both locks", plan: "busy-draft-analysis" },
@@ -262,7 +265,7 @@ describe("interrupted native resume", () => {
 		{ mode: "withdrawn", plan: "withdraw-draft-analysis", refusal: "unavailable" },
 		{ mode: "held", plan: "held-draft-analysis", refusal: "unavailable" },
 	])("opens only the authorized edit on first resume ($mode)", async (row) => {
-		const { mode, age = 12_000, plan = "premium", checks = 3, refusal } = row;
+		const { mode, age = EXPIRED, plan = "premium", checks = 3, refusal } = row;
 		const fixture = savedEdit();
 		const initial = fixture.state().all;
 		const before = fixture.bytes();
@@ -288,17 +291,17 @@ describe("interrupted native resume", () => {
 	}, 32_000);
 
 	it.each([
-		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1 },
-		{ charges: 13, competingSends: 0, checks: 3, mirrors: 0 },
-		{ charges: 14, competingSends: 0, checks: 2, mirrors: 0 },
+		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, age: 0 },
+		{ charges: 13, competingSends: 0, checks: 3, mirrors: 0, age: 12_000 },
+		{ charges: 14, competingSends: 0, checks: 2, mirrors: 0, age: 12_000 },
 		{ charges: 13, competingSends: 0, checks: 3, mirrors: 0, mode: "aged" },
 		{ charges: 14, competingSends: 0, checks: 2, mirrors: 0, mode: "aged" },
-		{ charges: 12, competingSends: 1, checks: 3, mirrors: 0 },
-		{ charges: 12, competingSends: 2, checks: 2, mirrors: 0 },
+		{ charges: 12, competingSends: 1, checks: 3, mirrors: 0, age: 0 },
+		{ charges: 12, competingSends: 2, checks: 2, mirrors: 0, age: 12_000 },
 		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "mirror-conflict" },
 		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "legacy" },
 	])("keeps eight holds with $charges charges and $competingSends competing sends (case %$)", async (row) => {
-		const { charges, competingSends, checks, mirrors, mode = "ready" } = row;
+		const { charges, competingSends, checks, mirrors, mode = "ready", age = EXPIRED } = row;
 		const fixture = savedEdit(null);
 		const { home, state } = fixture;
 		const session = await supervisor(fixture);
@@ -309,7 +312,7 @@ describe("interrupted native resume", () => {
 		const initial = state();
 		expect(initial.all).toHaveLength(charges);
 		if (mode === "legacy") reader.useLegacyCatalog(fixture, session.taskScope);
-		await reader.abandonLock(home, mode === "ready" ? 0 : mode === "aged" ? 16_000 : 12_000);
+		await reader.abandonLock(home, age);
 		const result = await reader.readOnce(fixture, { competingSends, hostedMode: mode });
 		expect(result.elapsed).toBeLessThan(19_000);
 		expect(result.authorityRequests).toBe(checks);
@@ -335,9 +338,9 @@ describe("interrupted native resume", () => {
 
 	type Fixture = ReturnType<typeof savedEdit>;
 	type Barrier = { when: string; run: () => unknown };
-	async function refused(fixture: Fixture, options = {}, barrier?: Barrier) {
+	async function refused(fixture: Fixture, options = {}, barrier?: Barrier, age = EXPIRED) {
 		const before = fixture.bytes();
-		if (barrier) await reader.abandonLock(fixture.home, 12_000);
+		if (barrier) await reader.abandonLock(fixture.home, age);
 		const result = await reader.readOnce(fixture, options, barrier);
 		const sent = barrier?.when === "response" ? 1 : 0;
 		expect(result).toMatchObject({
@@ -350,8 +353,9 @@ describe("interrupted native resume", () => {
 		else expect(fixture.bytes()).toBe(before);
 		return result;
 	}
-	const interrupted = (fixture: Fixture, when: string, run: () => unknown) =>
-		refused(fixture, {}, { when, run });
+	// A change made during the wait, or a sign-in that expires in it, needs one.
+	const interrupted = (fixture: Fixture, when: string, run: () => unknown, waits = false) =>
+		refused(fixture, {}, { when, run }, waits || when === "waiting" ? 12_000 : EXPIRED);
 
 	function twoBranches() {
 		const fixture = savedEdit();
@@ -387,7 +391,8 @@ describe("interrupted native resume", () => {
 	)("preserves charges and probes after losing %s", async (guard) => {
 		const fixture = savedEdit();
 		expect(reader.prepareWithdrawal(fixture, guard)).toBe(true);
-		await interrupted(fixture, "before-debit", () => reader.withdraw(fixture, guard));
+		const withdraw = () => reader.withdraw(fixture, guard);
+		await interrupted(fixture, "before-debit", withdraw, guard === "captured expiry");
 	});
 
 	it.each(["ledger", "locator"])("rejects worker %s after route refresh", async (kind) => {
