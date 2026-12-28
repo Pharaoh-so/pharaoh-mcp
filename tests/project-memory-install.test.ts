@@ -3306,7 +3306,7 @@ it("links actual native recall results, bounds excerpts and excludes file/patch/
 	const record = { id: randomUUID(), version: 3 };
 	const recall = post(
 		"mcp__pharaoh__pharaoh_memory_recall",
-		{ repo, turnRef: "agent-forged-turn" },
+		{ repo: repo.split("/")[1], turnRef: "agent-forged-turn" },
 		{
 			content: [{ type: "text", text: JSON.stringify({ recallId, records: [record] }) }],
 		},

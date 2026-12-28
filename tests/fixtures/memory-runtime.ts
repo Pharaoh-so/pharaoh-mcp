@@ -1,36 +1,16 @@
 /** Project memory runtimes on disk, as an install leaves them, for the checks that compare them. */
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-	copyFileSync,
-	cpSync,
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	rmSync,
-	symlinkSync,
-	writeFileSync,
-} from "node:fs";
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import { expect, onTestFinished } from "vitest";
-import {
-	bindMemoryIndex,
-	memoryActivePath,
-	memoryClientRoot,
-	stageMemoryIndex,
-} from "../../project-memory/client-settings.mjs";
+import * as memory from "../../project-memory/client-settings.mjs";
 import { memorySettingsPath, setMemoryInstallScope } from "../../project-memory/install-scope.mjs";
-import {
-	localWorktreeBinding,
-	nativeMemoryRuntimeBinding,
-	observeRuntimeGeneration,
-	releaseRuntimeGeneration,
-} from "../../runtime/local-worktree-hook.mjs";
+import * as hook from "../../runtime/local-worktree-hook.mjs";
 import { syncLocalWorktreeHooks } from "../../runtime/runtime-hooks.mjs";
 import { runtimeScopeArguments } from "../../runtime/runtime-scope.mjs";
 import { configureClients } from "../../src/client-install.js";
@@ -40,6 +20,7 @@ import { installedLocalAnalyzer } from "../../src/local/worker-host.js";
 
 /** This package's project-memory files, which the hook compares runtimes against. */
 export const PACKAGE_MEMORY = new URL("../../project-memory/", import.meta.url);
+const source = fileURLToPath(new URL("../../", import.meta.url));
 
 /** A checked sign-in with the checkout at rank 850 and no legacy prefix. */
 export function indexedSignIn(
@@ -57,21 +38,21 @@ export function indexedSignIn(
 		project_memory_session: credentials.project_memory_session ?? randomUUID(),
 		project_memory_checked_at: new Date().toISOString(),
 	};
-	const index = bindMemoryIndex(path, profile, stageMemoryIndex(path, rows));
+	const index = memory.bindMemoryIndex(path, profile, memory.stageMemoryIndex(path, rows));
 	return { ...profile, project_memory_index: index };
 }
 
 /** Stage the workspace dependency as a regular npm installation for the production verifier. */
-export function handoffFixtureAnalyzer() {
+export function handoffFixtureAnalyzer(finish = onTestFinished) {
 	let proxyRoot = process.env.PHARAOH_HANDOFF_FIXTURE_PROXY;
 	if (!proxyRoot) {
-		const directory = mkdtempSync(join(tmpdir(), "pharaoh-handoff-proxy-"));
-		onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+		const directory = fs.mkdtempSync(join(tmpdir(), "pharaoh-handoff-proxy-"));
+		finish(() => fs.rmSync(directory, { recursive: true, force: true }));
 		proxyRoot = directory;
 		const require = createRequire(import.meta.url);
 		const manifest = require.resolve("@pharaoh-so/local-analyzer/package.json");
-		copyFileSync(new URL("../../package.json", import.meta.url), join(directory, "package.json"));
-		cpSync(dirname(manifest), join(directory, "node_modules", "@pharaoh-so", "local-analyzer"), {
+		fs.copyFileSync(join(source, "package.json"), join(directory, "package.json"));
+		fs.cpSync(dirname(manifest), join(directory, "node_modules", "@pharaoh-so", "local-analyzer"), {
 			recursive: true,
 		});
 	}
@@ -81,30 +62,49 @@ export function handoffFixtureAnalyzer() {
 	return { analyzer, proxyRoot };
 }
 
+// Suite-local build output only. The workers tests replace local-host.js on
+// disk, so each home needs independent files and the CLI's executable mode.
+let compiledHost: { name: string; bytes: Buffer; mode: number }[] | undefined;
+
 export function buildHookHost(home: string) {
-	const source = fileURLToPath(new URL("../../", import.meta.url));
 	const installed = join(home, "hook-fixture");
 	const dist = join(installed, "dist");
-	buildSync({
-		absWorkingDir: source,
-		entryPoints: ["src/**/*.ts"],
-		outbase: "src",
-		outdir: dist,
-		format: "esm",
-		platform: "node",
-		target: "node22",
-	});
-	for (const name of ["package.json", "node_modules", "project-memory"]) {
-		symlinkSync(join(source, name), join(installed, name));
+	let files = compiledHost;
+	if (files) {
+		for (const { name, bytes, mode } of files) {
+			const path = join(dist, name);
+			fs.mkdirSync(dirname(path), { recursive: true });
+			fs.writeFileSync(path, bytes, { flag: "wx", mode });
+		}
+	} else {
+		const { metafile } = buildSync({
+			metafile: true,
+			absWorkingDir: source,
+			entryPoints: ["src/**/*.ts"],
+			outbase: "src",
+			outdir: dist,
+			format: "esm",
+			platform: "node",
+			target: "node22",
+		});
+		files = Object.keys(metafile.outputs).map((file) => {
+			const path = resolve(source, file);
+			const mode = fs.statSync(path).mode & 0o777;
+			return { name: relative(dist, path), bytes: fs.readFileSync(path), mode };
+		});
 	}
+	for (const name of ["package.json", "node_modules", "project-memory"]) {
+		fs.symlinkSync(join(source, name), join(installed, name));
+	}
+	compiledHost = files;
 	return { source, installed, dist };
 }
 
 /** Compile the current host once, then start a fresh Node process for each native event. */
-export function handoffHookFixture(home: string) {
-	const { analyzer, proxyRoot } = handoffFixtureAnalyzer();
+export function handoffHookFixture(home: string, finish = onTestFinished) {
+	const { analyzer, proxyRoot } = handoffFixtureAnalyzer(finish);
 	const { source, installed, dist } = buildHookHost(home);
-	symlinkSync(join(source, "runtime"), join(installed, "runtime"));
+	fs.symlinkSync(join(source, "runtime"), join(installed, "runtime"));
 	const runner = fileURLToPath(new URL("./handoff-hook-runner.mjs", import.meta.url));
 	const run = (event: Record<string, unknown>) =>
 		JSON.parse(
@@ -128,13 +128,13 @@ export function claudeHookFixture(
 	const { analyzer } = handoffFixtureAnalyzer();
 	const { source, installed, dist } = buildHookHost(home);
 	// Node resolves the hook's analysis module relative to the real script path.
-	cpSync(join(source, "runtime"), join(installed, "runtime"), { recursive: true });
-	cpSync(analyzer.root, join(home, "local-analyzer"), { recursive: true });
+	fs.cpSync(join(source, "runtime"), join(installed, "runtime"), { recursive: true });
+	fs.cpSync(analyzer.root, join(home, "local-analyzer"), { recursive: true });
 	const root = join(home, "checkout");
 	const sibling = join(home, "sibling");
 	const env = { HOME: home, PATH: process.env.PATH };
 	for (const cwd of [root, sibling]) {
-		mkdirSync(cwd);
+		fs.mkdirSync(cwd);
 		const git = (...args: string[]) => execFileSync("git", args, { cwd, env });
 		git("init", "-q");
 		git("remote", "add", "origin", "https://github.com/example/work.git");
@@ -148,12 +148,12 @@ export function claudeHookFixture(
 	const options = { home, env, scope };
 	const [registration] = configureClients([{ client, path, cli: "claude" }], launch, options);
 	expect(registration.status).toBe("configured");
-	writeFileSync(join(home, ".pharaoh", "credentials.json"), JSON.stringify(credentials), {
+	fs.writeFileSync(join(home, ".pharaoh", "credentials.json"), JSON.stringify(credentials), {
 		mode: 0o600,
 	});
 	syncLocalWorktreeHooks(client, join(installed, "runtime/local-worktree-hook.mjs"), options);
 	const settings = memorySettingsPath(client, home, env, scope);
-	const { hooks } = JSON.parse(readFileSync(settings, "utf8"));
+	const { hooks } = JSON.parse(fs.readFileSync(settings, "utf8"));
 	function run(input: Record<string, unknown>, cwd = root) {
 		const groups = hooks[String(input.hook_event_name)];
 		const group = groups.find(
@@ -174,12 +174,12 @@ export function claudeHookFixture(
 		const resolveCheckout = (path: string) => resolveLocalCheckout(path, analyzer.reader);
 		const evidence = resolveCheckout(cwd);
 		if (evidence.kind !== "checkout") throw new Error("Unverified fixture checkout");
-		const binding = localWorktreeBinding(client, entry, credentials, scope);
-		const memoryRuntime = nativeMemoryRuntimeBinding(client, entry, scope);
+		const binding = hook.localWorktreeBinding(client, entry, credentials, scope);
+		const memoryRuntime = hook.nativeMemoryRuntimeBinding(client, entry, scope);
 		const options = { home, resolveCheckout, memoryRuntime };
-		const generation = observeRuntimeGeneration(client, binding, evidence.checkout, options);
+		const generation = hook.observeRuntimeGeneration(client, binding, evidence.checkout, options);
 		if (!generation) throw new Error("Unverified fixture connection");
-		onTestFinished(() => releaseRuntimeGeneration(generation));
+		onTestFinished(() => hook.releaseRuntimeGeneration(generation));
 		return { ...options, client, binding, generation, scope } as const;
 	}
 	return { root, sibling, profile: path, run, connect };
@@ -195,13 +195,13 @@ export function memoryRuntime(
 	source = PACKAGE_MEMORY,
 	edited?: string,
 ) {
-	const directory = join(memoryClientRoot(home), digest);
-	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	for (const name of readdirSync(source))
+	const directory = join(memory.memoryClientRoot(home), digest);
+	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+	for (const name of fs.readdirSync(source))
 		if (name.endsWith(".mjs"))
-			writeFileSync(
+			fs.writeFileSync(
 				join(directory, name),
-				name === edited ? "// an older release\n" : readFileSync(new URL(name, source)),
+				name === edited ? "// an older release\n" : fs.readFileSync(new URL(name, source)),
 				{ mode: 0o600 },
 			);
 }
@@ -212,7 +212,6 @@ export function activate(
 	clients: Record<string, string>,
 	scope?: { kind: "local"; root: string },
 ) {
-	writeFileSync(memoryActivePath(memoryClientRoot(home), scope), JSON.stringify(clients), {
-		mode: 0o600,
-	});
+	const path = memory.memoryActivePath(memory.memoryClientRoot(home), scope);
+	fs.writeFileSync(path, JSON.stringify(clients), { mode: 0o600 });
 }

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "47851df7b5906545117798794f92e44091114da3",
-  "payloadSha256": "6205762b7703aa76cc2765f195f2847ac26f9eafe0fb55d261952fe91a239cb1",
+  "commit": "f9aff20df008666d40b11f9732b14e075cc9c60b",
+  "payloadSha256": "cfd5a3d749a9f129b49433ed60b3ddb8d82703fbd40c5fe694744fb2c532978e",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -156,7 +156,7 @@
     },
     {
       "path": "project-memory/diagnostics-collector.mjs",
-      "sha256": "3d060e7e044a635c454b21c40785f339ce310eed617ad728f90c184028da7525",
+      "sha256": "dcbcde9bf8b4f043e0565aa8018479096c4da9c652d3d61d82484f86bd0da243",
       "mode": "100644"
     },
     {
@@ -986,7 +986,7 @@
     },
     {
       "path": "tests/fixtures/handoff-install.ts",
-      "sha256": "b303eab8b29602ede79fa5c62d385bfcc239bab3eb7b1eca50e8f9a5bfdd2a6e",
+      "sha256": "d69afd57f67ea70c99460e80125678f0ca33f3f5aa6fb616dc519f01c318b3a9",
       "mode": "100644"
     },
     {
@@ -1006,7 +1006,7 @@
     },
     {
       "path": "tests/fixtures/memory-runtime.ts",
-      "sha256": "fc345d8bdb0aff3d933efaa8ccc01b80b827eb938441925f5068e5bce9a0e891",
+      "sha256": "292c1b0eebda855670eb707c585386e12ff4c4509f41168638c9758f04f166a8",
       "mode": "100644"
     },
     {
@@ -1101,7 +1101,7 @@
     },
     {
       "path": "tests/handoff-move-command.test.ts",
-      "sha256": "ab362a0723ae3599b8c9f98fe6b739396e118866ec755e234fc19c249bdd1289",
+      "sha256": "63afdba37b2764ac69370ba3feb5ce350e20be1ea9420c609b9561978cda02a9",
       "mode": "100644"
     },
     {
@@ -1261,7 +1261,7 @@
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "13e139269e4938092d866c84e5af0306f4440740e53ef354babd89b3ee9075d3",
+      "sha256": "482dc70fdfdd973dbc728ddeb6cf6e70608c91eb720a3360b51e5fdf95dabd6e",
       "mode": "100644"
     },
     {
