@@ -511,9 +511,10 @@ describe("NPX developer install", () => {
 		}
 	});
 
-	it("keeps provisional setup and unknown warnings visible, with no duplicate details on a pipe", async () => {
+	// Breaks when a sign-in without repos yet prints a count or a link: people pick repos in the
+	// browser right after, so either line would be out of date.
+	it("says nothing about repos before any are picked, and shows warnings once on a pipe", async () => {
 		vi.stubEnv("HOME", home);
-		const action = "Install the GitHub App at https://example.test/app";
 		const status = await runFixture(
 			{
 				branded: true,
@@ -522,13 +523,14 @@ describe("NPX developer install", () => {
 					note.detail?.("Fixture migration");
 				},
 				dependencies: {
-					authenticate: async () => ({ credentials: CREDENTIALS, provisionalAction: action }),
+					authenticate: async () => ({ credentials: { ...CREDENTIALS, repos: [] } }),
 				},
 			},
 			["claude"],
 		);
 		expect(status).toBe(0);
-		expect(output).toContain(action);
+		expect(output).toContain("✓ Signed in as fixture");
+		expect(output.join("\n")).not.toMatch(/0 mapped|GitHub App/);
 		expect(output).toContain("Fixture warning");
 		expect(output.filter((line) => line === "Fixture migration")).toHaveLength(1);
 		expect(output.join("\n")).not.toContain("\x1b");
@@ -2478,7 +2480,7 @@ describe("NPX developer install", () => {
 	// preferences file throw out of the sign-in message.
 	it("claims no code or prompts only while diagnostics is known off", () => {
 		const url = "pharaoh.so/docs/use-pharaoh/security";
-		const signIn = () => {
+		const signIn = (repos: number) => {
 			const lines: string[] = [];
 			const write = vi
 				.spyOn(process.stderr, "write")
@@ -2486,16 +2488,16 @@ describe("NPX developer install", () => {
 			const previous = process.env.HOME;
 			process.env.HOME = home;
 			try {
-				printAuthSuccess("octocat", null, 3);
+				printAuthSuccess("octocat", null, repos);
 			} finally {
 				process.env.HOME = previous;
 				write.mockRestore();
 			}
 			return lines.join("");
 		};
-		expect(signIn()).toBe(
-			`✓ Signed in as octocat · 3 mapped repos\n  Structure only, never your code or prompts · ${url}\n`,
-		);
+		const claim = `\n  Structure only, never your code or prompts · ${url}\n`;
+		expect(signIn(3)).toBe(`✓ Signed in as octocat · 3 mapped repos${claim}`);
+		expect(signIn(0)).toBe(`✓ Signed in as octocat${claim}`);
 		writeHookPreferences({ "claude-code": { memory: true, diagnostics: false } }, home);
 		expect(privacyLine(home)).toContain("never your code or prompts");
 		writeHookPreferences(

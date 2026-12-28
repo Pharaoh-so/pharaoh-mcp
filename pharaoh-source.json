@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "3f5d052b3de2e56647ac10abaefe61ca42f9637f",
-  "payloadSha256": "79f20540589c412a8e1bf4a8ecf31b7706dd5b7e8a81adeeaa084f8863b23bf1",
+  "commit": "94b73eb7fbff32e777c7a219bf80688a465b622e",
+  "payloadSha256": "33ff4b5b4e7c66a162d835da35a3bd00e2dc3b4ce0aa43b6b0c0c2366af37aea",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -661,7 +661,7 @@
     },
     {
       "path": "src/auth.ts",
-      "sha256": "657c7bae49a20cc57a7d2ada694997544c9e17a1e418f8ccfa4321da6ed28666",
+      "sha256": "5092b43577c69e02e7c0212b63d46dfbdd3052257c5a56be9ea7cbc7222fbdb9",
       "mode": "100644"
     },
     {
@@ -801,7 +801,7 @@
     },
     {
       "path": "src/install.ts",
-      "sha256": "12e2f979519618f4b14a7758989a0f495b2018c327920d8a8fa387ce3611784e",
+      "sha256": "1f040e779bacca9586b6d2f133f107547d53933f5c05e6237e66b7687dfcdde8",
       "mode": "100644"
     },
     {
@@ -1181,7 +1181,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "ada798350df91338677bf5c2c82d4e92b115750338c8050431df241c1eb5a67b",
+      "sha256": "e20e957e5843d4b9edfcd25fd7cb1a7a1ae3a1dca97b718bab4d275248143639",
       "mode": "100644"
     },
     {
