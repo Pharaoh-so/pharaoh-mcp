@@ -427,19 +427,16 @@
     {
       "name": "pharaoh_setup",
       "title": "Setup",
-      "description": "Pharaoh's connection and setup status for the repo you're working in. Writes no files.\n\nCALL THIS WHEN:\n• The user asks to set up Pharaoh, or to check its setup\n• Pharaoh was just connected and the user asks what to try first\n\nRETURNS: Connection, mapped-repo and access status, a Codebase Health link, optional first-use choices, and the Pharaoh-first instructions line only when needed.",
+      "description": "Pharaoh's connection and setup status for the repo you're working in. Writes no files.\n\nCALL THIS WHEN:\n• The user asks to set up Pharaoh, to connect a repo, or to check on a map\n• Pharaoh was just connected and the user asks what to try first\n\nRETURNS: Whether the repo is mapped, being mapped or not connected yet, with the GitHub link that connects it; access status, a Codebase Health link, optional first-use choices, and the Pharaoh-first instructions line only when needed.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": {
           "repo": {
-            "type": "string",
-            "description": "The repo you're working in — one of your connected repos."
+            "description": "The open folder's GitHub repo as owner/repo, from its git remote. Leave out when no folder is open.",
+            "type": "string"
           }
-        },
-        "required": [
-          "repo"
-        ]
+        }
       },
       "annotations": {
         "readOnlyHint": true,
