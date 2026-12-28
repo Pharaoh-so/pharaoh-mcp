@@ -1,5 +1,5 @@
 {
-  "instructions": "Use Pharaoh in a mapped repo before writing new code, before changing code that something else may use, and when reviewing a diff.\n\nPharaoh answers structural questions about mapped repos from a graph of each repo's default branch: functions, callers, modules, dependencies, endpoints, cron jobs and reachability, for TypeScript, JavaScript, Python, C and C++. No source code is stored.\n\n## Which tool answers which question\n\n| Question | Tool |\n|---|---|\n| Does X already exist? Where is Y implemented? | search_functions |\n| What calls X? What breaks if I change it? Which endpoints or cron jobs reach it? | get_blast_radius |\n| What's in this module, what does it depend on, who calls into it? | get_module_context |\n| Is this code dead or wired in? What can I delete? | get_unused_code |\n| How is the repo laid out? Which module owns this? What's the repo called? | get_codebase_map |\n| Several of these at once (planning a change, reviewing a PR) | pharaoh_recon |\n\nThe graph reflects the last mapped push; responses say when a newer one is still being mapped. Grep and file reads cover the rest: code not on the default branch (other branches, uncommitted edits), literal text (strings, error messages, config values, comments, non-code files) and renames, which change every reference, tests and mocks included.\n\n## Repos\n\nRepos are mapped through the Pharaoh GitHub App, installed on the owning account or org: `https://github.com/apps/pharaoh-so/installations/new`. It reads the repos it's installed on and the org's membership; its only write permission is posting check results. Every push re-maps.\n\nTools take any mapped repo's short name as `repo` (\"pharaoh\", not \"org/pharaoh\"). Unknown names return suggestions and the user's repos by organization.\n\n## Account\n\npharaoh_account shows each workspace's plan. The trial and Pro map every repo; after the trial, get_codebase_map keeps answering and the other tools say what's needed. pharaoh_manage_repo queues a re-map now.",
+  "instructions": "Use Pharaoh in a mapped repo before writing new code, before changing code that something else may use, and when reviewing a diff.\n\nPharaoh answers structural questions about mapped repos from a graph of each repo's default branch: functions, callers, modules, dependencies, endpoints, cron jobs and reachability, for TypeScript, JavaScript, Python, C and C++. No source files are stored.\n\n## Which tool answers which question\n\n| Question | Tool |\n|---|---|\n| Does X already exist? Where is Y implemented? | search_functions |\n| What calls X? What breaks if I change it? Which endpoints or cron jobs reach it? | get_blast_radius |\n| What's in this module, what does it depend on, who calls into it? | get_module_context |\n| Is this code dead or wired in? What can I delete? | get_unused_code |\n| How is the repo laid out? Which module owns this? What's the repo called? | get_codebase_map |\n| Several of these at once (planning a change, reviewing a PR) | pharaoh_recon |\n\nThe graph reflects the last mapped push; responses say when a newer one is still being mapped. Grep and file reads cover the rest: code not on the default branch (other branches, uncommitted edits), literal text (strings, error messages, config values, comments, non-code files) and renames, which change every reference, tests and mocks included.\n\n## Repos\n\nRepos are mapped through the Pharaoh GitHub App, installed on the owning account or org: `https://github.com/apps/pharaoh-so/installations/new`. It reads the repos it's installed on and the org's membership; its only write permission is posting check results. Every push re-maps.\n\nTools take any mapped repo's short name as `repo` (\"pharaoh\", not \"org/pharaoh\"). Unknown names return suggestions and the user's repos by organization.\n\n## Account\n\npharaoh_account shows each workspace's plan. The trial and Pro map every repo; after the trial, get_codebase_map keeps answering and the other tools say what's needed. pharaoh_manage_repo queues a re-map now.",
   "tools": [
     {
       "name": "get_codebase_map",
@@ -42,7 +42,7 @@
     {
       "name": "pharaoh_recon",
       "title": "Codebase Recon",
-      "description": "Max 3 function names, 5 modules per call.\n\nCALL THIS WHEN:\n• Planning a change or PR review\n\nblast_radius: up to 3 {entity, entity_type, format, calls_only}. dependencies: up to 3 {from, to}. Example: {\"entity\":\"resolveTenantPlan\",\"entity_type\":\"function\"}, {\"from\":\"auth\",\"to\":\"db\"}.\n\nRETURNS: Each section as its tool returns it.",
+      "description": "Answers several Pharaoh questions in one call. Max 3 function names, 5 modules per call.\n\nCALL THIS WHEN:\n• Planning a change or PR review\n\nExample: blast_radius [{\"entity\":\"resolveTenantPlan\",\"entity_type\":\"function\"}], dependencies [{\"from\":\"auth\",\"to\":\"db\"}].\n\nRETURNS: Each section as its tool returns it.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -389,7 +389,7 @@
     },
     {
       "name": "get_issue",
-      "title": "Issue Details",
+      "title": "Codebase Health Issue",
       "description": "A Codebase Health issue by its Pharaoh ID: one repo's exact duplicates, dependency cycles or complex functions, or one finding among them.\n\nCALL THIS WHEN:\n• A prompt or an earlier answer gives you an issue ID (pharaoh:owner/repo:…)\n\nRETURNS: The repo's live Health score and mapped commit; each finding's ID, files, related findings and file-disjoint group; and the points its removal adds to the score.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -416,7 +416,7 @@
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "title": "Issue Details",
+        "title": "Codebase Health Issue",
         "openWorldHint": false
       },
       "execution": {
