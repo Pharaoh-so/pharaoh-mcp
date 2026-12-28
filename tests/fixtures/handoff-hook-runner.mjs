@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, fork } from "node:child_process";
+import { execFileSync, fork, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, {
@@ -502,6 +502,9 @@ export async function lockOwner(home, age = 0) {
 	assert.equal((await Promise.race([once(child, "message"), exit]))[0], "locked");
 	return async () => {
 		child.kill("SIGKILL");
+		// A waiting reader gives up after four 15 ms retries. Hold them until the owner is dead.
+		const state = () => spawnSync("ps", ["-o", "stat=", "-p", child.pid], { encoding: "utf8" });
+		while (/^[^Z\s]/.test(state().stdout.trim()));
 		assert.deepEqual(await exit, [null, "SIGKILL"]);
 	};
 }

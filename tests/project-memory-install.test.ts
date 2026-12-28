@@ -700,7 +700,9 @@ it("clears only the denied native feed revision before the next boundary", async
 	const { start } = readJson(new URL("fixtures/native-feed/codex-0.166.0.json", import.meta.url));
 	const boundary = () => {
 		const event = { ...start, cwd: checkout, session_id: randomUUID(), agent_id: randomUUID() };
-		return runNativeFeedHook(event, options)?.hookSpecificOutput.additionalContext ?? "";
+		// Past its 150 ms budget the hook is silent whatever the proof says, so hold its clock here.
+		const output = runNativeFeedHook(event, { ...options, startedAt: Infinity });
+		return output?.hookSpecificOutput.additionalContext ?? "";
 	};
 	seed(1);
 	expect(boundary()).toContain(repo);
