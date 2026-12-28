@@ -16,9 +16,18 @@
  * auth-flow-e2e suite.
  */
 
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { type JSONRPCRequest, LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import {
+	CallToolRequestSchema,
+	type CallToolResult,
+	type JSONRPCRequest,
+	LATEST_PROTOCOL_VERSION,
+} from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKOFF_MS, SseProxyBackend } from "../src/backend.js";
 import { TenantSuspendedError, TokenExpiredError } from "../src/proxy.js";
@@ -275,5 +284,130 @@ describe("SseProxyBackend reconnect retry budget", () => {
 		]);
 		expect(client.callTool).not.toHaveBeenCalled();
 		expect(reconnectSpy).toHaveBeenCalledTimes(1);
+	});
+});
+
+/** A real SSE server whose `swap()` does what a deploy does: old streams stay open, their POSTs get `status`. */
+async function deployedBackend(status = 410) {
+	const live = new Map<string, SSEServerTransport>();
+	const streams: http.ServerResponse[] = [];
+	const state = { status, ran: [] as string[], finish: () => {}, refuseAll: false };
+	const running = new Promise<void>((resolve) => {
+		state.finish = resolve;
+	});
+	const web = http.createServer(async (req, res) => {
+		if (req.method === "GET") {
+			streams.push(res);
+			const transport = new SSEServerTransport("/message", res);
+			live.set(transport.sessionId, transport);
+			const mcp = new Server({ name: "f", version: "1" }, { capabilities: { tools: {} } });
+			mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+				state.ran.push(params.name);
+				if (params.name === "slow") await running;
+				return { content: [{ type: "text", text: params.name }] };
+			});
+			return mcp.connect(transport);
+		}
+		const id = new URL(req.url ?? "", "http://f").searchParams.get("sessionId") ?? "";
+		let body = "";
+		for await (const chunk of req) body += chunk;
+		const message = JSON.parse(body);
+		const transport = state.refuseAll && message.method === "tools/call" ? undefined : live.get(id);
+		if (transport) return transport.handlePostMessage(req, res, message);
+		res.writeHead(state.status).end();
+	});
+	await new Promise<void>((resolve) => web.listen(0, "127.0.0.1", resolve));
+	const { port } = web.address() as AddressInfo;
+	const backend = new SseProxyBackend(`http://127.0.0.1:${port}/sse`, "fake-token");
+	vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+	vi.spyOn(
+		backend as unknown as { reconnectAfter(n: number): Promise<void> },
+		"reconnectAfter",
+	).mockImplementation(() =>
+		(backend as unknown as { connectOnce(): Promise<void> }).connectOnce(),
+	);
+	await backend.start();
+	backend.waitForExit().catch(() => {});
+	const text = async (call: Promise<CallToolResult>) => (await call).content;
+	return Object.assign(state, {
+		backend,
+		streams,
+		swap: () => live.clear(),
+		call: (name: string, beforeSend?: () => CallToolResult | undefined) =>
+			text(backend.callTool(name, {}, { beforeSend })),
+		async [Symbol.asyncDispose]() {
+			await backend.stop();
+			web.closeAllConnections();
+			web.close();
+			vi.restoreAllMocks();
+		},
+	});
+}
+const answer = (text: string) => [{ type: "text", text }];
+
+describe("a call made just after a deploy", () => {
+	it("is sent once more after a 410, while a call already running finishes on the old stream", async () => {
+		await using server = await deployedBackend();
+		const slow = server.call("slow");
+		await expect.poll(() => server.ran).toEqual(["slow"]);
+		server.swap();
+		const check = vi.fn(() => undefined);
+		expect(await Promise.all([server.call("a", check), server.call("b")])).toEqual([
+			answer("a"),
+			answer("b"),
+		]);
+		expect(check).toHaveBeenCalledTimes(2);
+		expect(server.streams).toHaveLength(2);
+		expect(server.streams[0].closed).toBe(false);
+		server.finish();
+		expect(await slow).toEqual(answer("slow"));
+		expect(server.ran.sort()).toEqual(["a", "b", "slow"]);
+		await expect.poll(() => server.streams.map((s) => s.closed)).toEqual([true, false]);
+	});
+
+	it("is not sent again when a check now refuses it, or when the second send gets a 410 too", async () => {
+		await using server = await deployedBackend();
+		server.swap();
+		const refusal = { content: answer("refused") } as CallToolResult;
+		const check = vi.fn().mockReturnValueOnce(undefined).mockReturnValue(refusal);
+		expect(await server.call("a", check)).toEqual(refusal.content);
+		server.refuseAll = true;
+		const second = vi.fn(() => undefined);
+		await expect(server.call("a", second)).rejects.toThrow("HTTP 410");
+		expect(second).toHaveBeenCalledTimes(2);
+		expect(server.ran).toEqual([]);
+	});
+
+	// Its write may have been saved, so sending it again could save it twice.
+	it.each([
+		"stream closes",
+		"timeout",
+		404,
+		500,
+		503,
+	])("is never sent again after: %s", async (how) => {
+		await using server = await deployedBackend(typeof how === "number" ? how : 410);
+		const check = vi.fn(() => undefined);
+		if (typeof how === "number") {
+			server.swap();
+			await expect(server.call("slow", check)).rejects.toThrow();
+		} else {
+			const timeout = how === "timeout" ? 200 : undefined;
+			const call = expect(
+				server.backend.callTool("slow", {}, { beforeSend: check, timeout }),
+			).rejects.toThrow(how === "timeout" ? "timed out" : "Connection closed");
+			await expect.poll(() => server.ran).toEqual(["slow"]);
+			// The timed-out call's cancel notice then gets a 410 of its own.
+			server.swap();
+			if (how !== "timeout") {
+				// Another call's 410 leaves this one alone; losing the old stream ends it.
+				expect(await server.call("a")).toEqual(answer("a"));
+				server.streams[0].destroy();
+			}
+			await call;
+		}
+		expect(await server.call("after")).toEqual(answer("after"));
+		expect(check).toHaveBeenCalledTimes(1);
+		expect(server.ran.filter((name) => name === "slow").length).toBeLessThanOrEqual(1);
 	});
 });

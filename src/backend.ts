@@ -175,6 +175,28 @@ export const BACKOFF_MS = [2000, 4000, 8000, 16000, 32000];
 const READINESS_TIMEOUT_MS = 15_000;
 
 /**
+ * This message's own POST was answered 410: the server doesn't know the stream (it was
+ * replaced by a deploy) and refused the message before running anything. The only failure
+ * that proves a call never ran, so the only one after which it may be sent again.
+ */
+class StreamGoneError extends Error {
+	constructor() {
+		super(
+			"Pharaoh's server no longer knows this connection, so the request did not run (HTTP 410)",
+		);
+		this.name = "StreamGoneError";
+	}
+}
+
+/** pharaohFetch for the transport's POSTs, with a 410 answer as a StreamGoneError. */
+const postMessage: typeof pharaohFetch = async (input, init) => {
+	const response = await pharaohFetch(input, init);
+	if (response.status !== 410) return response;
+	await response.body?.cancel();
+	throw new StreamGoneError();
+};
+
+/**
  * Build the SSEClientTransport with Bearer token auth. Injects the
  * Authorization header into both the SSE connection (via custom fetch) and
  * POST requests (via requestInit). Both go over pharaohFetch's hybrid-only TLS.
@@ -182,7 +204,7 @@ const READINESS_TIMEOUT_MS = 15_000;
 function createSSETransport(sseUrl: string, token: string): SSEClientTransport {
 	const authHeader = `Bearer ${token}`;
 	return new SSEClientTransport(new URL(sseUrl), {
-		fetch: pharaohFetch,
+		fetch: postMessage,
 		eventSourceInit: {
 			fetch: (url, init) => {
 				const h = new Headers(init.headers as HeadersInit);
@@ -226,6 +248,8 @@ export class SseProxyBackend implements Backend {
 	/** The client whose `connect` has finished; null while connecting or after its transport closed. */
 	private connectedClient: Client | null = null;
 	private readonly readyWaiters = new Set<() => void>();
+	/** Requests awaiting an answer on each client, including one whose stream was replaced. */
+	private readonly inFlight = new Map<Client, number>();
 	private recoveryError: Error | null = null;
 	/** Set once a report fails; see reportClient. */
 	private reportsOff = false;
@@ -365,6 +389,13 @@ export class SseProxyBackend implements Backend {
 				} catch (typed) {
 					reject(typed);
 				}
+				// The server refused this message but may still be answering others on
+				// this stream (the old server outlives a deploy). Reconnect beside it;
+				// the last of those requests closes it (see request).
+				if (err instanceof StreamGoneError && this.inFlight.has(client)) {
+					resolve();
+					return;
+				}
 				// Non-fatal — explicitly close the transport to kill
 				// EventSource's built-in auto-reconnect. Without this,
 				// EventSource reconnects every ~3s, creating ghost sessions
@@ -463,9 +494,40 @@ export class SseProxyBackend implements Backend {
 		}
 	}
 
+	/**
+	 * Send one request on the current connection. An interrupted write has an uncertain
+	 * outcome, so it is never sent again, with one exception: a 410 to the request's own
+	 * POST proves it never ran, and it is sent once more after the reconnect. `send`
+	 * holds every check that must pass before each send.
+	 */
+	private async request<T>(
+		signal: AbortSignal | undefined,
+		send: (client: Client) => Promise<T>,
+	): Promise<T> {
+		for (let resent = false; ; resent = true) {
+			const client = await this.readyClient(signal);
+			this.inFlight.set(client, (this.inFlight.get(client) ?? 0) + 1);
+			try {
+				return await send(client);
+			} catch (error) {
+				if (resent || !(error instanceof StreamGoneError)) throw error;
+			} finally {
+				const left = (this.inFlight.get(client) ?? 1) - 1;
+				if (left > 0) this.inFlight.set(client, left);
+				else {
+					this.inFlight.delete(client);
+					// A replaced stream stayed open only for these requests. Closing it must
+					// never cost the answer that just arrived.
+					if (this.connectedClient !== client) await client.close().catch(() => {});
+				}
+			}
+		}
+	}
+
 	async listTools(options?: RequestOptions): Promise<Tool[]> {
-		const client = await this.readyClient(options?.signal);
-		const res = await client.listTools(undefined, options);
+		const res = await this.request(options?.signal, (client) =>
+			client.listTools(undefined, options),
+		);
 		return res.tools;
 	}
 
@@ -474,20 +536,19 @@ export class SseProxyBackend implements Backend {
 		args: Record<string, unknown>,
 		options?: RequestOptions,
 	): Promise<CallToolResult> {
-		const client = await this.readyClient(options?.signal);
-		// Dispatch exactly once. An interrupted write has an uncertain outcome;
-		// recovery is for subsequent requests, never an implicit replay.
 		const { runtime, beforeSend, ...requestOptions } = options ?? {};
-		const refused = beforeSend?.();
-		if (refused) return refused;
 		const bound =
 			runtime && runtime.server === new URL(this.sseUrl).origin ? runtime.metadata : undefined;
-		const res = await client.callTool(
-			{ name, arguments: args, ...(bound && { _meta: { [RUNTIME_META]: bound } }) },
-			undefined,
-			requestOptions,
-		);
-		return res as CallToolResult;
+		return this.request(options?.signal, async (client) => {
+			const refused = beforeSend?.();
+			if (refused) return refused;
+			const res = await client.callTool(
+				{ name, arguments: args, ...(bound && { _meta: { [RUNTIME_META]: bound } }) },
+				undefined,
+				requestOptions,
+			);
+			return res as CallToolResult;
+		});
 	}
 
 	async stop(): Promise<void> {
@@ -502,6 +563,8 @@ export class SseProxyBackend implements Backend {
 			await this.client.close().catch(() => {});
 			this.client = null;
 		}
+		// Replaced streams still answering a request.
+		for (const client of this.inFlight.keys()) await client.close().catch(() => {});
 	}
 }
 
