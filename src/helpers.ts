@@ -730,6 +730,7 @@ export function tokenToCredentials(
 		...(production && token.project_memory_status === "unavailable"
 			? { project_memory_status: "unavailable" }
 			: {}),
+		...(production && token.project_memory_off === true ? { project_memory_off: true } : {}),
 	};
 }
 

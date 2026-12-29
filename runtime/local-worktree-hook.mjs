@@ -12,7 +12,13 @@ import {
 	readMemoryActivations,
 } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
-import { memoryLockGeneration, nativeEditPaths } from "../project-memory/graph-cues.mjs";
+import {
+	listedOff,
+	memoryLockGeneration,
+	memoryOff,
+	memorySwitch,
+	nativeEditPaths,
+} from "../project-memory/graph-cues.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
 import { installCheckout, memoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
@@ -20,7 +26,7 @@ import {
 	markSessionLocal,
 	sessionLocalSensitivity,
 } from "../project-memory/local.mjs";
-import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
+import { PROJECT_MEMORY_ORIGIN, refusedMemoryOff } from "../project-memory/memory-api.mjs";
 import { memoryHookStateForClient, readHookPreferences } from "../project-memory/preferences.mjs";
 import {
 	checkoutMemoryHint,
@@ -1469,7 +1475,8 @@ async function recoverPrompt(input, options, current, grant, deadline) {
 				typeof credentials.access_token === "string" &&
 				credentials.access_token &&
 				Date.parse(credentials.expires_at) > Date.now() &&
-				checkoutMemoryHint({ repo: checkout.repoSlug }, credentials, home)
+				(listedOff(credentials) ||
+					checkoutMemoryHint({ repo: checkout.repoSlug }, credentials, home))
 			)
 				return { credentials, binding };
 		};
@@ -1688,7 +1695,7 @@ const POLICY_QUESTION =
  * One repository-only request. Its body is independent of the prompt, files and conversation.
  * A random ID per hook run lets the server's content-free summary be joined to a client cutoff.
  */
-async function firstPromptPacket(repo, token, signal, send) {
+async function firstPromptPacket(repo, token, signal, send, heard) {
 	const response = await send(`${PROJECT_MEMORY_ORIGIN}/api/project-memory/first-prompt`, {
 		method: "POST",
 		redirect: "error",
@@ -1701,7 +1708,7 @@ async function firstPromptPacket(repo, token, signal, send) {
 		body: JSON.stringify({ repo }),
 	});
 	if (!response.ok || !response.body) {
-		await response.body?.cancel();
+		heard(await refusedMemoryOff(response));
 		return;
 	}
 	const chunks = [];
@@ -1717,8 +1724,10 @@ async function firstPromptPacket(repo, token, signal, send) {
 		packet.repo.toLowerCase() === repo.toLowerCase() &&
 		Array.isArray(packet.records) &&
 		Array.isArray(packet.approvals)
-	)
+	) {
+		heard(false);
 		return packet;
+	}
 }
 
 /**
@@ -1789,8 +1798,9 @@ export async function firstPromptMemory(
 		const generation = () =>
 			memoryLockGeneration(memoryClientRoot(home), hint.repo, projectMemorySession(credentials));
 		const before = generation();
+		const heard = memorySwitch(credentials, home);
 		const packet = await Promise.race([
-			firstPromptPacket(hint.repo, credentials.access_token, abort.signal, send),
+			firstPromptPacket(hint.repo, credentials.access_token, abort.signal, send, heard),
 			timeout,
 		]);
 		// The Git proof is synchronous. Never let it consume the local validation budget.
@@ -1799,7 +1809,8 @@ export async function firstPromptMemory(
 			return;
 		return (design) => {
 			if (!current() || !checkoutMemoryHint(target, credentials, home)) return "";
-			const authorized = before !== undefined && before === generation();
+			const authorized =
+				before !== undefined && before === generation() && !memoryOff(credentials, home);
 			return promptReasons(design, authorized ? packet : { ...packet, records: [] });
 		};
 	} catch {
@@ -1846,17 +1857,20 @@ export function firstPromptRequest(prompt, memory) {
 
 /**
  * What the first prompt's recorded history may carry. The commit-message consent is offered only
- * while automatic capture runs for this client: its memory hooks installed and capture not off.
+ * while automatic capture runs for this client: its memory hooks installed, and neither capture nor
+ * Memory off.
  * @param {string} client
  * @param {string} home
  * @param {{ kind: "global" } | { kind: "local", root: string } | undefined} scope
+ * @param {object | undefined} credentials
  */
-export function firstPromptHistory(client, home, scope) {
+export function firstPromptHistory(client, home, scope, credentials) {
 	let offerRecord = false;
 	try {
 		offerRecord =
 			readHookPreferences(home)[client]?.capture !== false &&
-			memoryHookStateForClient({ name: client }, { home, scope }) === "installed";
+			memoryHookStateForClient({ name: client }, { home, scope }) === "installed" &&
+			!memoryOff(credentials, home);
 	} catch {
 		// An unreadable preference never offers to write Git history.
 	}
@@ -2739,7 +2753,7 @@ export async function runHook(
 						abort.signal,
 						designDeadline,
 						request.prepare,
-						firstPromptHistory(client, home, scope),
+						firstPromptHistory(client, home, scope, credentials),
 						(value) => {
 							outcome = value;
 						},

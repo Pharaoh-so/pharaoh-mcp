@@ -173,11 +173,12 @@ export interface FirstPromptHistoryOptions {
 	safe(text: string): boolean;
 }
 
-/** Read the capture opt-out for the first prompt's recorded history. */
+/** Read the capture opt-out and the Memory switch for the first prompt's recorded history. */
 export function firstPromptHistory(
 	client: "claude-code" | "codex",
 	home: string,
-	scope?: { kind: "global" } | { kind: "local"; root: string },
+	scope: { kind: "global" } | { kind: "local"; root: string } | undefined,
+	credentials: object | undefined,
 ): FirstPromptHistoryOptions;
 
 /** Add a first-prompt cue to the prompt's hook result, hosted history only while `managed()`. */

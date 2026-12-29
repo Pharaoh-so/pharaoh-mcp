@@ -332,6 +332,9 @@ function signalRepair(
 	}
 }
 
+const REPAIR_TIMED_OUT =
+	"Pharaoh ran out of time to update its hooks. It tries again when your next session starts.";
+
 /** One operation per proxy. Superseded requests can neither commit nor permit fresh enrollment. */
 export function managedMemoryRepair(launch: MemoryLaunch) {
 	const { scope, feedClient } = launch;
@@ -348,7 +351,11 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 		endSignal?.();
 		endSignal = undefined;
 	};
+	/** For the next answered tool call. The first repair runs before the proxy that carries them. */
+	const notices: string[] = [];
+	let timeoutNoticed = false;
 	return {
+		notices,
 		get credentials() {
 			return credentials;
 		},
@@ -412,10 +419,23 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 						projectRoot = root;
 						return verifiedRepairClients(launch, home, root, identified);
 					},
-					feedAccess: (repo, deadline) => {
+					starting(repo, deadline) {
 						if (projectRoot && current())
 							endSignal = signalRepair(home, projectRoot, repo, next, deadline);
-						return repairFeedAccess(next, repo, deadline, { launch, home, projectRoot, current });
+					},
+					feedAccess: (repo, deadline) =>
+						repairFeedAccess(next, repo, deadline, { launch, home, projectRoot, current }),
+					ended(how) {
+						if (!current()) return;
+						const unseen = notices.indexOf(REPAIR_TIMED_OUT);
+						if (how === "done") {
+							// The hooks are up to date, so a line nobody has seen yet goes.
+							if (unseen >= 0) notices.splice(unseen, 1);
+						} else if (!timeoutNoticed) {
+							timeoutNoticed = true;
+							notices.push(REPAIR_TIMED_OUT);
+							process.stderr.write(`${REPAIR_TIMED_OUT}\n`);
+						}
 					},
 				});
 				if (!current()) return false;
@@ -739,8 +759,8 @@ export class ProxyServer {
 	private feedConnected = false;
 	private listedWithoutFeed = false;
 	private pendingSignIn?: Credentials;
-	/** Lines for the user after hooks were turned on, carried by the next answered tool call. */
-	private memoryNotice: string[] = [];
+	/** Lines for the user about their hooks, carried by the next answered tool call. */
+	private readonly memoryNotice: string[];
 	private memoryMigrationNoticed = false;
 	private capabilityUpdate: Promise<void> = Promise.resolve();
 	private readonly catalogDiscovery = createCatalogDiscovery(
@@ -776,6 +796,7 @@ export class ProxyServer {
 		this.deferHosted =
 			localBlast?.invocation.kind === "checkout" || localBlast?.canDeferHostedStartup?.() === true;
 		this.backend = this.deferHosted ? deferHostedBackend(initialBackend) : initialBackend;
+		this.memoryNotice = memoryRepair?.notices ?? [];
 		this.server = new Server(
 			{ name: "pharaoh-proxy", version: getPackageVersion() },
 			{
@@ -1272,8 +1293,7 @@ export class ProxyServer {
 
 	private withMemoryNotice(result: CallToolResult): CallToolResult {
 		if (!this.memoryNotice.length || result.isError) return result;
-		const text = `\n---\n${this.memoryNotice.join("\n")}`;
-		this.memoryNotice = [];
+		const text = `\n---\n${this.memoryNotice.splice(0).join("\n")}`;
 		return { ...result, content: [...(result.content ?? []), { type: "text", text }] };
 	}
 

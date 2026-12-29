@@ -714,8 +714,8 @@ it.each([
 	const key = stage === "initial" ? "runtime_session" : "project_memory_session";
 	const credentials = { ...options.credentials, [key]: signIn };
 	const { input, caller } = takeover(options);
-	const native = (thread = { input, caller }) =>
-		runHandoff(thread.input, { ...thread.caller, checkout, credentials });
+	const native = (thread = { input, caller }, signedIn = credentials) =>
+		runHandoff(thread.input, { ...thread.caller, checkout, credentials: signedIn });
 	const busy = Object.assign(
 		new PilotError("busy", stage === "initial", stage === "initial" ? 429 : 503),
 		{ retryAfterMs: 60_000 },
@@ -735,7 +735,9 @@ it.each([
 	const other = takeover(options);
 	const otherRef = other.caller.binding.sessionRef;
 	requests.mockRejectedValueOnce(busy);
-	const second = JSON.parse((await native(other)) ?? "null");
+	// With Memory off a sign-in has no memory session. It still tells this person's requests apart.
+	const memoryOff = { ...options.credentials, native_feed_generation: signIn };
+	const second = JSON.parse((await native(other, memoryOff)) ?? "null");
 	expect(second.status).toBe("waiting");
 	expect(second.grant).not.toBe(response.grant);
 	const original = readFileSync(path, "utf8");

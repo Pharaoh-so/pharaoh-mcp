@@ -14,7 +14,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { projectMemorySession } from "./client-settings.mjs";
+import { memoryClientRoot, projectMemorySession } from "./client-settings.mjs";
 import {
 	atomicWrite,
 	gitBefore,
@@ -361,9 +361,71 @@ function rotateLock(directory, repo, session) {
 
 /** The injected anchored transport can throw the same classified error as requestMemory. */
 export function recordMemoryLock(error, { repo, session, directory }) {
-	if (error?.status !== 403 || handledLocks.has(error)) return;
+	if (error?.status !== 403 || error.memoryOff || handledLocks.has(error)) return;
 	handledLocks.add(error);
 	if (session && typeof repo === "string" && repo) rotateLock(directory, repo, session);
+}
+
+/**
+ * Whether the saved list is empty because the person has Memory off. Older versions keep this
+ * field when they save a newer list, so it never counts once the list names a repo.
+ */
+export const listedOff = (credentials) =>
+	credentials?.project_memory_off === true && !projectMemorySession(credentials);
+
+// The person's own Memory switch, as Pharaoh last answered it. Its name matches the lock
+// markers', so signing out clears it too. `off` names the sign-in and list it was heard
+// under: a newer list read outdates it. `at` stays, for the notes waiting since then.
+const SWITCH = `anchored-memory-${digest("memory switch")}.json`;
+const switchKey = (credentials) =>
+	digest(`${projectMemorySession(credentials)}\0${credentials?.project_memory_checked_at}`);
+
+function readSwitch(directory) {
+	try {
+		const path = join(directory, SWITCH);
+		const file = privateMarker(directory, path);
+		if (file && file.size <= 256) return JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		// A damaged file says nothing. The next refusal replaces it.
+	}
+}
+
+/** Whether the person has Memory off: their saved list says so, or a refusal since it was read. */
+export function memoryOff(credentials, home) {
+	return (
+		listedOff(credentials) || readSwitch(memoryClientRoot(home))?.off === switchKey(credentials)
+	);
+}
+
+/** A note waiting since before Memory went off is never sent, even once it's back on. */
+export function madeBeforeOff(createdAt, home) {
+	return createdAt <= readSwitch(memoryClientRoot(home))?.at;
+}
+
+/**
+ * Take this before a request, then give it what the answer said: `true` for off, `false`
+ * for on. A slow answer never replaces a change that was heard while it was on its way.
+ */
+export function memorySwitch(credentials, home) {
+	const directory = memoryClientRoot(home);
+	const key = switchKey(credentials);
+	const before = readSwitch(directory);
+	return (off) => {
+		// Nearly every answer repeats what is already known.
+		if (off === undefined || off === (before?.off === key)) return;
+		try {
+			const path = join(directory, SWITCH);
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			if (
+				privateMarker(directory, path) === false ||
+				JSON.stringify(readSwitch(directory)) !== JSON.stringify(before)
+			)
+				return;
+			atomicWrite(path, JSON.stringify(off ? { off: key, at: Date.now() } : { at: before.at }));
+		} catch {
+			// The answer still reaches the caller when local state can't be written.
+		}
+	};
 }
 
 function locked(cache, generation) {
@@ -490,19 +552,21 @@ export async function refreshAnchoredMemory(
 /**
  * Whether Pharaoh last said, for this sign-in, that this repo's plan keeps memories
  * without giving them back; the prompt reminder and the pilot's recall lines stay out
- * then. Otherwise the server decides (VISION.md § Memory saves what a turn proved).
+ * then, and while the person has Memory off. Otherwise the server decides (VISION.md § Memory
+ * saves what a turn proved).
  *
  * @param {string} repo - The checkout's GitHub repo
- * @param {{binding?: string, stateDirectory: string, now?: number}} options - The sign-in and the hook state directory
- * @returns {boolean} True when the last answer was "locked"
+ * @param {{binding?: string, stateDirectory: string, now?: number, off?: boolean}} options - The sign-in, the hook state directory and memoryOff's answer
+ * @returns {boolean} True when the last answer was "locked" or Memory is off
  */
-export function retrievalLocked(repo, { binding, stateDirectory, now = Date.now() }) {
+export function retrievalLocked(repo, { binding, stateDirectory, now = Date.now(), off = false }) {
 	return (
-		Boolean(binding) &&
-		locked(
-			anchoredMemory(stateDirectory, repo, binding, now),
-			memoryLockGeneration(stateDirectory, repo, binding),
-		)
+		off ||
+		(Boolean(binding) &&
+			locked(
+				anchoredMemory(stateDirectory, repo, binding, now),
+				memoryLockGeneration(stateDirectory, repo, binding),
+			))
 	);
 }
 
@@ -561,7 +625,7 @@ export function primeAnchoredMemory(
  */
 export function memoryCue(
 	input,
-	{ client, target, binding, stateDirectory, now = Date.now(), launch },
+	{ client, target, binding, stateDirectory, now = Date.now(), launch, off = false },
 ) {
 	const session = sessionKey(client, input.session_id);
 	if (input.hook_event_name !== "PostToolUse" || !session || !binding) return;
@@ -569,8 +633,9 @@ export function memoryCue(
 		path.split(sep).join("/"),
 	);
 	if (!paths.length) return;
+	// The fetch still runs with Memory off: that's how this machine hears it's back on.
 	const cache = primeAnchoredMemory(target.repo, { binding, stateDirectory, now, launch });
-	if (!cache) return;
+	if (!cache || off) return;
 	const seen = Array.isArray(cache.shown[session]) ? cache.shown[session] : [];
 	const matches = cache.records
 		.filter(

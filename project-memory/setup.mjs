@@ -26,6 +26,7 @@ import {
 	diagnosticsPolicyEligible,
 	revokeDiagnosticConsent,
 } from "./diagnostics-collector.mjs";
+import { listedOff, memoryOff } from "./graph-cues.mjs";
 import {
 	hasCaptureHook,
 	hasChangeReviewHooks,
@@ -577,13 +578,20 @@ export async function repairInstalledMemoryRuntimes(
 		onlyClient,
 		current,
 		savedCredentials,
+		starting,
 		feedAccess,
+		ended,
 	},
 ) {
+	const deadline = performance.now() + 3000;
+	let settled = false;
+	const settle = (clients) => {
+		settled = true;
+		return clients;
+	};
 	try {
 		if (typeof process.getuid !== "function" || !hasMemoryGit || !current()) return [];
 		const local = scope?.kind === "local";
-		const deadline = performance.now() + 3000;
 		const resolveTarget = () => checkout(cwd ?? process.cwd(), deadline);
 		const target = resolveTarget();
 		if (!target || (local && target.root !== scope.root)) return [];
@@ -603,7 +611,8 @@ export async function repairInstalledMemoryRuntimes(
 				Date.parse(saved.expires_at) > Date.now() &&
 				current() &&
 				performance.now() < deadline &&
-				checkoutMemoryHint(target, saved, home)
+				// With Memory off the list names no repo. The repair goes ahead and never names this one.
+				(listedOff(saved) || checkoutMemoryHint(target, saved, home))
 			);
 		};
 		if (!authorized()) return [];
@@ -620,7 +629,7 @@ export async function repairInstalledMemoryRuntimes(
 			if (!missingInstallation(client, home, env, scope)) enrolled.push(client);
 			else if (preferences[client]?.memory !== false) absent.push(client);
 		}
-		if (!enrolled.length && !Object.keys(receipts.global).length) return absent;
+		if (!enrolled.length && !Object.keys(receipts.global).length) return settle(absent);
 		for (const client of enrolled)
 			if (!clients.includes(client) || preferences[client]?.memory === false) return [];
 		const repair = prepareRepair(enrolled, receipts, preferences, {
@@ -631,14 +640,14 @@ export async function repairInstalledMemoryRuntimes(
 			packageRoot,
 			target,
 		});
-		if (!enrolled.length) return absent;
+		if (!enrolled.length) return settle(absent);
 		const { installation: options, repairing } = repair;
 		const review = () =>
 			enrolled.includes("claude-code") &&
 			reviewEligible("claude-code", preferences["claude-code"], home, scope);
 		const plugin = review();
 		const reconcile = plugin && changeReviewPluginNeedsRepair(options);
-		if (!repairing && !reconcile) return absent;
+		if (!repairing && !reconcile) return settle(absent);
 		const authorize = () => {
 			const verified = verifiedClients(target.root);
 			if (
@@ -653,7 +662,9 @@ export async function repairInstalledMemoryRuntimes(
 			authorize();
 		};
 		verify();
-		const access = await feedAccess(target.repo, deadline);
+		starting?.(target.repo, deadline);
+		const unlisted = listedOff(credentials);
+		const access = unlisted || (await feedAccess(target.repo, deadline));
 		const captureOnly = access === "map-only";
 		if (captureOnly) {
 			// A plan refusal grants nothing. An already enrolled recorder needs its
@@ -674,8 +685,22 @@ export async function repairInstalledMemoryRuntimes(
 			if (authority.canOpen !== false) return [];
 		} else if (access !== true) return [];
 		verify();
-		const revision = await requestMemoryReadiness(target.repo, credentials, deadline);
-		if (!hasMappedCommit(target, revision, deadline)) return [];
+		// It gets all the time left, so a slow answer still completes the repair.
+		const revision =
+			!unlisted &&
+			(await requestMemoryReadiness(
+				target.repo,
+				credentials,
+				deadline,
+				undefined,
+				false,
+				home,
+				Infinity,
+			));
+		// The files also serve what works without Memory, and Pharaoh gives no mapped commit while it's off.
+		const off = memoryOff(credentials, home);
+		const proven = () => off || hasMappedCommit(target, revision, deadline);
+		if (!proven()) return [];
 		verify();
 		if (plugin && changeReviewPluginNeedsRepair(options) !== reconcile) return [];
 		withMemoryInstallLock(home, () => {
@@ -685,16 +710,20 @@ export async function repairInstalledMemoryRuntimes(
 					if (plugin && !captureOnly) syncChangeReviewPlugin({ ...options, repair: true, verify });
 				},
 				() => {
-					if (!hasMappedCommit(target, revision, deadline)) throw new Error("Repair incomplete.");
+					if (!proven()) throw new Error("Repair incomplete.");
 					if (plugin && !captureOnly && changeReviewPluginNeedsRepair(options))
 						throw new Error("Receipt plugin changed.");
 				},
 			);
 		});
-		return captureOnly ? [] : absent;
+		return settle(captureOnly ? [] : absent);
 	} catch {
 		// An unavailable proof or interrupted replacement retries on the next verified start.
 		return [];
+	} finally {
+		if (settled) ended?.("done");
+		// A request's own time is rounded down, so it can end just before the deadline.
+		else if (performance.now() + 5 >= deadline) ended?.("late");
 	}
 }
 
@@ -882,7 +911,13 @@ export async function chooseMemoryHooks({
 	try {
 		const repo = projectMemoryHint(credentials)[0]?.repo;
 		if (repo)
-			diagnosticPolicy = await requestMemoryPolicy(repo, credentials, performance.now() + 500);
+			diagnosticPolicy = await requestMemoryPolicy(
+				repo,
+				credentials,
+				performance.now() + 500,
+				undefined,
+				home,
+			);
 	} catch {
 		/* Closed until the server supplies eligible disclosure policy. */
 	}
@@ -1110,6 +1145,8 @@ function ensureClientHooks(info, client, credentials, options, writeHookPreferen
 	const state = repair ? "installed" : memoryHookStateForClient(info, { home, env, scope });
 	const fresh = state === "absent";
 	if (options.onlyIfAbsent && !fresh) return [];
+	// No first hooks, nor the line about them, while the person has Memory off.
+	if (fresh && memoryOff(credentials, home)) return [];
 	if (!fresh && !repair) {
 		// "installed" is Pharaoh's exact entry; anything else may be the user's edit.
 		if (state !== "installed") return [];

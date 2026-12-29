@@ -116,6 +116,8 @@ export interface Credentials {
 	project_memory_index?: MemoryIndex;
 	project_memory_pending?: MemoryIndex;
 	project_memory_status?: "unavailable";
+	/** Whether an empty list means the person has Memory off. Absent if an older version saved it. */
+	project_memory_off?: boolean;
 	/** Local readiness binding, stable only across refreshes of this sign-in. */
 	project_memory_session?: string;
 	/** Capture can outlive readiness. Absent on older sign-ins, where both used the same UUID. */

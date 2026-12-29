@@ -13,7 +13,7 @@ import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { memoryClientRoot, projectMemoryUndoSession } from "./client-settings.mjs";
 import { citeRefs, safeRecap } from "./execute-turn.mjs";
-import { editedPaths } from "./graph-cues.mjs";
+import { editedPaths, madeBeforeOff, memoryOff } from "./graph-cues.mjs";
 import {
 	atomicWrite,
 	DIAGNOSTIC_SHELL_TOOLS,
@@ -28,6 +28,7 @@ import {
 	boundCaptureReceipt,
 	captureMarker,
 	captureReceipt,
+	clearCaptureState,
 	confirmedPair,
 	keepCaptureMarker,
 	PENDING,
@@ -537,12 +538,15 @@ export function stopDecision(input, options) {
 	return withCaptureLocks(
 		home,
 		() => {
+			const active = readPrivateMemoryCredentials(home);
+			// Like turning automatic saving off here: what wasn't sent yet is deleted.
+			if (memoryOff(active, home)) return clearCaptureState(home, false);
 			const choice = readHookPreferences(home)[client];
 			if (
 				choice?.capture === false ||
 				choice?.memory === false ||
 				memoryEgressDecision(binding, "capture", { home }) !== "normal" ||
-				projectMemoryCaptureSession(readPrivateMemoryCredentials(home)) !== memorySession
+				projectMemoryCaptureSession(active) !== memorySession
 			)
 				return;
 			return finishTurn(input, options);
@@ -708,6 +712,9 @@ export async function sendCapture(path, { request = requestMemory, credentials, 
 	const clock = () => now ?? Date.now();
 	const locked = (work) => withCaptureLocks(home, work);
 	const current = () => readPrivateMemoryCredentials(home);
+	const retired = (data, active) =>
+		projectMemoryCaptureSession(active) !== data.memorySession ||
+		madeBeforeOff(data.createdAt, home);
 	const claim = randomUUID();
 	// A successor, changed pin, or cancellation invalidates this sender after any await.
 	let snapshot;
@@ -732,7 +739,7 @@ export async function sendCapture(path, { request = requestMemory, credentials, 
 			data.attempts >= MAX_ATTEMPTS
 		)
 			return rmSync(path, { force: true });
-		if (projectMemoryCaptureSession(active) !== data.memorySession) {
+		if (retired(data, active)) {
 			if (data.ownerSession === ownerSession)
 				rememberCapture(directory, pendingReceipt(name, data));
 			return rmSync(path, { force: true });
@@ -759,7 +766,7 @@ export async function sendCapture(path, { request = requestMemory, credentials, 
 		const active = current();
 		if (projectMemoryUndoSession(active) !== ownerSession || clock() - data.createdAt > PENDING_TTL)
 			return rmSync(path, { force: true });
-		if (!confirming && projectMemoryCaptureSession(active) !== memorySession) {
+		if (!confirming && retired(data, active)) {
 			rememberCapture(directory, pendingReceipt(name, data));
 			return rmSync(path, { force: true });
 		}

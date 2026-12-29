@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { memoryClientRoot } from "./client-settings.mjs";
-import { primeAnchoredMemory, retrievalLocked } from "./graph-cues.mjs";
+import { memoryOff, primeAnchoredMemory, retrievalLocked } from "./graph-cues.mjs";
 import {
 	checkout,
 	conversationMemoryBinding,
@@ -127,12 +127,13 @@ export function handleEvent(
 		const cue = {
 			binding: projectMemorySession(credentials),
 			stateDirectory: memoryClientRoot(home),
+			off: memoryOff(credentials, home),
 		};
 		primeAnchoredMemory(repo, cue);
 		const context = promptContext(
 			opened.token,
 			compact,
-			!noCapture && Boolean(memorySession),
+			!cue.off && !noCapture && Boolean(memorySession),
 			!retrievalLocked(repo, cue),
 		);
 		if (context)

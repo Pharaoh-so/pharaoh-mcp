@@ -1168,7 +1168,11 @@ export async function runHandoff(input, options) {
 			)
 				return unavailable();
 			const expires = Math.min(expiresAt, Date.now() + REQUEST_TTL);
-			const signIn = credentials.runtime_session ?? credentials.project_memory_session;
+			// With Memory off no repo is listed, so there is no memory session.
+			const signIn =
+				credentials.runtime_session ??
+				credentials.project_memory_session ??
+				credentials.native_feed_generation;
 			if (!runtimeUuid(signIn) || !Number.isSafeInteger(expires) || expires <= Date.now())
 				return unavailable();
 			const at = await analysis.readHandoffCheckout(checkout, analyzer, signal);

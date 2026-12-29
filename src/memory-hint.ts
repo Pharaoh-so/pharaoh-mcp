@@ -115,6 +115,8 @@ function resumeCoverage(path: string, creds: Credentials): Coverage | undefined 
 function needsCoverage(path: string, creds: Credentials): boolean {
 	const catalog = creds.project_memory_catalog;
 	if (!catalog || !memoryCatalog(catalog) || catalog.next) return true;
+	// An older version saved this empty list without its reason. Ask once: Memory may be off.
+	if (catalog.total === 0 && creds.project_memory_off === undefined) return true;
 	if (
 		!creds.project_memory_index &&
 		(!Array.isArray(creds.project_memory ?? []) ||
@@ -191,6 +193,7 @@ export async function updateMemoryHint(
 		project_memory?: unknown;
 		project_memory_index?: unknown;
 		project_memory_checked?: unknown;
+		project_memory_off?: unknown;
 		project_memory_retry_after_ms?: unknown;
 		proxy_release?: { latest?: unknown };
 	};
@@ -257,6 +260,7 @@ export async function updateMemoryHint(
 		if (body?.project_memory_checked === true) {
 			unsaved = undefined;
 			const negotiated = body.project_memory_index !== undefined;
+			const off = body.project_memory_off === true;
 			const previous = partial ?? before;
 			const batch = negotiated
 				? extend(body.project_memory_index, body.project_memory, coverage)
@@ -271,6 +275,7 @@ export async function updateMemoryHint(
 					now,
 					undefined,
 					negotiated,
+					off,
 				);
 				return finish(RETRY_MS);
 			}
@@ -282,7 +287,7 @@ export async function updateMemoryHint(
 			const more = !!batch.catalog.next;
 			// Publish first positives promptly. Checkpoint large assemblies at each batch boundary.
 			if (!more || round === 1 || restarted || round >= rounds) {
-				partial = await store(path, previous, batch.rows, true, now, batch);
+				partial = await store(path, previous, batch.rows, true, now, batch, false, off);
 				if (!partial) return null;
 				if (!partial.project_memory_catalog) return finish(RETRY_MS);
 				if (!more) return finish(0);
@@ -388,6 +393,7 @@ async function store(
 	now: number,
 	batch?: Coverage,
 	discontinuity = false,
+	off = false,
 ): Promise<Credentials | null> {
 	const indexed = before.project_memory_index ? readMemoryIndex(path, before) : undefined;
 	// A newer check may have finished while this one was waiting for the initial lock.
@@ -404,6 +410,7 @@ async function store(
 	delete rest.project_memory_index;
 	delete rest.project_memory_pending;
 	delete rest.project_memory_catalog;
+	delete rest.project_memory_off;
 	if (!complete && !hint.length && !previous.length) return null;
 
 	const prior = new Set(previous.map(key));
@@ -461,6 +468,7 @@ async function store(
 	const next: Credentials = {
 		...rest,
 		...(!complete && !hint.length && status ? { project_memory_status: status } : {}),
+		...(complete && !known.length ? { project_memory_off: off } : {}),
 		...(known.length
 			? {
 					project_memory: batch?.prefix ?? known,

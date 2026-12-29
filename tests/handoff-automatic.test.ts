@@ -1668,7 +1668,13 @@ native(
 		const stale = await run({ action: "select", version: previous.version, pins: [pins[0]] });
 		expect(stale.status).toBe("stale");
 		expect(mirrored).toHaveLength(sends);
-		const { taskScope } = await access();
+		// With Memory off a sign-in has no memory session. The one for parallel work stands in.
+		const signInPath = join(home, ".pharaoh/credentials.json");
+		const native_feed_generation = "5a0f3d1e-6c2b-4e8a-9f71-0b3c2d4e5f60";
+		const signIn = { ...JSON.parse(readFileSync(signInPath, "utf8")), native_feed_generation };
+		writeFileSync(signInPath, JSON.stringify(signIn));
+		const { taskScope, pendingSignIn } = await access();
+		expect(pendingSignIn?.()).toBe(native_feed_generation);
 		const filler = [];
 		for (let i = 10; i < 16; i++) {
 			const receipt = saveHandoff(

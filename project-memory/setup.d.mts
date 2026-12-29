@@ -110,7 +110,11 @@ export function repairInstalledMemoryRuntimes(
 		verifiedClients: (projectRoot: string) => string[];
 		/** Without a feed registration only the identified caller may be maintained. */
 		onlyClient?: "codex" | "claude-code";
+		/** Called when files need a repair, before any request. A Codex prompt can wait from here on. */
+		starting?: (repo: string, deadline: number) => void;
 		feedAccess: (repo: string, deadline: number) => Promise<boolean | "map-only">;
+		/** Called when the repair is done or shown to be unneeded, or when its time ran out first. */
+		ended?: (how: "done" | "late") => void;
 	},
 ): Promise<string[]>;
 

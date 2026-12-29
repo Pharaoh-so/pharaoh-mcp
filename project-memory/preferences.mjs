@@ -345,7 +345,8 @@ export function captureMarker(directory, pending) {
 		return marker;
 }
 
-function clearCaptureState(home, reset) {
+/** Under withCaptureLocks. Without `reset`, only what was already sent can still be undone. */
+export function clearCaptureState(home, reset) {
 	const directory = join(memoryClientRoot(home), "capture");
 	if (!existsSync(directory)) return;
 	privateMemoryPath(directory, true);

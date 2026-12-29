@@ -65,6 +65,7 @@ export interface TokenResponse {
 	project_memory?: Array<{ repo: string; revision: string | null }>;
 	project_memory_index?: unknown;
 	project_memory_status?: "unavailable";
+	project_memory_off?: boolean;
 	/** One-use, installation-scoped tickets returned only on an eligible device grant. */
 	runtime_approvals?: RuntimeDeviceApproval[];
 }

@@ -751,6 +751,23 @@ describe("updateMemoryHint", () => {
 		expect(empty?.project_memory_index).toBeUndefined();
 		expect(empty?.project_memory_session).toBeUndefined();
 	});
+	it("keeps the reason for an empty list, and asks once for one an older version left out", async () => {
+		const off = { ...page([]), project_memory_off: true };
+		const saved: unknown[] = [];
+		for (const body of [off, page([]), off, page([a])])
+			saved.push((await checkReply(body))?.project_memory_off);
+		expect(saved).toEqual([true, false, true, undefined]);
+		const url = DEFAULT_SERVER + "/sse";
+		const token = { ...grant("fake", "renew"), ...off, token_type: "Bearer", sse_url: url };
+		expect(tokenToCredentials(token, url, DEFAULT_SERVER).project_memory_off).toBe(true);
+		const unsaid = { project_memory: undefined, project_memory_off: undefined };
+		const older = seedHint({ ...(await checkReply(off)), ...unsaid });
+		const fetcher = vi.fn(answer(off));
+		vi.stubGlobal("fetch", fetcher);
+		for (let i = 0; i < 2; i++) await updateMemoryHint(DEFAULT_SERVER, { path, expected: older });
+		expect(fetcher).toHaveBeenCalledOnce();
+		expect(readCredentials(path)?.project_memory_off).toBe(true);
+	});
 	it("does not publish after losing its lock just before rename", async () => {
 		const replacement = creds("replacement", "new", false);
 		const write = fs.writeFileSync;
