@@ -362,9 +362,14 @@ async function runHookEvent() {
 		if (plan === "access-revoked" || (plan === "confirmation-revoked" && authorityRequests === 2))
 			return Response.json({ error: "access_revoked" }, { status: 404 });
 		if (plan === "authority-unavailable") return new Response(null, { status: 503 });
+		// "flaky-1-2" refuses the first and second checks. "-withdraw" also turns Handoff off.
+		if (plan.startsWith("flaky-") && plan.split("-").includes(String(authorityRequests))) {
+			if (plan.endsWith("-withdraw")) withdraw({ home, root: memoryClientRoot(home) }, "off");
+			return new Response(null, { status: 503 });
+		}
 		if (plan === "incomplete") return Response.json({ ...scope });
 		if (plan === "revoked") return new Response(null, { status: 404 });
-		if (plan === "confirmation-unavailable" && authorityRequests === 2)
+		if (plan === "confirmation-unavailable" && authorityRequests >= 2)
 			return new Response(null, { status: 503 });
 		return Response.json({
 			...scope,

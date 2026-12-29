@@ -2251,6 +2251,8 @@ async function handoffTurn(input, options) {
 			editFingerprints,
 			pendingFingerprints,
 			quota: Boolean(quotaCurrent),
+			// Shared by every pass that this hook makes through runHandoff.
+			accessRetry: { left: 1 },
 			env,
 		});
 		// Bind the writer only after the final native grant check, in the same synchronous turn.

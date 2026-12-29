@@ -1265,8 +1265,8 @@ export async function runHandoff(input, options) {
 			conversationMemoryBinding(client, input.session_id)?.sessionRef === binding.sessionRef;
 		if (grantOrigin && !directResume) return unavailable();
 		let firstResume = directResume;
-		const authorize = async (optional = false) => {
-			if (!canRequest()) return;
+		const requestAccess = async (optional, consented = () => true) => {
+			if (!canRequest() || !consented()) return;
 			const recovery = firstResume
 				? { ...resume, arm, armed: recovered }
 				: recovered
@@ -1278,6 +1278,7 @@ export async function runHandoff(input, options) {
 			let sent = false;
 			let transportFailed = false;
 			const fetcher = async (url, init) => {
+				if (!consented()) throw new PilotError(RETRY, true);
 				try {
 					sent = true;
 					return await handoffFetch(url, init);
@@ -1290,7 +1291,7 @@ export async function runHandoff(input, options) {
 				return await analysis.handoffAuthority(checkout.repoSlug, credentials, {
 					fetcher,
 					home,
-					canSend: canRequest,
+					canSend: () => canRequest() && consented(),
 					server: configuredServer,
 					background,
 					launchId,
@@ -1305,6 +1306,30 @@ export async function runHandoff(input, options) {
 					throw error;
 				}
 				authorityRevoked = true;
+			}
+		};
+		// One 5xx loses an ordinary automatic save, because nothing runs its hook again. Repeat
+		// that access check once per hook, never the write. Managed work has its own retries.
+		const authorize = async (optional = false) => {
+			try {
+				return await requestAccess(optional);
+			} catch (error) {
+				const budget = options.accessRetry;
+				const wait = Math.max(error?.retryAfterMs ?? 0, 120);
+				if (
+					!(error?.status >= 500) ||
+					!budget?.left ||
+					!background ||
+					!activeChoice(saved) ||
+					launchId ||
+					hasNativeManagerSession(lookup, routeOptions) ||
+					performance.now() + wait >= deadline
+				)
+					throw error;
+				budget.left -= 1;
+				await delay(wait);
+				// Consent can be withdrawn while waiting here or for a request slot.
+				return requestAccess(optional, () => enabled(choice, saved.owner, saved.generation));
 			}
 		};
 		// A native edit has only one Pre/Post pair. Retry transient access

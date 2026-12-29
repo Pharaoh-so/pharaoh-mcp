@@ -473,6 +473,42 @@ function expectSingleSave(catalog: ReturnType<typeof hookCheckout>["catalog"]) {
 	expect(catalog().tasks[0].revisions).toHaveLength(1);
 }
 
+native.each(
+	["codex", "claude-code"].flatMap((client) =>
+		(
+			[
+				["pre", "flaky-1", 2, true],
+				["post", "flaky-1", 3, true],
+				["post", "flaky-2", 3, true],
+				["post", "flaky-1-2", 2, false],
+				["post", "flaky-1-3", 3, false],
+				["post", "flaky-1-withdraw", 1, false],
+				["post", "revoked", 1, false],
+			] as const
+		).map(([stage, plan, checks, saves]) => ({ client, stage, plan, checks, saves })),
+	),
+)(
+	"repeats one refused access check per automatic edit ($client, $stage, $plan)",
+	({ client, stage, plan, checks, saves }) => {
+		const { cwd, session, write, editFile, catalog } = hookCheckout("caller");
+		const identity = { session_id: "retry-fixture", ...turnId(client, 1) };
+		const send = (at: string, input: object) =>
+			session(identity, { client, plan: at === stage ? plan : "trial" })(input);
+		send("prompt", submission("Fix the made-up parser."));
+		const codex = client === "codex";
+		const edit = codex ? patchCall("retry-edit") : editFile("retry-edit", "target.ts");
+		const pre = send("pre", beforeEdit(edit));
+		write("target.ts", "export function target() { return 2; }\n");
+		const response = codex ? success : { filePath: join(cwd, "target.ts") };
+		const post = send("post", afterEdit(edit, response));
+		expect((stage === "pre" ? pre : post).authorityRequests).toBe(checks);
+		if (saves) expect(reply(post).status).toBe("saved");
+		else expect(post.context).toBe("");
+		expect(catalog().tasks).toHaveLength(saves ? 1 : 0);
+	},
+	20000,
+);
+
 const privacyPrompts = [
 	["Debug the parser. Please avoid saving this conversation.", false],
 	["Debug the parser. Do not save this conversation.", false],
@@ -975,7 +1011,8 @@ native.each<{
 			expect(runEdit("PostToolUse", "changed", { turn_id: "other-turn" }).context).toBe("");
 			expect(runEdit("PostToolUse", "changed", {}, 43).context).toBe("");
 			const failedConfirmation = retry("confirmation-unavailable");
-			expect(failedConfirmation).toEqual({ context: "", authorityRequests: 2 });
+			// An automatic edit asks once more before it gives up.
+			expect(failedConfirmation).toEqual({ context: "", authorityRequests: 3 });
 			expect(retry("confirmation-revoked", "ready")).toEqual({
 				context: "",
 				authorityRequests: 2,
