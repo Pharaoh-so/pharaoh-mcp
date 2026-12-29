@@ -56,6 +56,7 @@ export default async function runHookEvent(event) {
 		competingSends,
 		barrier,
 		rateOffset,
+		slowWindow,
 		designCue,
 		quota,
 		proxyRoot,
@@ -329,6 +330,14 @@ export default async function runHookEvent(event) {
 			assert.equal(typeof options.fetcher, "function");
 			const fetcher = quota ? handoffFetch : options.fetcher;
 			const recovery = options.recovery;
+			if (slowWindow && recovery) {
+				// Hold the request window for as long as a slow Git read would on a busy computer.
+				const { canDebit } = recovery;
+				recovery.canDebit = () => {
+					Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, slowWindow);
+					return canDebit();
+				};
+			}
 			if (barrier && recovery?.arm) {
 				const { arm, refresh } = recovery;
 				let changed;
@@ -695,7 +704,7 @@ export async function lockOwner(home, age = 0) {
 	assert.equal((await Promise.race([once(child, "message"), exit]))[0], "locked");
 	return async () => {
 		child.kill("SIGKILL");
-		// A waiting reader gives up after four 15 ms retries. Hold them until the owner is dead.
+		// Hold the caller until the owner is dead, so a waiting reader meets a dead lock.
 		const state = () => spawnSync("ps", ["-o", "stat=", "-p", child.pid], { encoding: "utf8" });
 		while (/^[^Z\s]/.test(state().stdout.trim()));
 		assert.deepEqual(await exit, [null, "SIGKILL"]);
@@ -748,7 +757,8 @@ export async function readOnce(
 	);
 	if (barrier && paused) {
 		try {
-			assert.equal((await Promise.race([paused, closed]))[0], barrier.when);
+			const [reached] = await Promise.race([paused, closed]);
+			assert.equal(reached, barrier.when, `The reader ended early: ${output}`);
 			await barrier.run();
 			child.send("continue");
 		} catch (error) {
@@ -1039,7 +1049,7 @@ function invalidateOwner({ lock }, kind) {
 	return marker;
 }
 
-export async function readPair(fixture, other, overlap) {
+export async function readPair(fixture, other, overlap, slowWindow) {
 	// Both processes have opened the same original writer before either can claim it.
 	const ready = [Promise.withResolvers(), Promise.withResolvers()];
 	const opened = (i) => ({
@@ -1055,7 +1065,7 @@ export async function readPair(fixture, other, overlap) {
 	const armed = Promise.withResolvers();
 	const first = readOnce(
 		fixture,
-		{},
+		{ slowWindow },
 		overlap ? opened(0) : other ? undefined : { when: "waiting", run: armed.resolve },
 	);
 	if (!other && !overlap) await Promise.race([armed.promise, first]);
@@ -1064,6 +1074,7 @@ export async function readPair(fixture, other, overlap) {
 		{
 			client: "claude-code",
 			plan: "trial",
+			slowWindow,
 			input: { prompt_id: "trial", session_id: "other-reader" },
 		},
 		overlap ? opened(1) : other ? undefined : { when: "response", run: () => first },
