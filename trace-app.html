@@ -258,14 +258,9 @@
       "use strict";
       const META_KEY = "so.pharaoh/trace";
       const SETUP_OPPORTUNITY_KEY = "so.pharaoh/setup-opportunity";
-      const SETUP_LIMITS =
-        "Stay read-only. Make no edits, memory saves, or messages to others. Use at most six Pharaoh graph calls and six focused source reads. Respect freshness, access, and plan limits.";
-      const SETUP_REQUEST =
-        "Use Pharaoh to find one thing worth building in this repo. Start with its codebase map. " +
-          "If you know what I am working on, use it to find a feature that helps. Otherwise, surprise me with one useful idea. " +
-          "Use the graph and focused source reads to verify existing capabilities. Explain who it helps and the smallest useful version. " +
-          "Separate what exists from what you would add and link up to three verified source locations. " +
-          "If evidence is thin, say what you could verify. End by inviting me to build the first version.";
+      // Word for word what setup's text answer suggests (tools/pharaoh-setup.ts).
+      const setupRequest = (repo) =>
+        `Use Pharaoh to find one thing worth building in ${repo}. Start with its map, check the idea against the code, and link what you found. Say who it helps, and ask before you build it.`;
       const PROTOCOL_VERSION = "2026-01-26";
       // Kept in parity with TRACE_LIMITS in trace-contract.ts by the resource test.
       const LIMITS = { bytes:65536, nodes:120, depth:6, label:512, detail:2048, badge:128, summary:1024, notes:16, note:1024, repo:256, segments:8, valueText:256, valueScope:1024, valueUrl:2048 };
@@ -1059,7 +1054,7 @@
           // Setup shows its own words only, whatever else came along: no Details, commit or notes.
           renderView(onSetup ? {version:view.version,title:view.title,summary:view.summary,setup:view.setup,nodes:[]} : view);
           setupMode(onSetup);
-          if (onSetup) fillSetup(view.setup || {},offered ? `${SETUP_REQUEST} ${SETUP_LIMITS} The repo is ${view.repo}.` : "");
+          if (onSetup) fillSetup(view.setup || {},offered ? setupRequest(view.repo) : "");
         }
         else fallback("Tool response",text.text,[view === undefined ? "" : "Trace metadata could not be displayed; showing the tool's text response.",omission].filter(Boolean).join(" "));
       }
