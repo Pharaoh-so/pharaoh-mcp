@@ -2078,7 +2078,7 @@ nativeTest(
 		const quotaPost = { ...claudePost, ...quotaTurn, tool_use_id: "quota-edit" };
 		expect(claude(quotaPost, "confirmation-unavailable")).toMatchObject({
 			context: "",
-			authorityRequests: 2,
+			authorityRequests: 3,
 		});
 		statusLine({ ...usage, session_id: "claude-quota-other" });
 		statusLine({ ...usage, prompt_id: "different-quota-turn" });
