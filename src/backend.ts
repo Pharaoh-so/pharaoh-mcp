@@ -261,8 +261,15 @@ export class SseProxyBackend implements Backend {
 	) {
 		// The proxy can deliver only this static UI extension. Advertising other
 		// capabilities (sampling, elicitation, etc.) would promise unsupported RPCs.
+		// The second extension says this package's card has the settings switches: the server
+		// answers a package without it in text.
 		this.clientCapabilities = supportsApps(capabilities)
-			? { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [TRACE_MIME_TYPE] } } }
+			? {
+					extensions: {
+						"io.modelcontextprotocol/ui": { mimeTypes: [TRACE_MIME_TYPE] },
+						"so.pharaoh/settings": {},
+					},
+				}
 			: {};
 	}
 
