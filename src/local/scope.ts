@@ -772,18 +772,23 @@ export function rootCheckouts(
 /** Verify that the same checkout identity still owns the selected root.
  * @param checkout - Checkout previously authorized by the native caller
  * @param reader - Verified packed reader supplied by the snapshot coordinator
+ * @param until - Latest time the recheck may run to, on the `performance.now()` clock
  * @returns Whether its current root, origin and worktree still match
  */
-export function sameLocalCheckout(checkout: VerifiedCheckout, reader?: string): boolean {
+export function sameLocalCheckout(
+	checkout: VerifiedCheckout,
+	reader?: string,
+	until = Infinity,
+): boolean {
 	// Snapshot rechecks can wait longer than a native hook for Windows Git startup.
 	const current =
 		process.platform === "win32" && reader
 			? resolveWindowsCheckout(
 					checkout.root,
 					reader,
-					performance.now() + WINDOWS_SNAPSHOT_SCOPE_TIMEOUT_MS,
+					Math.min(until, performance.now() + WINDOWS_SNAPSHOT_SCOPE_TIMEOUT_MS),
 				)
-			: resolveLocalCheckout(checkout.root, reader);
+			: resolveLocalCheckout(checkout.root, reader, until);
 	return (
 		current.kind === "checkout" &&
 		current.checkout.worktreeId === checkout.worktreeId &&
@@ -1296,9 +1301,12 @@ function readPackedRefs(contents: string): ReadonlyMap<string, string> {
 export function readHandoffGitHead(
 	checkout: VerifiedCheckout,
 	reader: string,
-	deadline: number,
+	budget: number,
+	until = Infinity,
 ): HandoffGitHead | undefined {
-	if (performance.now() >= deadline || !sameLocalCheckout(checkout, reader)) return;
+	// `until` also stops the checkout recheck, which otherwise keeps its own longer limit.
+	const deadline = Math.min(budget, until);
+	if (performance.now() >= deadline || !sameLocalCheckout(checkout, reader, until)) return;
 	try {
 		const layout =
 			process.platform === "win32"

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
+import { memoryOff } from "../project-memory/graph-cues.mjs";
 import { comparePortableCheckout } from "../project-memory/handoff-portable.mjs";
 import {
 	acknowledgeHandoffManifest,
@@ -53,7 +54,12 @@ import {
 	screenHandoffPrompt,
 	withLegacyHandoffDraft,
 } from "./handoff-pending.mjs";
-import { parseHandoffTaskArgs, runHandoffTasks } from "./handoff-tasks.mjs";
+import {
+	claimLockedHandoffLine,
+	lockedHandoffPlan,
+	parseHandoffTaskArgs,
+	runHandoffTasks,
+} from "./handoff-tasks.mjs";
 import {
 	captureHandoffTranscript,
 	displayHandoffCards,
@@ -654,12 +660,31 @@ function choiceAt(home, localInstallation, checkout) {
 	};
 }
 
-/** A local native entry point. No repo, task count, credentials or saved content is rendered. */
-export function handoffSessionNotice({ client, home, scope, entry, origin, checkout }) {
+/**
+ * A local native entry point. No repo, credentials or saved content is rendered, and nothing is
+ * requested. An account that can't open its saved tasks here gets their count, once a week.
+ */
+export function handoffSessionNotice(options) {
+	const { client, home, scope, entry, origin, checkout, credentials, newChat, readBranch } =
+		options;
 	if (!memoryAllowed(home, client)) return;
 	const localInstallation = installationFor(entry, origin, scope);
 	const saved = choiceAt(home, localInstallation, checkout.worktreeId).read();
 	if (saved !== undefined && !activeChoice(saved)) return;
+	const { account, due } = (saved && lockedHandoffPlan(home, checkout.repoSlug, credentials)) || {};
+	if (account && saved.owner === consentOwner(account) && !memoryOff(credentials, home)) {
+		// Only a chat that can show the line spends time reading Git.
+		if (!newChat || !due) return;
+		const branch = readBranch();
+		const { count } = branch
+			? describeHandoff(scopeFor(account, localInstallation, checkout, branch), { home })
+			: { count: 0 };
+		if (count > 0) {
+			if (!claimLockedHandoffLine(home, checkout.repoSlug, credentials)) return;
+			const [tasks, them] = count === 1 ? ["1 task", "it"] : [`${count} tasks`, "them"];
+			return `Pharaoh saved ${tasks} here. Open ${them} with Pro: ${origin}/setup?utm_source=npx&utm_campaign=handoff`;
+		}
+	}
 	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume. Send Pharaoh handoff tasks to choose saved work.";
 }
 

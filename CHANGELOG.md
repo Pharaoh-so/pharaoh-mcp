@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Ask for Pharaoh settings and the switches for Memory and PR Guard open in the chat. A flip saves at once. PR Guard's switch shows for account owners, and an app that can't draw the card gets a link to the settings page.
 - A new user's first setup card starts with the same two switches.
+- On the Free plan, a new Claude Code or Codex chat now tells you how many tasks Handoff saved in that checkout, with a link to open them with Pro. You see it at most once a week per repo.
 
 ### Fixed
 - Handoff keeps saving your edits for 30 minutes after your message, up from 5. It also keeps saving after the chat is compacted, or after Claude Code moves to another folder in the same checkout. Before, those edits were lost without a word.

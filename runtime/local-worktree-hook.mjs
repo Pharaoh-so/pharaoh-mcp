@@ -2747,6 +2747,15 @@ export async function runHook(
 						entry,
 						origin,
 						checkout: evidence.checkout,
+						credentials,
+						newChat: !["resume", "compact"].includes(input.source),
+						readBranch: () =>
+							analysis.readHandoffCheckout?.(
+								evidence.checkout,
+								analyzer,
+								new AbortController().signal,
+								deadline,
+							)?.branch,
 					});
 					if (systemMessage) return { ...result, systemMessage };
 				}

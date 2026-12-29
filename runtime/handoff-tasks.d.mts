@@ -1,4 +1,5 @@
 import type { HandoffScope, NativeHandoffPrompt } from "../project-memory/handoff-store.mjs";
+import type { requestHandoffAuthority } from "../project-memory/memory-api.mjs";
 
 export type HandoffTaskState = "ready" | "later" | "archived" | "finished";
 
@@ -99,3 +100,9 @@ export function runHandoffTasks(
 		native?: NativeHandoffPrompt;
 	},
 ): Promise<HandoffTaskResult>;
+
+/** Runs the live access check and remembers its answer on this device. */
+export function rememberHandoffPlan(
+	check: typeof requestHandoffAuthority,
+	...request: Parameters<typeof requestHandoffAuthority>
+): ReturnType<typeof requestHandoffAuthority>;

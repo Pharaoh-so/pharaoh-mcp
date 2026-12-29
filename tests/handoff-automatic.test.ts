@@ -24,7 +24,11 @@ import {
 	screenHandoffPrompt as screen,
 } from "../runtime/handoff-pending.mjs";
 import { pickHandoffTasks } from "../runtime/handoff-picker.mjs";
-import { type HandoffTaskSummary, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
+import {
+	type HandoffTaskSummary,
+	rememberHandoffPlan,
+	runHandoffTasks,
+} from "../runtime/handoff-tasks.mjs";
 import { worktreeHookAnalysis } from "../src/local-host.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
@@ -660,6 +664,153 @@ native.each(
 		}
 	},
 	20000,
+);
+
+it("keeps the newest answer about the plan, and drops it when access to the repo is gone", async () => {
+	const home = temporaryHome();
+	const id = "aaaaaaaa-0000-4000-8000-000000000000";
+	const signIn = { sse_url: "https://mcp.pharaoh.so/sse", native_feed_generation: id };
+	const { promise, resolve } = Promise.withResolvers<object>();
+	const answers: unknown[] = [promise];
+	const check = (async () => answers.shift()) as never;
+	const ask = () => rememberHandoffPlan(check, "example/fixture", signIn as never, { home });
+	const known = () => {
+		const [name] = memoryFiles(home, "handoff-plan-");
+		return JSON.parse(readFileSync(join(memoryClientRoot(home), name), "utf8")).canOpen;
+	};
+	const slow = ask();
+	vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5);
+	onTestFinished(() => void vi.restoreAllMocks());
+	answers.push({ canOpen: true });
+	await ask();
+	resolve({ canOpen: false });
+	expect(await slow).toEqual({ canOpen: false });
+	expect(known()).toBe(true);
+	for (const [status, kept] of [
+		[503, true],
+		[404, undefined],
+		[401, undefined],
+	]) {
+		answers.push({ canOpen: true }, Promise.reject({ status }));
+		await ask();
+		await expect(ask()).rejects.toEqual({ status });
+		expect(known()).toBe(kept);
+	}
+});
+
+native.each(["codex", "claude-code"])(
+	"tells a Free account once a week what Pro would open, and nobody else (%s)",
+	async (client) => {
+		const { home, cwd, codex, git, write, editFile, begin, send, session } = longTurn(client);
+		const DAY = 1_440 * MINUTE;
+		const root = memoryClientRoot(home);
+		const save = (name: string, value: object) =>
+			writeFileSync(name, JSON.stringify(value), { mode: 0o600 });
+		const signIn = (digit: string, more = {}) => {
+			const id = `${digit.repeat(8)}-0000-4000-8000-000000000000`;
+			const path = join(home, ".pharaoh", "credentials.json");
+			const saved = JSON.parse(readFileSync(path, "utf8"));
+			const expires_at = new Date(Date.now() + 30 * DAY).toISOString();
+			save(path, { ...saved, expires_at, native_feed_generation: id, ...more });
+		};
+		const planFile = () => join(root, memoryFiles(home, "handoff-plan-")[0]);
+		const plan = () => JSON.parse(readFileSync(planFile(), "utf8"));
+		const due = () => save(planFile(), { ...plan(), shownAt: undefined });
+		let chat = 0;
+		let reads = 0;
+		const start = (later = 0, source = "startup", checkoutMs = 0) => {
+			const event = session({ session_id: `chat-${++chat}` }, { client, later, checkoutMs });
+			const { systemMessage, branchReads, ...rest } = event({
+				hook_event_name: "SessionStart",
+				source,
+			}) as never as { systemMessage?: string; branchReads: number };
+			expect(rest).toEqual({ context: expect.any(String), authorityRequests: 0 });
+			reads = branchReads;
+			return systemMessage;
+		};
+		const check = (tier: string, later = 0, actor = 42) =>
+			session(
+				{ session_id: "checks", ...turnId(client, ++chat) },
+				{ client, plan: tier, later, actor },
+			)(submission("Fix the made-up lexer."));
+		const today = expect.stringMatching(/^If this account has access to Handoff/);
+		const line = (tasks: string, them: string) =>
+			`Pharaoh saved ${tasks} here. Open ${them} with Pro: https://mcp.pharaoh.so/setup?utm_source=npx&utm_campaign=handoff`;
+		signIn("a");
+		expect(start()).toEqual(today);
+		const first = begin(0, "free");
+		expect(start()).toEqual(today);
+		expect(reply(first.finish(0, "free")).status).toBe("saved");
+		for (const source of ["resume", "compact"]) {
+			expect(start(0, source)).toBeUndefined();
+			expect(reads).toBe(0);
+		}
+		// A checkout that already used the hook's 1.5 seconds leaves none for the branch.
+		expect(start(0, "startup", 1_600)).toEqual(today);
+		const checked = plan().at;
+		expect(start(DAY - 5 * MINUTE)).toBe(line("1 task", "it"));
+		expect(plan().at).toBe(checked);
+		// Someone who upgrades after seeing it isn't told to buy Pro in the next chat.
+		expect(start()).toBeUndefined();
+		expect(reads).toBe(0);
+		due();
+		expect(start(0, "startup", 500)).toBe(line("1 task", "it"));
+		due();
+		expect(start(DAY + 5 * MINUTE)).toEqual(today);
+		for (const tier of ["premium", "trial"]) {
+			check(tier);
+			expect(start()).toEqual(today);
+		}
+		for (const n of [1, 2]) {
+			const event = session({ session_id: `more-${n}`, ...turnId(client, 1) }, { client });
+			event(submission(`Fix made-up part ${n}.`));
+			const edit = codex ? patchCall(`more-${n}`) : editFile(`more-${n}`, "target.ts");
+			event(beforeEdit(edit));
+			write("target.ts", `export function target() { return ${90 + n}; }\n`);
+			const done = event(afterEdit(edit, codex ? success : { filePath: join(cwd, "target.ts") }));
+			expect(reply(done).status).toBe("saved");
+		}
+		const three = line("3 tasks", "them");
+		expect(start()).toBe(three);
+		check("free", 6 * DAY);
+		expect(start(6 * DAY)).toBeUndefined();
+		check("free", 8 * DAY);
+		expect(start(8 * DAY)).toBe(three);
+		check("free");
+		const quiet = (why: string, expected: unknown) => {
+			due();
+			expect(start(), why).toEqual(expected);
+		};
+		quiet("still due", three);
+		git("switch", "-qc", "other");
+		quiet("another branch", today);
+		git("switch", "-q", "main");
+		check("free", 0, 43);
+		quiet("another account", today);
+		check("free");
+		signIn("b");
+		quiet("a new sign-in", today);
+		signIn("a", { project_memory_off: true });
+		quiet("Memory off in settings", today);
+		signIn("a", { project_memory_off: undefined });
+		const preferences = join(root, "hook-preferences-v1.json");
+		save(preferences, { version: 1, clients: { [client]: { memory: false } } });
+		quiet("Memory off here", undefined);
+		rmSync(preferences);
+		quiet("Memory back on", three);
+		expect(check("rejected").authorityRequests).toBe(1);
+		quiet("sign-in refused", today);
+		check("free");
+		const signedIn = join(home, ".pharaoh", "credentials.json");
+		const account = JSON.parse(readFileSync(signedIn, "utf8"));
+		rmSync(signedIn);
+		quiet("signed out", undefined);
+		save(signedIn, account);
+		quiet("signed back in", three);
+		send(submission("Pharaoh handoff off"), 0, 9);
+		quiet("Handoff off", undefined);
+	},
+	60_000,
 );
 
 native.each([

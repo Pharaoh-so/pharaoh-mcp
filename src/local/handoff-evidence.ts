@@ -96,9 +96,11 @@ export function readHandoffCheckout(
 	checkout: VerifiedCheckout,
 	analyzer: LocalAnalyzer | undefined,
 	signal: AbortSignal,
+	until?: number,
 ): CheckoutAtCapture | undefined {
 	if (!analyzer || signal.aborted) return;
-	const identity = readHandoffGitHead(checkout, analyzer.reader, performance.now() + GIT_READ_MS);
+	const budget = performance.now() + GIT_READ_MS;
+	const identity = readHandoffGitHead(checkout, analyzer.reader, budget, until);
 	if (!identity) return;
 	const { branch, head, shallow } = identity;
 	const gaps: Gap[] = [];

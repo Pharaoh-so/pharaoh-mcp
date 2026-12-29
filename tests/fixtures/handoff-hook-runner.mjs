@@ -61,6 +61,7 @@ export default async function runHookEvent(event) {
 		proxyRoot,
 		repoAccessEpoch = 1,
 		later,
+		checkoutMs,
 	} = event;
 	// Run this hook as if that much time had passed since the ones before it.
 	if (later) {
@@ -146,6 +147,7 @@ export default async function runHookEvent(event) {
 	}
 	let grantBusy = false;
 	let releaseGrant;
+	let branchReads = 0;
 	const loadAnalysis = async () => ({
 		...worktreeHookAnalysis,
 		...(designCue && { readFirstPromptDesign: async () => ({ text: designCue }) }),
@@ -156,6 +158,11 @@ export default async function runHookEvent(event) {
 				reader ?? analyzer.reader,
 				deadline,
 			);
+			// Reading this checkout used up that much of the hook's time.
+			if (checkoutMs) {
+				const now = performance.now;
+				performance.now = () => now() + checkoutMs;
+			}
 			if (!grantBusy && plan?.endsWith("-grant-analysis") && deadline === undefined) {
 				grantBusy = true;
 				const lock = join(home, ".pharaoh", "local-worktree", "observer.lock");
@@ -193,6 +200,7 @@ export default async function runHookEvent(event) {
 		verifiedCodingClients: (options) =>
 			worktreeHookAnalysis.verifiedCodingClients({ ...options, home, env: {} }),
 		readHandoffCheckout(...args) {
+			branchReads++;
 			const live = worktreeHookAnalysis.readHandoffCheckout(...args);
 			// Release only after the native reader has captured its original checkout.
 			if (releaseGrant) {
@@ -337,7 +345,8 @@ export default async function runHookEvent(event) {
 					return clear;
 				};
 			}
-			return requestHandoffAuthority(repo, credentials, { ...options, fetcher, rateClock });
+			const { handoffAuthority } = worktreeHookAnalysis;
+			return handoffAuthority(repo, credentials, { ...options, fetcher, rateClock });
 		},
 	});
 
@@ -440,6 +449,7 @@ export default async function runHookEvent(event) {
 			context: result?.hookSpecificOutput?.additionalContext ?? "",
 			...(result?.systemMessage && { systemMessage: result.systemMessage }),
 			authorityRequests,
+			...(input.hook_event_name === "SessionStart" && { branchReads }),
 			...(callerSnapshotTime != null && { callerSnapshotTime }),
 			...(hostedMode && { hostedRequests, hostedCount }),
 		}),
