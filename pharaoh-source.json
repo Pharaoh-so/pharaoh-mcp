@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "70f56c34bf8090c6a65f7b9f104ecdb8534fec22",
-  "payloadSha256": "e6fd96e24f189ba67b13d5b418448859115f79697e044a396da5735ed2917618",
+  "commit": "7f9c9627ed551742eeda7d21efe97bd44282c8b2",
+  "payloadSha256": "375f34b5a6a4a6cfc377458d00b3e82768c6a405e439a09a04414ec57a47a204",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -356,7 +356,7 @@
     },
     {
       "path": "runtime/feed-profiles.mjs",
-      "sha256": "e6f7f7cb52ddc254571fa90e3051404503b84a8ccb618e17226a93d408bc323d",
+      "sha256": "3155286211f8e095f079dc026d85dbaafe4d1a0210b7664e0bafeb05a70b72b7",
       "mode": "100644"
     },
     {
@@ -506,7 +506,7 @@
     },
     {
       "path": "runtime/native-feed-hook.mjs",
-      "sha256": "1ad45bbb49268004c6823c1891d4ecf12fd6f5ce6c19674769647494e114f5fe",
+      "sha256": "5da0187d8d9e1fc42138be4560a9838539a12738ffaa18bcd33eb418ee3936e3",
       "mode": "100644"
     },
     {
@@ -1011,7 +1011,7 @@
     },
     {
       "path": "tests/fixtures/native-feed/README.md",
-      "sha256": "03c698c68e5fef78efb8135503317a7d911fde559d7fe294798541c938fb484c",
+      "sha256": "6e026da11558cc7a413c4b26885d57819a49a804ef97f7d3293fec401c50c065",
       "mode": "100644"
     },
     {
@@ -1055,6 +1055,31 @@
       "mode": "100644"
     },
     {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.339.json",
+      "sha256": "8939f9695d7089148bc0230294ace6daa1adb76b00247c7261f62c5b091b35d9",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.340.json",
+      "sha256": "6b9b14b305fb7fe2c8659443b94228d6e336d5f1f73d6618b289cbcaca522488",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.341.json",
+      "sha256": "d06730af83a82e5bd0413521c18a242354d081b43ae3c4e226c14c2988f94c96",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.345.json",
+      "sha256": "448ea8c944e982c2ee91272192eae009ad573b03ba2ecb85bbc2a8cc717ae560",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.346.json",
+      "sha256": "fc494f5989301358d43196720e7bf15fe698095849f4e61325c8421d37501274",
+      "mode": "100644"
+    },
+    {
       "path": "tests/fixtures/native-feed/codex-0.166.0.json",
       "sha256": "4c6e982ce85427a42f82b28820c7728c91020fd40176ba84543308f2e504ada8",
       "mode": "100644"
@@ -1062,6 +1087,31 @@
     {
       "path": "tests/fixtures/native-feed/codex-0.174.0.json",
       "sha256": "e9a3621e70f68b137e0062222952f6867901ff5037b0bd183859dd47e2abbacd",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/codex-0.175.0.json",
+      "sha256": "e0c67fb7c1488b1bb30052dac61c2b0315d052b6b890fa319a7a4737214756f4",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/codex-0.176.0.json",
+      "sha256": "ccfe8ad4cee34b1a180349b5330ca82809e1d2c4843b197206247d2dba712226",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/codex-0.176.1.json",
+      "sha256": "a31b9513a5491f9f057894d25871ca743adc880633bf52d41ccdcbe061d5789f",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/codex-0.177.0.json",
+      "sha256": "35d2d0926341df7b216985807e40ad0053768ef29e4f68efee0a79f829e9939f",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/codex-0.177.1.json",
+      "sha256": "3f0d464d378a08d97b965fa37c628699690ad35a374df4912137de62a61aa8d0",
       "mode": "100644"
     },
     {
@@ -1226,7 +1276,7 @@
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "0eb1e8678a78bd56df9901dfd7090532aec5d71cafe97290b4bd6ad85995e8ed",
+      "sha256": "4c8e7b229b8f4f5f22e2a4817cab7cfe3f74294665e084b8c43f99c55c84b895",
       "mode": "100644"
     },
     {
@@ -1306,7 +1356,7 @@
     },
     {
       "path": "trace-app.html",
-      "sha256": "714c3b69d8ed92385ebd5c857b7322083f52dea0d781e6a5aedf770469ab0b13",
+      "sha256": "78570cd4bea169330da511867c5bda9325d95be88b6857f4b18ca37d6d6a9881",
       "mode": "100644"
     },
     {

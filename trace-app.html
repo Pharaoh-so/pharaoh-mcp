@@ -219,6 +219,8 @@
     @media(max-width:520px) { #trace[data-setup] #summary { display:block; margin-left:0; } #trace[data-setup] #summary:empty::before { content:"\a0"; } }
     /* Room for a line that wraps. */
     @media(max-width:600px) { #trace[data-settings] { --row:76px; } }
+    /* The longest one still wraps only once. */
+    @media(max-width:330px) { .setting { column-gap:6px; } }
     /* A finger needs 44pt: the MCP Apps minimum for anything tappable. */
     @media(pointer:coarse) { .action { min-height:44px; min-width:44px; justify-content:center; } .setup,#setup-address { min-height:44px; } .tree summary { min-height:44px; align-items:center; } .foot { gap:8px; } }
     /* Inline cards can't scroll, so full screen is where long Details go: the page scrolls and they stay open. */
@@ -1127,11 +1129,12 @@
         askSettings(callSave,{key:panel.state.key,...panel.sent});
       }
       function flip(id) {
-        const {state,flips,failed,leaving} = panel;
+        const {state,flips,leaving} = panel;
         if (leaving) return;
         const saving = Object.keys(flips).length > 0;
         flips[id] = !(flips[id] ?? state.rows.find(row => row.id === id).on);
-        delete failed[id];
+        if (saving) delete panel.failed[id];
+        else panel.failed = {};
         fields.saved.textContent = "";
         // A flip made while another is on its way goes out with the answer to that one.
         if (!saving) {
@@ -1151,7 +1154,8 @@
         if (!state && !drawn) return settingsLost();
         if (state) {
           panel.readAt = Date.now();
-          panel.failed = {};
+          // A look on its own clears an old failure. An answer to a save doesn't: a flip before it may have failed.
+          if (Object.keys(flips).length === 0) panel.failed = {};
           // The first card keeps the rows it has, so it never grows or shrinks by itself.
           panel.state = next ? {...state,rows:panel.state.rows.map(row => state.rows.find(({id}) => id === row.id) ?? row)} : state;
         }
