@@ -530,6 +530,53 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		writeFileSync(join(admin, "config.worktree"), "[core]\n ignorecase = true\n");
 		rejects(config, valid + "\n[extensions]\n worktreeConfig = true\n");
 	});
+	it("accepts only the inert config.worktree settings desktop apps write", () => {
+		const { a, admin } = linkedFixture(false);
+		const { reader, evidence } = verifiedLinkedCheckout(a);
+		git(a, "config", "extensions.worktreeConfig", "true");
+		git(a, "config", "--worktree", "core.longpaths", "true");
+		git(a, "config", "--worktree", "core.hooksPath", "C:\\made up\\hooks");
+		const saved = readFileSync(join(admin, "config.worktree"), "utf8");
+		const accepted = [
+			saved,
+			"",
+			"[codex]\n localEnvironmentConfigPath = /made up/env.toml\n",
+			"[core]\n\thooksPath = /made up/.git/hooks\n\tuntrackedCache = true\n",
+			'[core]\r\n  longpaths = true\r\n  hooksPath = "C:\\\\made up\\\\hooks"\r\n',
+			"[Core]\n\tHOOKSPATH=hooks\n\tLongPaths = off",
+		];
+		const refused = [
+			"[core]\n\tfsmonitor = /made/up\n",
+			"[core]\n\tworktree = /made/up\n",
+			"[core]\n\tlongpaths = true\n\tlongPaths = true\n",
+			"[core]\n\tlongpaths = true\n[core]\n\tuntrackedCache = true\n",
+			"[codex]\n localEnvironmentConfigPath = /a\n[core]\n\tlongpaths = true\n",
+			"[core]\n\tlongpaths = true\n[include]\n\tpath = extra\n",
+			'[includeIf "gitdir:/"]\n\tpath = extra\n',
+			'[core "x"]\n\tlongpaths = true\n',
+			"[core] longpaths = true\n",
+			"\tlongpaths = true\n",
+			"[core]\n\tlongpaths\n",
+			"[core]\n\tuntrackedCache = keep\n",
+			"[core]\n\tlongpaths = true # note\n",
+			"[core]\n\t; note\n",
+			"[core]\n\thooksPath =\n",
+			"[core]\n\thooksPath = /a;b\n",
+			"[core]\n\thooksPath = C:\\made\n",
+			"[core]\n\thooksPath = /a\\\n\tfsmonitor = /b\n",
+			'[core]\n\thooksPath = "/a\\n"\n',
+			'[core]\n\thooksPath = "/a" b\n',
+			"[core]\n\thooksPath = /a\u0001\n",
+		];
+		const kinds = (texts: string[]) =>
+			texts.map((text) => {
+				writeFileSync(join(admin, "config.worktree"), text);
+				const current = local.resolveLocalCheckout(a, reader);
+				return [text, current.kind === "checkout" && current];
+			});
+		expect(kinds(accepted)).toEqual(accepted.map((text) => [text, evidence]));
+		expect(kinds(refused)).toEqual(refused.map((text) => [text, false]));
+	});
 	it.each(
 		variants,
 	)("runs a compiled profile command once in a real linked subfolder with the local registration (bare %s)", (bare) => {

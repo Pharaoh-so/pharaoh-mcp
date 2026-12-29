@@ -1,7 +1,9 @@
 /** Binds negotiated native clients to the private feed without changing native agent dispatch. */
 import { randomUUID } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { recordNativeClientBuild, refreshNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import {
@@ -39,6 +41,43 @@ export interface NativeFeedOptions extends FeedOptions {
 	/** Exact optional --server pair from the managed launch. */ serverArgv: string[];
 	/** Initial backend's authenticated credential snapshot. */ credentials?: Credentials;
 	/** Native checkout; default is the proxy startup directory. */ cwd?: string;
+	/** Register only where followCheckout says, because the client's roots can name another folder. */
+	followsRoots?: boolean;
+}
+
+const MAX_ROOTS = 16;
+
+/** An existing folder with no .git at or above it; an unreadable one throws. */
+function outsideGit(directory: string): boolean {
+	let current = realpathSync(directory);
+	if (!lstatSync(current).isDirectory()) return false;
+	while (!lstatSync(join(current, ".git"), { throwIfNoEntry: false })) {
+		const parent = dirname(current);
+		if (parent === current) return true;
+		current = parent;
+	}
+	return false;
+}
+
+/**
+ * The one checkout the roots name, read as the native hook reads its own folder, or none.
+ * The hook uses the session's folder. Claude Code lists it first, then each added folder, so the
+ * first root must be the checkout; added folders outside Git say nothing about another one.
+ */
+function rootsCheckout(uris: readonly string[]): string | null {
+	if (uris.length === 0 || uris.length > MAX_ROOTS) return null;
+	try {
+		const [session, ...added] = uris.map((uri) => fileURLToPath(uri));
+		const checkout = resolveFeedCheckout(session);
+		const agrees = (directory: string) => {
+			const other = resolveFeedCheckout(directory);
+			return other ? other === checkout : outsideGit(directory);
+		};
+		return checkout && added.every(agrees) ? checkout : null;
+	} catch {
+		// A root that is no local file, or can't be read, leaves the session's folder unproven.
+		return null;
+	}
 }
 
 /** Local, reported findings are ephemeral and do not become accepted decisions. */
@@ -101,7 +140,9 @@ export class NativeFeedRuntime {
 	private readonly store;
 	private readonly id = randomUUID();
 	private readonly hostInstance: string | null;
-	private readonly checkout: string | null;
+	private readonly launchCheckout: string | null;
+	private checkout: string | null;
+	private retryRoots: (() => void) | undefined;
 	private readonly credentialsPath: string;
 	private connection: FeedConnection | null = null;
 	private metadata: { name?: string; version?: string } | null = null;
@@ -116,7 +157,8 @@ export class NativeFeedRuntime {
 		this.hostInstance = nativeSaveHostInstance(options.client);
 		this.credentialsPath =
 			options.credentialsPath ?? join(options.home ?? homedir(), ".pharaoh", "credentials.json");
-		this.checkout = resolveFeedCheckout(options.cwd ?? process.cwd());
+		this.launchCheckout = resolveFeedCheckout(options.cwd ?? process.cwd());
+		this.checkout = options.followsRoots ? null : this.launchCheckout;
 		if (options.credentials) this.adoptCredentials(options.credentials);
 	}
 
@@ -183,6 +225,25 @@ export class NativeFeedRuntime {
 		if (this.started) this.publish();
 	}
 
+	/** Whether this registration waits for followCheckout instead of using the startup folder. */
+	get followsRoots(): boolean {
+		return this.options.followsRoots === true;
+	}
+
+	/**
+	 * Move the registration to the session's checkout, where its hooks look for it. A desktop
+	 * worktree session starts this process in the main checkout; the client's roots name the worktree.
+	 * @param decision - The client's roots; "launch" for a client without any; null while unknown
+	 * @param retry - Asks for the roots again, once, at the next heartbeat
+	 */
+	followCheckout(decision: readonly string[] | "launch" | null, retry?: () => void): void {
+		if (this.closed || !this.followsRoots) return;
+		this.retryRoots = retry;
+		this.checkout =
+			decision === "launch" ? this.launchCheckout : decision && rootsCheckout(decision);
+		this.publish();
+	}
+
 	private publish(): void {
 		try {
 			const signIn = readFeedSignInGeneration(this.options);
@@ -195,7 +256,11 @@ export class NativeFeedRuntime {
 				readFeedRegistration({ ...this.options, client: this.options.client }) !==
 					this.options.registration
 			) {
-				if (this.connection) this.store.removeFeedConnection(this.id);
+				if (this.connection && !this.store.removeFeedConnection(this.id) && !this.checkout) {
+					// A busy registry kept the old folder's record: the next heartbeat removes it.
+					this.registered = false;
+					return;
+				}
 				this.connection = null;
 				return;
 			}
@@ -227,6 +292,9 @@ export class NativeFeedRuntime {
 	}
 
 	private heartbeat(): void {
+		const retry = this.retryRoots;
+		this.retryRoots = undefined;
+		retry?.();
 		try {
 			if (readFeedSignInGeneration(this.options) !== this.adoptedGeneration) {
 				if (this.connection) this.store.removeFeedConnection(this.id);

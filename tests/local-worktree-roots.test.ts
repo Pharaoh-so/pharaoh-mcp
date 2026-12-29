@@ -1,6 +1,6 @@
 /** A desktop worktree session starts this proxy in the main checkout; the client's roots name the worktree. */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeProcess from "node:process";
@@ -8,9 +8,15 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { type CallToolResult, ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+	type CallToolResult,
+	ListRootsRequestSchema,
+	ToolListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setMemoryInstallScope } from "../project-memory/install-scope.mjs";
+import { nativeFeedRegistration } from "../runtime/feed-hooks.mjs";
+import { feedRoot, readFeedJSON } from "../runtime/feed-io.mjs";
 import {
 	handleLocalWorktreeHook,
 	localWorktreeBinding,
@@ -18,13 +24,15 @@ import {
 	nativeMemoryRuntimeBinding,
 } from "../runtime/local-worktree-hook.mjs";
 import type { Backend } from "../src/backend.js";
+import { saveAuthorizedCredentials } from "../src/credentials.js";
 import { createLocalBlastRuntime } from "../src/local/runtime.js";
 import * as scope from "../src/local/scope.js";
 import * as workers from "../src/local/worker-host.js";
 import { savedSignIn } from "../src/local-host.js";
+import { NATIVE_SHARE_TOOL, NativeFeedRuntime } from "../src/native-feed.js";
 import { ProxyServer } from "../src/proxy-server.js";
 import { handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
-import { fixtureCredentials, server } from "./native-feed-test-support.js";
+import { claudeReleases, fixtureCredentials, server } from "./native-feed-test-support.js";
 
 const STATUS = "pharaoh_local_worktree_status";
 const RECALL = "pharaoh_memory_recall";
@@ -51,13 +59,14 @@ afterEach(async () => {
 });
 
 type Place = "main" | "worktree" | "other";
-type Paths = Record<Place | "home" | "plain", string>;
+type Paths = Record<Place | "home" | "plain" | "broken", string>;
 interface Options {
 	roots?: (paths: Paths) => string[]; // the client's MCP roots; none: no roots capability
 	silent?: true; // the client never answers its roots request
 	cwd?: Place; // where the proxy starts
 	session?: Place; // where the native session runs
 	local?: Place; // a Local install's root
+	remote?: false; // the repository has no GitHub remote
 }
 
 /** A stdio proxy started in `cwd` as Claude Code launches it, the real hook run in-process for `session`. */
@@ -65,13 +74,14 @@ async function desktopSession(o: Options = {}) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-roots-")));
 	cleanup.push(() => rmSync(home, { recursive: true, force: true }));
 	vi.stubEnv("HOME", home);
-	const names = ["main", "worktree", "other", "plain"];
+	const names = ["main", "worktree", "other", "plain", "broken"];
 	const p = { home, ...Object.fromEntries(names.map((name) => [name, join(home, name)])) } as Paths;
-	for (const dir of [p.main, p.plain]) mkdirSync(dir);
+	for (const dir of [p.main, p.plain, p.broken]) mkdirSync(dir);
+	writeFileSync(join(p.broken, ".git"), "gitdir: /made-up/gone\n");
 	const env = { HOME: home, PATH: process.env.PATH };
 	const git = (...args: string[]) => execFileSync("git", args, { cwd: p.main, env, stdio: "pipe" });
 	git("init", "-q", "-b", "main");
-	git("remote", "add", "origin", `https://github.com/${REPO}.git`);
+	if (o.remote !== false) git("remote", "add", "origin", `https://github.com/${REPO}.git`);
 	writeFileSync(join(p.main, "a.ts"), "export function target() {}\n");
 	git("add", "a.ts");
 	git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "a");
@@ -79,7 +89,7 @@ async function desktopSession(o: Options = {}) {
 	const credentials = fixtureCredentials(REPO);
 	const saved = join(home, ".pharaoh", "credentials.json");
 	mkdirSync(dirname(saved), { mode: 0o700 });
-	writeFileSync(saved, JSON.stringify(credentials), { mode: 0o600 });
+	await saveAuthorizedCredentials(credentials, saved);
 	const { analyzer } = handoffFixtureAnalyzer();
 	vi.spyOn(workers, "installedLocalAnalyzer").mockReturnValue(analyzer);
 	const rootReads = vi.spyOn(scope, "rootCheckouts");
@@ -106,7 +116,24 @@ async function desktopSession(o: Options = {}) {
 		return { content: [{ type: "text", text: "remembered" }] };
 	});
 	const backend = { name: "sse", listTools: async () => [], callTool } as unknown as Backend;
-	const proxy = new ProxyServer(backend, undefined, runtime, local);
+	const feed = new NativeFeedRuntime({
+		client,
+		registration: nativeFeedRegistration(client, { home }),
+		server,
+		serverArgv: [],
+		credentials,
+		home,
+		followsRoots: true,
+	});
+	/** Where this process is registered for swarm notices. */
+	const registered = () => {
+		const directory = join(feedRoot({ home }), "connections");
+		const names = readdirSync(feedRoot({ home })).includes("connections")
+			? readdirSync(directory)
+			: [];
+		return names.map((name) => readFeedJSON(join(directory, name), 2048)?.checkout);
+	};
+	const proxy = new ProxyServer(backend, undefined, runtime, local, undefined, feed);
 	const [input, output] = [new PassThrough(), new PassThrough()];
 	const io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = nodeProcess;
 	vi.spyOn(io, "stdin", "get").mockReturnValue(input);
@@ -118,12 +145,12 @@ async function desktopSession(o: Options = {}) {
 	const waits = [roots.promise];
 	cleanup.push(() => roots.resolve());
 	const listRoots = async () => {
-		const answer = listed;
+		const answer = listed; // read before waiting, as a slow client would
 		await (o.silent ? new Promise(() => {}) : waits.shift());
 		return { roots: answer.map((uri) => ({ uri })) };
 	};
 	const capabilities = o.roots ? { roots: { listChanged: true } } : {};
-	const mcp = new Client({ name: client, version: "2.1.347" }, { capabilities });
+	const mcp = new Client({ name: client, version: claudeReleases().qualified }, { capabilities });
 	if (o.roots) mcp.setRequestHandler(ListRootsRequestSchema, listRoots);
 	cleanup.push(() => mcp.close().finally(() => proxy.stop()));
 	await mcp.connect(new StdioServerTransport(output, input));
@@ -153,7 +180,8 @@ async function desktopSession(o: Options = {}) {
 		listed = next(p);
 		await mcp.sendRootsListChanged().then(tick);
 	};
-	return { ...p, mcp, sent, hold, callTool, roots, rootReads, answered, prompt, call, changeRoots };
+	const seen = { mcp, sent, hold, callTool, roots, waits, rootReads, answered };
+	return { ...p, ...seen, feed, credentials, registered, prompt, call, changeRoots };
 }
 type Session = Awaited<ReturnType<typeof desktopSession>>;
 
@@ -170,6 +198,8 @@ async function expectSession(s: Session, root: string | undefined) {
 describe.skipIf(process.platform === "win32")("desktop worktree sessions", () => {
 	const one = (p: Paths) => [uri(p.worktree)];
 	const plus = (root: (p: Paths) => string) => (p: Paths) => [...one(p), root(p)];
+
+	const plainFirst = (p: Paths) => [uri(p.plain), ...one(p)];
 
 	it.each([RECALL, STATUS])("serve the worktree to a proxy in main, %s first", async (first) => {
 		const s = await desktopSession({ roots: one });
@@ -192,26 +222,87 @@ describe.skipIf(process.platform === "win32")("desktop worktree sessions", () =>
 		expect(s.sent).toEqual(["search_functions", RECALL]);
 	});
 
-	/** Options, the checkout every call answers for (none: all refused), and root lookups (1). */
-	const cases: Record<string, [Options, Place?, number?]> = {
+	/**
+	 * Options, the checkout every call answers for (none: all refused), root lookups (1), and where
+	 * swarm notices are registered when that differs (null: nowhere).
+	 */
+	const cases: Record<string, [Options, Place?, number?, (Place | null)?]> = {
 		"a CLI session's start folder": [{ cwd: "worktree", roots: one }, "worktree"],
 		"no roots, in main": [{ session: "main" }, "main", 0],
-		"no roots, in a worktree": [{}, undefined, 0],
-		"main when roots never come": [{ session: "main", roots: one, silent: true }, "main", 0],
-		"a worktree beside a plain folder": [{ roots: plus((p) => uri(p.plain)) }, "worktree"],
+		"no roots, in a worktree": [{}, undefined, 0, "main"],
+		"main when roots never come": [{ session: "main", roots: one, silent: true }, "main", 0, null],
+		"a worktree before a plain folder": [{ roots: plus((p) => uri(p.plain)) }, "worktree"],
+		"no notices when a plain folder is first": [{ roots: plainFirst }, "worktree", 1, null],
 		"a worktree listed twice": [{ roots: plus((p) => uri(p.worktree)) }, "worktree"],
 		"nothing for two worktrees": [{ roots: plus((p) => uri(p.other)) }],
 		"nothing for main and its worktree": [{ roots: plus((p) => uri(p.main)) }],
 		"nothing for a root on another host": [{ roots: plus(() => "file://elsewhere.invalid/w") }],
 		"nothing for a missing folder": [{ roots: plus((p) => uri(join(p.home, "gone"))) }],
+		"nothing beside a broken Git link": [{ roots: plus((p) => uri(p.broken)) }],
 		"nothing for 17 roots": [{ roots: (p) => Array<string>(17).fill(uri(p.worktree)) }],
-		"nothing outside a Local install": [{ local: "main", roots: one }],
+		"nothing outside a Local install": [{ local: "main", roots: one }, undefined, 1, "worktree"],
+		"main for an empty list": [{ session: "main", roots: () => [] }, "main", 1, null],
 	};
-	it.each(Object.entries(cases))("bind %s", async (_, [options, place, reads = 1]) => {
+	it.each(Object.entries(cases))("bind %s", async (_, [
+		options,
+		place,
+		reads = 1,
+		feed = place,
+	]) => {
 		const s = await desktopSession(options);
+		expect(s.registered()).toEqual(options.roots ? [] : [s.main]);
 		s.roots.resolve();
 		await expectSession(s, place && s[place]);
 		expect(s.rootReads).toHaveBeenCalledTimes(reads);
+		expect(s.registered()).toEqual(feed ? [s[feed]] : []);
+	});
+
+	it("moves swarm notices with the client's roots, never leaving a stale folder", async () => {
+		vi.useFakeTimers({ toFake: ["setInterval"] });
+		cleanup.push(() => vi.useRealTimers());
+		// The feed needs no GitHub remote, unlike local scope.
+		const s = await desktopSession({ roots: one, remote: false });
+		const relisted = vi.fn();
+		s.mcp.setNotificationHandler(ToolListChangedNotificationSchema, relisted);
+		const names = async () => (await s.mcp.listTools()).tools.map(({ name }) => name);
+		// A slow answer registers nothing, whatever else happens meanwhile.
+		expect(await names()).not.toContain(NATIVE_SHARE_TOOL.name);
+		s.feed.adoptCredentials(s.credentials);
+		vi.advanceTimersByTime(10_000);
+		expect(s.registered()).toEqual([]);
+		s.roots.resolve();
+		await tick();
+		expect(s.registered()).toEqual([s.worktree]);
+		expect(relisted).toHaveBeenCalledOnce();
+		expect(await names()).toContain(NATIVE_SHARE_TOOL.name);
+
+		const late = Promise.withResolvers<void>();
+		s.waits.push(late.promise);
+		await s.changeRoots((p) => [uri(p.main)]);
+		expect(s.registered()).toEqual([]);
+		await s.changeRoots((p) => [uri(p.other)]);
+		expect(s.registered()).toEqual([s.other]);
+		late.resolve();
+		await tick();
+		expect(s.registered()).toEqual([s.other]);
+
+		// A failed request never falls back to the start folder; the next heartbeat asks again.
+		s.waits.push(Promise.reject(new Error("made-up failure")));
+		await s.changeRoots(one);
+		expect(s.registered()).toEqual([]);
+		vi.advanceTimersByTime(10_000);
+		await tick();
+		expect(s.registered()).toEqual([s.worktree]);
+
+		// A closed connection stays closed, even when an answer is still on its way.
+		const closing = Promise.withResolvers<void>();
+		s.waits.push(closing.promise);
+		await s.changeRoots((p) => [uri(p.other)]);
+		await s.mcp.close();
+		closing.resolve();
+		await tick();
+		vi.advanceTimersByTime(10_000);
+		expect(s.registered()).toEqual([]);
 	});
 
 	it("close a used connection for good when its roots change", async () => {
