@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.144] - 2026-12-29 (prepared)
+
 ### Changed
 - The progress bar in Pharaoh's card is now a mesh without gaps. Its color alone shows how far along it is.
 - A button in Pharaoh's card that opens a page outside Claude now has an external link icon on its right.
@@ -17,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updates that arrive while Memory is off now install fully, so answers from your saved files and Handoff keep working.
 - If Pharaoh runs out of time to update its hooks, it now says so once and tries again next session.
 
-## [0.3.143] - 2026-12-28 (prepared)
+## [0.3.143] - 2026-12-28
 
 ### Changed
 - This release includes changes to CLI setup code.
