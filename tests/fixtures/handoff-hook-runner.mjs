@@ -56,7 +56,13 @@ async function runHookEvent() {
 		quota,
 		proxyRoot,
 		repoAccessEpoch = 1,
+		later,
 	} = JSON.parse(readFileSync(0, "utf8"));
+	// Run this hook as if that much time had passed since the ones before it.
+	if (later) {
+		const now = Date.now;
+		Date.now = () => now() + later;
+	}
 
 	const analyzer = worktreeHookAnalysis.installedLocalAnalyzer(
 		proxyRoot ?? process.env.PHARAOH_HANDOFF_FIXTURE_PROXY,

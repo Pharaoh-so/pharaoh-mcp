@@ -9,8 +9,9 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { memoryClientRoot, projectMemoryUndoSession } from "./client-settings.mjs";
 import { citeRefs, safeRecap } from "./execute-turn.mjs";
 import { editedPaths, madeBeforeOff, memoryOff } from "./graph-cues.mjs";
@@ -57,6 +58,11 @@ const CODE_FILE =
 /** Commands that check code: test runners, type checkers, linters and builds. */
 const CHECK =
 	/^(?:(?:npm|pnpm|yarn|bun)(?: run)? (?:test|lint|check|typecheck|type-check|tsc|build|verify)(?::[\w:-]+)?|(?:npx|pnpm exec|pnpm dlx|yarn dlx|bunx) (?:vitest|jest|tsc|biome|eslint|mocha|playwright test)|vitest|jest|mocha|tsc|eslint|biome (?:check|lint|ci)|node node_modules\/vitest\/vitest\.mjs|node --test|deno (?:test|check|lint)|bun test|pytest|python3? -m (?:pytest|unittest|mypy)|mypy|ruff check|go (?:test|vet|build)|cargo (?:test|check|clippy|build)|make (?:test|check|lint)|mvn (?:test|verify)|(?:\.\/)?gradlew? (?:test|check)|dotnet test|(?:bundle exec )?rspec|phpunit|mix test)(?:\s|$)/;
+/** Any of those by name. A command without one is left before it is parsed. */
+const CHECK_WORD =
+	/\b(?:test|lint|check|typecheck|type-check|tsc|build|verify|vitest|jest|mocha|biome|eslint|playwright|pytest|unittest|mypy|ruff|clippy|vet|rspec|phpunit)\b/;
+const LOCAL_BIN = /^(?:\.\/)?node_modules\/\.bin\//;
+const ASSIGNMENTS = /^(?:[A-Za-z_]\w*=\S*\s+)+/;
 /** Credential-shaped text: known token prefixes, or a secret-named option or variable with a value. */
 const SECRET_SHAPED =
 	/\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA|glpat-|npm_)|(?:token|secret|passw(?:or)?d|api[_-]?key|auth|credential)\w*\s*[=:]/i;
@@ -67,24 +73,84 @@ const SECRET_SHAPED =
  * long opaque word of letters and digits is not kept.
  */
 function withoutSecrets(text) {
-	const bare = text.replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, "");
+	const bare = text.replace(ASSIGNMENTS, "");
 	const opaque = bare
 		.split(/[\s=:'",/]+/)
 		.some((word) => word.length >= 24 && /\d/.test(word) && /[A-Za-z]/.test(word));
 	return SECRET_SHAPED.test(bare) || opaque ? undefined : bare;
 }
 
+/** Steps that may run before the check in an `&&` chain: programs that cannot end the shell. */
+const BEFORE_CHECK =
+	/^(?:(?:npm|pnpm|yarn|bun|npx|node|git|sed|grep|rg|wc|ls|mkdir|cat|cp|touch)(?:\s|$)|echo(?: [A-Za-z=:. -]*)?$)/;
 /** Argument text a procedure may keep: no expansion, substitution, chaining or absolute paths. */
 const SAFE_ARGS = /^[\w@.:=+,%/ "'-]*$/;
 // A runner's own summary. Failures win over passes; an unknown summary proves nothing.
 const RUNNER_FAILED =
-	/^# fail [1-9]|^not ok\b|\b[1-9]\d* (?:failed|failing|fail|failures?)\b|^(?:FAIL|FAILED)\b|test result: FAILED/m;
-const RUNNER_TOTAL = /^# pass [1-9]|\b[1-9]\d* (?:passed|passing|pass)\b|test result: ok\.|^OK\b/m;
+	/^(?:#|ℹ) fail [1-9]|^not ok\b|\b[1-9]\d* (?:failed|failing|fail|failures?)\b|^(?:FAIL|FAILED)\b|^Failed!|\bFailures: [1-9]|test result: FAILED/m;
+/** A total with at least one passing test: `0 passed; 0 failed` ran nothing. */
+const RUNNER_TOTAL =
+	/^(?:#|ℹ) pass [1-9]|\b[1-9]\d* (?:passed|passing|pass)\b|^Ran [1-9]\d* tests?\b[^\n]{0,80}\n\n?OK\b|^OK \([1-9]\d* tests?\b/m;
+const NOTHING_RAN =
+	/^(?:#|ℹ) pass 0\s*$|\b0 (?:passed|passing|pass)\b|^Ran 0 tests\b|\bno tests? (?:files? )?(?:found|ran|to run)\b/im;
 /** A zero-failure total: filtering can drop lines but cannot print this one. */
-const ZERO_FAILED =
-	/^# fail 0\s*$|\b0 (?:failed|failing|failures?)\b|test result: ok\. \d+ passed; 0 failed/m;
+const ZERO_FAILED = /^(?:#|ℹ) fail 0\s*$|\b0 (?:failed|failing|failures?|fail)\b/m;
 /** A per-package line, not a total: behind `tail` an earlier FAIL can be cut off. */
-const GO_PACKAGE_OK = /^ok\s+\S+\s+(?:\(cached\)|[\d.]+s)\s*$/m;
+const GO_PACKAGE_OK = /^ok[ \t]+\S+[ \t]+(?:\(cached\)|[\d.]+s)[ \t]*$/gm;
+/**
+ * Each runner's total. `whole` rules out a failure however the output was filtered: the
+ * failure count is on that same line, or right beside it. `loose` prints a failure on another
+ * line, so it needs the whole output. `repeats` prints one per package from a single run.
+ */
+const RUNNER_TOTALS = [
+	{ name: /\bvitest\b/, whole: /^[ \t]*Test Files[ \t]+[1-9]\d* passed\b/gm },
+	{ name: /\bjest\b/, whole: /^[ \t]*Test Suites:[ \t]+(?:\d+ skipped, )?[1-9]\d* passed\b/gm },
+	{ name: /^node --test/, whole: /^(?:#|ℹ) pass [1-9]\d*[ \t]*\n(?:#|ℹ) fail 0[ \t]*$/gm },
+	{ name: /\bpytest\b/, whole: /\b[1-9]\d* passed\b[^\n]{0,200} in [\d.]+s\b/g },
+	{ name: /^deno test/, whole: /^ok \| [1-9]\d* passed\b[^\n]{0,200}\| 0 failed\b/gm },
+	{ name: /\bunittest\b/, whole: /^Ran [1-9]\d* tests?\b[^\n]{0,80}\n\n?OK[ \t]*$/gm },
+	{ name: /^phpunit/, whole: /^OK \([1-9]\d* tests?\b/gm },
+	{ name: /\brspec\b/, whole: /^[ \t]*[1-9]\d* examples?, 0 failures[ \t]*$/gm },
+	{ name: /\bmocha\b/, loose: /^[ \t]*[1-9]\d* passing \(/gm },
+	{ name: /\bplaywright\b/, loose: /^[ \t]*[1-9]\d* passed \([\d.]+m?s\)/gm },
+	{
+		name: /^cargo test/,
+		whole: /^test result: ok\. [1-9]\d* passed; 0 failed\b/gm,
+		repeats: true,
+	},
+	{
+		name: /^dotnet test/,
+		whole: /^Passed![ \t]+- Failed:[ \t]+0, Passed:[ \t]+[1-9]/gm,
+		repeats: true,
+	},
+	{ name: /^go test/, loose: GO_PACKAGE_OK, repeats: true },
+	// Bun, whose `bun test` can also be a script, and Maven.
+	{
+		whole: /^[ \t]*[1-9]\d* pass[ \t]*\n(?:[ \t]*\d+ (?:skip|todo)[ \t]*\n)*[ \t]*0 fail[ \t]*$/gm,
+	},
+	{ whole: /\bTests run: [1-9]\d*, Failures: 0, Errors: 0, Skipped: 0[ \t]*$/gm },
+];
+
+/**
+ * Whether every test run printed its own total. A named runner needs one of its own kind,
+ * so another runner's can't stand in for it. A script such as `npm test` can use any total
+ * left over, but two scripts can't be told apart, and nor can two runs that print several.
+ */
+function allReported(text, runs, filtered) {
+	const scripts = runs.filter((run) => !RUNNER_TOTALS.some(({ name }) => name?.test(run))).length;
+	let spare = 0;
+	for (const { name, whole, loose, repeats } of RUNNER_TOTALS) {
+		const pattern = whole ?? (filtered ? undefined : loose);
+		const printed = (pattern && text.match(pattern)?.length) || 0;
+		const named = name ? runs.filter((run) => name.test(run)).length : 0;
+		if (printed < named || (repeats && named > 1)) return false;
+		if (!repeats || !named) spare += printed - named;
+	}
+	return runs.length > 0 && (scripts === 0 || (scripts === 1 && spare > 0));
+}
+/** What another failed step in the same command prints. Its exit status is not reported. */
+const STEP_FAILED =
+	/\berror TS\d+:|\b[1-9]\d* errors?\b|\bErrors: [1-9]|ELIFECYCLE|^npm (?:ERR!|error)|command not found|\b(?:exit(?:ed)?(?: with)?(?: code| status)?|rc)[ \t]*[:=]?[ \t]*[1-9]\d*\b/im;
 const NOTE = /^[ \t>*_]*Pharaoh memory[*_]*:[*_]*[ \t]*(.*)$/im;
 const WHY = /^[ \t>*_]*Why[*_]*:[*_]*[ \t]*/im;
 const DECISION = /^[*_]*Decision[*_]*:[*_]*\s*/i;
@@ -93,21 +159,55 @@ export function captureDirectory(root) {
 	return join(root, "capture");
 }
 
+/** A folder inside this checkout, relative to it. Another checkout nested in it is not. */
+function insideCheckout(root, directory) {
+	try {
+		const base = realpathSync(root);
+		const path = relative(base, realpathSync(directory)).split("\\").join("/");
+		if (path === ".." || path.startsWith("../") || isAbsolute(path)) return;
+		for (let at = path; at && at !== "."; at = dirname(at))
+			if (existsSync(join(base, at, ".git"))) return;
+		return path;
+	} catch {
+		// Missing or unreadable: nothing shows where the check ran.
+	}
+}
+
+/**
+ * Where `cd` leads, when that is inside this checkout. A client can report the folder a
+ * command ended in as the one it started in, so a move already made is not made twice.
+ */
+function enter(root, prefix, path) {
+	const inside = insideCheckout(root, resolve(root, prefix, path));
+	if (inside !== undefined || isAbsolute(path)) return inside;
+	return `/${prefix}`.endsWith(`/${path}`)
+		? insideCheckout(root, resolve(root, prefix))
+		: undefined;
+}
+
 /**
  * The check a shell command ran, safe to keep, or undefined. In an `&&` chain a later
  * step runs only after the check exits 0, so the chain's status is the check's; `;`,
- * `||` and background jobs break that and are refused.
+ * `||` and background jobs break that and are refused. So is a step before the check that
+ * could end the shell or comment the check out.
  */
-export function checkCommand(command, prefix = "") {
+export function checkCommand(command, prefix = "", root = undefined) {
 	if (typeof command !== "string" || command.length > 400) return;
 	const chain = command.trim().replace(/\s*\d?>&\d/g, "");
 	if (/[\r\n;`$]|\|\||(?<!&)&(?!&)/.test(chain)) return;
+	const literal = (text) =>
+		SAFE_ARGS.test(text) && [`"`, "'"].every((quote) => text.split(quote).length % 2);
 	let directory = prefix;
 	let found;
+	let unknown = false;
 	for (const step of chain.split(/\s*&&\s*/)) {
-		const cd = /^cd ([\w@.+-]+(?:\/[\w@.+-]+)*)$/.exec(step);
-		if (cd && !cd[1].split("/").includes("..")) {
-			directory = directory ? `${directory}/${cd[1]}` : cd[1];
+		const cd = /^cd (["']?)(\/?[\w@.+-]+(?:\/[\w@.+-]+)*)\/?\1$/.exec(step);
+		if (cd && !cd[2].split("/").includes("..")) {
+			const absolute = cd[2].startsWith("/");
+			if (absolute && !root) return;
+			if (root) directory = enter(root, directory, cd[2]);
+			else directory = directory ? `${directory}/${cd[2]}` : cd[2];
+			if (directory === undefined) return;
 			continue;
 		}
 		if (/^cd\b/.test(step)) return;
@@ -117,21 +217,24 @@ export function checkCommand(command, prefix = "") {
 		const pipe = /^([^|]+?)\s*\|\s*(tail|cat|head|grep|egrep)\b(?!.*\s-v\b).*$/.exec(step);
 		const raw = pipe ? pipe[1] : step;
 		const text = withoutSecrets(raw);
-		if (text === undefined) {
-			if (CHECK.test(raw.replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, ""))) return;
+		if (!CHECK.test((text ?? raw.replace(ASSIGNMENTS, "")).replace(LOCAL_BIN, ""))) {
+			unknown ||= !text || !literal(text) || !BEFORE_CHECK.test(text);
 			continue;
 		}
-		if (!CHECK.test(text)) continue;
+		const kept = text && (directory ? `cd ${directory} && ${text}` : text);
 		if (
-			/[|<>\\]/.test(text) ||
-			!SAFE_ARGS.test(text) ||
+			!text ||
+			unknown ||
+			!literal(text) ||
+			text.split(/\s+/).some((word) => RUNS_NOTHING.test(word)) ||
 			/(?:^|\s)\//.test(text) ||
-			text.length > 120
+			text.length > 120 ||
+			!withoutSecrets(kept)
 		)
 			return;
 		// The last check in the chain ran last.
 		found = {
-			command: directory ? `cd ${directory} && ${text}` : text,
+			command: kept,
 			piped: Boolean(pipe),
 			...(pipe && !["tail", "cat"].includes(pipe[2]) && { narrowed: true }),
 		};
@@ -139,13 +242,324 @@ export function checkCommand(command, prefix = "") {
 	return found;
 }
 
+/**
+ * The commands a shell would start, in order, `$(…)` and subshells included. Comments,
+ * quoted text and heredoc bodies are not commands. This only reads: it never runs, expands
+ * or keeps anything. Undefined when the text does not parse.
+ */
+function shellCommands(source) {
+	const commands = [];
+	const heredocs = [];
+	let scopes = 0;
+	let at = 0;
+	let background = false;
+	let defines = false;
+
+	function until(end) {
+		const close = source.indexOf(end, at);
+		if (close < 0) throw new Error("Unterminated shell text.");
+		const text = source.slice(at, close);
+		at = close + end.length;
+		return text;
+	}
+	/** After `$`: a nested command, arithmetic, or a variable kept by name. */
+	function dollar(before, scope) {
+		if (source.startsWith("((", at)) {
+			until("))");
+			return "$";
+		}
+		if (source[at] === "(") {
+			at++;
+			read(")", before, scope);
+			return "$";
+		}
+		if (source[at] !== "{") return "$";
+		at++;
+		const name = until("}");
+		return /^\w+$/.test(name) ? `\${${name}}` : "$";
+	}
+	function doubleQuoted(before, scope) {
+		let text = "";
+		for (;;) {
+			const char = source[at++];
+			if (char === undefined) throw new Error("Unterminated shell text.");
+			if (char === '"') return text;
+			if (char === "\\") text += source[at++] ?? "";
+			else if (char === "$") text += dollar(before, scope);
+			else if (char === "`") read("`", before, scope);
+			else text += char;
+		}
+	}
+	function skipHeredocs() {
+		for (const { end, tabs } of heredocs.splice(0)) {
+			for (;;) {
+				if (at >= source.length) throw new Error("Unterminated shell text.");
+				const next = source.indexOf("\n", at);
+				const line = source.slice(at, next < 0 ? source.length : next);
+				at = next < 0 ? source.length : next + 1;
+				if ((tabs ? line.replace(/^\t+/, "") : line) === end) break;
+			}
+		}
+	}
+	function read(close, joined, outer = []) {
+		// A subshell can change folder without moving the shell around it.
+		const scope = [scopes++, ...outer];
+		let before = joined;
+		let words = [];
+		let writes = [];
+		let word;
+		let redirect;
+		const endWord = () => {
+			if (word === undefined) return;
+			if (redirect === ">") writes.push(word);
+			else if (redirect?.startsWith("<<")) heredocs.push({ end: word, tabs: redirect === "<<-" });
+			else if (!redirect) words.push(word);
+			word = redirect = undefined;
+		};
+		const endCommand = (separator) => {
+			endWord();
+			if (words.length || writes.length) commands.push({ words, writes, before, scope });
+			words = [];
+			writes = [];
+			// Everything nested after `||` may not run.
+			before = close && joined === "||" ? joined : separator;
+		};
+		while (at < source.length) {
+			const char = source[at++];
+			if (char === close) {
+				endCommand(";");
+				return;
+			}
+			if (char === "\\") {
+				const next = source[at++];
+				if (next !== "\n") word = (word ?? "") + (next ?? "");
+			} else if (char === "'") word = (word ?? "") + until("'");
+			else if (char === '"') word = (word ?? "") + doubleQuoted(before, scope);
+			else if (char === "$") word = (word ?? "") + dollar(before, scope);
+			else if (char === "`") {
+				word ??= "";
+				read("`", before, scope);
+			} else if (char === " " || char === "\t" || char === "\r") endWord();
+			else if (char === "#" && word === undefined) {
+				const next = source.indexOf("\n", at);
+				at = next < 0 ? source.length : next;
+			} else if (char === "\n") {
+				endCommand(";");
+				skipHeredocs();
+			} else if (char === "<" || char === ">") {
+				if (/^\d+$/.test(word ?? "")) word = undefined;
+				endWord();
+				if (source[at] === "(") {
+					at++;
+					read(")", before, scope);
+					words.push("$");
+				} else {
+					const kind = /^(?:<<|<-?|[>|&])?/.exec(source.slice(at))[0];
+					at += kind.length;
+					redirect = char === ">" ? ">" : kind === "<" || kind === "<-" ? `<${kind}` : "<";
+				}
+			} else if (char === "&") {
+				if (source[at] === ">") {
+					endWord();
+					at += source[at + 1] === ">" ? 2 : 1;
+					redirect = ">";
+				} else if (source[at] === "&") {
+					at++;
+					endCommand("&&");
+				} else {
+					background = true;
+					endCommand(";");
+				}
+			} else if (char === "|") {
+				const either = source[at] === "|";
+				if (either || source[at] === "&") at++;
+				endCommand(either ? "||" : "|");
+			} else if (char === ";") endCommand(";");
+			else if (char === "(") {
+				if (word?.endsWith("=")) until(")");
+				else {
+					if (word !== undefined || words.length) defines = true;
+					read(")", before, scope);
+				}
+			} else if (char === ")") endCommand(";");
+			else word = (word ?? "") + char;
+		}
+		if (close) throw new Error("Unterminated shell text.");
+		endCommand(";");
+	}
+	try {
+		read(undefined, ";");
+	} catch {
+		return;
+	}
+	return heredocs.length ? undefined : { commands, background, defines };
+}
+
+const KEYWORD = /^(?:if|then|elif|else|fi|while|until|do|done|time|[!{}])$/;
+const WRAPPER = /^(?:g?timeout|nice|nohup|env|command|exec|caffeinate|stdbuf)$/;
+const SCRIPT = /^(?:test|lint|check|typecheck|type-check|build|verify)(?::[\w:-]+)?$/;
+/** Checks that print no test total, so a total beside one came from something else. */
+const NO_TOTAL = /\b(?:lint|tsc|type-?check|build|vet|mypy|eslint|biome|clippy|ruff)\b/;
+/** Runner options that only list or explain. */
+const RUNS_NOTHING = /^(?:--version|--help|-h|--collect-only|--listTests|--list)$/;
+const REWRITES = /^(?:--(?:write|fix|update)\b.*|-u)$/;
+/** Commands that leave source files alone, so what the runner tested is still what is there. */
+const READS_ONLY =
+	/^(?:echo|printf|tail|head|cat|e?grep|rg|wc|sort|uniq|cut|tr|awk|sed|jq|ls|pwd|date|sleep|wait|true|false|exit|cd|test|\[\[?|diff|kill|for|set|export|mkdir|rm|tee|git (?:status|diff|log|show|rev-parse|branch|add|commit|push|fetch))(?:\s|$)/;
+/** Text that could pass for a runner's total once printed. */
+const PRINTS_TOTAL = /^(?=.*[\d%]).*(?:\bpass|\bok\b|\bexamples?\b|\btests? run\b)/is;
+const FILTER = /^(?:tail|head|e?grep|rg|sed|awk|cut)$/;
+
+/** The check one command starts, under its wrappers, package manager and path. */
+function startedCheck(words) {
+	let rest = [...words];
+	while (rest.length && (KEYWORD.test(rest[0]) || /^[A-Za-z_]\w*\+?=/.test(rest[0]))) rest.shift();
+	const first = rest[0] ?? "";
+	while (WRAPPER.test(rest[0] ?? "")) {
+		if (rest.shift() === "command" && /^-[vV]/.test(rest[0] ?? "")) return { first };
+		while (/^(?:-|[\d.]+[smhd]?$|[A-Za-z_]\w*=)/.test(rest[0] ?? "")) rest.shift();
+	}
+	if (/^(?:uv|poetry|pipenv) run$/.test(rest.slice(0, 2).join(" "))) rest = rest.slice(2);
+	if (rest.length) rest[0] = rest[0].replace(/^.*\/\.?bin\/|^\$\{?\w*\}?\//, "");
+	const options = [];
+	const folderOption = /^(?:-C|--dir|--prefix|--root|--rootDir|--cwd)(?:=(.*))?$/;
+	for (const [index, word] of rest.entries()) {
+		const option = folderOption.exec(word);
+		if (option) options.push(option[1] ?? rest[index + 1] ?? "$");
+	}
+	if (/^(?:npm|pnpm|yarn|bun|npx|bunx|pnpx)$/.test(rest[0] ?? "")) {
+		const manager = rest.shift();
+		while (/^(?:-|(?:run|exec|dlx|x)$)/.test(rest[0] ?? "")) {
+			const option = rest.shift();
+			const takesValue = /^(?:-C|--dir|--prefix|--filter|-F|--workspace|-w)$/.test(option);
+			if (takesValue && !SCRIPT.test(rest[0] ?? "")) rest.shift();
+		}
+		if (!manager.endsWith("x") && SCRIPT.test(rest[0] ?? "")) rest.unshift(manager);
+	} else if (/^(?:node|tsx)$/.test(rest[0] ?? "")) {
+		const script = rest.findIndex((word) => /\bnode_modules\/(?:vitest|jest|mocha)\//.test(word));
+		if (rest.includes("--test")) rest = ["node", "--test", ...rest.slice(1)];
+		else if (script > 0)
+			rest = [/node_modules\/(\w+)/.exec(rest[script])[1], ...rest.slice(script + 1)];
+	}
+	const text = rest.join(" ");
+	const check = (CHECK.exec(text) ?? CHECK.exec(`npx ${text}`))?.[0].trim();
+	const idle = rest[1] === "list" || rest.some((word) => RUNS_NOTHING.test(word));
+	return { first, check, options, idle, text: words.slice(words.indexOf(first)).join(" ") };
+}
+
+/**
+ * Whether a command too free-form to save still started a known check where the shell would
+ * run it: the test runs its output must account for (none: it can only show a failure),
+ * and whether that output was filtered. Nothing here is saved.
+ */
+export function observedRunner(command, prefix = "", root = undefined) {
+	if (typeof command !== "string" || !CHECK_WORD.test(command)) return;
+	const shell = shellCommands(command);
+	if (!shell) return { tests: [], filtered: true };
+	const known = new Map();
+	const expand = (word) =>
+		word.replace(
+			/\$(?:\{(\w+)\}|(\w+))/g,
+			(text, braced, bare) => known.get(braced ?? bare) ?? text,
+		);
+	const literal = (path) => !/[$~]/.test(path);
+	const folders = new Map([[0, prefix]]);
+	let folder;
+	const here = (path) =>
+		!root || (folder !== undefined && literal(path) && enter(root, folder, path) !== undefined);
+	let checked = false;
+	const tests = [];
+	let filtered = false;
+	let provable = !shell.background && !shell.defines;
+	let changedAfter = false;
+	let ended = false;
+	let skipped = false;
+	const blocks = [];
+	for (const { words: raw, writes, before, scope } of shell.commands) {
+		folder = folders.get(scope.find((id) => folders.has(id)));
+		const words = raw.map(expand);
+		const assigned = words.length === 1 && /^(\w+)=([^$]*)$/.exec(words[0]);
+		if (assigned) known.set(assigned[1], assigned[2]);
+		const { first, check, options, idle, text } = startedCheck(words);
+		const condition = words[0] === "if" && !blocks.some(Boolean);
+		for (const word of words) {
+			if (/^(?:if|for|while|until|case|select)$/.test(word)) blocks.push(true);
+			else if (word === "{") blocks.push(before === "||");
+			else if (/^(?:fi|done|esac|\})$/.test(word)) blocks.pop();
+			else if (!KEYWORD.test(word)) break;
+		}
+		// A branch may not run, and a loop may run once per item: one total can't account for it.
+		const uncertain = blocks.some(Boolean) && !condition;
+		skipped &&= before === "&&";
+		if (check) {
+			checked = true;
+			if (words.some((word) => REWRITES.test(word))) changedAfter = true;
+			else if (!NO_TOTAL.test(check) && !idle) {
+				tests.push(check);
+				changedAfter = false;
+				if (ended || skipped || uncertain || before === "||") provable = false;
+				if (!here(".") || !options.every(here)) provable = false;
+			}
+		} else if (/^(?:bash|sh|zsh|eval|xargs)$/.test(first) && CHECK_WORD.test(text)) {
+			checked = true;
+			provable = false;
+		} else if (first === "cd" || first === "pushd") {
+			// Where the shell went decides which code the runner saw.
+			const path = words[words.indexOf(first) + 1] ?? "~";
+			if (!literal(path) || (folder === undefined && !isAbsolute(path))) folder = undefined;
+			else if (root) folder = enter(root, folder ?? "", path);
+			folders.set(scope[0], folder);
+		} else if (first) {
+			const source = words.some((word) => CODE_FILE.test(word));
+			const inPlace = words.some((word) => /^(?:-[a-zA-Z]*i|--in-place)/.test(word));
+			const deletesFolder =
+				first === "rm" &&
+				words.some((word) => /^(?:-[a-zA-Z]*[rR]|--recursive$)/.test(word)) &&
+				words
+					.slice(words.indexOf(first) + 1)
+					.some((word) => !/^(?:-|(?:\/private)?\/tmp\/)/.test(word));
+			if (
+				!READS_ONLY.test(text) ||
+				(first === "sed" && inPlace) ||
+				deletesFolder ||
+				(/^(?:rm|tee)$/.test(first) && source)
+			)
+				changedAfter = true;
+			if (FILTER.test(first)) filtered = true;
+			if (/^(?:echo|printf)$/.test(first) && PRINTS_TOTAL.test(text)) provable = false;
+		}
+		if (writes.some((path) => CODE_FILE.test(expand(path)))) changedAfter = true;
+		// Nothing after these runs: at the top level at all, elsewhere in the same `&&` chain.
+		if (/^(?:exit|return|false)$/.test(first) || (first === "exec" && text !== "exec")) {
+			skipped = true;
+			if (first !== "false" && scope.length === 1 && before === ";" && first === words[0])
+				ended = true;
+		}
+	}
+	if (!checked) return;
+	return { tests: provable && !changedAfter ? tests : [], filtered };
+}
+
 function outputText(response) {
-	if (typeof response === "string") return response;
-	if (response && typeof response === "object")
-		return [response.stdout, response.stderr, response.output]
-			.filter((part) => typeof part === "string")
-			.join("\n");
-	return "";
+	const text =
+		typeof response === "string"
+			? response
+			: response && typeof response === "object"
+				? [response.stdout, response.stderr, response.output]
+						.filter((part) => typeof part === "string")
+						.join("\n")
+				: "";
+	return stripVTControlCharacters(text);
+}
+
+/** What the event itself settles, before any output is read. */
+function eventStatus(input) {
+	if (input.hook_event_name === "PostToolUseFailure") return { status: "fail" };
+	const response = input.tool_response;
+	// A background command reports before it has finished.
+	if (input.tool_input?.run_in_background === true || response?.backgroundTaskId)
+		return { status: "unknown" };
+	if (response?.interrupted === true || response?.isError === true) return { status: "fail" };
 }
 
 /**
@@ -154,22 +568,35 @@ function outputText(response) {
  * behind a pipe only the runner's own summary counts.
  */
 export function checkStatus(input, client, piped, narrowed = false) {
-	if (input.hook_event_name === "PostToolUseFailure") return { status: "fail" };
-	const response = input.tool_response;
-	// A background command reports before it has finished.
-	if (input.tool_input?.run_in_background === true || response?.backgroundTaskId)
-		return { status: "unknown" };
-	if (response?.interrupted === true || response?.isError === true) return { status: "fail" };
-	const text = outputText(response).slice(-8192);
+	const settled = eventStatus(input);
+	if (settled) return settled;
+	const text = outputText(input.tool_response).slice(-8192);
 	if (RUNNER_FAILED.test(text)) return { status: "fail" };
+	const total = RUNNER_TOTAL.test(text);
+	const packages = text.match(GO_PACKAGE_OK) !== null;
+	if (!total && !packages && NOTHING_RAN.test(text)) return { status: "unknown" };
 	if (client === "claude-code" && !piped) return { status: "pass", evidence: "exit" };
 	if (narrowed)
-		return RUNNER_TOTAL.test(text) && ZERO_FAILED.test(text)
+		return total && ZERO_FAILED.test(text)
 			? { status: "pass", evidence: "summary" }
 			: { status: "unknown" };
-	if (RUNNER_TOTAL.test(text) || (!piped && GO_PACKAGE_OK.test(text)))
-		return { status: "pass", evidence: "summary" };
+	if (total || (!piped && packages)) return { status: "pass", evidence: "summary" };
 	return { status: "unknown" };
+}
+
+/**
+ * The same for a command that cannot be read as one check. Its exit status proves nothing,
+ * so every test run it started must show a total that rules out a failure.
+ */
+function runnerStatus(input, runner) {
+	if (!runner) return { status: "unknown" };
+	const settled = eventStatus(input);
+	if (settled) return settled;
+	const text = outputText(input.tool_response);
+	if (RUNNER_FAILED.test(text) || STEP_FAILED.test(text)) return { status: "fail" };
+	return allReported(text, runner.tests, runner.filtered)
+		? { status: "pass", evidence: "summary" }
+		: { status: "unknown" };
 }
 
 function turnId(input) {
@@ -354,10 +781,19 @@ export function recordToolEvent(input, options) {
 			return;
 		}
 		if (prefix.startsWith("..") || isAbsolute(prefix)) return;
-		const check = checkCommand(input.tool_input?.command ?? input.tool_input?.cmd, prefix);
-		if (!check) return;
-		const { status, evidence } = checkStatus(input, client, check.piped, check.narrowed);
-		entry = { check: check.command, status, ...(evidence && { evidence }) };
+		const command = input.tool_input?.command ?? input.tool_input?.cmd;
+		const check = checkCommand(command, prefix, target.root);
+		const { status, evidence } = check
+			? checkStatus(input, client, check.piped, check.narrowed)
+			: runnerStatus(input, observedRunner(command, prefix, target.root));
+		// An unread command that settles nothing leaves the earlier result standing.
+		if (!check && status === "unknown") return;
+		entry = {
+			type: "check",
+			...(check && { check: check.command }),
+			status,
+			...(evidence && { evidence }),
+		};
 		// Ask only where the answer could be saved: a sign-in, outside a fenced conversation.
 		canAsk =
 			status === "pass" &&
@@ -382,7 +818,7 @@ export function recordToolEvent(input, options) {
 			const state = fresh ? freshState(options, turn, now) : previous;
 			if (!sameOwner(state, options)) return;
 			// A check also looks at the worktree, for edits made without an edit tool.
-			const scanned = entry.check ? withWorktreeEdits(state, entry, now) : null;
+			const scanned = isCheck(entry) ? withWorktreeEdits(state, entry, now) : null;
 			const events = (scanned?.events ?? [...state.events, entry]).slice(-MAX_EVENTS);
 			const proof = canAsk && !state.cued && !state.asked && turnProof(events);
 			return {
@@ -399,13 +835,20 @@ export function recordToolEvent(input, options) {
 	);
 }
 
-/** The proof a turn needs: code edits, then a check that passed after the last of them. */
+/** Logs written before check events had a type always name their command. */
+const isCheck = (event) => event.type === "check" || Boolean(event.check);
+
+/**
+ * The proof a turn needs: code edits, then a check that passed after the last of them. Its
+ * command is there only when one of the passes since the last failure is safe to save.
+ */
 export function turnProof(events) {
 	const lastEdit = events.findLastIndex((event) => event.edit);
 	if (lastEdit < 0) return;
-	const checks = events.slice(lastEdit + 1).filter((event) => event.check);
-	const final = checks.at(-1);
-	if (final?.status !== "pass") return;
+	const checks = events.slice(lastEdit + 1).filter(isCheck);
+	if (checks.at(-1)?.status !== "pass") return;
+	const passes = checks.slice(checks.findLastIndex((event) => event.status !== "pass") + 1);
+	const final = passes.findLast((event) => event.check) ?? passes.at(-1);
 	const paths = [...new Set(events.flatMap((event) => event.edit ?? []))].slice(0, MAX_PATHS);
 	return { paths, check: final.check, evidence: final.evidence };
 }
@@ -447,7 +890,7 @@ function memoryNoteInstruction() {
 
 function askAgent(proof, repo, atStop) {
 	return [
-		`Pharaoh project memory: this turn changed ${proof.paths.join(", ")} and \`${proof.check}\` then passed. ${atStop ? "End your reply" : "When you finish, end your final reply"} with these two lines so later work in ${repo} remembers it:`,
+		`Pharaoh project memory: this turn changed ${proof.paths.join(", ")} and ${proof.check ? `\`${proof.check}\`` : "a test run"} then passed. ${atStop ? "End your reply" : "When you finish, end your final reply"} with these two lines so later work in ${repo} remembers it:`,
 		memoryNoteInstruction(),
 		"Run no tools for this.",
 	].join("\n");
@@ -480,7 +923,7 @@ export function parseNote(message) {
 	return { summary, detail, kind: decision ? "decision" : "lesson" };
 }
 
-/** The two records a proven turn saves: the agent's note and the observed procedure. */
+/** What a proven turn saves: the agent's note and, when its command is safe to keep, the procedure. */
 export function captureRecords(note, proof, client, now = Date.now()) {
 	const day = new Date(now).toISOString().slice(0, 10);
 	const evidence =
@@ -493,10 +936,13 @@ export function captureRecords(note, proof, client, now = Date.now()) {
 			provenance: "agent_reported",
 			summary: note.summary,
 			detail: note.detail,
-			verification: clip(`\`${proof.check}\` ${evidence} after the change (${day}).`, 300),
+			verification: clip(
+				`${proof.check ? `\`${proof.check}\`` : "The test runner"} ${evidence} after the change (${day}).`,
+				300,
+			),
 			refs,
 		},
-		{
+		proof.check && {
 			kind: "observation",
 			summary: clip(`To check a change to ${files}, run \`${proof.check}\`.`, 500),
 			detail: clip(
@@ -507,8 +953,10 @@ export function captureRecords(note, proof, client, now = Date.now()) {
 			recallWhen: ["verifying a change", "which check to run"],
 			refs,
 		},
-	].filter((record) =>
-		Object.values(record).every((value) => typeof value !== "string" || safeRecap(value)),
+	].filter(
+		(record) =>
+			record &&
+			Object.values(record).every((value) => typeof value !== "string" || safeRecap(value)),
 	);
 }
 
@@ -592,6 +1040,7 @@ function finishTurn(input, options) {
 					...events,
 					{ edit: verifiedCheck.paths },
 					{
+						type: "check",
 						check: verifiedCheck.check,
 						status: "pass",
 						evidence: verifiedCheck.evidence,

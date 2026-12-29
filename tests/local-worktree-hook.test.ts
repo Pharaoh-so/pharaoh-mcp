@@ -1476,6 +1476,65 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(localWorktreeClaimCurrent(claimed, delayed.now)).toBe(false);
 	});
 
+	it("keeps a turn through a compaction, and never reopens one that ended", () => {
+		const args = { ...query, local_context: attach().token };
+		const memory = { terms: ["parser"], repo: checkout.repoSlug };
+		const at = START + 10 * 60_000;
+		const send = (event: object) =>
+			handleLocalWorktreeHook({ ...turn, ...event }, options(at))?.hookSpecificOutput
+				.permissionDecision;
+		const recall = (session_id = turn.session_id) =>
+			send({ ...memoryTool, session_id, tool_use_id: "recall", tool_input: memory });
+		const compact = { hook_event_name: "SessionStart", source: "compact", prompt_id: undefined };
+		send(compact);
+		// Local analysis closes a session to memory, so ask for memory first.
+		expect(recall()).toBeUndefined();
+		expect(preTool(args, at)).toBeUndefined();
+		const session_id = "no-analysis";
+		prompt({ ...turn, session_id }, at);
+		for (const event of [{ hook_event_name: "Stop" }, compact]) {
+			send(event);
+			send({ ...event, session_id });
+		}
+		expect(preTool(args, at, { tool_use_id: "late" })?.hookSpecificOutput.permissionDecision).toBe(
+			"deny",
+		);
+		expect(recall(session_id)).toBe("deny");
+	});
+
+	it.each([
+		{ why: "idle", minute: 6 },
+		{ why: "idle and nearly over", minute: 26 },
+		{ why: "over", minute: 1 },
+	])("drops a turn that is $why before one that analysis still uses", ({ why, minute }) => {
+		const args = { ...query, local_context: attach().token };
+		const later = START + minute * 60_000;
+		const other = (n: number, now: number) => prompt({ ...turn, session_id: `other-${n}` }, now);
+		other(0, START);
+		if (why === "over") {
+			const ended = { ...turn, session_id: "other-0", hook_event_name: "Stop" };
+			handleLocalWorktreeHook(ended, options(later));
+		}
+		for (let n = 1; n <= 31; n++) expect(other(n, later)).toContain("challenge");
+		expect(preTool(args, later)).toBeUndefined();
+	});
+
+	it("never takes an older client's new turn for an idle one", () => {
+		attach();
+		const other = (n: number) => prompt({ ...turn, session_id: `other-${n}` });
+		other(0);
+		// An older client gives a turn 5 minutes.
+		const path = join(home, ".pharaoh", "local-worktree", "grants.json");
+		const table = JSON.parse(readFileSync(path, "utf8"));
+		table.grants[0].expiresAt = START + 5 * 60_000;
+		delete table.grants[0].issuedAt;
+		writeFileSync(path, JSON.stringify(table), { mode: 0o600 });
+		for (let n = 1; n <= 31; n++) other(n);
+		const kept: { expiresAt: number }[] = JSON.parse(readFileSync(path, "utf8")).grants;
+		expect(kept).toHaveLength(32);
+		expect(kept.at(-1)?.expiresAt).toBe(START + 5 * 60_000);
+	});
+
 	it("binds exact one-hop invocation rows into the native worktree claim", () => {
 		const { token } = attach();
 		const args = { ...query, local_context: token, format: "rows", depth: 1, calls_only: true };
@@ -1552,6 +1611,34 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 			expect(consume(args[index], connection(index))).toEqual(root);
 			releaseRuntimeGeneration(connections[index]);
 		}
+	});
+
+	it.each([
+		{ from: 2_250, to: 0, open: false },
+		{ from: 0, to: 2_250, open: false },
+		{ from: 1_000, to: 1_000, open: false },
+		{ from: 300, to: 300, open: true },
+	])("ends the turn when a move's lookups are slow ($from ms, $to ms)", ({ from, to, open }) => {
+		const { token } = attach();
+		let clock = 0;
+		const timer = vi.spyOn(performance, "now").mockImplementation(() => clock);
+		const inner = `${checkout.root}/inner`;
+		const move = { hook_event_name: "CwdChanged", old_cwd: checkout.root, new_cwd: inner };
+		handleLocalWorktreeHook(
+			{ ...turn, ...move, cwd: inner },
+			{
+				...options(),
+				resolveCheckout: (cwd: string, _reader?: string, until = Infinity) => {
+					clock = Math.min(until, clock + (cwd === inner ? to : from));
+					return clock < until ? evidence : { kind: "unverified" };
+				},
+			},
+		);
+		timer.mockRestore();
+		// The client stops the hook after 3 seconds, and the reset must come before that.
+		expect(clock).toBeLessThan(2_000);
+		const denied = preTool({ ...query, local_context: token });
+		expect(denied?.hookSpecificOutput.permissionDecision).toBe(open ? undefined : "deny");
 	});
 
 	it("keeps conversation provenance after disconnection and refuses stale local proof", () => {

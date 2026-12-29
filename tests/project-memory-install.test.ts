@@ -4397,13 +4397,24 @@ const passingCheck = {
 	tool_response: { exit_code: 0, output: "Tests  1 passed (1)" },
 };
 
-it("counts shell edits only after the first bound observation when Codex lost its prompt", () => {
+// The second command can't be read as one check: the installed hook must still let it through.
+it.each([
+	"npm test",
+	"export CI=1\nnpx vitest run 2>&1 | tail -5",
+])("counts shell edits only after the first bound observation when Codex lost its prompt: %j", (command) => {
 	signIn(SESSION);
 	configure({ enable: true, clients: ["codex"] });
 	const session = randomUUID();
 	const hex = (Date.now() - 60_000).toString(16).padStart(12, "0");
 	const turn_id = `${hex.slice(0, 8)}-${hex.slice(8)}-7000-8000-000000000001`;
-	const check = () => installedCapture("codex", session, { ...passingCheck, turn_id });
+	const tool_response = { exit_code: 0, output: "Test Files  1 passed (1)" };
+	const check = () =>
+		installedCapture("codex", session, {
+			...passingCheck,
+			tool_input: { command },
+			tool_response,
+			turn_id,
+		});
 	writeFileSync(join(checkout, "before.ts"), "export const before = 1;\n");
 	expect(check()).toBe("");
 	writeFileSync(join(checkout, "after.ts"), "export const after = 2;\n");

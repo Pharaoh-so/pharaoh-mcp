@@ -473,6 +473,121 @@ function expectSingleSave(catalog: ReturnType<typeof hookCheckout>["catalog"]) {
 	expect(catalog().tasks[0].revisions).toHaveLength(1);
 }
 
+const MINUTE = 60_000;
+/** One client session in a fresh checkout. `edit` returns the reply after a whole native edit. */
+function longTurn(client: string) {
+	const checkout = hookCheckout("caller");
+	const { cwd, session, write, editFile, catalog } = checkout;
+	const codex = client === "codex";
+	let n = 1;
+	const send = (input: object, later = 0, turn = 1, plan = "premium", session_id = "long-turn") =>
+		session({ session_id, ...turnId(client, turn) }, { client, plan, later })(input);
+	const begin = (later = 0, plan?: string) => {
+		const value = ++n;
+		const id = `long-edit-${value}`;
+		const call = codex ? patchCall(id) : editFile(id, "target.ts");
+		const pre = send(beforeEdit(call), later, 1, plan);
+		const finish = (after = later, plan?: string) => {
+			write("target.ts", `export function target() { return ${value}; }\n`);
+			const response = codex ? success : { filePath: join(cwd, "target.ts") };
+			return send(afterEdit(call, response), after, 1, plan);
+		};
+		return { pre, finish };
+	};
+	const edit = (later = 0) => begin(later).finish();
+	const compacted = () => send({ hook_event_name: "SessionStart", source: "compact" });
+	const revisions = () => catalog().tasks[0]?.revisions.length ?? 0;
+	send(submission("Fix the made-up parser."));
+	return { ...checkout, codex, send, begin, edit, compacted, revisions };
+}
+
+native.each(["codex", "claude-code"])(
+	"keeps saving for 30 minutes, through a compaction and a move inside the checkout (%s)",
+	(client) => {
+		const { cwd, codex, send, edit, compacted, catalog, revisions } = longTurn(client);
+		expect(reply(edit(6 * MINUTE)).status).toBe("saved");
+		compacted();
+		compacted();
+		expect(reply(edit(7 * MINUTE)).status).toBe("saved");
+		if (!codex) {
+			const inner = join(cwd, "inner");
+			mkdirSync(inner);
+			const move = (old_cwd: string, new_cwd: string) =>
+				send({ hook_event_name: "CwdChanged", cwd: new_cwd, old_cwd, new_cwd }, 8 * MINUTE);
+			move(cwd, inner);
+			move(inner, cwd);
+		}
+		expect(reply(edit(29 * MINUTE)).status).toBe("saved");
+		expect(catalog().tasks).toHaveLength(1);
+		expect(revisions()).toBe(3);
+		expect(edit(31 * MINUTE).context).toBe("");
+		expect(revisions()).toBe(3);
+	},
+	40000,
+);
+
+native.each(
+	["codex", "claude-code"].flatMap((client) =>
+		[
+			["Stop"],
+			["compact", "Stop"],
+			["SessionEnd"],
+			["startup"],
+			["resume"],
+			["clear"],
+			["prompt"],
+			...(client === "codex" ? [] : [["elsewhere"]]),
+		].map((events) => ({ client, events })),
+	),
+)(
+	"ends the turn for a later edit ($client, $events)",
+	({ client, events }) => {
+		const { home, cwd, send, begin, compacted, revisions } = longTurn(client);
+		const { finish } = begin();
+		const drafts = () =>
+			readdirSync(join(home, ".pharaoh/project-memory-client")).filter((name) =>
+				name.startsWith("handoff-turn-v2-"),
+			);
+		expect(drafts()).toHaveLength(1);
+		for (const event of events) {
+			if (event === "compact") compacted();
+			else if (event === "prompt") send(submission("Explain the made-up parser."), 0, 2);
+			else if (event === "elsewhere") {
+				// The hook of a Local install can miss the move out. The way back still ends the turn.
+				send({ hook_event_name: "CwdChanged", old_cwd: home, new_cwd: cwd });
+			} else if (["Stop", "SessionEnd"].includes(event)) send({ hook_event_name: event });
+			else send({ hook_event_name: "SessionStart", source: event });
+		}
+		// Ended turns leave no draft, so they can't fill the places an older client counts.
+		expect(drafts()).toEqual([]);
+		expect(finish().context).toBe("");
+		expect(revisions()).toBe(0);
+	},
+	40000,
+);
+
+native.each(["codex", "claude-code"])(
+	"frees an edit that never finished after 5 minutes, and still saves a slow one before that (%s)",
+	(client) => {
+		const { send, begin, edit, revisions, catalog } = longTurn(client);
+		const { pin } = reply(edit());
+		const slow = begin(10 * MINUTE);
+		expect(reply(slow.finish(14 * MINUTE)).status).toBe("saved");
+		expect(revisions()).toBe(2);
+		expect(reply(edit(15 * MINUTE)).status).toBe("saved");
+		const latest = catalog().tasks[0].revisions[0].pin;
+		expect(latest).not.toBe(pin);
+		const abandoned = begin(20 * MINUTE);
+		const open = (later: number, turn: number) =>
+			reply(send(submission(`${resume} ${latest}`), later, turn, "premium", "reader")).message;
+		expect(open(24 * MINUTE, 1)).toMatch(/completion receipt is still unresolved/i);
+		expect(open(26 * MINUTE, 2)).toMatch(/time to confirm this edit expired/i);
+		expect(reply(abandoned.finish(26 * MINUTE)).status).toBe("unsaved");
+		expect(revisions()).toBe(3);
+	},
+	40000,
+);
+
 native.each(
 	["codex", "claude-code"].flatMap((client) =>
 		(
@@ -490,17 +605,9 @@ native.each(
 )(
 	"repeats one refused access check per automatic edit ($client, $stage, $plan)",
 	({ client, stage, plan, checks, saves }) => {
-		const { cwd, session, write, editFile, catalog } = hookCheckout("caller");
-		const identity = { session_id: "retry-fixture", ...turnId(client, 1) };
-		const send = (at: string, input: object) =>
-			session(identity, { client, plan: at === stage ? plan : "trial" })(input);
-		send("prompt", submission("Fix the made-up parser."));
-		const codex = client === "codex";
-		const edit = codex ? patchCall("retry-edit") : editFile("retry-edit", "target.ts");
-		const pre = send("pre", beforeEdit(edit));
-		write("target.ts", "export function target() { return 2; }\n");
-		const response = codex ? success : { filePath: join(cwd, "target.ts") };
-		const post = send("post", afterEdit(edit, response));
+		const { begin, catalog } = longTurn(client);
+		const { pre, finish } = begin(0, stage === "pre" ? plan : "trial");
+		const post = finish(0, stage === "post" ? plan : "trial");
 		expect((stage === "pre" ? pre : post).authorityRequests).toBe(checks);
 		if (saves) expect(reply(post).status).toBe("saved");
 		else expect(post.context).toBe("");

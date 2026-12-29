@@ -12,7 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A new user's first setup card starts with the same two switches.
 
 ### Fixed
+- Handoff keeps saving your edits for 30 minutes after your message, up from 5. It also keeps saving after the chat is compacted, or after Claude Code moves to another folder in the same checkout. Before, those edits were lost without a word.
 - Handoff now asks again once when GitHub or Pharaoh is briefly unavailable during an automatic save. Before, that one refusal lost the save without a word.
+- Memory now notices when your tests pass in many more commands, such as ones with pipes or several lines, and asks your agent to save a short note. Before, it missed most of them.
+- In worktrees made by the Claude desktop app, answers from your saved files, design cues and notices between agents now work.
 
 ## [0.3.144] - 2026-12-29 (prepared)
 

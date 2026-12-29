@@ -217,6 +217,17 @@ export function conversationMemoryBinding(client, sessionId) {
 	if (sessionRef) return { client, sessionRef };
 }
 
+/** Names the draft of one session's live turn. Nothing opens it once the turn has ended. */
+export function handoffDraftRef(sessionRef, epoch) {
+	return createHash("sha256")
+		.update(JSON.stringify([sessionRef, epoch]))
+		.digest("hex");
+}
+
+export function handoffDraftFile(sessionRef, epoch) {
+	return `handoff-turn-v2-${handoffDraftRef(sessionRef, epoch)}.json`;
+}
+
 function releaseLock(path, owner) {
 	try {
 		unlinkSync(join(path, owner));

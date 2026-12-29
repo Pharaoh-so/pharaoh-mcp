@@ -22,7 +22,7 @@ import { dirname, join, relative } from "node:path";
 // Raise it only with the cause stated in the PR, keeping at least 10% headroom.
 // FILE_LIMIT separately bounds re-reading each installed file.
 // These artifact bounds are independent of memory capture and diagnostic limits.
-export const BUNDLE_LIMIT = 544 * 1024;
+export const BUNDLE_LIMIT = 624 * 1024;
 const FILE_LIMIT = 256 * 1024;
 export const LEGACY_MEMORY_RUNTIME_FILES = [
 	"execute-turn.mjs",
