@@ -89,13 +89,42 @@
     .action:focus-visible,summary:focus-visible { outline:2px solid var(--focus); outline-offset:2px; border-radius:var(--radius-small); }
     /* Setup is one headline, one bar and one button. Each keeps its room while empty, so the card keeps one height. */
     .setup { display:flex; align-items:center; gap:8px; margin-top:10px; min-height:33px; }
-    #trace[data-setup]:not([data-state="ready"]) > .setup { visibility:hidden; }
+    #trace:is([data-setup],[data-settings]):not([data-state="ready"]) > .setup { visibility:hidden; }
     .setup .action { padding:6px 10px; border:1px solid var(--gold); border-radius:var(--radius); }
     .setup .action[aria-disabled] { cursor:default; opacity:.7; }
     #trace[data-setup] .num { color:inherit; font:inherit; }
     #setup-address { flex:1; min-width:96px; padding:6px 10px; border:var(--line); border-radius:var(--radius); background:none; color:var(--text); font:var(--regular) var(--type-caption) var(--mono); }
     #setup-status { margin:0; font-size:var(--type-caption); overflow-wrap:anywhere; }
     #setup-status[data-spoken] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+    /* Settings: a row is a name over its line, with its control at the right. The lines a row can show share one cell and
+       keep room for the longest, so nothing moves while the card loads, saves or fails. */
+    #trace[data-settings] { --row:64px; position:relative; }
+    #trace[data-settings] #summary:not([hidden]) { display:block; margin:4px 0 0; }
+    #saved { position:absolute; top:13px; right:12px; margin:0; font-size:var(--type-caption); }
+    /* Settings someone asked for keep room for three rows: only an account's owner has all three. */
+    .settings { display:grid; list-style:none; margin:10px 0 0; padding:0; }
+    #trace[data-settings="asked"] > .settings { min-height:calc(3 * var(--row)); }
+    /* When they can't be loaded, a line and a button take that room. */
+    #trace[data-settings="lost"] > .setup { align-items:start; min-height:calc(3 * var(--row) - 4px - 1lh); }
+    .setting { display:grid; grid-template-columns:minmax(0,1fr) auto; align-content:center; align-items:center; column-gap:16px; min-height:var(--row); padding:8px 0; border-top:var(--line); }
+    .setting b { justify-self:start; color:var(--ink); font-weight:var(--strong); }
+    .setting > :is(.action,.switch,.state) { grid-area:1/2/3/3; margin-block:-4px; }
+    .say { grid-area:2/1; display:grid; min-height:1lh; margin:0; }
+    .say > span { grid-area:1/1; visibility:hidden; }
+    [data-say="on"] .on,[data-say="off"] .off,[data-say="failed"] .failed { visibility:visible; }
+    .say .failed { color:var(--red); }
+    .switch { -webkit-appearance:none; appearance:none; position:relative; width:42px; height:26px; margin:0; padding:3px; border:0; border-radius:13px; background:light-dark(rgba(31,30,29,.5),rgba(222,220,209,.5)); cursor:pointer; forced-color-adjust:none; }
+    .switch::after { content:""; position:absolute; inset:-9px -1px; }
+    .switch i { display:block; width:20px; height:20px; border-radius:50%; background:var(--color-background-primary,light-dark(#ffffff,#30302e)); }
+    .switch[aria-checked="true"] { background:var(--gold); }
+    .switch[aria-checked="true"] i { transform:translateX(16px); }
+    .switch:disabled { cursor:default; opacity:.5; }
+    .switch:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+    /* While it loads, a gray block stands where each part will be. */
+    .settings[inert] :is(b,.say,.action,.switch) { color:transparent; background:linear-gradient(var(--rule) 0 0) 0 50%/100% .8em no-repeat; }
+    .settings[inert] .say { background-size:60% .8em; }
+    .settings[inert] .switch { background:var(--rule); }
+    .settings[inert] :is(.switch i,svg) { visibility:hidden; }
     .chev { display:inline-block; }
     .action[aria-expanded="true"] .chev { transform:rotate(90deg); }
     .caveat { margin:6px 0 0; color:var(--amber); font-size:var(--type-caption); overflow-wrap:anywhere; }
@@ -188,6 +217,8 @@
     }
     @media(max-width:400px) { #trace { padding:8px 10px; } #summary { margin-left:0; } #summary:not([hidden]) { display:block; } .tree summary,.leaf { grid-template-columns:minmax(0,1fr); gap:0; } .badge { text-align:left; } }
     @media(max-width:520px) { #trace[data-setup] #summary { display:block; margin-left:0; } #trace[data-setup] #summary:empty::before { content:"\a0"; } }
+    /* Room for a line that wraps. */
+    @media(max-width:600px) { #trace[data-settings] { --row:76px; } }
     /* A finger needs 44pt: the MCP Apps minimum for anything tappable. */
     @media(pointer:coarse) { .action { min-height:44px; min-width:44px; justify-content:center; } .setup,#setup-address { min-height:44px; } .tree summary { min-height:44px; align-items:center; } .foot { gap:8px; } }
     /* Inline cards can't scroll, so full screen is where long Details go: the page scrolls and they stay open. */
@@ -204,6 +235,7 @@
       .chev { transition:transform .3s ease; }
       .drawer { transition:grid-template-rows .3s ease; }
       .tree summary .label::before { transition:transform .2s ease; }
+      .switch,.switch i { transition:background-color .15s ease,transform .15s ease; }
     }
     [hidden] { display:none; }
   </style>
@@ -235,6 +267,12 @@
     <p id="legend" class="legend"></p>
     <p id="caveat" class="caveat" hidden></p>
     <ul id="rows" class="rows" hidden></ul>
+    <ul id="settings" class="settings" hidden>
+      <li class="setting" data-row="repos"><b>Repos</b><p class="say"><span class="on"></span></p><button class="action" type="button">Add or remove</button></li>
+      <li class="setting" data-row="memory"><b id="memory">Memory</b><p id="memory-say" class="say"><span class="on"></span><span class="off"></span><span class="failed" role="alert"></span></p><button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="memory" aria-describedby="memory-say"><i></i></button><span class="state" hidden></span></li>
+      <li class="setting" data-row="pr_guard"><b id="pr-guard">PR Guard</b><p id="pr-guard-say" class="say"><span class="on"></span><span class="off"></span><span class="failed" role="alert"></span></p><button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="pr-guard" aria-describedby="pr-guard-say"><i></i></button><span class="state" hidden></span></li>
+    </ul>
+    <p id="saved" role="status"></p>
     <div id="setup" class="setup" hidden>
       <input id="setup-address" type="text" aria-label="Page to open" readonly hidden>
       <button id="setup-action" class="action" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/><path d="M11 13l9-9"/><path d="M15 4h5v5"/></svg></button>
@@ -294,10 +332,11 @@
       const activityValueScope = document.getElementById("activity-value-scope");
       const activityValueMethod = document.getElementById("activity-value-method");
       const activityValueStatus = document.getElementById("activity-value-status");
-      const fields = Object.fromEntries(["kind","target","title","summary","verdict","sha","bar","caveat","rows","foot","legend","toggle","toggle-label","expand","drawer","tree","fallback","notes","provenance","setup","setup-address","setup-action","setup-status"].map(id => [id,document.getElementById(id)]));
+      const fields = Object.fromEntries(["kind","target","title","summary","verdict","sha","bar","caveat","rows","foot","legend","toggle","toggle-label","expand","drawer","tree","fallback","notes","provenance","setup","setup-address","setup-action","setup-status","settings","saved"].map(id => [id,document.getElementById(id)]));
       // The web pages' icon (src/web/step-page.ts). Every button that opens a page outside the chat has it, and no other.
       const externalIcon = fields["setup-action"].firstElementChild;
       activityValueMethod.append(externalIcon.cloneNode(true));
+      fields.settings.querySelector(".action").append(externalIcon.cloneNode(true));
       const compact = new Intl.NumberFormat("en",{notation:"compact",maximumFractionDigits:1});
       const initId = "pharaoh-trace-initialize";
       const displayId = "pharaoh-trace-display-";
@@ -307,6 +346,10 @@
       const REFRESH_MS = 20000;
       const FOLLOW_MS = 15 * 60000;
       const OPEN_MS = 5000;
+      const settingsId = "pharaoh-settings-";
+      const ANSWER_MS = 10000;
+      const SAVED_MS = 1800;
+      const LOOK_AGAIN_MS = 5000;
       const REPO_SLUG = /^[\w.-]+\/[\w.-]+$/;
       const setupLinkId = "pharaoh-setup-link";
       let tool = "";
@@ -333,6 +376,10 @@
       let refreshes = 0;
       let refreshTimer = 0;
       let followUntil = 0;
+      let panel = null;
+      let settingsRequest = "";
+      let settingsTimer = 0;
+      let savedTimer = 0;
       let onScreen = true;
       let inputComplete = false;
       let resultReceived = false;
@@ -740,14 +787,22 @@
         if (glance.verdict !== undefined && (!record(glance.verdict) || !string(glance.verdict.label,LIMITS.badge) || (glance.verdict.status !== undefined && !["ok","warning","error"].includes(glance.verdict.status)))) return false;
         return glance.caveat === undefined || string(glance.caveat,LIMITS.note);
       }
+      const pageUrl = url => valueString(url,LIMITS.valueUrl) && /^https:\/\/(github\.com|mcp\.pharaoh\.so)\//.test(url);
       function validSetup(setup) {
         if (setup === undefined) return true;
         if (!record(setup)) return false;
         if (setup.repo !== undefined && !string(setup.repo,LIMITS.repo)) return false;
         const {link,progress,building} = setup;
         if (building !== undefined && building !== true) return false;
-        if (link !== undefined && !(record(link) && string(link.label,LIMITS.badge) && valueString(link.url,LIMITS.valueUrl) && /^https:\/\/(github\.com|mcp\.pharaoh\.so)\//.test(link.url))) return false;
+        if (link !== undefined && !(record(link) && string(link.label,LIMITS.badge) && pageUrl(link.url))) return false;
         return progress === undefined || (record(progress) && Number.isFinite(progress.done) && Number.isFinite(progress.total) && progress.total > 0 && progress.done >= 0 && progress.done <= progress.total);
+      }
+      function validSettings(settings) {
+        if (settings === undefined) return true;
+        if (!record(settings) || !string(settings.key,LIMITS.badge) || !Number.isFinite(settings.at) || !Array.isArray(settings.rows)) return false;
+        const {repos,rows} = settings;
+        if (repos !== undefined && !(record(repos) && string(repos.line,LIMITS.badge) && pageUrl(repos.url))) return false;
+        return rows.every(row => record(row) && typeof row.on === "boolean" && record(row.lines) && string(row.lines.on,LIMITS.badge) && string(row.lines.off,LIMITS.badge));
       }
       function validView(view) {
         try {
@@ -757,7 +812,7 @@
           if (new TextEncoder().encode(JSON.stringify(facts)).byteLength > LIMITS.bytes) return false;
           if (view.repo !== undefined && !string(view.repo,LIMITS.repo)) return false;
           if (view.summary !== undefined && !string(view.summary,LIMITS.summary)) return false;
-          if (!validGlance(view.glance) || !validSetup(view.setup)) return false;
+          if (!validGlance(view.glance) || !validSetup(view.setup) || !validSettings(view.settings)) return false;
           if (view.notes !== undefined && (!Array.isArray(view.notes) || view.notes.length > LIMITS.notes || !view.notes.every(note => string(note,LIMITS.note)))) return false;
           if (view.freshness !== undefined) {
             const value = view.freshness;
@@ -900,6 +955,7 @@
       // Only pharaoh_setup draws this card, so a host that doesn't name the tool gets setup's shape too.
       const isSetup = () => tool === "pharaoh_setup" || tool === "";
       function setupMode(on) {
+        closeSettings();
         root.toggleAttribute("data-setup",on);
         fields.setup.hidden = !on;
       }
@@ -918,14 +974,14 @@
         setupClick = click;
       }
       // Each step ends with the same button: open a page, look at the map again, or ask the first question.
-      function fillSetup(setup,question) {
+      function fillSetup(setup,question,wait) {
         const {repo = "",link,progress} = setup;
         const check = () => askAgent(REPO_SLUG.test(repo) ? `Check my Pharaoh map for ${repo}.` : "Check my Pharaoh setup.");
         setupCheck = () => setupButton("Check again",check);
         setupOpened = null;
         clearTimeout(openTimer);
         fields["setup-address"].hidden = true;
-        if (follow(setup)) {
+        if (follow(setup,wait)) {
           setupButton("",null);
           fields["setup-action"].hidden = true;
         }
@@ -934,20 +990,27 @@
         else if (!canOpenLinks) setupContinue(link.url,check);
         else setupButton(link.label,() => {
           setupClick = null;
-          setupOpened = failed => {
+          openPage(link.url,failed => {
             setupContinue(link.url,check);
             fields["setup-address"].hidden = !failed;
-          };
-          // No word from the chat: the address shows, and a late answer still counts.
-          openTimer = setTimeout(() => { setupOpened?.(true); size(); },OPEN_MS);
-          send({id:setupLinkId,method:"ui/open-link",params:{url:link.url}});
+          });
         },true);
         fields.bar.hidden = false;
         addBar(fields.bar,[],progress ? progress.done / progress.total : question ? 1 : setup.building ? undefined : 0);
       }
-      // While a map builds and the card is on screen, it asks its own setup tool how far the map is.
-      // It calls no other tool, and no look counts as the person's own setup check.
-      function follow(setup) {
+      function openPage(url,opened) {
+        setupOpened = opened;
+        clearTimeout(openTimer);
+        // No word from the chat: that counts as a failure, and a late answer still counts.
+        openTimer = setTimeout(() => { setupOpened?.(true); size(); },OPEN_MS);
+        send({id:setupLinkId,method:"ui/open-link",params:{url}});
+      }
+      // The card calls two tools: setup, to look again, and the one that saves a switch the person flips.
+      const callSetup = (id,args) => send({id,method:"tools/call",params:{name:"pharaoh_setup",arguments:args}});
+      const callSave = (id,args) => send({id,method:"tools/call",params:{name:"pharaoh_save_settings",arguments:args}});
+      // While a map builds and the card is on screen, it asks setup how far the map is.
+      // No look counts as the person's own setup check.
+      function follow(setup,wait = REFRESH_MS) {
         clearTimeout(refreshTimer);
         if (!canRefresh || setup.building !== true || !REPO_SLUG.test(setup.repo ?? "any/repo")) return false;
         followUntil ||= Date.now() + FOLLOW_MS;
@@ -955,8 +1018,8 @@
         refreshTimer = setTimeout(() => {
           if (closed || cancelled || setupAsked || currentView?.setup !== setup) return;
           if (!follow(setup)) return setupCheck();
-          if (onScreen && !document.hidden) send({id:setupRefreshId + ++refreshes,method:"tools/call",params:{name:"pharaoh_setup",arguments:{...(setup.repo ? {repo:setup.repo} : {}),refresh:true}}});
-        },REFRESH_MS);
+          if (onScreen && !document.hidden) callSetup(setupRefreshId + ++refreshes,{...(setup.repo ? {repo:setup.repo} : {}),refresh:true});
+        },wait);
         return true;
       }
       // A chat that can't open the page shows its address to copy, beside the same button.
@@ -965,6 +1028,183 @@
         fields["setup-address"].value = url;
         fields["setup-address"].hidden = false;
       }
+      // ── Settings ──
+      // Two switches: once in front of a new person's first card, and whenever someone asks, with their repos above.
+      // `next` draws the card behind the first ones. `flips` are what the person set and the server hasn't confirmed.
+      function openSettings(state,link,next) {
+        if (!next) clearResult();
+        panel = {state,link,next,flips:{},failed:{},sent:null,retried:false,leaving:false,drawn:false,readAt:0};
+        // An old chat hands the card an old answer. It keeps loading until the server has said how things are now.
+        if (!canRefresh || Math.abs(Date.now() - state.at) < ANSWER_MS) drawSettings();
+        if (canRefresh) readSettings();
+      }
+      function closeSettings() {
+        panel = null;
+        settingsRequest = "";
+        clearTimeout(settingsTimer);
+        clearTimeout(savedTimer);
+        fields.saved.textContent = "";
+        fields.settings.hidden = true;
+        delete root.dataset.settings;
+      }
+      function showSettings(kind,loading) {
+        root.dataset.settings = kind;
+        fields.settings.hidden = false;
+        fields.settings.toggleAttribute("inert",loading);
+        fields.bar.hidden = true;
+        fields["setup-address"].hidden = true;
+        if (kind === "first") headline("Set up Pharaoh","Change these any time. Just ask for Pharaoh settings.");
+        else headline("Pharaoh settings","");
+      }
+      function settingsLoading() {
+        showSettings("asked",true);
+        for (const item of fields.settings.children) item.hidden = false;
+        fields.setup.hidden = canRefresh;
+        if (!canRefresh) setupButton("Change settings",null,canOpenLinks);
+      }
+      function drawSettings() {
+        const {state,link,next,flips,failed,leaving,drawn} = panel;
+        if (!drawn) {
+          root.dataset.state = "ready";
+          showSettings(next ? "first" : "asked",false);
+        }
+        panel.drawn = true;
+        for (const item of fields.settings.children) {
+          const id = item.dataset.row;
+          const row = id === "repos" ? !next && state.repos : state.rows.find(row => row.id === id);
+          item.hidden = !row;
+          if (!row) continue;
+          const [on,off,refused] = item.querySelector(".say").children;
+          if (id === "repos") {
+            on.textContent = row.line;
+            item.dataset.say = "on";
+            item.querySelector(".action").hidden = !canRefresh || !canOpenLinks;
+            continue;
+          }
+          const set = flips[id] ?? row.on;
+          on.textContent = row.lines.on;
+          off.textContent = row.lines.off;
+          refused.textContent = failed[id] ? "Couldn't save that. " + (row.locked ? row.lines.off : "Try again.") : "";
+          item.dataset.say = failed[id] ? "failed" : set ? "on" : "off";
+          const [button,word] = [item.querySelector(".switch"),item.querySelector(".state")];
+          button.setAttribute("aria-checked",String(set));
+          button.disabled = row.locked === true;
+          button.hidden = !canRefresh;
+          word.textContent = set ? "On" : "Off";
+          word.hidden = canRefresh;
+        }
+        fields.setup.hidden = !next && (canRefresh || !link);
+        if (next) setupButton("Continue",leaving ? null : leaveSettings);
+        else if (!canRefresh && link) {
+          setupButton(link.label,() => openPage(link.url,failed => { fields["setup-address"].hidden = !failed; }),true);
+          fields["setup-action"].hidden = !canOpenLinks;
+          fields["setup-address"].value = link.url;
+          fields["setup-address"].hidden = canOpenLinks;
+        }
+      }
+      // One request at a time: the answer to an older one no longer counts.
+      function askSettings(call,args) {
+        clearTimeout(settingsTimer);
+        settingsRequest = settingsId + ++refreshes;
+        settingsTimer = setTimeout(() => { settingsAnswer(null); size(); },ANSWER_MS);
+        call(settingsRequest,args);
+      }
+      function readSettings() {
+        if (!panel.drawn && !panel.next) settingsLoading();
+        askSettings(callSetup,{settings:true,refresh:true});
+      }
+      // Without an answer nobody knows how things are now, so no switch shows: the old answer may be wrong.
+      function settingsLost() {
+        root.dataset.state = "ready";
+        root.dataset.settings = "lost";
+        headline("Pharaoh settings","Couldn't load them.");
+        fields.settings.hidden = true;
+        fields.setup.hidden = false;
+        setupButton("Try again",readSettings);
+      }
+      function saveSettings() {
+        panel.sent = {...panel.flips};
+        askSettings(callSave,{key:panel.state.key,...panel.sent});
+      }
+      function flip(id) {
+        const {state,flips,failed,leaving} = panel;
+        if (leaving) return;
+        const saving = Object.keys(flips).length > 0;
+        flips[id] = !(flips[id] ?? state.rows.find(row => row.id === id).on);
+        delete failed[id];
+        fields.saved.textContent = "";
+        // A flip made while another is on its way goes out with the answer to that one.
+        if (!saving) {
+          panel.retried = false;
+          saveSettings();
+        }
+        drawSettings();
+      }
+      // `state` is what the server has stored now, or null when no usable answer came.
+      function settingsAnswer(state) {
+        clearTimeout(settingsTimer);
+        settingsRequest = "";
+        const {flips,next,drawn,sent} = panel;
+        panel.sent = null;
+        // Someone who went on before gets the next card back, not the first switches again.
+        if (next && !drawn && (!state || state.seen)) return next(0);
+        if (!state && !drawn) return settingsLost();
+        if (state) {
+          panel.readAt = Date.now();
+          panel.failed = {};
+          // The first card keeps the rows it has, so it never grows or shrinks by itself.
+          panel.state = next ? {...state,rows:panel.state.rows.map(row => state.rows.find(({id}) => id === row.id) ?? row)} : state;
+        }
+        let saved = false;
+        for (const [id,on] of Object.entries(flips)) {
+          // A paused switch says off whatever was sent, and saves nothing.
+          if (state?.rows.find(row => row.id === id && !row.locked)?.on === on) saved = true;
+          // The server answered this very flip and kept its own state.
+          else if (state && sent?.[id] === on) panel.failed[id] = true;
+          else continue;
+          delete flips[id];
+        }
+        const waiting = Object.keys(flips);
+        if (waiting.length > 0) {
+          if (state) {
+            // Flipped again meanwhile. Or this was the look after a save without an answer, which gets one more try.
+            panel.retried = !sent;
+            return saveSettings();
+          }
+          // It may have been saved, or the card's key is too old. A look tells, and brings a new key.
+          if (sent && !panel.retried) return readSettings();
+          for (const id of waiting) {
+            panel.failed[id] = true;
+            delete flips[id];
+          }
+        }
+        if (saved) copies?.postMessage("saved");
+        const failed = Object.keys(panel.failed).length > 0;
+        if (panel.leaving && !failed) return leaveSettings();
+        panel.leaving = false;
+        drawSettings();
+        if (!saved || failed) return;
+        fields.saved.textContent = "Saved";
+        clearTimeout(savedTimer);
+        savedTimer = setTimeout(() => { fields.saved.textContent = ""; },SAVED_MS);
+      }
+      // Continue. A flip still on its way is saved first, so a failure shows here and not behind the next card.
+      function leaveSettings() {
+        panel.leaving = Object.keys(panel.flips).length > 0;
+        if (panel.leaving) return drawSettings();
+        callSave(settingsId + "done",{key:panel.state.key});
+        // The next card came with the first answer: if a map was being built then, it looks again right away.
+        panel.next(0);
+      }
+      function lookAgain() {
+        if (panel && !closed && canRefresh && onScreen && !document.hidden && !settingsRequest && Date.now() - panel.readAt > LOOK_AGAIN_MS) readSettings();
+      }
+      // Other copies of the card in this chat hear of a saved switch and look again.
+      let copies = null;
+      try {
+        copies = new BroadcastChannel("pharaoh-settings");
+        copies.onmessage = () => { if (panel && canRefresh && !settingsRequest) readSettings(); };
+      } catch {} // Some chats keep every card to itself. It still looks again when it comes back into view.
       function renderView(view,previousTool = tool) {
         tool = toolForView(view);
         if (currentView && previousTool !== tool) {
@@ -1035,7 +1275,7 @@
         display("target",target ? `${target}…` : "");
         showTrack();
         setupMode(false);
-        if (isSetup()) setupLoading();
+        if (isSetup()) args.settings === true ? settingsLoading() : setupLoading();
         showActivity("working",undefined,!preservePath);
       }
       function result(params) {
@@ -1051,10 +1291,16 @@
         if (validView(view)) {
           const offered = params._meta[SETUP_OPPORTUNITY_KEY] === true && /^[\w.-]+(?:\/[\w.-]+)?$/.test(view.repo || "");
           const onSetup = Boolean(view.setup || offered);
-          // Setup shows its own words only, whatever else came along: no Details, commit or notes.
-          renderView(onSetup ? {version:view.version,title:view.title,summary:view.summary,setup:view.setup,nodes:[]} : view);
-          setupMode(onSetup);
-          if (onSetup) fillSetup(view.setup || {},offered ? setupRequest(view.repo) : "");
+          const show = wait => {
+            // Setup shows its own words only, whatever else came along: no Details, commit or notes.
+            renderView(onSetup ? {version:view.version,title:view.title,summary:view.summary,setup:view.setup,nodes:[]} : view);
+            setupMode(onSetup);
+            if (onSetup) fillSetup(view.setup || {},offered ? setupRequest(view.repo) : "",wait);
+          };
+          const {settings,setup} = view;
+          // Without a way to save, the first switches would only stand in the way.
+          if (settings && !(settings.first && !canRefresh)) openSettings(settings,setup?.link,settings.first && show);
+          else show();
         }
         else fallback("Tool response",text.text,[view === undefined ? "" : "Trace metadata could not be displayed; showing the tool's text response.",omission].filter(Boolean).join(" "));
       }
@@ -1110,7 +1356,8 @@
       }
       const observer = typeof ResizeObserver === "function" ? new ResizeObserver(size) : null;
       observer?.observe(root);
-      if (typeof IntersectionObserver === "function") new IntersectionObserver(([seen]) => { onScreen = seen.isIntersecting; }).observe(root);
+      if (typeof IntersectionObserver === "function") new IntersectionObserver(([seen]) => { onScreen = seen.isIntersecting; lookAgain(); }).observe(root);
+      document.addEventListener("visibilitychange",lookAgain);
       root.addEventListener("toggle",size,true);
       root.addEventListener("transitionend",size);
       window.addEventListener("resize",size);
@@ -1149,6 +1396,13 @@
         size();
       });
       fields["setup-address"].addEventListener("focus",() => fields["setup-address"].select());
+      fields.settings.addEventListener("click",event => {
+        const button = event.target.closest("button");
+        if (!button || !ready || closed || cancelled || !panel?.drawn) return;
+        if (button.matches(".switch")) flip(button.closest("li").dataset.row);
+        else openPage(panel.state.repos.url,() => {});
+        size();
+      });
       function receive(event) {
         if (closed || event.source !== window.parent || !record(event.data) || event.data.jsonrpc !== "2.0") return;
         const message = event.data;
@@ -1200,6 +1454,13 @@
           size();
           return;
         }
+        if (typeof message.id === "string" && message.id.startsWith(settingsId) && message.method === undefined) {
+          if (message.id !== settingsRequest) return;
+          const view = !message.error && message.result?.isError !== true && message.result?._meta?.[META_KEY];
+          settingsAnswer(validView(view) && view.settings ? view.settings : null);
+          size();
+          return;
+        }
         if (message.id === setupAskId && message.method === undefined) {
           if (!setupAsked || setupAnswered) return;
           setupAnswered = true;
@@ -1216,6 +1477,9 @@
             clearTimeout(setupTimeout);
             clearTimeout(refreshTimer);
             clearTimeout(openTimer);
+            clearTimeout(settingsTimer);
+            clearTimeout(savedTimer);
+            copies?.close();
             cancelAnimationFrame(resizeFrame);
             observer?.disconnect();
             root.dataset.state = "ready";
@@ -1241,7 +1505,7 @@
       const initTimeout = setTimeout(() => {
         if (!ready && !closed) fallback("Text response available","Read the tool response in chat.","Trace has not received a host connection.");
       },10000);
-      send({id:initId,method:"ui/initialize",params:{appInfo:{name:"Pharaoh Trace",version:"1.10.0"},appCapabilities:{availableDisplayModes:DISPLAY_MODES},protocolVersion:PROTOCOL_VERSION}});
+      send({id:initId,method:"ui/initialize",params:{appInfo:{name:"Pharaoh Trace",version:"1.11.0"},appCapabilities:{availableDisplayModes:DISPLAY_MODES},protocolVersion:PROTOCOL_VERSION}});
     })();
   </script>
 </body>

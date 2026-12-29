@@ -1011,6 +1011,7 @@ describe("auth-flow E2E", () => {
 		expect(list.tools.map((t) => t.name)).toEqual(bundle.tools.map((t) => t.name));
 		expect(list.tools.filter((t) => t._meta?.ui !== undefined).map((t) => t.name)).toEqual([
 			"pharaoh_setup",
+			"pharaoh_save_settings",
 		]);
 		const blast = list.tools.find((t) => t.name === "get_blast_radius");
 		expect(blast?._meta?.["anthropic/alwaysLoad"]).toBe(true);
@@ -1242,6 +1243,7 @@ describe("auth-flow E2E", () => {
 			? {
 					extensions: {
 						"io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+						"so.pharaoh/settings": {},
 					},
 				}
 			: {};
