@@ -556,6 +556,8 @@ const WINDOW_MS = 60_000;
 const BACKGROUND = 24;
 const EXPLICIT = 28;
 const BUSY_MS = 15;
+// How long to wait for another hook on this computer to finish its own local update.
+const BUSY_LIMIT_MS = 3_000;
 
 // The scheduling reference is derived locally by the verified supervisor or
 // bound hook. A reservation controls timing only. It never grants access.
@@ -715,7 +717,10 @@ async function paceHandoff(
 	{ observation, canDebit, current, deadline, end },
 ) {
 	let retries = 0;
-	while (wait) {
+	let polls = 0;
+	let busyUntil;
+	// Zero may send. Undefined means another hook on this computer holds the window.
+	while (wait !== 0) {
 		// Readers of the same dead owner wake together. Its grace period is
 		// separate from the four ordinary retries behind a new live owner.
 		const readyAt = observation?.readyAt;
@@ -726,17 +731,20 @@ async function paceHandoff(
 			canDebit = current;
 			deadline = end;
 			wait = Math.max(0, readyAt - Date.now());
+			busyUntil = undefined;
+		} else if (wait === undefined) {
+			// That hook can be slow on a loaded computer. It isn't a limit at Pharaoh, so it
+			// has its own time and never uses up the retries.
+			busyUntil ??= performance.now() + BUSY_LIMIT_MS;
+			wait = canDebit ? BUSY_MS * 2 ** Math.min(++polls, 4) : BUSY_MS;
 		} else retries++;
-		if (retries > 4 || performance.now() + wait >= deadline)
+		if (retries > 4 || performance.now() + wait >= Math.min(deadline, busyUntil ?? deadline))
 			throw Object.assign(new PilotError(REFUSALS.get(429)[0], true, 429), { retryAfterMs: wait });
 		if (wait) await delay(wait, undefined, { signal: pacing.recovery?.signal });
 		if (performance.now() >= deadline) throw new PilotError(UNAVAILABLE);
 		if (canDebit && !(await pacing.recovery.refresh())) throw new PilotError(UNAVAILABLE, true);
-		// A competing reader can hold the window while rechecking its checkout.
-		// Back off only for contention. Keep the service's own wait and retry cap.
-		wait =
-			handoffDelay(pacing, background, observation, canDebit) ??
-			(canDebit ? BUSY_MS * 2 ** retries : BUSY_MS);
+		wait = handoffDelay(pacing, background, observation, canDebit);
+		if (wait !== undefined) busyUntil = undefined;
 	}
 	return deadline;
 }
@@ -768,11 +776,11 @@ async function send(
 			if (!(await recovery.refresh())) throw new PilotError(UNAVAILABLE, true);
 			canDebit = current;
 		}
-		const wait = handoffDelay(pacing, background, observation, canDebit) ?? BUSY_MS;
+		const wait = handoffDelay(pacing, background, observation, canDebit);
 		// Recovered calls share the original native deadline. Bound transport
 		// separately so waiting for the dead owner cannot consume its 12s cap.
 		let deadline = canDebit ? end : start + remaining;
-		if (wait) {
+		if (wait !== 0) {
 			deadline = await paceHandoff(pacing, background, wait, {
 				observation,
 				canDebit,

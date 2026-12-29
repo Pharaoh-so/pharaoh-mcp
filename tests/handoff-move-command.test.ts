@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { join } from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { setTimeout as delay, setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import {
 	type HandoffManifest,
@@ -471,22 +472,26 @@ describe("interrupted native resume", () => {
 		}
 	});
 
-	const pairModes = ["same", "different", "together", "codex", "claude-code"];
-	// Never overlap these. The reader that loses the race for the lock tries only four more times.
+	// In "slow", each reader holds the lock for 600 ms, as on a computer busy with other work.
+	const pairModes = ["same", "different", "together", "slow", "codex", "claude-code"];
+	// Never overlap these. Each pair needs the lock to itself.
 	it.each(pairModes)("serializes two readers with %s tasks", async (mode) => {
 		const fixture = savedEdit();
+		const slow = mode === "slow";
 		const overlap = mode === "same" || mode === "different" ? undefined : mode;
 		const other = mode === "different" ? fixture.siblingEdit() : undefined;
 		if (other) expect(other.expected.pin).not.toBe(fixture.expected.pin);
 		await reader.abandonLock(fixture.home, 12_000);
 		const initial = fixture.state().all.length;
-		const readers = await reader.readPair(fixture, other, overlap);
+		const readers = await reader.readPair(fixture, other, overlap, slow ? 600 : 0);
 		let readOnly = 0;
 		for (const [index, result] of readers.entries()) {
 			const reply = index === 1 && other ? other.expected : fixture.expected;
-			expect(result).toMatchObject({ authorityRequests: 3, hostedRequests: ["mirror"], reply });
+			expect(result).toMatchObject({ authorityRequests: 3, reply });
+			// The task count is optional and waits at most half a second for the lock.
+			if (!slow) expect(result.hostedRequests).toEqual(["mirror"]);
 			expect(result.elapsed).toBeLessThan(19_000);
-			if (mode !== "together")
+			if (mode !== "together" && !slow)
 				expect(result.reply.readOnly === true).toBe(
 					index === (mode === "claude-code" ? 0 : 1) && !other,
 				);
@@ -496,7 +501,7 @@ describe("interrupted native resume", () => {
 			} else expect(result.reply.handbackCommand).toContain(reply.pin);
 		}
 		expect(readOnly).toBe(other ? 0 : 1);
-		expect(fixture.state().all).toHaveLength(initial + 8);
+		if (!slow) expect(fixture.state().all).toHaveLength(initial + 8);
 		expect(fs.existsSync(fixture.lock)).toBe(false);
 	});
 
@@ -552,6 +557,30 @@ function windowFixture() {
 	};
 	return { pacing, clock, fetcher, request, probe };
 }
+
+it.each([
+	["waits for", 300, 5_000],
+	["stops at its deadline during", 1_000, 200],
+	["stops at a deadline between two tries of", 1_000, 203],
+])("%s another hook's hold on the request window", async (outcome, held, timeoutMs) => {
+	const { pacing, fetcher } = windowFixture();
+	const root = join(pacing.home, ".pharaoh", "project-memory-client");
+	const lock = join(root, "request-window.json.lock");
+	fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+	const owner = JSON.stringify({ pid: process.pid, createdAt: Date.now() });
+	fs.writeFileSync(join(lock, `owner-${randomUUID()}.json`), owner, { mode: 0o600 });
+	const released = delay(held).then(() => fs.rmSync(lock, { recursive: true }));
+	const options = { home: pacing.home, timeoutMs, fetcher, background: true };
+	const request = requestHandoffAuthority("fixture/project", credentialsFor(60_000), options);
+	try {
+		if (outcome === "waits for") await expect(request).resolves.toMatchObject({ canOpen: true });
+		// A late timer decides which refusal this is. Either way nothing may be sent.
+		else await expect(request).rejects.toThrow();
+		expect(fetcher).toHaveBeenCalledTimes(outcome === "waits for" ? 1 : 0);
+	} finally {
+		await released;
+	}
+});
 
 it("keeps prior sends on upgrade and protects the assigned launch through its edit receipt", async () => {
 	const { pacing, clock, fetcher, request } = windowFixture();
