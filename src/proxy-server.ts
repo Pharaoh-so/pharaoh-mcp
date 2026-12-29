@@ -777,8 +777,8 @@ export class ProxyServer {
 	private transportClosedResolve!: () => void;
 	private readonly deferHosted: boolean;
 	private readonly handoff: HandoffConnection;
-	/** The latest roots request for local scope; a newer one aborts it. */
-	private localRoots?: AbortController;
+	/** The latest roots request, shared by local scope and the feed; a newer one aborts it. */
+	private clientRoots?: AbortController;
 
 	constructor(
 		initialBackend: Backend,
@@ -815,7 +815,7 @@ export class ProxyServer {
 		// One handler per method: this replaces HandoffConnection's own and keeps its effect.
 		this.server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
 			this.handoff.rootsChanged();
-			this.followLocalRoots();
+			this.followRoots();
 		});
 		this.registerHandlers();
 		registerTraceResource(this.server, () => this.handoff.available());
@@ -836,8 +836,8 @@ export class ProxyServer {
 			this.downstream = downstream;
 			if (this.transport instanceof StdioServerTransport) {
 				this.localBlast?.connect?.(info?.name);
-				this.followLocalRoots();
 				this.connectFeed();
+				this.followRoots();
 			}
 			this.clientCapabilities = this.server.getClientCapabilities() ?? {};
 			const next = this.backend.withClientCapabilities?.(this.clientCapabilities) ?? this.backend;
@@ -869,24 +869,54 @@ export class ProxyServer {
 	}
 
 	/**
-	 * Ask the client which folders this session works in, without waiting: the answer binds local
-	 * scope only inside a later readiness, memory or local call (LocalBlastRuntime.settle). No
-	 * roots, a failed request or the 2 s timeout leave the start folder, as before.
+	 * Ask the client which folders this session works in, without waiting. The answer binds local
+	 * scope only inside a later readiness, memory or local call (LocalBlastRuntime.settle); there,
+	 * no roots, a failed request or the 2 s timeout leave the start folder.
 	 */
-	private followLocalRoots(): void {
-		const local = this.localBlast;
-		if (this.stopping || !local?.useRoots || !local.followsRoots?.()) return;
-		if (!this.server.getClientCapabilities()?.roots) return;
-		this.localRoots?.abort();
+	private followRoots(): void {
+		if (this.stopping || !(this.transport instanceof StdioServerTransport)) return;
+		const local = this.localBlast?.followsRoots?.() ? this.localBlast : undefined;
+		const feed = this.nativeFeed?.followsRoots === true;
+		if (!local?.useRoots && !feed) return;
+		const roots = this.requestClientRoots();
+		if (roots) local?.useRoots?.(roots);
+		if (feed) this.followFeedRoots(roots);
+	}
+
+	/** The roots' URIs, or nothing when the client can't list them; no request without support. */
+	private requestClientRoots(): Promise<string[] | undefined> | undefined {
+		if (!this.server.getClientCapabilities()?.roots) return undefined;
+		this.clientRoots?.abort();
 		const controller = new AbortController();
-		this.localRoots = controller;
-		local.useRoots(
-			this.server.listRoots(undefined, { signal: controller.signal, timeout: 2_000 }).then(
-				({ roots }) => roots.map(({ uri }) => uri),
-				// ALLOWED-CATCH: a client that can't list its roots keeps the start folder.
-				() => undefined,
-			),
+		this.clientRoots = controller;
+		return this.server.listRoots(undefined, { signal: controller.signal, timeout: 2_000 }).then(
+			({ roots }) => roots.map(({ uri }) => uri),
+			// ALLOWED-CATCH: each caller decides what a client that can't list its roots means.
+			() => undefined,
 		);
+	}
+
+	/**
+	 * Register the feed where the session's hooks look for it. Only a client without roots uses the
+	 * start folder: a wrong folder would send one session's notices to another, so an unanswered
+	 * request leaves no registration and the next heartbeat asks again.
+	 */
+	private followFeedRoots(answer: Promise<string[] | undefined> | undefined): void {
+		const feed = this.nativeFeed;
+		if (!feed) return;
+		if (!answer) {
+			feed.followCheckout("launch");
+			return;
+		}
+		feed.followCheckout(null);
+		const request = this.clientRoots;
+		void answer.then((uris) => {
+			// A newer request answers for this session now.
+			if (this.stopping || request !== this.clientRoots) return;
+			if (uris) feed.followCheckout(uris);
+			else feed.followCheckout(null, () => this.followFeedRoots(this.requestClientRoots()));
+			this.announceFeed();
+		});
 	}
 
 	/** The client's one verified checkout root, when it shares its roots (rootCheckoutDirectory). */
@@ -944,7 +974,8 @@ export class ProxyServer {
 				// ALLOWED-CATCH: absence of a verified checkout removes this optional local capability.
 			}
 			if (this.nativeFeed?.available()) tools.push(NATIVE_SHARE_TOOL);
-			else if (this.startup && this.nativeFeed) this.listedWithoutFeed = true;
+			else if (this.startup ? this.nativeFeed : this.nativeFeed?.followsRoots)
+				this.listedWithoutFeed = true;
 			tools.push(...(await this.handoff.tools(extra.signal)));
 			return {
 				tools: this.localBlast?.canCheckReadiness?.() ? [...tools, LOCAL_READINESS] : tools,
@@ -1205,7 +1236,12 @@ export class ProxyServer {
 			feed.connect(info);
 			this.feedConnected = true;
 		}
-		if (this.listedWithoutFeed && feed.available()) {
+		this.announceFeed();
+	}
+
+	/** Ask for a relist once the feed can serve a client whose tool list came first. */
+	private announceFeed(): void {
+		if (this.listedWithoutFeed && this.nativeFeed?.available()) {
 			this.listedWithoutFeed = false;
 			void this.server.sendToolListChanged().catch(() => {
 				// ALLOWED-CATCH: the client can close between activation and notification.
@@ -1358,7 +1394,7 @@ export class ProxyServer {
 		this.memoryRepair?.close();
 		this.catalogDiscovery.reset();
 		this.nativeFeed?.close();
-		this.localRoots?.abort();
+		this.clientRoots?.abort();
 		this.localBlast?.disconnect?.();
 	}
 

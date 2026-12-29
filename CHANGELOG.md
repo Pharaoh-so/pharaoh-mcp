@@ -29,31 +29,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.143] - 2026-12-28
 
 ### Changed
-- This release includes changes to CLI setup code.
-- A package input changed. No more specific release note was recorded for it.
+- If no repo is mapped yet when you sign in, the installer no longer says "0 mapped repos" or prints a GitHub link. You pick your repos in the browser.
 
 ## [0.3.142] - 2026-12-28
 
-### Changed
-- This release includes changes to CLI setup code.
-- A package input changed. No more specific release note was recorded for it.
+### Added
+- In apps that can show Pharaoh's cards, asking to set up Pharaoh now shows a card with your next step. Where the app allows it, the card updates by itself while your repo is being mapped.
+
+### Fixed
+- Two chats working on the same machine no longer lose a Handoff save, or have a resume refused, when one updates a shared Pharaoh file while the other is reading it.
+- A local query is no longer refused with "Verify Pharaoh scope again" when the computer's clock is corrected backwards by a few seconds just after it was approved.
 
 ## [0.3.141] - 2026-12-28
 
 ### Fixed
 - A tool call made just after a Pharaoh server update now waits for the reconnect and completes instead of failing with "Connection closed". A call that may already have run is never sent twice.
-- Two chats working on the same machine no longer lose a Handoff save, or have a resume refused, when one updates a shared Pharaoh file while the other is reading it.
-- A local query is no longer refused with "Verify Pharaoh scope again" when the computer's clock is corrected backwards by a few seconds just after it was approved.
 
 ## [0.3.140] - 2026-12-28
 
 ### Changed
-- A package input changed. No more specific release note was recorded for it.
+- Pharaoh now tells your agent when to use it: before writing new code, before changing code that something else may use, and when reviewing a diff.
 
 ## [0.3.139] - 2026-12-28
 
 ### Changed
-- A package input changed. No more specific release note was recorded for it.
+- The instructions Pharaoh gives your agent are shorter. Nothing else changed.
 
 ## [0.3.138] - 2026-12-19
 
@@ -62,23 +62,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.137] - 2026-12-19
 
-### Changed
-- This release includes changes to the code that manages Handoff tasks.
-- A package input changed. No more specific release note was recorded for it.
+### Fixed
+- Handoff now saves your first edit even after a long run of tool calls that changed nothing. Before, that edit could be lost.
+- Once Pharaoh's server says your plan no longer includes Memory, saved notes stop showing on your edits. Before, they could show for up to five more minutes.
 
 ## [0.3.136] - 2026-12-15
 
-### Changed
-- This release includes changes to CLI setup code.
-- This release includes changes to CLI sign-in code.
-- This release includes changes to the code that manages Handoff tasks.
-- A package input changed. No more specific release note was recorded for it.
+### Fixed
+- Memory now works in all the repos your plan covers when you have more than 200. Before, it could miss the ones past the first 200.
+- When two chats resume Handoff work at the same time, each can get its saved edits back, even if the chat that made them closed early.
+- Listing your Handoff tasks no longer tells you to update every app first. If your plan can't reopen saved work, the reply links to Setup.
+- On macOS and Linux, looking up direct callers in your saved files no longer fails after `pnpm install` fills a large `node_modules` folder that Git ignores.
 
 ## [0.3.135] - 2026-12-15
 
-### Changed
-- This release includes changes to CLI setup code.
-- A package input changed. No more specific release note was recorded for it.
+### Fixed
+- Running `npx @pharaoh-so/mcp@latest install` again now updates Memory in Claude Code even if the order of Pharaoh's settings there has changed. Before, Claude Code kept using the old version of Memory.
 
 ## [0.3.134] - 2026-12-15
 

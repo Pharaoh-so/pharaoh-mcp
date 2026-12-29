@@ -440,7 +440,34 @@ function parseRepoSettings(output: string): RepoSettings | undefined {
 		: { repoSlug, ignoreCase, objectFormat, worktreeConfig, bare: bare === true };
 }
 
-/** Codex stores an inert launch preference alongside the Git worktree. Git overrides stay unsupported. */
+/** Git's own boolean words; a key without a value stays unsupported. */
+const WORKTREE_BOOLEAN = /^(?:true|yes|on|1|false|no|off|0)$/i;
+/** A hooks path as Git writes it (each backslash doubled), or fully quoted. Never followed. */
+const WORKTREE_HOOKS_PATH =
+	/^(?:(?:[^\p{Cc}\ufffd;#"\\]|\\\\)+|"(?:[^\p{Cc}\ufffd"\\]|\\[\\"])+")$/u;
+
+/**
+ * The Claude desktop app pins these keys in each worktree it creates. None changes what this
+ * proxy reads: its Git calls run no hooks and set their own path-length and cache options.
+ * One [core] section with nothing else; any other section, key or syntax is unsupported.
+ */
+function inertCoreSettings(text: string): boolean {
+	const [header, ...lines] = text.replace(/\r?\n$/, "").split(/\r?\n/);
+	if (!/^\[core\]$/i.test(header)) return false;
+	const seen = new Set<string>();
+	return lines.every((line) => {
+		const setting = /^[\t ]*([a-z]+)[\t ]*=((?:\t|\P{Cc})*)$/iu.exec(line);
+		if (!setting) return false;
+		const key = setting[1].toLowerCase();
+		const value = setting[2].trim();
+		if (seen.has(key)) return false;
+		seen.add(key);
+		if (key === "hookspath") return WORKTREE_HOOKS_PATH.test(value);
+		return (key === "longpaths" || key === "untrackedcache") && WORKTREE_BOOLEAN.test(value);
+	});
+}
+
+/** Coding apps keep inert preferences beside the Git worktree. Other Git overrides stay unsupported. */
 function supportedWorktreeConfig(
 	settings: RepoSettings,
 	layout: GitLayout,
@@ -458,9 +485,11 @@ function supportedWorktreeConfig(
 	)?.get("config.worktree");
 	if (local?.status === 1) return true;
 	if (local?.status !== 0) return false;
-	const text = local.bytes.toString("utf8").trim();
+	const saved = local.bytes.toString("utf8");
+	const text = saved.trim();
 	return (
 		!text ||
+		inertCoreSettings(saved) ||
 		/^\[codex\][\t ]*\r?\n[\t ]*localEnvironmentConfigPath[\t ]*=[\t ]*[^\r\n\\;#]+$/i.test(text)
 	);
 }

@@ -1,6 +1,7 @@
 /** Maintenance uses real private state while controlled transport and hashes prove its boundaries. */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setNativeFeedEnabled, setNativeFeedPreviewEnabled } from "../runtime/feed-hooks.mjs";
@@ -9,6 +10,8 @@ import { feedRoot, writeFeedJSON } from "../runtime/feed-io.mjs";
 import { createFeedStore, type HostedFeedPublication } from "../runtime/feed-store.mjs";
 import { readCredentials, saveAuthorizedCredentials } from "../src/credentials.js";
 import type { VerifiedCheckout } from "../src/local/dispatch.js";
+import * as local from "../src/local/scope.js";
+import { captureLocalSnapshot } from "../src/local/snapshot.js";
 import type { LocalExportResult, LocalExportSymbol } from "../src/local/worker-host.js";
 import {
 	type FeedMaintenanceJob,
@@ -16,6 +19,7 @@ import {
 	runFeedMaintenance,
 } from "../src/native-feed-maintenance.js";
 
+import { handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
 import {
 	fixtureConnection,
 	fixtureProof,
@@ -1183,4 +1187,59 @@ it("skips the optional worker when its full budget would delay a verified base c
 	expect(sample.exportInventory).toHaveBeenCalledTimes(1);
 	expect(facts()?.events).toMatchObject([{ kind: "invalidation" }]);
 	expect(store.readObservations({ cohort })).toEqual([]);
+});
+
+/** Breaks when: accepting the desktop app's core.hooksPath lets a repository hook run on a read. */
+it("reads a checkout with an accepted hooksPath without running one of its hooks", async () => {
+	const root = checkout.root;
+	const git = (...args: string[]) =>
+		execFileSync("git", args, { cwd: root, env: { HOME: home, PATH: process.env.PATH } })
+			.toString()
+			.trim();
+	git("init", "-q", "-b", "main");
+	git("remote", "add", "origin", "https://github.com/owner/repo.git");
+	const [hooks, marker] = [join(home, "hooks"), join(home, "hook-ran")];
+	mkdirSync(hooks);
+	for (const name of ["post-index-change", "reference-transaction", "pre-commit", "post-checkout"])
+		writeFileSync(join(hooks, name), `#!/bin/sh\necho ${name} >> "${marker}"\n`, { mode: 0o755 });
+	git("config", "extensions.worktreeConfig", "true");
+	for (const [key, value] of [
+		["hooksPath", hooks],
+		["untrackedCache", "true"],
+		["longpaths", "true"],
+	])
+		git("config", "--worktree", `core.${key}`, value);
+	mkdirSync(join(root, "src"));
+	writeFileSync(join(root, "src", "shared.ts"), "export const shared = 1;\n");
+	git("add", ".");
+	git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "a");
+	// The hooks are live: Git's own writes ran them.
+	expect(readFileSync(marker, "utf8")).toContain("post-index-change");
+	const [head, blob] = [git("rev-parse", "HEAD"), git("rev-parse", "HEAD:src/shared.ts")];
+	rmSync(marker);
+
+	const { reader } = handoffFixtureAnalyzer().analyzer;
+	const evidence = local.resolveLocalCheckout(root, reader);
+	if (evidence.kind !== "checkout") throw new Error("Unverified desktop checkout");
+	const verified = evidence.checkout;
+	const deadline = performance.now() + 20_000;
+	const path = "src/shared.ts";
+	expect(local.listLocalCheckoutPaths(verified, reader, deadline)).toEqual([path]);
+	expect(local.listOneHopCheckoutPaths(verified, reader, deadline)?.paths).toEqual([path]);
+	expect(local.readHandoffGitHead(verified, reader, deadline)).toMatchObject({ head });
+	expect(local.readHandoffCommitTree(verified, reader, head, deadline)?.size).toBe(1);
+	expect(local.readHandoffBlobs(verified, reader, new Set([blob]), 100, deadline)?.size).toBe(1);
+	expect(local.readLocalHistory(verified, reader, path, deadline)).toMatchObject({ head });
+	const snapshot = await captureLocalSnapshot(verified, reader, new AbortController().signal);
+	expect([...snapshot.sources.keys()]).toEqual([path]);
+	// The feed reads HEAD in the checkout itself, under its real configuration.
+	authorize();
+	expect(observe(path, "worker-a", "read")).toBe(true);
+	await maintain({
+		provenance: undefined,
+		resolveCheckout: () => verified,
+		fetch: async () => response(),
+	});
+	expect(store.readProducerState({ cohort })).toMatchObject({ head, branch: "main" });
+	expect(existsSync(marker)).toBe(false);
 });

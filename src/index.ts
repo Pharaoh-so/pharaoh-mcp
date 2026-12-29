@@ -1005,6 +1005,8 @@ async function runProxy(
 					server,
 					serverArgv,
 					credentials: outcome?.ok ? outcome.creds : undefined,
+					// Handoff reads the checkout a Codex process started in; its registration stays there.
+					followsRoots: feedClient !== "codex",
 				})
 			: undefined;
 	if (!install) await setupSkills();
