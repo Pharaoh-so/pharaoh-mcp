@@ -519,6 +519,8 @@ const deferredBackends = new WeakSet<Backend>();
 // Native clients can abandon discovery after 30s and keep an empty tool picker.
 const CATALOG_DISCOVERY_MS = 5_000;
 const CATALOG_REFRESH_MS = 90_000;
+/** How long calls still running may take to answer once the client has closed our stdin. */
+const CLIENT_GONE_GRACE_MS = 60_000;
 
 /** Only a hosted operation starts SSE; its availability cannot block local dispatch. */
 function deferHostedBackend(backend: Backend): Backend {
@@ -1415,7 +1417,16 @@ export class ProxyServer {
 			if (this.backend.start) await this.backend.start();
 			if (this.stopping) return;
 			this.transport = provided ?? new StdioServerTransport();
-			if (!provided) this.nativeFeed?.start();
+			if (!provided) {
+				this.nativeFeed?.start();
+				// The SDK's stdio transport never reports a closed stdin, and the backend
+				// reconnects for as long as it runs: without this, a client that crashed
+				// would leave the proxy holding a place on the server for good. The timer
+				// never holds a proxy open that has nothing left to do.
+				process.stdin.once("end", () => {
+					setTimeout(() => void this.stop(), CLIENT_GONE_GRACE_MS).unref();
+				});
+			}
 			this.wireLocalDelivery(this.transport, provided ? undefined : process.stdout);
 			await this.server.connect(this.transport);
 			if (this.stopping) return;
