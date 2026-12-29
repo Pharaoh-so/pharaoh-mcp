@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Asking who calls a function in your saved files now lists the callers Pharaoh can prove, even when part of the repo can't be traced. Before, one unreadable file could empty the whole list. A list that may be missing callers says so.
 - A question about your saved files no longer fails when the first reply from Pharaoh is lost. It asks once more.
 - On Windows, `pharaoh-mcp design context` now works when you run it as administrator, if you signed in as a normal user. Answers about callers from your saved files still need your AI app to run as a normal user.
+- Pharaoh now keeps reconnecting until its server is back, however long your computer sleeps or the network is out. Before, it quit after about a minute, and the Claude desktop app left it off.
+- Pharaoh now shuts down a minute after the app that started it closes or crashes. Before, it could keep running in the background.
 
 ## [0.3.144] - 2026-12-29 (prepared)
 

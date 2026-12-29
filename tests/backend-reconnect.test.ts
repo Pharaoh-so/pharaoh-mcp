@@ -1,18 +1,19 @@
 /**
- * Regression tests for SseProxyBackend's reconnect retry budget — specifically
- * that the loop attempts exactly BACKOFF_MS.length reconnects before giving up.
+ * Regression tests for SseProxyBackend's reconnect loop: it never gives up on
+ * an outage (a sleeping laptop burned the old 5-attempt budget and the proxy
+ * exited for good), it counts every attempt once, and a waiting request is
+ * either served promptly or refused, never sent late.
  *
  * H3 (PR review of #884): the original loop had two `attempt++` sites (one in
  * the try block after waitForClose, one in the catch block after a failed
- * reconnectAfter). A single failed reconnect consumed TWO slots of the retry
- * budget, so only ~3 of 5 attempts actually fired and the 4s and 16s delays
- * were skipped entirely. This test pins the correct attempt count so a future
- * refactor can't regress back to the double-count.
+ * reconnectAfter). A single failed reconnect consumed TWO backoff steps, so
+ * the 4s and 16s delays were skipped entirely. The backoff schedule below pins
+ * the single count so a future refactor can't regress back to it.
  *
- * Test strategy: mock `waitForClose` and `reconnectAfter` on the instance so
- * the loop logic runs in isolation from the MCP SDK, EventSource, and real
- * timers. We care about the attempt counter, not the network plumbing — the
- * full-stack behavior is covered by backend.integration.test.ts + Session C's
+ * Test strategy: mock `waitForClose` and `connectOnce` (or `reconnectAfter`)
+ * on the instance so the loop logic runs in isolation from the MCP SDK and
+ * EventSource; the backoff schedule runs on fake timers. The full-stack
+ * behavior is covered by backend.integration.test.ts + Session C's
  * auth-flow-e2e suite.
  */
 
@@ -29,7 +30,7 @@ import {
 	LATEST_PROTOCOL_VERSION,
 } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BACKOFF_MS, SseProxyBackend } from "../src/backend.js";
+import { SseProxyBackend } from "../src/backend.js";
 import { TenantSuspendedError, TokenExpiredError } from "../src/proxy.js";
 
 function disconnectedBackend() {
@@ -45,7 +46,45 @@ function disconnectedBackend() {
 	return { backend, client, attach };
 }
 
-describe("SseProxyBackend reconnect retry budget", () => {
+/**
+ * A started backend whose stream has just dropped. Each `reconnects` entry is
+ * one reconnect's outcome (true: connected); past the list every one fails.
+ * The real backoff schedule and readiness checks run on fake timers.
+ */
+async function droppedBackend(reconnects: boolean[]) {
+	vi.useFakeTimers();
+	vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+	const { backend, client } = disconnectedBackend();
+	const internals = backend as unknown as { connectedClient: unknown; wakeWaiters(): void };
+	let drop = () => {};
+	vi.spyOn(
+		backend as unknown as { waitForClose(): Promise<void> },
+		"waitForClose",
+	).mockImplementation(() =>
+		internals.connectedClient
+			? new Promise<void>((resolve) => {
+					drop = () => {
+						internals.connectedClient = null;
+						resolve();
+					};
+				})
+			: Promise.resolve(),
+	);
+	const outcomes = [true, ...reconnects]; // start()'s own connect succeeds
+	const connect = vi
+		.spyOn(backend as unknown as { connectOnce(): Promise<void> }, "connectOnce")
+		.mockImplementation(async () => {
+			if (!outcomes.shift()) throw new Error("fetch failed");
+			Object.assign(backend, { client, connectedClient: client });
+			internals.wakeWaiters();
+		});
+	await backend.start();
+	connect.mockClear();
+	drop();
+	return { backend, client, connect, drop: () => drop() };
+}
+
+describe("SseProxyBackend reconnect loop", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		vi.useRealTimers();
@@ -167,57 +206,77 @@ describe("SseProxyBackend reconnect retry budget", () => {
 		expect(client.callTool).not.toHaveBeenCalled();
 	});
 
-	it("calls reconnectAfter exactly BACKOFF_MS.length times before giving up", async () => {
-		const { backend, client, attach } = disconnectedBackend();
-		vi.spyOn(
-			backend as unknown as { connectOnce(): Promise<void> },
-			"connectOnce",
-		).mockImplementation(async () => attach());
-
-		const reconnectSpy = vi
-			.spyOn(backend as unknown as { reconnectAfter(n: number): Promise<void> }, "reconnectAfter")
-			.mockRejectedValue(new Error("simulated reconnect failure"));
-		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-		await backend.start();
-		await Promise.all([
-			expect(backend.waitForExit()).rejects.toThrow(/simulated reconnect failure|maximum retries/),
-			expect(backend.listTools()).rejects.toThrow(/simulated reconnect failure|maximum retries/),
+	// The field failure: a laptop's sleep outlasted the old budget and the proxy
+	// exited for good. Breaks when a failed attempt is counted twice (H3), the
+	// delays stop repeating at 32s, the loop ends while the outage lasts, or a
+	// successful reconnect doesn't start the schedule over.
+	it("waits 2, 4, 8, 16, then 32s between attempts until the network is back", async () => {
+		const { backend, client, connect, drop } = await droppedBackend([
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			true,
 		]);
-		expect(client.listTools).not.toHaveBeenCalled();
-		expect(reconnectSpy).toHaveBeenCalledTimes(BACKOFF_MS.length);
-		// And the delays passed in are the full sequence — not skipping any.
-		const attempts = reconnectSpy.mock.calls.map((c) => c[0]);
-		expect(attempts).toEqual(Array.from({ length: BACKOFF_MS.length }, (_, i) => i + 1));
+		let ended = false;
+		void backend.waitForExit().then(() => {
+			ended = true;
+		});
+		for (const [i, step] of [2000, 4000, 8000, 16000, 32000, 32000, 32000].entries()) {
+			await vi.advanceTimersByTimeAsync(step - 1);
+			expect(connect).toHaveBeenCalledTimes(i);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(connect).toHaveBeenCalledTimes(i + 1);
+		}
+		expect(ended).toBe(false);
+		expect(await backend.callTool("get_codebase_map", {})).toEqual({ content: [] });
+		expect(client.callTool).toHaveBeenCalledTimes(1);
+		// The next outage starts the schedule over: 2s, then 4s.
+		drop();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(connect).toHaveBeenCalledTimes(8);
+		await vi.advanceTimersByTimeAsync(3999);
+		expect(connect).toHaveBeenCalledTimes(8);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(connect).toHaveBeenCalledTimes(9);
+		await backend.stop();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(ended).toBe(true);
 	});
 
-	it("resets the retry budget after a successful reconnect", async () => {
-		const backend = new SseProxyBackend("http://fake.local/sse", "fake-token");
+	// After a wake the 32s timer can still have most of its time left (its
+	// clock stops during sleep). Breaks when the first call after a wake has to
+	// wait it out, or when calls can cut a running step short.
+	it("reconnects at once for the first calls after a sleep, never before a step is due", async () => {
+		const { backend, client, connect } = await droppedBackend([false, false, false, false, true]);
+		await vi.advanceTimersByTimeAsync(30_000); // 2+4+8+16s failed; the fifth waits 32s
+		expect(connect).toHaveBeenCalledTimes(4);
+		const early = expect(backend.listTools()).rejects.toThrow("still recovering");
+		await vi.advanceTimersByTimeAsync(15_000);
+		await early;
+		expect(connect).toHaveBeenCalledTimes(4);
+		vi.setSystemTime(Date.now() + 3_600_000); // an hour asleep; no timer fired
+		const [a, b] = await Promise.all([backend.listTools(), backend.listTools()]);
+		expect([a, b]).toEqual([[], []]);
+		expect(connect).toHaveBeenCalledTimes(5);
+		expect(client.listTools).toHaveBeenCalledTimes(2);
+	});
 
-		vi.spyOn(
-			backend as unknown as { waitForClose(): Promise<void> },
-			"waitForClose",
-		).mockResolvedValue(undefined);
-		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-
-		// Script: fail once, succeed once (resets counter), fail all remaining
-		// BACKOFF_MS.length times before giving up.
-		let calls = 0;
-		const reconnectSpy = vi
-			.spyOn(backend as unknown as { reconnectAfter(n: number): Promise<void> }, "reconnectAfter")
-			.mockImplementation(async () => {
-				calls++;
-				if (calls === 2) return; // Second call succeeds → attempt = 0
-				throw new Error("simulated reconnect failure");
-			});
-
-		await expect(
-			(backend as unknown as { runReconnectLoop(): Promise<void> }).runReconnectLoop(),
-		).rejects.toThrow();
-
-		// Expected call sequence of attempt numbers:
-		//   1 (fail) → 2 (success, reset) → 1 (fail) → 2 (fail) → … → 5 (fail) → give up
-		const attempts = reconnectSpy.mock.calls.map((c) => c[0]);
-		expect(attempts).toEqual([1, 2, 1, 2, 3, 4, 5]);
+	// Breaks when a request whose limit ran out during a sleep is dispatched on
+	// the reconnect that follows the wake.
+	it("refuses a call that outwaited its limit across a sleep instead of sending it late", async () => {
+		const { backend, client } = await droppedBackend([true]);
+		const late = expect(backend.callTool("pharaoh_memory_capture", {})).rejects.toThrow(
+			"still recovering",
+		);
+		vi.setSystemTime(Date.now() + 3_600_000);
+		await vi.advanceTimersByTimeAsync(2000); // the 2s step ends; the reconnect succeeds
+		await late;
+		expect(client.callTool).not.toHaveBeenCalled();
+		expect(await backend.callTool("pharaoh_memory_capture", {})).toEqual({ content: [] });
+		expect(client.callTool).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not reconnect a superseded backend after stop closes its transport", async () => {
@@ -244,6 +303,7 @@ describe("SseProxyBackend reconnect retry budget", () => {
 		expect(reconnect).not.toHaveBeenCalled();
 	});
 
+	// No timer runs: stop() itself ends the wait, or this times out.
 	it("does not reconnect if stopped during backoff", async () => {
 		vi.useFakeTimers();
 		try {
@@ -254,9 +314,8 @@ describe("SseProxyBackend reconnect retry budget", () => {
 			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 			const pending = (
 				backend as unknown as { reconnectAfter(n: number): Promise<void> }
-			).reconnectAfter(1);
+			).reconnectAfter(5);
 			await backend.stop();
-			await vi.runAllTimersAsync();
 			await pending;
 			expect(connect).not.toHaveBeenCalled();
 		} finally {
