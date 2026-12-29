@@ -464,7 +464,7 @@
     {
       "name": "pharaoh_save_settings",
       "title": "Save Settings",
-      "description": "Saves a switch the user flips on Pharaoh's settings card.\n\nCALL THIS WHEN:\n• The user flips a switch or presses Continue on the card. The card calls it by itself, with a key that only it has\n\nRETURNS: Each switch and whether it's on.",
+      "description": "Saves a switch the user flips on Pharaoh's settings card. No other user can see whether Memory is on for them. Anyone with access to the account's repos can see whether PR Guard is on, and only an owner can flip it.\n\nCALL THIS WHEN:\n• The user flips a switch or presses Continue on the card. The card calls it by itself, with a key that only it has\n\nRETURNS: Each switch and whether it's on.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
