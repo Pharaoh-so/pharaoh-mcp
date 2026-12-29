@@ -40,26 +40,52 @@
     .meta { margin-left:auto; display:flex; gap:10px; white-space:nowrap; font-size:var(--type-caption); }
     #verdict[data-state="error"] { color:var(--red); } #verdict[data-state="warning"] { color:var(--amber); } #verdict[data-state="ok"] { color:var(--green); }
     #sha { color:var(--muted); font-family:var(--mono); }
-    /* Bars are text. Each cell is a tick-sized window onto a caption-size glyph, set apart from the next, so █ reads as a tick, not a rule.
-       Whole pixels: a window's edges round the same way, so every tick lands the same width on a 1x screen. */
-    .bar,.sw { --tick-width:5px; --tick-height:8px; }
-    .mini,.meter { --tick-width:4px; --tick-height:6px; }
-    .bar,.mini,.meter,.sw { font:var(--regular) var(--type-caption)/var(--tick-height) var(--mono); letter-spacing:0; font-variant-ligatures:none; -webkit-user-select:none; user-select:none; }
-    .bar,.mini,.meter { display:grid; grid-template-columns:repeat(var(--cols),var(--tick-width)); justify-content:space-between; min-width:0; }
-    .bar span,.mini span,.meter span,.sw { position:relative; width:var(--tick-width); height:var(--tick-height); overflow:hidden; }
-    .bar span,.mini span,.meter span { color:var(--s-muted); }
-    .bar span::after,.mini span::after,.meter span::after { content:attr(data-g); position:absolute; inset:0; color:var(--tone,var(--gold)); }
+    /* Every bar is the mesh the web pages draw. This is their rule (src/landing/mesh-bar.ts) line for line: a test fails when the two differ. */
+    @property --done { syntax: "<number>"; inherits: false; initial-value: 0; }
+    .mesh {
+      --dot: conic-gradient(at 2px 3px, #0000 75%, #000 0);
+      --dots: var(--dot) 0 0/6px 8px, var(--dot) 3px 4px/6px 8px;
+      --lit: calc(var(--done) * 100%);
+      --tail: 20%;
+      --wide: 100%;
+      --mesh-done: currentColor;
+      --mesh-rest: #6b6862;
+      height: 19px;
+      background: linear-gradient(90deg, var(--mesh-done) var(--lit), var(--mesh-rest) 0) 0 0/var(--wide) 100% no-repeat;
+      -webkit-mask: var(--dots);
+      mask: var(--dots);
+      forced-color-adjust: none;
+    }
+    .mesh.low { height: 11px; }
+    @media (prefers-reduced-motion: no-preference) {
+      .mesh[data-waiting] {
+        background-image: linear-gradient(90deg, var(--mesh-rest) max(0px, var(--lit) - var(--tail)), var(--mesh-done) 0 min(100%, var(--lit)), var(--mesh-rest) 0);
+        animation: mesh-walk 1.5s linear infinite;
+      }
+      @keyframes mesh-walk { to { --done: 1.2; } }
+    }
+    @media (forced-colors: active) { .mesh { --mesh-done: CanvasText; } }
+    @supports (width: round(down, 1px, 1px)) {
+      .mesh {
+        --lit: calc(max(round(down, var(--done) * (100% + 4px) + .5px, 6px), min(var(--done) * 1e6px, 6px), .5px) - .5px);
+        --tail: round(down, 20%, 6px);
+        --wide: calc(round(down, 100% - 2px, 6px) + 2px);
+      }
+    }
+    .mesh { --mesh-rest:var(--s-muted); color:var(--gold); }
+    /* Slices stand side by side without a gap. Gray is what hasn't arrived yet. */
+    .cut { background-image:linear-gradient(90deg,var(--slices),var(--mesh-rest) 0); }
     .bar { margin:8px 0 0; }
-    .s0 { --tone:var(--s0); } .s1 { --tone:var(--s1); } .s2 { --tone:var(--s2); } .s3 { --tone:var(--s3); } .s4 { --tone:var(--s4); }
-    .muted { --tone:var(--muted); } .warning { --tone:var(--s-warning); } .error { --tone:var(--s-error); }
     .legend { display:flex; flex-wrap:wrap; gap:2px 14px; margin:6px 0 0; color:var(--muted); font-size:var(--type-caption); min-width:0; }
     .legend:empty { display:none; }
     #trace[data-reveal] .legend { opacity:0; }
     .legend b { color:var(--text); font:var(--strong) var(--type-caption) var(--mono); margin-left:4px; }
-    .sw { display:inline-block; color:var(--tone); margin-right:5px; }
+    .sw { display:inline-block; width:9px; margin-right:4px; }
     .foot { display:flex; justify-content:flex-end; gap:14px; margin-top:6px; }
     .action { display:flex; align-items:center; gap:4px; border:0; background:none; padding:2px 0; color:var(--gold); font:var(--regular) var(--type-caption) var(--sans); cursor:pointer; white-space:nowrap; }
     .action:hover { color:var(--ink); }
+    /* Taller than the text beside it, so it leaves the button's height alone. */
+    .action svg { flex:none; margin:-2px 0; }
     .action:focus-visible,summary:focus-visible { outline:2px solid var(--focus); outline-offset:2px; border-radius:var(--radius-small); }
     /* Setup is one headline, one bar and one button. Each keeps its room while empty, so the card keeps one height. */
     .setup { display:flex; align-items:center; gap:8px; margin-top:10px; min-height:33px; }
@@ -105,7 +131,7 @@
     .tree .label .caveat { color:var(--amber); font-family:var(--sans); margin:0 0 0 8px; }
     .badge { color:var(--muted); font-family:var(--mono); text-align:right; white-space:nowrap; }
     .badge[data-state="ok"] { color:var(--green); } .badge[data-state="warning"],.badge[data-state="pending"] { color:var(--amber); } .badge[data-state="error"] { color:var(--red); }
-    .meter { margin-top:4px; max-width:190px; }
+    .meter { display:block; margin-top:4px; max-width:190px; }
     .notes,.provenance { color:var(--muted); font-size:var(--type-caption); margin:6px 0 2px; }
     .notes p { margin:2px 0; overflow-wrap:anywhere; white-space:pre-wrap; }
     #fallback { font:var(--regular) var(--type-caption)/1.5 var(--mono); color:var(--text); margin:6px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext; }
@@ -115,7 +141,7 @@
     #trace[data-activity] > #foot { margin:0 12px 6px; }
     #trace[data-activity] > #drawer { margin:0 12px; }
     #trace[data-activity][data-details] > .head { display:flex; margin:8px 12px 0; }
-    #trace[data-activity][data-details] > #bar:not([hidden]) { display:grid; margin-inline:12px; }
+    #trace[data-activity][data-details] > #bar:not([hidden]) { display:block; margin-inline:12px; }
     #trace[data-activity][data-details] > #legend:not([hidden]):not(:empty) { display:flex; margin-inline:12px; }
     #trace[data-activity][data-details] > #caveat:not([hidden]),#trace[data-activity][data-details] > #rows:not([hidden]) { display:block; margin-inline:12px; }
     #activity { overflow:hidden; padding:0 4px 10px; }
@@ -172,14 +198,12 @@
     :root:not([data-display="fullscreen"]) { scrollbar-width:none; }
     /* Motion only for people who have not asked to reduce it. */
     @media(prefers-reduced-motion:no-preference) {
-      #trace:not([data-settled]) .bar span::after,#trace:not([data-settled]) .mini span::after { animation:tick 1ms calc(var(--i) * .7s / var(--cols)) backwards; }
-      @keyframes tick { from { opacity:0; } }
+      #trace:not([data-settled]) :is(.bar:not([data-waiting]),.mini) { animation:fill .7s linear; }
+      @keyframes fill { from { --done:0; } }
       .legend { transition:opacity .4s ease .2s; }
       .chev { transition:transform .3s ease; }
       .drawer { transition:grid-template-rows .3s ease; }
       .tree summary .label::before { transition:transform .2s ease; }
-      #trace[data-state="pending"] .bar span::after,#trace[data-state="waiting"] .bar span::after { content:"█"; color:var(--gold); opacity:0; animation:walk 1.5s linear calc(var(--i) * 1.5s / var(--cols)) infinite; }
-      @keyframes walk { from { opacity:1; } 16%,to { opacity:0; } }
     }
     [hidden] { display:none; }
   </style>
@@ -207,13 +231,13 @@
       <p class="headline"><span id="kind"></span><span id="target"></span><span id="title">Pharaoh</span><span id="summary" role="status" aria-live="polite">Waiting for the tool</span></p>
       <span class="meta"><span id="verdict" hidden></span><span id="sha" hidden></span></span>
     </div>
-    <div id="bar" class="bar" aria-hidden="true"></div>
+    <div id="bar" class="bar mesh" aria-hidden="true"></div>
     <p id="legend" class="legend"></p>
     <p id="caveat" class="caveat" hidden></p>
     <ul id="rows" class="rows" hidden></ul>
     <div id="setup" class="setup" hidden>
       <input id="setup-address" type="text" aria-label="Page to open" readonly hidden>
-      <button id="setup-action" class="action" type="button"></button>
+      <button id="setup-action" class="action" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/><path d="M11 13l9-9"/><path d="M15 4h5v5"/></svg></button>
       <p id="setup-status" role="status"></p>
     </div>
     <div id="foot" class="foot" hidden>
@@ -247,13 +271,10 @@
       const LIMITS = { bytes:65536, nodes:120, depth:6, label:512, detail:2048, badge:128, summary:1024, notes:16, note:1024, repo:256, segments:8, valueText:256, valueScope:1024, valueUrl:2048 };
       const MAX_TEXT = 32768;
       const MAX_ROWS = 5;
-      // Px from one tick to the next, its width plus the gap: a wider card gets more ticks, not fatter ones.
-      const TICK_PITCH = {bar:7,mini:6};
-      const TICK_GAP = 2;
-      // Lays bars out while the frame has no width yet; the first resize refits them.
+      // Px from one column of the mesh to the next: a wider card gets more columns, not fatter ones.
+      const COLUMN = 6;
+      // Lays slices out while the frame has no width yet; the first resize refits them.
       const FALLBACK_WIDTH = 340;
-      const METER_CELLS = 32;
-      const BLOCKS = ["","▏","▎","▍","▌","▋","▊","▉","█"];
       const TONES = ["warning","error","muted"];
       const STATES = ["ok","pending","warning","error"];
       const ACTIVITY_TOOLS = ["get_codebase_map","get_module_context","search_functions","get_blast_radius","get_unused_code","pharaoh_recon"];
@@ -279,6 +300,9 @@
       const activityValueMethod = document.getElementById("activity-value-method");
       const activityValueStatus = document.getElementById("activity-value-status");
       const fields = Object.fromEntries(["kind","target","title","summary","verdict","sha","bar","caveat","rows","foot","legend","toggle","toggle-label","expand","drawer","tree","fallback","notes","provenance","setup","setup-address","setup-action","setup-status"].map(id => [id,document.getElementById(id)]));
+      // The web pages' icon (src/web/step-page.ts). Every button that opens a page outside the chat has it, and no other.
+      const externalIcon = fields["setup-action"].firstElementChild;
+      activityValueMethod.append(externalIcon.cloneNode(true));
       const compact = new Intl.NumberFormat("en",{notation:"compact",maximumFractionDigits:1});
       const initId = "pharaoh-trace-initialize";
       const displayId = "pharaoh-trace-display-";
@@ -652,7 +676,7 @@
         delete activityVerdict.dataset.state;
         clearActivityValue();
         setOpen(displayMode === "fullscreen");
-        for (const field of ["bar","rows","legend","tree","notes"]) fields[field].replaceChildren();
+        for (const field of ["rows","legend","tree","notes"]) fields[field].replaceChildren();
         for (const field of ["verdict","sha","caveat","provenance","fallback"]) display(field,"");
         delete fields.verdict.dataset.state;
         fields.sha.title = "";
@@ -757,7 +781,7 @@
           return view.nodes.every(node => visit(node,1));
         } catch { return false; }
       }
-      // Largest remainder: cells sum to exactly cols, and every slice keeps at least one.
+      // Largest remainder: the columns sum to exactly cols, and every slice keeps at least one.
       function allocate(values,cols) {
         const total = values.reduce((sum,value) => sum + value,0);
         const exact = values.map(value => value / total * cols);
@@ -768,43 +792,37 @@
         for (let over = -spare; over > 0; over--) cells[cells.indexOf(Math.max(...cells))]--;
         return cells;
       }
-      // Every cell is a ░ with its real glyph laid over it, so a bar fills in over its own track.
-      function cell(target,tone,glyph) {
-        const node = element("span",tone,"░");
-        if (glyph) node.dataset.g = glyph;
-        node.style.setProperty("--i",target.childElementCount);
-        target.append(node);
-      }
-      const blockFor = item => item.tone === "muted" ? "░" : "█";
-      const colsFor = ({target,shown},width) => Math.max(shown.length * 2 - 1,Math.floor(((width || FALLBACK_WIDTH) + TICK_GAP) / TICK_PITCH[target.className]));
-      // One empty cell separates slices: ticks have no edge of their own to tell two golds apart.
-      function drawBar(bar,width) {
-        const {target,shown} = bar;
-        bar.cols = colsFor(bar,width);
-        const counts = allocate(shown.map(item => item.value),bar.cols - shown.length + 1);
-        target.style.setProperty("--cols",bar.cols);
-        target.replaceChildren();
+      // A slice's color is its tone's, or the next of the five.
+      function colorsOf(items) {
         let shade = 0;
-        shown.forEach((item,position) => {
-          if (position) target.append(element("span"));
-          const tone = item.tone || `s${Math.min(shade++,4)}`;
-          for (let count = counts[position]; count > 0; count--) cell(target,tone,blockFor(item));
+        return items.map(({tone}) => tone === "muted" ? "var(--muted)" : tone ? `var(--s-${tone})` : `var(--s${Math.min(shade++,4)})`);
+      }
+      // Slices take whole columns and change color in the gap between two. The last one also takes the dots that close the mesh.
+      function drawSlices({target,shown},width) {
+        const counts = allocate(shown.map(item => item.value),Math.max(shown.length,Math.floor(((width || FALLBACK_WIDTH) - 2) / COLUMN)));
+        counts[counts.length - 1]++;
+        let end = -.5;
+        const stops = colorsOf(shown).map((color,index) => {
+          end += counts[index] * COLUMN;
+          return color + " 0 min(" + end + "px,var(--lit))";
         });
-        const filled = Math.round(bar.done * bar.cols);
-        while (target.childElementCount < bar.cols) cell(target,"",target.childElementCount < filled ? "█" : "");
+        target.style.setProperty("--slices",stops.join());
       }
-      function addBar(target,items,done = 0) {
-        const bar = {target,done,shown:items.filter(item => item.value > 0)};
+      // A bar shows its slices or the share that's done. With neither it waits, and moves.
+      function addBar(target,items,done) {
+        const bar = {target,shown:items.filter(item => item.value > 0)};
+        const sliced = bar.shown.length > 0;
+        target.classList.toggle("cut",sliced);
+        target.toggleAttribute("data-waiting",!sliced && done === undefined);
+        target.style.setProperty("--done",sliced ? 1 : done || 0);
+        if (!sliced) return;
         bars.push(bar);
-        drawBar(bar,head.clientWidth);
+        drawSlices(bar,head.clientWidth);
       }
-      // A new column count redraws a bar, without the arrival motion. Smaller changes are the cell spacing's to absorb, so running motion is left alone.
+      // Only slices are laid out here. The style fits everything else to a new width by itself.
       function refit() {
         const width = head.clientWidth;
-        const stale = bars.filter(bar => colsFor(bar,width) !== bar.cols);
-        if (!stale.length) return;
-        root.dataset.settled = "";
-        for (const bar of stale) drawBar(bar,width);
+        for (const bar of bars) drawSlices(bar,width);
       }
       // The empty bar shown until a result arrives.
       function showTrack() {
@@ -816,14 +834,15 @@
         requestAnimationFrame(() => requestAnimationFrame(() => { delete root.dataset.reveal; }));
       }
       function legend(items) {
-        let shade = 0;
-        for (const item of items.filter(item => item.value > 0)) {
+        const shown = items.filter(item => item.value > 0);
+        colorsOf(shown).forEach((color,index) => {
           const entry = element("span");
-          const swatch = element("span",`sw ${item.tone || `s${Math.min(shade++,4)}`}`,blockFor(item));
+          const swatch = element("span","sw mesh low cut");
+          swatch.style.setProperty("--slices",`${color} 0 100%`);
           swatch.setAttribute("aria-hidden","true");
-          entry.append(swatch,item.label,element("b","",compact.format(item.value)));
+          entry.append(swatch,shown[index].label,element("b","",compact.format(shown[index].value)));
           fields.legend.append(entry);
-        }
+        });
       }
       function verdict(target,value) {
         if (!value) return;
@@ -849,9 +868,9 @@
         item.append(end);
         if (node.glance?.caveat) item.append(element("span","detail caveat",node.glance.caveat));
         if (node.glance?.segments?.length) {
-          const mini = element("span","mini");
+          const mini = element("span","mini mesh low");
           mini.setAttribute("aria-hidden","true");
-          addBar(mini,node.glance.segments);
+          addBar(mini,node.glance.segments,0);
           item.append(mini);
         }
         return item;
@@ -863,13 +882,10 @@
         const label = element("span","label",node.label);
         if (node.detail) label.append(element("span","detail",node.detail));
         if (node.meter) {
-          const meter = element("span","meter");
+          const meter = element("span","meter mesh low");
           meter.title = `${node.meter.value} / ${node.meter.total}`;
           meter.setAttribute("aria-hidden","true");
-          meter.style.setProperty("--cols",METER_CELLS);
-          // Eighths of a cell, and never none: a tiny value still shows. The window clips the top three to look full.
-          const eighths = Math.max(1,Math.round(node.meter.value / node.meter.total * METER_CELLS * 8));
-          for (let index = 0; index < METER_CELLS; index++) cell(meter,"",BLOCKS[Math.min(8,Math.max(0,eighths - index * 8))]);
+          meter.style.setProperty("--done",node.meter.value / node.meter.total);
           label.append(meter);
         }
         if (node.glance?.caveat) label.append(element("span","caveat",node.glance.caveat));
@@ -898,10 +914,10 @@
         setupButton("Check again",null);
         headline("Checking…","");
       }
-      // The card's one button, and what its next click does.
-      function setupButton(label,click) {
+      // The card's one button, and what its next click does: open a page, or something in the chat.
+      function setupButton(label,click,opensPage = false) {
         fields["setup-action"].hidden = false;
-        fields["setup-action"].textContent = label;
+        fields["setup-action"].replaceChildren(label,...(opensPage ? [externalIcon] : []));
         fields["setup-action"].toggleAttribute("aria-disabled",!click);
         fields["setup-status"].textContent = "";
         setupClick = click;
@@ -930,9 +946,9 @@
           // No word from the chat: the address shows, and a late answer still counts.
           openTimer = setTimeout(() => { setupOpened?.(true); size(); },OPEN_MS);
           send({id:setupLinkId,method:"ui/open-link",params:{url:link.url}});
-        });
+        },true);
         fields.bar.hidden = false;
-        addBar(fields.bar,[],progress ? progress.done / progress.total : question ? 1 : 0);
+        addBar(fields.bar,[],progress ? progress.done / progress.total : question ? 1 : setup.building ? undefined : 0);
       }
       // While a map builds and the card is on screen, it asks its own setup tool how far the map is.
       // It calls no other tool, and no look counts as the person's own setup check.
@@ -1208,6 +1224,7 @@
             cancelAnimationFrame(resizeFrame);
             observer?.disconnect();
             root.dataset.state = "ready";
+            fields.bar.removeAttribute("data-waiting");
             showActivity("cancelled");
             window.removeEventListener("message",receive);
           } else send({id:message.id,error:{code:-32601,message:"Unsupported request"}});
