@@ -67,6 +67,11 @@ interface Fixture {
 const profiles = [
 	{ client: "codex" as Client, file: "codex-0.166.0.json" },
 	{ client: "codex" as Client, file: "codex-0.174.0.json" },
+	{ client: "codex" as Client, file: "codex-0.175.0.json" },
+	{ client: "codex" as Client, file: "codex-0.176.0.json" },
+	{ client: "codex" as Client, file: "codex-0.176.1.json" },
+	{ client: "codex" as Client, file: "codex-0.177.0.json" },
+	{ client: "codex" as Client, file: "codex-0.177.1.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.328.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.327.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.330.json" },
@@ -75,6 +80,11 @@ const profiles = [
 	{ client: "claude-code" as Client, file: "claude-code-2.1.335.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.336.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.337.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.339.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.340.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.341.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.345.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.346.json" },
 ];
 const homes: string[] = [];
 
@@ -541,6 +551,11 @@ describe("observed native payload contracts", () => {
 		expect(TESTED_FEED_PROFILES.map(({ name, version }) => `${name}@${version}`)).toEqual([
 			"codex-mcp-client@0.166.0",
 			"codex-mcp-client@0.174.0",
+			"codex-mcp-client@0.175.0",
+			"codex-mcp-client@0.176.0",
+			"codex-mcp-client@0.176.1",
+			"codex-mcp-client@0.177.0",
+			"codex-mcp-client@0.177.1",
 			"claude-code@2.1.327",
 			"claude-code@2.1.328",
 			"claude-code@2.1.330",
@@ -549,6 +564,11 @@ describe("observed native payload contracts", () => {
 			"claude-code@2.1.335",
 			"claude-code@2.1.336",
 			"claude-code@2.1.337",
+			"claude-code@2.1.339",
+			"claude-code@2.1.340",
+			"claude-code@2.1.341",
+			"claude-code@2.1.345",
+			"claude-code@2.1.346",
 		]);
 		expect(profiles.map(({ file }) => file).sort()).toEqual(
 			TESTED_FEED_PROFILES.map(({ client, version }) =>
