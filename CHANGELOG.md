@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - The progress bar in Pharaoh's card is now a mesh without gaps. Its color alone shows how far along it is.
 - A button in Pharaoh's card that opens a page outside Claude now has an external link icon on its right.
+- The first question that Pharaoh's setup card suggests is now 35 words, down from 126.
 
 ### Fixed
 - When you switch Memory off in settings, the package stops asking your agent for notes and stops showing old ones. Switch it back on and both return by themselves.
