@@ -48,7 +48,7 @@ const directTarget = {
 	module: "src",
 };
 
-it("formats complete invocation evidence and withholds incomplete caller rows", () => {
+it("formats complete rows, and labels partial and unestablished ones", () => {
 	const caller = {
 		...directTarget,
 		uid: "example/work:src/saved.ts:caller",
@@ -70,16 +70,28 @@ it("formats complete invocation evidence and withholds incomplete caller rows", 
 		target: { file: "src/saved.ts", name: "target" },
 		callers: [{ name: "caller", file: "src/saved.ts", line: 2, callLines: [3, 5] }],
 	});
-	const incomplete = formatOneHopCallers(
-		{ ...result, status: "incomplete", coverage: "incomplete" },
-		snapshot("code"),
-	);
-	expect(incomplete.structuredContent).toMatchObject({
-		status: "incomplete",
-		coverage: "incomplete",
-		callers: [],
-	});
-	expect(JSON.stringify(incomplete.content)).not.toContain('"name":"caller"');
+	const incomplete = { ...result, status: "incomplete", coverage: "incomplete" } as const;
+	for (const [callers, note, target] of [
+		[
+			[caller],
+			"Partial: some files couldn't be traced, so other callers may exist.",
+			{ file: "src/saved.ts", name: "target" },
+		],
+		[[], "Could not establish callers. This does not mean there are none.", undefined],
+	] as const) {
+		const { structuredContent, content } = formatOneHopCallers(
+			{ ...incomplete, callers: [...callers] },
+			snapshot("code"),
+		);
+		expect(structuredContent).toMatchObject({
+			status: "incomplete",
+			coverage: "incomplete",
+			note,
+			callers: callers.map(({ name, file, line, callLines }) => ({ name, file, line, callLines })),
+		});
+		expect(structuredContent?.target).toEqual(target);
+		expect(JSON.stringify(content)).toContain(note);
+	}
 });
 
 type Route = Parameters<NonNullable<ReturnType<typeof createLocalBlastRuntime>>["answer"]>[0];
@@ -130,17 +142,18 @@ describe("saved-worktree delivery freshness", () => {
 	it.each([
 		"answered",
 		"empty",
-	] as const)("withdraws an %s result if the recapture can no longer prove coverage", async (status) => {
+	] as const)("reruns an %s result as partial when the recapture loses a file", async (status) => {
 		let current = snapshot("same captured bytes");
 		vi.mocked(captureLocalSnapshot).mockImplementation(async () => current);
-		vi.mocked(runLocalAnalyzer).mockResolvedValue({
-			status,
-			coverage: "complete",
+		const callers =
+			status === "answered" ? [{ ...directTarget, depth: 1, line: 1, callLines: [1] }] : [];
+		vi.mocked(runLocalAnalyzer).mockImplementation(async (_analyzer, { incomplete }) => ({
+			status: incomplete ? "incomplete" : status,
+			coverage: incomplete ? "incomplete" : "complete",
 			depth: 1,
 			targets: [directTarget],
-			callers:
-				status === "answered" ? [{ ...directTarget, depth: 1, line: 1, callLines: [1] }] : [],
-		});
+			callers,
+		}));
 		const { result, onDelivery, permit, confirm, commit, abort } = await answer(
 			oneHop,
 			async () => {
@@ -150,12 +163,19 @@ describe("saved-worktree delivery freshness", () => {
 		expect(result.structuredContent).toMatchObject({
 			coverage: "incomplete",
 			status: "incomplete",
-			callers: [],
+			callers: callers.map(({ name }) => ({ name })),
 		});
-		expect(confirm).toHaveBeenCalledTimes(1);
-		expect(commit).not.toHaveBeenCalled();
-		expect(onDelivery).not.toHaveBeenCalled();
-		expect(abort).toHaveBeenCalledWith(permit, "error", expect.any(AbortSignal));
+		expect(confirm).toHaveBeenCalledTimes(callers.length + 1);
+		// No proven caller is never recorded as proof that there are none.
+		if (callers.length === 0) {
+			expect(onDelivery).not.toHaveBeenCalled();
+			expect(abort).toHaveBeenCalledWith(permit, "error", expect.any(AbortSignal));
+		} else {
+			await onDelivery.mock.calls[0][0](true);
+			expect(commit).toHaveBeenCalledWith(permit, "answered", expect.any(AbortSignal));
+			expect(abort).not.toHaveBeenCalled();
+		}
+		expect(commit).toHaveBeenCalledTimes(callers.length);
 	});
 
 	it.each([1, 2])("handles %i saves while authorization is in flight", async (changes) => {

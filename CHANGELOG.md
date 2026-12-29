@@ -15,7 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Handoff keeps saving your edits for 30 minutes after your message, up from 5. It also keeps saving after the chat is compacted, or after Claude Code moves to another folder in the same checkout. Before, those edits were lost without a word.
 - Handoff now asks again once when GitHub or Pharaoh is briefly unavailable during an automatic save. Before, that one refusal lost the save without a word.
 - Memory now notices when your tests pass in many more commands, such as ones with pipes or several lines, and asks your agent to save a short note. Before, it missed most of them.
+- Memory no longer counts a check as passed when the passing result came from an earlier command in the same chain. It also stopped saving commands that contain a full path on your computer.
 - In worktrees made by the Claude desktop app, answers from your saved files, design cues and notices between agents now work.
+- Asking who calls a function in your saved files now lists the callers Pharaoh can prove, even when part of the repo can't be traced. Before, one unreadable file could empty the whole list. A list that may be missing callers says so.
+- A question about your saved files no longer fails when the first reply from Pharaoh is lost. It asks once more.
+- On Windows, `pharaoh-mcp design context` now works when you run it as administrator, if you signed in as a normal user. Answers about callers from your saved files still need your AI app to run as a normal user.
 
 ## [0.3.144] - 2026-12-29 (prepared)
 

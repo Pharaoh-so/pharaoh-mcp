@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
-import { execFileSync, fork, spawnSync } from "node:child_process";
+import { execFile, execFileSync, fork, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs, {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
 	rmdirSync,
+	rmSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -18,6 +20,8 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { MessageChannel, parentPort, receiveMessageOnPort, Worker } from "node:worker_threads";
 import { memoryClientRoot } from "../../project-memory/client-settings.mjs";
 import { handoffDraftCipher, openHandoff } from "../../project-memory/handoff-store.mjs";
 import { conversationMemoryBinding, withLocalStateLock } from "../../project-memory/local.mjs";
@@ -35,7 +39,7 @@ import {
 	runQuotaCommand,
 } from "../../runtime/local-worktree-hook.mjs";
 
-async function runHookEvent() {
+export default async function runHookEvent(event) {
 	const { worktreeHookAnalysis } = process.argv[2]
 		? await import(pathToFileURL(process.argv[2]).href)
 		: await import("../../src/local-host.ts");
@@ -57,7 +61,7 @@ async function runHookEvent() {
 		proxyRoot,
 		repoAccessEpoch = 1,
 		later,
-	} = JSON.parse(readFileSync(0, "utf8"));
+	} = event;
 	// Run this hook as if that much time had passed since the ones before it.
 	if (later) {
 		const now = Date.now;
@@ -319,12 +323,15 @@ async function runHookEvent() {
 			const recovery = options.recovery;
 			if (barrier && recovery?.arm) {
 				const { arm, refresh } = recovery;
+				let changed;
 				recovery.arm = () => {
 					const armed = arm();
-					if (armed && barrier === "waiting") process.send(barrier);
+					if (armed && barrier === "waiting") changed = pauseReader();
 					return armed;
 				};
 				recovery.refresh = async () => {
+					// What the test changes during the wait is in place by its end, however slow the machine.
+					await changed;
 					const clear = await refresh();
 					if (clear && barrier === "before-debit") await pauseReader();
 					return clear;
@@ -439,6 +446,171 @@ async function runHookEvent() {
 	);
 }
 
+let relay;
+function askRelay(args, input, options) {
+	relay ??= new Worker(new URL(import.meta.url), { argv: ["--relay-events"], execArgv: [] });
+	relay.unref();
+	const { port1, port2 } = new MessageChannel();
+	const answered = new Int32Array(new SharedArrayBuffer(4));
+	const env = { ...(options.env ?? process.env) };
+	const event = { maxBuffer: 2 ** 20, ...options, args, input, env };
+	relay.postMessage({ event, answered, port: port2 }, [port2]);
+	return { answered, port: port1 };
+}
+
+function readAnswer(port, { output, error } = { error: "The event relay gave no answer" }) {
+	port.close();
+	if (error) throw new Error(error);
+	return JSON.parse(output);
+}
+
+/** Run a hook script on a warm process, or a fresh one, and block until its answer. */
+export function runEvent(args, input, options) {
+	const { answered, port } = askRelay(args, input, options);
+	Atomics.wait(answered, 0, 0, options.timeout + 5_000);
+	return readAnswer(port, receiveMessageOnPort(port)?.message);
+}
+
+/** Run it in a fresh process without blocking, so tests that wait on a slow service can overlap. */
+export async function runEventLater(args, input, options) {
+	const { port } = askRelay(args, input, { ...options, fresh: true });
+	const [answer] = await once(port, "message");
+	return readAnswer(port, answer);
+}
+
+/**
+ * Tests can block or overlap, so a thread of its own owns the processes and enforces each limit.
+ * Three warm processes take turns: what an event leaves in memory can't reach the next two.
+ */
+function relayEvents() {
+	const hosts = [];
+	let turn = 0;
+	function startHost() {
+		const stdio = ["ignore", "pipe", "pipe", "ipc"];
+		const child = fork(fileURLToPath(import.meta.url), ["--host-events"], { execArgv: [], stdio });
+		const host = { child, stdout: "", stderr: "", changed() {} };
+		for (const name of ["stdout", "stderr"])
+			child[name].setEncoding("utf8").on("data", (text) => {
+				host[name] += text;
+				host.changed();
+			});
+		child.once("close", (code, signal) => {
+			host.ended = `The hook process ended early (${host.stopped ?? signal ?? code})`;
+			host.changed();
+		});
+		return host;
+	}
+	async function askHost({ timeout, maxBuffer, ...event }) {
+		const slot = turn++ % 3;
+		hosts[slot] ??= startHost();
+		const host = hosts[slot];
+		const stop = (reason) => {
+			host.stopped = reason;
+			host.child.kill("SIGKILL");
+		};
+		const limit = setTimeout(stop, timeout, `no answer in ${timeout} ms`);
+		host.child.send(event, () => {});
+		await new Promise((done) => {
+			host.changed = () => {
+				if (host.ended) done();
+				else if (host.stdout.length > maxBuffer) stop("too much output");
+				else if (host.stdout.endsWith("\0")) done();
+			};
+			host.changed();
+		});
+		clearTimeout(limit);
+		const { ended, stdout, stderr } = host;
+		if (ended) hosts[slot] = undefined;
+		assert(!ended, `${ended}\n${stderr}`);
+		Object.assign(host, { stdout: "", stderr: "" });
+		return stdout.slice(0, -1);
+	}
+	async function startFresh({ args, input, ...options }) {
+		const running = promisify(execFile)(process.execPath, args, options);
+		running.child.stdin.end(JSON.stringify(input));
+		return (await running).stdout;
+	}
+	parentPort.on("message", async ({ event: { fresh, ...event }, answered, port }) => {
+		const answer = await (fresh ? startFresh(event) : askHost(event)).then(
+			(output) => ({ output }),
+			(error) => ({ error: error.message }),
+		);
+		port.postMessage(answer);
+		Atomics.store(answered, 0, 1);
+		Atomics.notify(answered, 0);
+	});
+}
+
+/** Give each event what a new process would: its own folder, arguments, environment and clock. */
+function hostEvents() {
+	const home = process.cwd();
+	const date = Date.now;
+	const now = performance.now.bind(performance);
+	const running = () => process.getActiveResourcesInfo().length;
+	// Opening these leaves pipes that never close, so open them before counting.
+	void [process.stdout, process.stderr];
+	let idle;
+	process.on("message", async ({ args, input, cwd, env }) => {
+		idle ??= running();
+		process.chdir(cwd);
+		process.argv = [process.execPath, ...args];
+		for (const name of Object.keys(process.env)) delete process.env[name];
+		Object.assign(process.env, env);
+		const started = now();
+		performance.now = () => now() - started;
+		Date.now = date;
+		const { default: run } = await import(pathToFileURL(args[0]).href);
+		await run(input);
+		// A new process would end only once nothing it started is still running.
+		while (running() > idle) await delay(1);
+		assert(!process.exitCode, "The hook event set an exit code");
+		process.chdir(home);
+		process.stdout.write("\0");
+	});
+}
+
+/** Save one home of each kind for tests that run in turn, and put it back as it was before each. */
+export function reuseHome(save) {
+	const kept = new Map();
+	return (kind = "ready") => {
+		const last = kept.get(kind);
+		// Its requests count toward a one-minute limit, so save again before they get old.
+		if (last && Date.now() - last.savedAt < 10_000) {
+			last.restore();
+			return last.fixture;
+		}
+		const savedAt = Date.now();
+		const fixture = save(kind);
+		kept.set(kind, { fixture, restore: rememberHome(fixture.home), savedAt });
+		return fixture;
+	};
+}
+
+/** Remember every file under a home. The function it returns puts them back. */
+function rememberHome(home) {
+	const list = () => readdirSync(home, { recursive: true });
+	const read = (name) => {
+		const path = join(home, name);
+		const stat = lstatSync(path, { throwIfNoEntry: false });
+		assert(!stat || stat.isFile() || stat.isDirectory());
+		return { path, mode: stat?.mode, bytes: stat?.isFile() ? readFileSync(path) : undefined };
+	};
+	const saved = new Map(list().map((name) => [name, read(name)]));
+	return () => {
+		for (const name of list())
+			if (!saved.has(name)) rmSync(join(home, name), { recursive: true, force: true });
+		// Leave what hasn't changed. A checkout is known by its folder's own identity.
+		for (const [name, { path, mode, bytes }] of saved) {
+			const now = read(name);
+			if (now.mode === mode && (!bytes || now.bytes.equals(bytes))) continue;
+			rmSync(path, { recursive: true, force: true });
+			if (bytes) writeFileSync(path, bytes);
+			else mkdirSync(path);
+			chmodSync(path, mode & 0o777);
+		}
+	};
+}
+
 /** Save through the installed hook before Stop, retaining the exact pin from PostToolUse. */
 export function saveFixtureEdit(home, checkout, hostedMode, sibling = false) {
 	const cwd = sibling ? join(home, "second-reader") : checkout.cwd;
@@ -526,12 +698,12 @@ export async function abandonLock(home, age = 0) {
 }
 
 export async function readOnce(
-	{ home, launcher, cwd, proxyRoot, runner, host },
+	{ home, launcher, cwd, proxyRoot, host },
 	{ input, ...options } = {},
 	barrier,
 ) {
 	const started = performance.now();
-	const child = fork(runner, [host], {
+	const child = fork(fileURLToPath(import.meta.url), [host], {
 		env: environment(home),
 		execArgv: [],
 		silent: true,
@@ -568,7 +740,7 @@ export async function readOnce(
 		try {
 			assert.equal((await Promise.race([paused, closed]))[0], barrier.when);
 			await barrier.run();
-			if (barrier.when !== "waiting") child.send("continue");
+			child.send("continue");
 		} catch (error) {
 			child.kill("SIGKILL");
 			throw error;
@@ -889,13 +1061,13 @@ export async function readPair(fixture, other, overlap) {
 	return Promise.all([first, second]);
 }
 
-// Made-up global install. The registered launcher invokes a fresh native hook per event.
+// Made-up global install. Each event runs the registered launcher with its registered arguments.
 const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 const marker = "--pharaoh-local-worktree-v1";
 const text = (n) => "export function target() { return " + n + "; }\n";
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 
-export async function launchEditHook() {
+export async function launchEditHook(input) {
 	const [, launcher, ...args] = process.argv;
 	if (args[0] === "hook") assert.deepEqual(args.splice(0, 2), ["hook", "local-worktree"]);
 	const [client, ...argv] = args;
@@ -906,8 +1078,8 @@ export async function launchEditHook() {
 	const analyzer = analysis.installedLocalAnalyzer(proxyRoot);
 	assert(analyzer);
 	globalThis[Symbol.for("pharaoh.launcher")] = { path: launcher };
+	const rename = fs.renameSync;
 	if (loseAck) {
-		const rename = fs.renameSync;
 		// Simulate a failing atomic replacement only after the catalog has committed.
 		fs.renameSync = (from, to) => {
 			if (to.includes("handoff-turn-v2-")) {
@@ -967,9 +1139,11 @@ export async function launchEditHook() {
 			env: {},
 			argv: [client, ...argv],
 			handoffFetch: fetcher,
-			readInput: async () => json(0),
+			readInput: async () => input,
 		},
 	);
+	fs.renameSync = rename;
+	syncBuiltinESMExports();
 	const output = result?.hookSpecificOutput;
 	const context = output?.additionalContext ?? "";
 	process.stdout.write(
@@ -1040,7 +1214,8 @@ function editArgs(handler, launcher, client) {
 export function editDriver(config) {
 	writeFileSync(
 		config.launcher,
-		`import {launchEditHook} from "${import.meta.url}";await launchEditHook();`,
+		`import { launchEditHook as run } from "${import.meta.url}"; import { readFileSync } from "node:fs";
+export default run; if (import.meta.main) await run(JSON.parse(readFileSync(0, "utf8")));`,
 	);
 	const { home, launcher, cwd, client } = config;
 	const events = [];
@@ -1077,20 +1252,17 @@ export function editDriver(config) {
 		}
 		writeFileSync(join(home, "made-up.json"), JSON.stringify({ ...config, ...options }));
 		const start = performance.now();
-		const result = JSON.parse(
-			execFileSync(process.execPath, args, {
-				cwd,
-				input: JSON.stringify(input),
-				encoding: "utf8",
-				timeout: 20000,
-				env: {
-					HOME: home,
-					PATH: process.env.PATH,
-					GIT_CONFIG_NOSYSTEM: "1",
-					GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
-				},
-			}),
-		);
+		const result = runEvent(args, input, {
+			cwd,
+			fresh: config.fresh,
+			timeout: 20000,
+			env: {
+				HOME: home,
+				PATH: process.env.PATH,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+			},
+		});
 		assert(!result.denied);
 		events.push({
 			hook_event_name,
@@ -1201,7 +1373,11 @@ export async function commitDuringTurn(config, pairs) {
 
 export async function crashAfterPost(config) {
 	const { home, cwd, launcher } = config;
-	const child = fork(new URL(import.meta.url), ["--first-edit", JSON.stringify(config)], {
+	const before = editDriver(config);
+	before.qualify(config.count);
+	// From here on each event has a process of its own, so nothing in memory outlives the crash.
+	const crashing = { ...config, fresh: true };
+	const child = fork(new URL(import.meta.url), ["--first-edit", JSON.stringify(crashing)], {
 		cwd,
 		execArgv: [],
 		env: { HOME: home, PATH: process.env.PATH },
@@ -1217,7 +1393,7 @@ export async function crashAfterPost(config) {
 	const [code, signal] = await exit;
 	if (process.platform === "win32" && signal === null) assert.equal(code, 1);
 	else assert.equal(signal, "SIGKILL");
-	const reader = editDriver(config);
+	const reader = editDriver(crashing);
 	const catalog = reader.catalog();
 	const { worktreeHookAnalysis: analysis } = await import(pathToFileURL(config.host));
 	const analyzer = analysis.installedLocalAnalyzer(config.proxyRoot);
@@ -1228,7 +1404,7 @@ export async function crashAfterPost(config) {
 	const opened = reader.send("UserPromptSubmit", { prompt: "Pharaoh handoff resume" }, {}, true);
 	return {
 		reply,
-		events,
+		events: [...before.events, ...events],
 		reader: reader.events,
 		opened,
 		catalog,
@@ -1241,9 +1417,7 @@ export async function crashAfterPost(config) {
 // Importing the fixture provides the process drivers without reading stdin or starting a hook.
 if (import.meta.main) {
 	if (process.argv[2] === "--first-edit") {
-		const config = JSON.parse(process.argv[3]);
-		const { qualify, pre, post, events, write } = editDriver(config);
-		qualify(config.count);
+		const { pre, post, events, write } = editDriver(JSON.parse(process.argv[3]));
 		pre(25);
 		write(25);
 		const reply = post(25);
@@ -1262,5 +1436,7 @@ if (import.meta.main) {
 			},
 			Date.now() - Number(age),
 		);
-	} else await runHookEvent();
+	} else if (process.argv[2] === "--relay-events") relayEvents();
+	else if (process.argv[2] === "--host-events") hostEvents();
+	else await runHookEvent(json(0));
 }

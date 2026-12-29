@@ -453,6 +453,25 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 			expect(snapshot.omittedSources).toEqual(omitted ? [omitted] : undefined);
 			expect(new TextDecoder().decode(snapshot.sources.get("sample.ts"))).toBe(caller);
 		}
+		// A refused file stays known: a source by its path, a config as doubt over every import.
+		const refused = [(await capture()).fingerprint];
+		for (const [file, config, expected] of [
+			["src/lib/big.ts", undefined, { omittedSources: ["src/lib/big.ts"] }],
+			["tsconfig.json", undefined, { configReadRefused: true }],
+			["base.json", '{ "extends": "./base.json" }', { configReadRefused: true }],
+		] as const) {
+			writeFileSync(join(a, file), " ".repeat(1_000_001));
+			if (config) writeFileSync(join(a, "tsconfig.json"), config);
+			const { fingerprint, incomplete, omittedSources, configReadRefused } = await capture();
+			expect({ incomplete, omittedSources, configReadRefused }).toEqual({
+				incomplete: true,
+				...expected,
+			});
+			refused.push(fingerprint);
+			rmSync(join(a, file));
+			rmSync(join(a, "tsconfig.json"), { force: true });
+		}
+		expect(new Set(refused).size).toBe(4);
 		mkdirSync(deps);
 		writeFileSync(join(a, visible), "target();");
 		const include = "node_modules/*\n!node_modules/visible.ts\n";

@@ -59,25 +59,30 @@ export function formatLocalBlastRadius(
 	};
 }
 
-/** Return complete invocation rows or an explicit, row-free local abstention. */
+const PARTIAL = "Partial: some files couldn't be traced, so other callers may exist.";
+const UNKNOWN = "Could not establish callers. This does not mean there are none.";
+
+/** Return the proven invocation rows, and say so when others may be missing. */
 export function formatOneHopCallers(
 	result: LocalAnalysisResult,
 	snapshot: LocalSnapshot,
 ): CallToolResult {
+	const partial = result.status === "incomplete" && result.callers.length > 0;
 	const complete =
 		result.coverage === "complete" && (result.status === "answered" || result.status === "empty");
 	const capturedAt = new Date(snapshot.capturedAt).toISOString();
 	const status =
 		result.coverage === "complete" || result.status === "ambiguous" ? result.status : "incomplete";
-	const target = complete ? result.targets[0] : undefined;
+	const target = complete || partial ? result.targets[0] : undefined;
 	const structuredContent = {
 		scope: "local",
 		mode: "one_hop_callers",
 		status,
 		coverage: result.coverage,
+		...(status === "incomplete" && { note: partial ? PARTIAL : UNKNOWN }),
 		capturedAt,
 		...(target && { target: { file: target.file, name: target.name } }),
-		callers: complete
+		callers: target
 			? result.callers.map(({ file, name, line, callLines }) => ({ file, name, line, callLines }))
 			: [],
 	};

@@ -18,9 +18,13 @@ import { createRequire } from "node:module";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
-import { installHandoffFixture } from "./fixtures/handoff-install.js";
-import { buildHookHost, handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
+import { expect, it, type TestContext } from "vitest";
+import {
+	installHandoffFixture,
+	runEvent,
+	runEventLater,
+	sharedHost,
+} from "./fixtures/handoff-install.js";
 
 const runners = fileURLToPath(new URL("./fixtures/", import.meta.url));
 const hookRunner = "handoff-hook-runner.mjs";
@@ -47,14 +51,12 @@ const dirtyConfig =
 	'{"name":"made-up-counter","private":true,"label":"source-only-config-marker"}\n';
 const counter = (value: number) => `export function target() { return ${value}; }\n`;
 const sourceCode = counter(17);
-function install(root: string, machine: "source" | "destination", proxy: string) {
+function install(root: string, machine: "source" | "destination") {
 	const home = join(root, machine);
 	const cwd = join(home, "checkout");
 	const launcher = installHandoffFixture(home, machine);
 	expect(statSync(home).mode & 0o777).toBe(0o700);
-	const { source, installed, dist } = buildHookHost(home);
-	symlinkSync(join(source, "runtime"), join(installed, "runtime"));
-	return { machine, home, launcher, cwd, proxy, dist, rateOffset: 0 };
+	return { machine, home, launcher, cwd, dist: sharedHost().dist, rateOffset: 0 };
 }
 
 function env(home: string) {
@@ -88,27 +90,24 @@ function checkoutState(cwd: string) {
 	};
 }
 
-function invoke(machine: Machine, runner: string, args: object) {
+type Event = { authorityDelay?: number; [field: string]: unknown };
+function invoke(machine: Machine, runner: string, args: Event) {
 	// Simulate the user moving between reviews and chats. Only the request
 	// window advances. An edit and its receipt stay in the same turn.
 	if ("operation" in args) machine.rateOffset += 20_000;
 	const argv = [join(runners, runner)];
 	if (runner === hookRunner) argv.push(join(machine.dist, "local-host.js"));
-	return JSON.parse(
-		execFileSync(process.execPath, argv, {
-			cwd: machine.cwd,
-			env: { ...env(machine.home), PHARAOH_HANDOFF_FIXTURE_PROXY: machine.proxy },
-			encoding: "utf8",
-			timeout: 12_000,
-			maxBuffer: 128 * 1024,
-			input: JSON.stringify({ ...machine, ...args }),
-		}),
-	);
+	const { cwd, home } = machine;
+	const fixtureEnv = { ...env(home), PHARAOH_HANDOFF_FIXTURE_PROXY: sharedHost().proxyRoot };
+	const options = { cwd, env: fixtureEnv, timeout: 12_000, maxBuffer: 128 * 1024 };
+	// Give a slow event its own process, whose clock starts with it, and let its pair run meanwhile.
+	const run = args.authorityDelay ? runEventLater : runEvent;
+	return run(argv, { ...machine, ...args }, options);
 }
 
 function chat(machine: Machine, client: Client, session_id: string, tier = "premium", delay = 0) {
 	let turn = 0;
-	const event = (hook_event_name: string, fields: object, plan = tier) => {
+	const event = async (hook_event_name: string, fields: object, plan = tier) => {
 		const turnId = `turn-${turn}`;
 		const input = {
 			hook_event_name,
@@ -120,7 +119,7 @@ function chat(machine: Machine, client: Client, session_id: string, tier = "prem
 		};
 		const runner = machine.machine === "source" ? "handoff-machine-runner.mjs" : hookRunner;
 		const args = { input, client, actor: 42, plan, hostedMode: "ready", authorityDelay: delay };
-		const reply = invoke(machine, runner, args);
+		const reply = await invoke(machine, runner, args);
 		if (delay && hook_event_name !== "PreToolUse")
 			expect(reply.authorityRequests).toBeGreaterThanOrEqual(2);
 		return reply.context as string;
@@ -133,7 +132,7 @@ function chat(machine: Machine, client: Client, session_id: string, tier = "prem
 	return {
 		event,
 		prompt,
-		editCounter(from: number, to: number, path = "target.ts") {
+		async editCounter(from: number, to: number, path = "target.ts") {
 			const file = join(machine.cwd, path);
 			const command = `*** Begin Patch\n*** Update File: ${path}\n@@\n-${counter(from)}+${counter(to)}*** End Patch`;
 			const codex = client === "codex";
@@ -144,15 +143,15 @@ function chat(machine: Machine, client: Client, session_id: string, tier = "prem
 					? { command }
 					: { file_path: file, old_string: `return ${from}`, new_string: `return ${to}` },
 			};
-			event("PreToolUse", edit);
+			await event("PreToolUse", edit);
 			writeFileSync(file, counter(to));
 			const tool_response = codex
 				? `Success. Updated the following files:\nM ${path}`
 				: { filePath: file };
-			return JSON.parse(event("PostToolUse", { ...edit, tool_response }));
+			return JSON.parse(await event("PostToolUse", { ...edit, tool_response }));
 		},
-		command: (command: string, plan?: string) =>
-			JSON.parse(prompt(`Pharaoh handoff ${command}`, plan)),
+		command: async (command: string, plan?: string) =>
+			JSON.parse(await prompt(`Pharaoh handoff ${command}`, plan)),
 	};
 }
 
@@ -180,17 +179,17 @@ if (process.platform === "win32") {
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
-} else
-	it.each(
-		clients.flatMap((client) => ["premium", "trial"].map((plan) => ({ client, plan }))),
-	)("moves a reviewed task between independent clones and resumes its next edit in a fresh $client $plan chat", ({
-		client,
-		plan,
-	}) => {
+} else {
+	const title =
+		"moves a reviewed task between independent clones and resumes its next edit in a fresh $client $plan chat";
+	const plans = (client: Client) => ["premium", "trial"].map((plan) => ({ client, plan }));
+	// Overlap one client's two plans at a time. The project tests between the clients end the first pair.
+	it.concurrent.for(plans("codex"))(title, { timeout: 60_000 }, movesTask);
+	async function movesTask({ client, plan }: { client: Client; plan: string }, test: TestContext) {
+		const { expect } = test;
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-made-up-move-")));
 		try {
-			const { proxyRoot: proxy } = handoffFixtureAnalyzer();
-			const source = install(root, "source", proxy);
+			const source = install(root, "source");
 			const bare = join(root, "made-up.git");
 			const branch = client === "codex" ? "release/v2@rc1" : "+topic";
 			git(root, "init", "--bare", "-b", branch, bare);
@@ -204,7 +203,7 @@ if (process.platform === "win32") {
 			git(source.cwd, "commit", "-m", "Seed made-up counter");
 			git(source.cwd, "push", bare, `HEAD:refs/heads/${branch}`);
 			const clone = (dir: string) => {
-				const machine = install(dir, "destination", proxy);
+				const machine = install(dir, "destination");
 				git(dir, "clone", "--no-local", bare, machine.cwd);
 				git(machine.cwd, "remote", "set-url", "origin", `https://github.com/${repo}.git`);
 				return machine;
@@ -219,8 +218,10 @@ if (process.platform === "win32") {
 			writeFileSync(join(source.cwd, "target.ts"), counter(16));
 			const author = chat(source, "codex", "made-up-author");
 			const limit = "Do not commit or push.";
-			author.prompt(`${a.task}\nNext action: ${a.nextAction}\nMade-up release context. ${limit}`);
-			const saved = author.editCounter(16, 17);
+			await author.prompt(
+				`${a.task}\nNext action: ${a.nextAction}\nMade-up release context. ${limit}`,
+			);
+			const saved = await author.editCounter(16, 17);
 			expect(saved).toMatchObject({ status: "saved", pin: expect.stringMatching(/^[\w-]{32}$/) });
 			const original = checkoutState(source.cwd);
 			expect(original.status).toBe(" M package.json");
@@ -302,7 +303,7 @@ if (process.platform === "win32") {
 			expect(refused.notices.join(" ")).toMatch(/push status is unknown/i);
 			expect(proofs(refused.requests)).toEqual([{ ...issue, receipt }]);
 			expect(checkoutState(probe.cwd)).toEqual(behind);
-			expect(chat(probe, client, "made-up-empty").command("resume")).toMatchObject({
+			expect(await chat(probe, client, "made-up-empty").command("resume")).toMatchObject({
 				status: "missing",
 				count: 0,
 			});
@@ -342,12 +343,12 @@ if (process.platform === "win32") {
 			expect(imported.notices).toContain(resume);
 			const eligible = (session: string, delay = 0) =>
 				chat(destination, client, session, plan, delay);
-			expect(eligible("made-up-unpinned").command("resume")).toEqual({
+			expect(await eligible("made-up-unpinned").command("resume")).toEqual({
 				status: "pin_required",
 				pin: importedPin,
 				command: resume,
 			});
-			const newer = eligible("made-up-postage").command(`checkpoint\n${JSON.stringify(b)}`);
+			const newer = await eligible("made-up-postage").command(`checkpoint\n${JSON.stringify(b)}`);
 			expect(newer.status).toBe("saved");
 			const locked = (pin: string) => ({
 				status: "locked",
@@ -364,15 +365,15 @@ if (process.platform === "win32") {
 				);
 			for (const restricted of ["free", "expired-trial"]) {
 				const reader = chat(destination, client, `made-up-${restricted}`, restricted);
-				expect(reader.command(`resume ${importedPin}`)).toEqual(locked(importedPin));
+				expect(await reader.command(`resume ${importedPin}`)).toEqual(locked(importedPin));
 				expect(importedTask().writer).toBeUndefined();
 			}
 			const summary = chat(destination, client, "made-up-count");
-			expect(summary.command("resume", "free")).toEqual(locked(newer.pin));
+			expect(await summary.command("resume", "free")).toEqual(locked(newer.pin));
 			// At measured network latency the confirmation alone used to overrun the design cue deadline.
 			const receiver = eligible("made-up-fresh-parcel", 1_350);
 			expect(importedTask().writer).toBeUndefined();
-			const opened = JSON.parse(receiver.prompt(resume));
+			const opened = JSON.parse(await receiver.prompt(resume));
 			expect(opened).toMatchObject({
 				status: "opened",
 				pin: importedPin,
@@ -397,31 +398,31 @@ if (process.platform === "win32") {
 			])
 				expect(JSON.stringify(opened)).not.toContain(marker);
 
-			const refreshed = receiver.editCounter(17, 18);
+			const refreshed = await receiver.editCounter(17, 18);
 			expect(refreshed).toMatchObject({ status: "saved", pin: expect.any(String) });
 			expect(refreshed.pin).not.toBe(importedPin);
 			const inspect = eligible("made-up-inspector");
-			expect(inspect.command(`resume ${refreshed.pin}`)).toMatchObject({
+			expect(await inspect.command(`resume ${refreshed.pin}`)).toMatchObject({
 				status: "opened",
 				taskId: opened.taskId,
 				imported: approved,
 				pin: refreshed.pin,
 			});
-			const preview = inspect.command(`withdraw ${refreshed.pin}`);
+			const preview = await inspect.command(`withdraw ${refreshed.pin}`);
 			expect(preview.status).toBe("confirm");
 			const [, command] = preview.message.split("\n");
 			expect(command).toMatch(
 				new RegExp(`^Pharaoh handoff withdraw ${refreshed.pin} --upgrade [\\w-]{32}$`),
 			);
-			expect(JSON.parse(inspect.prompt(command))).toEqual({ status: "retired" });
-			expect(inspect.command("resume")).toMatchObject({
+			expect(JSON.parse(await inspect.prompt(command))).toEqual({ status: "retired" });
+			expect(await inspect.command("resume")).toMatchObject({
 				status: "opened",
 				taskId: newer.taskId,
 				pin: newer.pin,
 				...b,
 			});
 			expect(checkoutState(source.cwd)).toEqual(original);
-			const originalTask = chat(source, "codex", "made-up-original").command("resume");
+			const originalTask = await chat(source, "codex", "made-up-original").command("resume");
 			expect(originalTask).toMatchObject({
 				status: "opened",
 				pin: saved.pin,
@@ -434,23 +435,21 @@ if (process.platform === "win32") {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
-	}, 60_000);
+	}
 
-if (process.platform !== "win32")
 	it.each([
 		{ receiverClient: "codex" as const, linked: false, rename: true },
 		{ receiverClient: "claude-code" as const, linked: false, rename: false },
 		{ receiverClient: "claude-code" as const, linked: true, rename: false },
-	])("reviews a project into $receiverClient and returns the next edit without recapping (linked $linked, committed rename $rename)", ({
+	])("reviews a project into $receiverClient and returns the next edit without recapping (linked $linked, committed rename $rename)", async ({
 		receiverClient,
 		linked,
 		rename,
 	}) => {
 		const root = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-project-roundtrip-")));
 		try {
-			const { proxyRoot } = handoffFixtureAnalyzer();
-			const source = install(root, "source", proxyRoot);
-			const destination = install(root, "destination", proxyRoot);
+			const source = install(root, "source");
+			const destination = install(root, "destination");
 			const senderClient = receiverClient === "codex" ? "claude-code" : "codex";
 			git(root, "init", "-b", "main", source.cwd);
 			git(source.cwd, "remote", "add", "origin", `https://github.com/${repo}.git`);
@@ -467,15 +466,15 @@ if (process.platform !== "win32")
 			const initial = linked
 				? { task: "Fix the made-up postage table.", nextAction: b.nextAction }
 				: a;
-			author.prompt(`${initial.task}\nNext action: ${initial.nextAction}`);
-			const saved = author.editCounter(1, linked ? 0 : 2);
+			await author.prompt(`${initial.task}\nNext action: ${initial.nextAction}`);
+			const saved = await author.editCounter(1, linked ? 0 : 2);
 			expect(saved.status).toBe("saved");
 			if (linked) {
 				const child = chat(source, senderClient, "made-up-interrupted-child");
 				expect(
-					child.command(`child ${saved.pin}\n${a.task}\nNext action: ${a.nextAction}`),
+					await child.command(`child ${saved.pin}\n${a.task}\nNext action: ${a.nextAction}`),
 				).toMatchObject({ status: "pending" });
-				expect(child.editCounter(0, 2).status).toBe("saved");
+				expect((await child.editCounter(0, 2)).status).toBe("saved");
 			}
 			const request = join(root, "out.request");
 			const path = join(root, "out.move");
@@ -540,12 +539,12 @@ if (process.platform !== "win32")
 			expect(accepted.result).toMatchObject({ status: "imported", state: "ready" });
 			expect(accepted.reviews[0].text).toBe(exported.reviews[0].text);
 			const receiver = chat(destination, receiverClient, "made-up-project-fresh");
-			const opened = receiver.command(
+			const opened = await receiver.command(
 				`resume ${accepted.result.pin}`,
 				receiverClient === "codex" ? "trial" : "premium",
 			);
 			expect(opened).toMatchObject({ status: "opened", imported: { nextAction: a.nextAction } });
-			const progressed = receiver.editCounter(2, 3);
+			const progressed = await receiver.editCounter(2, 3);
 			expect(progressed.status).toBe("saved");
 			expect(send(destination, "import", path).result).toMatchObject({
 				status: "imported",
@@ -582,10 +581,13 @@ if (process.platform !== "win32")
 			expect(returned.result).toMatchObject({ status: "imported", state: "ready" });
 			expect(send(source, "import", back).result).toEqual(returned.result);
 			const landed = chat(source, senderClient, "made-up-after-return");
-			const task = landed.command(`resume ${returned.result.pin}`);
+			const task = await landed.command(`resume ${returned.result.pin}`);
 			expect(task).toMatchObject({ status: "opened", imported: { nextAction: a.nextAction } });
-			expect(landed.editCounter(3, 4, rename ? "renamed.ts" : "target.ts").status).toBe("saved");
+			const last = await landed.editCounter(3, 4, rename ? "renamed.ts" : "target.ts");
+			expect(last.status).toBe("saved");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
 	}, 150_000);
+	it.concurrent.for(plans("claude-code"))(title, { timeout: 60_000 }, movesTask);
+}

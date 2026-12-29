@@ -54,7 +54,7 @@ import { readProjectEditProof } from "../src/handoff-project-edits.js";
 import { captureHandoffEvidence, type HandoffEvidence } from "../src/local/handoff-evidence.js";
 import { resolveLocalCheckout } from "../src/local/scope.js";
 import { worktreeHookAnalysis } from "../src/local-host.js";
-import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
+import { afterFile, checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
 const authority = {
 	actor: 42,
@@ -1295,12 +1295,18 @@ const actions = [
 	"done",
 	"withdraw",
 ];
+function saveTask(client: string) {
+	const home = temporaryHome(afterFile);
+	const fixture = nativeFixture(home);
+	const { pin } = fixture.command("owner", checkpoint, "premium", 42, client);
+	return { ...fixture, home, pin };
+}
+/** One saved task per client, put back as it was before each test. */
+const savedTask: typeof saveTask = noopFixtures.reuseHome(saveTask);
 nativeTest.each(clients.flatMap((client) => actions.map((action) => ({ client, action }))))(
 	"requires a separate $client submission to migrate on $action",
 	({ client, action }) => {
-		const home = temporaryHome();
-		const { prompt, command } = nativeFixture(home);
-		const { pin } = command("owner", checkpoint, "premium", 42, client);
+		const { home, pin, prompt, command } = savedTask(client);
 		const dir = join(memoryClientRoot(home), "handoff-v1");
 		const [file] = readdirSync(dir).filter((file) => file.endsWith(".json"));
 		const path = join(dir, file);

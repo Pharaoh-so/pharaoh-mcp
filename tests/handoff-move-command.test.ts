@@ -29,9 +29,14 @@ import * as scope from "../runtime/runtime-scope.mjs";
 import * as host from "../src/local-host.js";
 import * as install from "./fixtures/handoff-install.js";
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
+// Overlapped tests share the module spies, so starting a supervisor and restoring them take turns.
+let turn: Promise<unknown> = Promise.resolve();
+function inTurn<T>(work: () => T | Promise<T>) {
+	const result = turn.then(work);
+	turn = result.catch(() => {});
+	return result;
+}
+afterEach(() => inTurn(() => void vi.restoreAllMocks()));
 
 const reader = await import(new URL("./fixtures/handoff-hook-runner.mjs", import.meta.url).href);
 const localHost = () => new URL("../src/local-host.ts", import.meta.url);
@@ -213,21 +218,27 @@ it("shares a bounded send window across four workers, background posts and foreg
 
 describe("interrupted native resume", () => {
 	const launchId = "fixture-supervisor";
-	function savedEdit(mirror: string | null = "ready", test?: TestContext) {
-		const home = install.temporaryHome(test?.onTestFinished);
+	function saveEdit(mirror: string | null, test?: TestContext) {
+		const home = install.temporaryHome(test?.onTestFinished ?? install.afterFile);
 		return reader.saveFixtureEdit(home, install.checkoutFixture(home, "caller", 0, test), mirror);
 	}
-	type Checkout = ReturnType<typeof install.checkoutFixture>;
-	async function supervisor(fixture: Checkout & { home: string }) {
-		const release = reader.releaseFixture(
-			fixture,
-			host.handoffReleaseHost(),
-			host.worktreeHookAnalysis,
-		);
-		vi.spyOn(scope, "localHostUrl").mockReturnValue(localHost());
-		vi.spyOn(host, "handoffReleaseHost").mockReturnValue(release);
-		return (await supervisorInstallation(launchId, "codex")).access();
+	/** One home per mirror mode, put back as it was before each serial test. */
+	const savedEdit: (mirror?: string | null) => Fixture = reader.reuseHome(saveEdit);
+	/** A home for one overlapped test. Saving blocks, so none may start waiting until all have saved. */
+	async function ownEdit(test: TestContext, mirror: string | null = "ready"): Promise<Fixture> {
+		const fixture = saveEdit(mirror, test);
+		await setImmediate();
+		return fixture;
 	}
+	type Checkout = ReturnType<typeof install.checkoutFixture>;
+	const supervisor = (fixture: Checkout & { home: string }) =>
+		inTurn(async () => {
+			const real = host.handoffReleaseHost();
+			const release = reader.releaseFixture(fixture, real, host.worktreeHookAnalysis);
+			vi.spyOn(scope, "localHostUrl").mockReturnValue(localHost());
+			vi.spyOn(host, "handoffReleaseHost").mockReturnValue(release);
+			return (await supervisorInstallation(launchId, "codex")).access();
+		});
 
 	// A dead sender's lock is left alone for 15 s. An expired one goes through the same checks with
 	// no wait. Tests that need the wait give the lock's age, and age 0 keeps the full 15 s.
@@ -256,16 +267,33 @@ describe("interrupted native resume", () => {
 	];
 	const resumeTitle = "opens only the authorized edit on first resume ($mode)";
 	const exitTitle = "recovers when a live sender exits during retry at %i ms";
-	// Overlap only the two independent 15 s waits. Both synchronous saves must
-	// finish before either owner starts aging. Supervisor spies stay serial.
+	const holdsTitle =
+		"keeps eight holds with $charges charges and $competingSends competing sends (case $n)";
+	const holds = [
+		{ n: 1, charges: 12, competingSends: 0, checks: 3, mirrors: 1, age: 0 },
+		{ n: 2, charges: 13, competingSends: 0, checks: 3, mirrors: 0, age: 12_000 },
+		{ n: 3, charges: 14, competingSends: 0, checks: 2, mirrors: 0, age: 12_000 },
+		{ n: 4, charges: 13, competingSends: 0, checks: 3, mirrors: 0, mode: "aged" },
+		{ n: 5, charges: 14, competingSends: 0, checks: 2, mirrors: 0, mode: "aged" },
+		{ n: 6, charges: 12, competingSends: 1, checks: 3, mirrors: 0, age: 0 },
+		{ n: 7, charges: 12, competingSends: 2, checks: 2, mirrors: 0, age: 12_000 },
+		{ n: 8, charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "mirror-conflict" },
+		{ n: 9, charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "legacy" },
+	];
+	const waiting = (wait: number) => holds.filter(({ age }) => age === wait);
+	// Overlap the waits of one length, at most five at a time. A serial test ends each group.
 	it.concurrent.for([{ mode: "fresh", age: 0 }])(resumeTitle, { timeout: 32_000 }, firstResume);
 	it.concurrent.for([0])(exitTitle, { timeout: 30_000 }, liveSenderExit);
+	it.concurrent.for(waiting(0))(holdsTitle, { timeout: 35_000 }, keepsHolds);
 	it.for(serialResumes)(resumeTitle, { timeout: 32_000 }, firstResume);
+	it.concurrent.for([12_000])(exitTitle, { timeout: 30_000 }, liveSenderExit);
+	it.concurrent.for(waiting(12_000))(holdsTitle, { timeout: 35_000 }, keepsHolds);
+	it.for(holds.filter(({ mode }) => mode))(holdsTitle, { timeout: 35_000 }, keepsHolds);
+
 	async function firstResume(row: (typeof serialResumes)[number], test: TestContext) {
 		const { mode, age = EXPIRED, plan = "premium", checks = 3, refusal } = row;
 		const { expect } = test;
-		const fixture = savedEdit("ready", test);
-		if (mode === "fresh") await setImmediate();
+		const fixture = mode === "fresh" ? await ownEdit(test) : savedEdit();
 		const initial = fixture.state().all;
 		const before = fixture.bytes();
 		expect(initial).toHaveLength(5);
@@ -289,19 +317,10 @@ describe("interrupted native resume", () => {
 		expect(fs.existsSync(fixture.drafts)).toBe(mode === "held");
 	}
 
-	it.each([
-		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, age: 0 },
-		{ charges: 13, competingSends: 0, checks: 3, mirrors: 0, age: 12_000 },
-		{ charges: 14, competingSends: 0, checks: 2, mirrors: 0, age: 12_000 },
-		{ charges: 13, competingSends: 0, checks: 3, mirrors: 0, mode: "aged" },
-		{ charges: 14, competingSends: 0, checks: 2, mirrors: 0, mode: "aged" },
-		{ charges: 12, competingSends: 1, checks: 3, mirrors: 0, age: 0 },
-		{ charges: 12, competingSends: 2, checks: 2, mirrors: 0, age: 12_000 },
-		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "mirror-conflict" },
-		{ charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "legacy" },
-	])("keeps eight holds with $charges charges and $competingSends competing sends (case %$)", async (row) => {
+	async function keepsHolds(row: (typeof holds)[number], test: TestContext) {
 		const { charges, competingSends, checks, mirrors, mode = "ready", age = EXPIRED } = row;
-		const fixture = savedEdit(null);
+		const { expect } = test;
+		const fixture = age === EXPIRED ? savedEdit(null) : await ownEdit(test, null);
 		const { home, state } = fixture;
 		const session = await supervisor(fixture);
 		const pending = () => handoffManifest(session.taskScope, { home });
@@ -333,14 +352,17 @@ describe("interrupted native resume", () => {
 		for (let i = 0; i < 8; i++) expect(await session.confirm()).toBe(true);
 		expect(state().hold).toBeUndefined();
 		expect(state().all).toHaveLength(24);
-	}, 35_000);
+	}
 
-	type Fixture = ReturnType<typeof savedEdit>;
+	type Fixture = ReturnType<typeof saveEdit>;
 	type Barrier = { when: string; run: () => unknown };
 	async function refused(fixture: Fixture, options = {}, barrier?: Barrier, age = EXPIRED) {
 		const before = fixture.bytes();
+		const since = Date.now() - age;
 		if (barrier) await reader.abandonLock(fixture.home, age);
 		const result = await reader.readOnce(fixture, options, barrier);
+		// Whatever changed meanwhile, the reader left the dead sender's lock alone for its 15 s.
+		expect(Date.now() - since).toBeGreaterThanOrEqual(15_000);
 		const sent = barrier?.when === "response" ? 1 : 0;
 		expect(result).toMatchObject({
 			authorityRequests: sent,
@@ -356,8 +378,7 @@ describe("interrupted native resume", () => {
 	const interrupted = (fixture: Fixture, when: string, run: () => unknown, waits = false) =>
 		refused(fixture, {}, { when, run }, waits || when === "waiting" ? 12_000 : EXPIRED);
 
-	function twoBranches() {
-		const fixture = savedEdit();
+	function twoBranches(fixture = savedEdit()) {
 		const other = reader.saveOtherBranch(fixture);
 		expect(other.status).toBe("saved");
 		expect(other.pin).not.toBe(fixture.expected.pin);
@@ -378,11 +399,6 @@ describe("interrupted native resume", () => {
 		expect(fixture.git("branch", "--show-current")).toBe(change === "switch" ? "other" : "main");
 		expect(fixture.git("rev-parse", "HEAD") === fixture.headA).toBe(change === "switch");
 		expect(fs.readFileSync(file)).toEqual(catalog);
-	});
-
-	it.each(["waiting", "response"])("rejects a same-commit branch switch (%s)", async (when) => {
-		const fixture = twoBranches();
-		await interrupted(fixture, when, () => fixture.git("switch", "-q", "other"));
 	});
 
 	it.each<string>(
@@ -424,6 +440,25 @@ describe("interrupted native resume", () => {
 		expect(worker.free()).toBe(false);
 	});
 
+	const switches = ["waiting", "response"];
+	it.concurrent.for(switches)("rejects a same-commit branch switch (%s)", async (when, test) => {
+		// As in ownEdit, but with both branches saved before any test starts waiting.
+		const fixture = twoBranches(saveEdit("ready", test));
+		await setImmediate();
+		await interrupted(fixture, when, () => fixture.git("switch", "-q", "other"));
+	});
+
+	it.concurrent.for<string>(
+		reader.replacements,
+	)("retains a changed lock (%s)", async (kind, test) => {
+		const fixture = await ownEdit(test);
+		let expected = "";
+		await interrupted(fixture, "waiting", async () => {
+			expected = await reader.replaceOwner(fixture, kind);
+		});
+		expect(fs.existsSync(expected)).toBe(true);
+	});
+
 	it.each<string>(reader.invalidOwners)("leaves a %s owner alone", async (kind) => {
 		const fixture = savedEdit();
 		const { marker, release } = await reader.prepareOwner(fixture, kind);
@@ -436,16 +471,8 @@ describe("interrupted native resume", () => {
 		}
 	});
 
-	it.each<string>(reader.replacements)("retains a changed lock (%s)", async (kind) => {
-		const fixture = savedEdit();
-		let expected = "";
-		await interrupted(fixture, "waiting", async () => {
-			expected = await reader.replaceOwner(fixture, kind);
-		});
-		expect(fs.existsSync(expected)).toBe(true);
-	});
-
 	const pairModes = ["same", "different", "together", "codex", "claude-code"];
+	// Never overlap these. The reader that loses the race for the lock tries only four more times.
 	it.each(pairModes)("serializes two readers with %s tasks", async (mode) => {
 		const fixture = savedEdit();
 		const overlap = mode === "same" || mode === "different" ? undefined : mode;
@@ -473,11 +500,9 @@ describe("interrupted native resume", () => {
 		expect(fs.existsSync(fixture.lock)).toBe(false);
 	});
 
-	it.for([12_000])(exitTitle, { timeout: 30_000 }, liveSenderExit);
 	async function liveSenderExit(age: number, test: TestContext) {
 		const { expect } = test;
-		const fixture = savedEdit("ready", test);
-		if (age === 0) await setImmediate();
+		const fixture = await ownEdit(test);
 		const stop = await reader.lockOwner(fixture.home, age);
 		const arm = vi.fn(() => true);
 		const fetcher = vi.fn(async () => Response.json(authority));

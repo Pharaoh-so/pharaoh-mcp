@@ -20,6 +20,8 @@ import type { LocalSnapshot } from "./snapshot.js";
 
 const ANALYZER = "@pharaoh-so/local-analyzer";
 const WORKER_DEADLINE_MS = 30_000;
+/** The published worker refuses more: every file's bytes plus the omitted paths. */
+const MAX_INPUT_BYTES = 32 * 1_024 * 1_024;
 const MAX_ROWS = 2_048;
 const MAX_TEXT = 1_024;
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[a-z\d.-]+)?$/i;
@@ -50,6 +52,8 @@ export interface LocalAnalyzer {
 	readonly designAnalysisV1?: true;
 	/** Exact invocation evidence from the one-hop worker protocol. */
 	readonly oneHopCallersV1?: true;
+	/** One-hop answers list their proven callers even when others may be missing. */
+	readonly partialCallersV1?: true;
 }
 
 /** Transient confined bytes and the digest computed from those same bytes. */
@@ -201,25 +205,30 @@ function validOneHopResult(
 	snapshot: LocalSnapshot,
 	repoName: string,
 	entity: string,
+	partialRows: boolean,
 ): value is LocalAnalysisResult {
 	if (!validResult(value) || value.depth !== 1) return false;
-	if (value.status !== "answered" && value.status !== "empty") return value.callers.length === 0;
+	const { status, coverage, callers } = value;
+	// Complete coverage is a claim about every file, so an incomplete capture can't carry it.
+	const settled = status === "answered" || status === "empty" || status === "missing";
+	if (settled !== (coverage === "complete") || (settled && snapshot.incomplete)) return false;
+	if (status === "missing" || status === "ambiguous") return callers.length === 0;
+	if (status === "incomplete" && callers.length === 0) return true;
+	if (status === "incomplete" && !partialRows) return false;
 	const target = value.targets[0];
 	if (
-		value.coverage !== "complete" ||
-		snapshot.incomplete ||
 		value.targets.length !== 1 ||
 		!target ||
 		!snapshot.sources.has(target.file) ||
 		target.uid !== `${repoName}:${target.file}:${target.name}` ||
 		(target.uid !== entity && target.uid !== `${repoName}:${entity}`) ||
-		(value.status === "empty") !== (value.callers.length === 0)
+		(status === "empty") !== (callers.length === 0)
 	) {
 		return false;
 	}
 	const lineCounts = new Map<string, number>();
 	const identities = new Set<string>();
-	for (const { uid, file, name, line, callLines } of value.callers) {
+	for (const { uid, file, name, line, callLines } of callers) {
 		const bytes = snapshot.sources.get(file);
 		if (!bytes || uid !== `${repoName}:${file}:${name}` || identities.has(uid)) return false;
 		identities.add(uid);
@@ -430,6 +439,9 @@ function findInstalledAnalyzer(
 					...(installed.pharaohCapabilities?.oneHopCallersV1 === true
 						? { oneHopCallersV1: true as const }
 						: {}),
+					...(installed.pharaohCapabilities?.partialCallersV1 === true
+						? { partialCallersV1: true as const }
+						: {}),
 				};
 		}
 	} catch {
@@ -484,15 +496,41 @@ export async function runLocalAnalyzer(
 ): Promise<LocalAnalysisResult> {
 	if (query.oneHop && analyzer.oneHopCallersV1 !== true)
 		throw new Error("The installed analyzer does not support one-hop caller rows.");
+	// The reader refuses every file past its budget, and their paths then have no room left.
+	if (query.oneHop && inputBytes(snapshot) > MAX_INPUT_BYTES)
+		return { status: "incomplete", coverage: "incomplete", depth: 1, targets: [], callers: [] };
 	return runBoundedWorker(
 		analyzer,
-		{ input: savedInput(snapshot, repoName), query },
+		{
+			input: {
+				...savedInput(snapshot, repoName),
+				// Sent only where it is understood. It also says this proxy labels partial rows.
+				...(query.oneHop &&
+					analyzer.partialCallersV1 && {
+						configReadRefused: snapshot.configReadRefused ?? false,
+					}),
+			},
+			query,
+		},
 		query.oneHop
 			? (value): value is LocalAnalysisResult =>
-					validOneHopResult(value, snapshot, repoName, query.entity)
+					validOneHopResult(
+						value,
+						snapshot,
+						repoName,
+						query.entity,
+						analyzer.partialCallersV1 === true,
+					)
 			: validResult,
 		signal,
 	);
+}
+
+function inputBytes({ sources, configFiles, omittedSources = [] }: LocalSnapshot): number {
+	let bytes = 0;
+	for (const part of [...sources.values(), ...configFiles.values(), ...omittedSources])
+		bytes += Buffer.byteLength(part);
+	return bytes;
 }
 
 function savedInput(snapshot: LocalSnapshot, repoName: string) {

@@ -70,16 +70,7 @@ async function answerLocal(
 					"No supported saved source files were captured.",
 				);
 			}
-			const result =
-				query.oneHop && snapshot.incomplete
-					? {
-							status: "incomplete" as const,
-							coverage: "incomplete" as const,
-							depth: 1,
-							targets: [],
-							callers: [],
-						}
-					: await runLocalAnalyzer(analyzer, snapshot, checkout.repoSlug, query, signal);
+			const result = await runLocalAnalyzer(analyzer, snapshot, checkout.repoSlug, query, signal);
 			if (expectedSignIn && !localWorktreeClaimCurrent(checkout)) {
 				return localRefusal(
 					"native_scope_changed",

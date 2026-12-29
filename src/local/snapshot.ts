@@ -59,8 +59,10 @@ export interface LocalSnapshot {
 	readonly configFiles: ReadonlyMap<string, string>;
 	/** A read or content policy omitted one or more candidates. */
 	readonly incomplete: boolean;
-	/** Source-shaped inventory paths excluded before reading one-hop source. */
+	/** One-hop source paths that exist but weren't read: left out of the inventory, or refused. */
 	readonly omittedSources?: readonly string[];
+	/** A resolver config was refused, so what it says about imports is unknown. */
+	readonly configReadRefused?: true;
 	/** Comparison key for before-delivery revalidation. */
 	readonly fingerprint: string;
 	/** Capture completion time, for the local answer. */
@@ -160,7 +162,13 @@ async function readConfined(
 	});
 }
 
-function decode(output: Buffer, items: readonly Candidate[]): LocalSnapshot {
+interface DecodedSnapshot extends LocalSnapshot {
+	readonly refusedSources: readonly string[];
+}
+
+function decode(output: Buffer, items: readonly Candidate[]): DecodedSnapshot {
+	const refusedSources: string[] = [];
+	let configReadRefused = false;
 	const sources = new Map<string, Uint8Array>();
 	const configFiles = new Map<string, string>();
 	const fingerprint = createHash("sha256");
@@ -184,7 +192,11 @@ function decode(output: Buffer, items: readonly Candidate[]): LocalSnapshot {
 		fingerprint.update(JSON.stringify([path, kind, status, size])).update(bytes);
 		if (status !== 0) {
 			// A tracked file can be deleted in the working tree; absence is authoritative.
-			if (status !== 1) incomplete = true;
+			if (status !== 1) {
+				incomplete = true;
+				if (kind === "source") refusedSources.push(path);
+				else configReadRefused = true;
+			}
 		} else if (kind === "source") sources.set(path, bytes);
 		else configFiles.set(path, bytes.toString("utf8"));
 	}
@@ -193,6 +205,8 @@ function decode(output: Buffer, items: readonly Candidate[]): LocalSnapshot {
 		sources,
 		configFiles,
 		incomplete,
+		refusedSources,
+		...(configReadRefused && { configReadRefused }),
 		fingerprint: fingerprint.digest("hex"),
 		capturedAt: Date.now(),
 	};
@@ -234,18 +248,18 @@ function configDependencies(path: string, text: string): { paths: string[]; inco
 }
 
 async function captureInheritedConfigs(
-	snapshot: LocalSnapshot,
+	snapshot: DecodedSnapshot,
 	files: readonly Candidate[],
 	inventory: readonly string[],
 	bytes: number,
 	read: (items: Candidate[]) => Promise<Buffer>,
-): Promise<LocalSnapshot> {
+): Promise<DecodedSnapshot> {
 	const configFiles = new Map(snapshot.configFiles);
 	const available = new Set(inventory);
 	const visiting = new Set<string>();
 	const visited = new Set<string>();
 	const fingerprint = createHash("sha256").update(snapshot.fingerprint);
-	let incomplete = snapshot.incomplete;
+	let { incomplete, configReadRefused } = snapshot;
 	let additional = 0;
 	const visit = async (path: string, depth: number): Promise<void> => {
 		if (visited.has(path)) return;
@@ -270,6 +284,7 @@ async function captureInheritedConfigs(
 			additional++;
 			bytes += frame.length - FRAME_BYTES;
 			fingerprint.update(parent.fingerprint);
+			configReadRefused ||= parent.configReadRefused;
 			content = parent.configFiles.get(path);
 			if (content === undefined) {
 				incomplete = true;
@@ -298,6 +313,7 @@ async function captureInheritedConfigs(
 		...snapshot,
 		configFiles,
 		incomplete,
+		...(configReadRefused && { configReadRefused }),
 		fingerprint: fingerprint.update(incomplete ? "1" : "0").digest("hex"),
 		capturedAt: Date.now(),
 	};
@@ -323,16 +339,6 @@ export async function captureLocalSnapshot(
 	const inventory = mode === "one-hop" ? saved?.paths : listLocalCheckoutPaths(checkout, reader);
 	if (!inventory) throw new Error("Worktree inventory unavailable");
 	const files = candidates(inventory, mode === "design");
-	const omitted = saved
-		? [
-				...new Set([
-					...saved.omitted.filter((path) => SOURCE_EXTENSIONS.has(posix.extname(path))),
-					...inventory.filter(
-						(path) => SOURCE_EXTENSIONS.has(posix.extname(path)) && !isLocalSourcePath(path),
-					),
-				]),
-			].sort()
-		: [];
 	if (files.length > MAX_FILES) {
 		// Blast-radius capture keeps the generic error. Design context names the cap and the checkout.
 		if (mode === "design")
@@ -343,7 +349,7 @@ export async function captureLocalSnapshot(
 		throw new Error("Worktree exceeds the local file limit");
 	}
 	const output = await readConfined(reader, checkout, files, signal);
-	const snapshot = await captureInheritedConfigs(
+	const { refusedSources, ...snapshot } = await captureInheritedConfigs(
 		decode(output, files),
 		files,
 		inventory,
@@ -351,6 +357,17 @@ export async function captureLocalSnapshot(
 		(items) => readConfined(reader, checkout, items, signal),
 	);
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
+	const omitted = saved
+		? [
+				...new Set([
+					...saved.omitted.filter((path) => SOURCE_EXTENSIONS.has(posix.extname(path))),
+					...inventory.filter(
+						(path) => SOURCE_EXTENSIONS.has(posix.extname(path)) && !isLocalSourcePath(path),
+					),
+					...refusedSources,
+				]),
+			].sort()
+		: [];
 	if (omitted.length === 0) return snapshot;
 	if (omitted.length > MAX_FILES) throw new Error("Worktree exceeds the local file limit");
 	return {
@@ -376,7 +393,8 @@ export async function capturePromptDesignSnapshot(
 	if (paths.length > 24) throw new Error("Design neighborhood too large");
 	const selected = candidates(paths, true);
 	const frame = await readConfined(reader, checkout, selected, signal, 2 * 1024 * 1024);
-	return { ...decode(frame, selected), incomplete: true };
+	const { refusedSources: _, ...snapshot } = decode(frame, selected);
+	return { ...snapshot, incomplete: true };
 }
 
 /** Read the root vision through the same identity-bound no-follow handle as source capture. */

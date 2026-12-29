@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { expect, it, onTestFinished, type TestContext, vi } from "vitest";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import { saveHandoff } from "../project-memory/handoff-store.mjs";
 import {
@@ -392,24 +392,6 @@ it("keeps a short authored objective and an explicitly labeled next action", () 
 });
 
 const native = it.skipIf(process.platform === "win32");
-native(
-	"delivers visual guidance while the first Handoff authorization is slow",
-	() => {
-		const { home, send } = hookCheckout();
-		const input = {
-			...submission("Fix the pricing cards padding."),
-			session_id: "visual",
-			turn_id: "visual-turn",
-		};
-		const designCue = "Use the made-up design near ui/Pricing.tsx.";
-		const response = send(input, { plan: "trial", authorityDelay: 2600, designCue });
-		expect(response.authorityRequests).toBe(1);
-		expect(response.context).toContain(designCue);
-		expect(memoryFiles(home).length).toBeGreaterThan(0);
-	},
-	15_000,
-);
-
 const submission = (prompt: string) => ({ hook_event_name: "UserPromptSubmit", prompt });
 const changes = [{ path: "target.ts", change: "modified" }];
 const resume = "Pharaoh handoff resume";
@@ -450,9 +432,9 @@ function catalogFile(home: string, suffix = ".json") {
 	return join(directory, filename);
 }
 
-function hookCheckout(mode: "linked" | "caller" = "linked", turnSpacingMs = 0) {
-	const home = temporaryHome();
-	const checkout = checkoutFixture(home, mode, turnSpacingMs);
+function hookCheckout(mode: "linked" | "caller" = "linked", turnSpacingMs = 0, test?: TestContext) {
+	const home = temporaryHome(test?.onTestFinished);
+	const checkout = checkoutFixture(home, mode, turnSpacingMs, test);
 	const catalog = () => JSON.parse(readFileSync(catalogFile(home), "utf8"));
 	const session =
 		(identity: object, options: object = {}) =>
@@ -848,7 +830,7 @@ const roundTrips = (example: string, revise = false) => {
 	const task = { tier: "premium", delay: 0, example, revise };
 	return ["codex", "claude-code"].map((client) => ({ ...task, client, reader: client }));
 };
-native.each<{
+type RoundTrip = {
 	client: string;
 	reader: string;
 	tier: string;
@@ -857,7 +839,8 @@ native.each<{
 	example?: string;
 	fresh?: boolean;
 	revise?: boolean;
-}>([
+};
+const interrupted: RoundTrip[] = [
 	...requests.flatMap((task) => roundTrips(task)),
 	...roundTrips("Fix the parser.", true),
 	{ client: "codex", reader: "claude-code", tier: "expired-trial", delay: 0, fresh: true },
@@ -869,12 +852,40 @@ native.each<{
 	{ client: "codex", reader: "codex", tier: "free", delay: 0, scenario: "access" },
 	{ client: "codex", reader: "codex", tier: "free", delay: 0, scenario: "continuation" },
 	{ client: "codex", reader: "codex", tier: "free", delay: 2_300 },
-])(
-	"recovers the first interrupted $tier edit from $client in $reader with $delay ms per check (case %$)",
-	({ client, reader, tier, delay, scenario, fresh, example, revise }) => {
+];
+const title =
+	"recovers the first interrupted $tier edit from $client in $reader with $delay ms per check (case $n)";
+const cases = interrupted.map((trip, i) => ({ n: i + 1, ...trip }));
+const quick = cases.filter(({ delay }) => !delay);
+const slow = cases.filter(({ delay }) => delay);
+recoverEdits(native, quick);
+// Events with slow checks spend most of their time waiting, so these tests overlap.
+recoverEdits(native.concurrent, slow);
+native.concurrent(
+	"delivers visual guidance while the first Handoff authorization is slow",
+	async (test) => {
+		const { expect } = test;
+		const { home, send } = hookCheckout("linked", 0, test);
+		const input = {
+			...submission("Fix the pricing cards padding."),
+			session_id: "visual",
+			turn_id: "visual-turn",
+		};
+		const designCue = "Use the made-up design near ui/Pricing.tsx.";
+		const response = await send(input, { plan: "trial", authorityDelay: 2600, designCue });
+		expect(response.authorityRequests).toBe(1);
+		expect(response.context).toContain(designCue);
+		expect(memoryFiles(home).length).toBeGreaterThan(0);
+	},
+	15_000,
+);
+function recoverEdits(run: typeof native, rows: typeof cases) {
+	run.for(rows)(title, { timeout: 40_000 }, async (row, test) => {
+		const { client, reader, tier, delay, scenario, fresh, example, revise } = row;
+		const { expect } = test;
 		// Exercise refusals and offline replay on one checkout, online continuation on another.
 		const continuingTask = scenario === "continuation";
-		const checkout = hookCheckout("linked", 15_000);
+		const checkout = hookCheckout("linked", 15_000, test);
 		const { home, send, cwd, sibling, headA: captureHead } = checkout;
 		const write = (value: number) =>
 			checkout.write("target.ts", `export function target() { return ${value}; }\n`);
@@ -936,7 +947,7 @@ native.each<{
 		});
 		const summary = () => JSON.parse(prompt(receiver, resume, "free").context);
 		const hosted = (mode = "ready") => prompt(receiver, resume, "free", mode);
-		const notice = event({ hook_event_name: "SessionStart", session_id: sender });
+		const notice = await event({ hook_event_name: "SessionStart", session_id: sender });
 		expect(notice.authorityRequests).toBe(0);
 		expect(notice.systemMessage).toBe(
 			"If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume. Send Pharaoh handoff tasks to choose saved work.",
@@ -964,7 +975,7 @@ native.each<{
 			? `${objective}${separator}Next action: ${nextAction}\n${excludedDetail} Leave the change uncommitted.`
 			: `## Task\n\n${excludedDetail}\n${objective}`;
 		const bulleted = (step: string) => `${example}\n- Next action: ${step}`;
-		const start = prompt(sender, revise ? bulleted(nextAction) : (example ?? goal));
+		const start = await prompt(sender, revise ? bulleted(nextAction) : (example ?? goal));
 		expect(start.authorityRequests).toBe(1);
 		expect(start.context).not.toContain(example ?? objective);
 		const file = join(cwd, "target.ts");
@@ -1015,14 +1026,14 @@ native.each<{
 			expect(runEdit("PostToolUse", "noop").context).toBe("");
 			expect(summary()).toEqual(empty);
 		}
-		expect(runEdit("PreToolUse", "changed").authorityRequests).toBe(1);
+		expect((await runEdit("PreToolUse", "changed")).authorityRequests).toBe(1);
 		write(2);
 		const baseline = { head: captureHead, branch: "main" };
 		const task =
 			example ?? (crossClient ? `${objective} Leave the change uncommitted.` : objective);
 		const recoveredTask = { task, observedChanges: changes, baseline, status: "opened" };
 		if (crossClient || example) {
-			const saved = JSON.parse(runEdit("PostToolUse", "changed").context);
+			const saved = reply(await runEdit("PostToolUse", "changed"));
 			expect(saved).toMatchObject({ status: "saved", pin: expect.stringMatching(/^[\w-]{32}$/) });
 			const { pin } = saved;
 			if (example) {
@@ -1071,9 +1082,10 @@ native.each<{
 			const recall = (session_id: string, client: string, id = turn) =>
 				send({ ...memory, session_id, ...turnId(client, id) }, { client, plan: readerPlan }).denied;
 			expect(recall(sender, client, senderTurn)).toBeUndefined();
-			event({ ...edit, hook_event_name: claude ? "StopFailure" : "Interrupt" });
-			const request = delay || fresh ? `${resume} ${pin}` : resume;
-			const reopened = JSON.parse(prompt("fresh-reader", request, readerPlan).context);
+			await event({ ...edit, hook_event_name: claude ? "StopFailure" : "Interrupt" });
+			const pinned = `${resume} ${pin}`;
+			const request = delay || fresh ? pinned : resume;
+			const reopened = reply(await prompt("fresh-reader", request, readerPlan));
 			if (fresh) {
 				// The file changed before the malformed callbacks. None proved the edit was a no-op.
 				expect(reopened).toMatchObject(readerLock(client));
@@ -1081,27 +1093,22 @@ native.each<{
 			const exact = { ...recoveredTask, pin, nextAction };
 			expect(reopened).toMatchObject({ ...exact, nextActionSource: "authored" });
 			expect(recall("fresh-reader", reader)).toContain("used local checkout analysis");
-			if (readerPlan === "trial" && delay) {
-				const pro = prompt("fresh-pro", `${resume} ${pin}`, "premium");
-				expect(JSON.parse(pro.context)).toMatchObject(exact);
-			}
+			if (readerPlan === "trial" && delay)
+				expect(reply(await prompt("fresh-pro", pinned, "premium"))).toMatchObject(exact);
 			const session_id = "account-switch";
 			const switched = (hook_event_name: string, prompt?: string) => {
 				const input = { session_id, hook_event_name, prompt, ...turnId(client, ++turn) };
 				return event(input, "premium", 43);
 			};
-			const startup = switched("SessionStart");
+			const startup = await switched("SessionStart");
 			expect(startup.authorityRequests).toBe(0);
 			expect(startup.systemMessage).toContain("If this account has access");
 			expect(startup.systemMessage).toContain(resume);
-			expect(JSON.parse(switched("UserPromptSubmit", resume).context)).toEqual(unavailable);
+			expect(reply(await switched("UserPromptSubmit", resume))).toEqual(unavailable);
 			for (const tier of fresh ? ["free", "expired-trial"] : ["free"])
-				expect(JSON.parse(prompt(receiver, resume, tier).context)).toEqual(localLock(1, pin));
-			const other = prompt("sibling-reader", `${resume} ${pin}`, "premium", undefined, sibling);
-			expect(JSON.parse(other.context)).toEqual({
-				...empty,
-				message: expect.stringContaining("pin"),
-			});
+				expect(reply(await prompt(receiver, resume, tier))).toEqual(localLock(1, pin));
+			const other = await prompt("sibling-reader", pinned, "premium", undefined, sibling);
+			expect(reply(other)).toEqual({ ...empty, message: expect.stringContaining("pin") });
 			return;
 		}
 		const hostedState = join(home, ".pharaoh", "fixture-handoff-hosted.json");
@@ -1109,7 +1116,7 @@ native.each<{
 			JSON.parse(readFileSync(hostedState, "utf8"));
 		const retry = (plan: string, mode?: string) =>
 			runEdit("PostToolUse", "changed", {}, 42, plan, mode);
-		const saveInterrupted = () => {
+		const saveInterrupted = async () => {
 			if (continuingTask) {
 				const saved = JSON.parse(retry("free", "ready").context);
 				expect(saved.status).toBe("saved");
@@ -1120,13 +1127,13 @@ native.each<{
 			const failedConfirmation = retry("confirmation-unavailable");
 			// An automatic edit asks once more before it gives up.
 			expect(failedConfirmation).toEqual({ context: "", authorityRequests: 3 });
-			expect(retry("confirmation-revoked", "ready")).toEqual({
+			expect(await retry("confirmation-revoked", "ready")).toEqual({
 				context: "",
 				authorityRequests: 2,
 				hostedRequests: [],
 			});
 			expect(summary()).toEqual(empty);
-			const unavailableMirror = retry("free", "mirror-offline");
+			const unavailableMirror = await retry("free", "mirror-offline");
 			expect(unavailableMirror.context).toMatch(/"status":"saved","pin":"[\w-]+"/);
 			expect(unavailableMirror.hostedRequests).toEqual(["mirror"]);
 			expect(unavailableMirror.authorityRequests).toBe(2);
@@ -1136,14 +1143,14 @@ native.each<{
 			expect(summary()).toEqual(localLock(1, pin));
 			return pin;
 		};
-		const pin = saveInterrupted();
+		const pin = await saveInterrupted();
 		const resumePin = `${resume} ${pin}`;
 		const openPin = () => JSON.parse(prompt(receiver, resumePin, "premium").context);
 		event({ ...edit, hook_event_name: "Interrupt" });
 		if (delay) {
-			const fresh = prompt("fresh-premium", resume, "premium", "ready");
+			const fresh = await prompt("fresh-premium", resume, "premium", "ready");
 			expect(fresh).toMatchObject({ authorityRequests: 3, hostedRequests: ["mirror"] });
-			expect(JSON.parse(fresh.context)).toMatchObject({ ...recoveredTask, pin });
+			expect(reply(fresh)).toMatchObject({ ...recoveredTask, pin });
 			return;
 		}
 		enableSibling();
@@ -1437,9 +1444,8 @@ native.each<{
 				);
 			}
 		}
-	},
-	40_000,
-);
+	});
+}
 
 native(
 	"saves twice to each selected automatic task across fresh client sessions",

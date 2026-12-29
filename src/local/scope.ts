@@ -1,7 +1,7 @@
 /** Resolves a worktree only from a native hook directory or the shell invocation directory. */
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
 	lstatSync,
@@ -919,11 +919,16 @@ function windowsInventory(
 		deadline,
 	);
 	if (parentCheck.error || parentCheck.status !== 0) return;
-	let scratch: string | undefined;
+	const scratch = join(privateParent, `local-inventory-${randomUUID()}`);
 	try {
-		scratch = mkdtempSync(join(privateParent, "local-inventory-"));
-		const scratchCheck = runWindowsReader(reader, ["private-path", "directory", scratch], deadline);
-		if (scratchCheck.error || scratchCheck.status !== 0) return;
+		// The reader creates it so the user owns it. In an elevated session, a folder that Node
+		// creates belongs to the Administrators group, and the private-path check refuses it.
+		const created = runWindowsReader(
+			reader,
+			["private-path", "ensure-directory", scratch],
+			deadline,
+		);
+		if (created.error || created.status !== 0) return;
 		return projectedInventory(
 			scratch,
 			settings,
@@ -939,7 +944,7 @@ function windowsInventory(
 		// A private projection failure cannot make the original paths available to Git.
 		return undefined;
 	} finally {
-		if (scratch) rmSync(scratch, { force: true, recursive: true, maxRetries: 2, retryDelay: 20 });
+		rmSync(scratch, { force: true, recursive: true, maxRetries: 2, retryDelay: 20 });
 	}
 }
 

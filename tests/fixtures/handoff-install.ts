@@ -1,16 +1,41 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { expect, onTestFinished, type TestContext } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterAll, expect, onTestFinished, type TestContext } from "vitest";
 import { syncLocalWorktreeHooks } from "../../runtime/runtime-hooks.mjs";
 import { configureClients } from "../../src/client-install.js";
-import { handoffHookFixture } from "./memory-runtime.js";
+import { buildHookHost, handoffFixtureAnalyzer } from "./memory-runtime.js";
 
-export function temporaryHome(finish = onTestFinished) {
+const runner = fileURLToPath(new URL("./handoff-hook-runner.mjs", import.meta.url));
+export const { runEvent, runEventLater } = await import(pathToFileURL(runner).href);
+
+type Finish = (clean: () => void) => void;
+const leftovers: Array<() => void> = [];
+/** Like onTestFinished, for what a whole file shares. */
+export const afterFile: Finish = (clean) => void leftovers.push(clean);
+afterAll(() => {
+	for (const clean of leftovers) clean();
+});
+
+export function temporaryHome(finish: Finish = onTestFinished) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-handoff-")));
 	finish(() => rmSync(home, { recursive: true, force: true }));
 	return home;
+}
+
+let shared: ReturnType<typeof compileHost> | undefined;
+function compileHost() {
+	const { analyzer, proxyRoot } = handoffFixtureAnalyzer(afterFile);
+	const { source, installed, dist } = buildHookHost(temporaryHome(afterFile));
+	symlinkSync(join(source, "runtime"), join(installed, "runtime"));
+	return { analyzer, proxyRoot, dist, host: join(dist, "local-host.js") };
+}
+/** One compiled host and verified analyzer for every home in a test file. Nothing writes to them. */
+export function sharedHost() {
+	shared ??= compileHost();
+	return shared;
 }
 
 /** Made-up managed installation for both clients. No Handoff commands or checkout state. */
@@ -51,7 +76,7 @@ export function checkoutFixture(
 	turnSpacingMs = 0,
 	test?: TestContext,
 ) {
-	const { run, ...host } = handoffHookFixture(home, test?.onTestFinished);
+	const shared = sharedHost();
 	const launcher = installHandoffFixture(home, undefined, test?.expect);
 	const sibling = join(home, "checkout");
 	const cwd = mode === "linked" ? join(home, "linked") : sibling;
@@ -72,7 +97,8 @@ export function checkoutFixture(
 		git("worktree", "add", "-q", "--force", cwd, "main");
 	}
 	const headA = git("rev-parse", "HEAD");
-	const defaults = { client: "codex", actor: 42, plan: "free", launcher };
+	const { proxyRoot } = shared;
+	const defaults = { client: "codex", actor: 42, plan: "free", launcher, home, proxyRoot };
 	// Compress the inter-turn pauses of long sessions without advancing a
 	// single hook's deadline, ownership clock, or the interval between edits.
 	let rateOffset = 0;
@@ -88,7 +114,11 @@ export function checkoutFixture(
 			if (!turns.has(turn)) nextTurn();
 			turns.add(turn);
 		}
-		return run({ ...defaults, ...options, rateOffset, input: { cwd, ...input } });
+		const sent = { ...defaults, ...options, rateOffset, input: { cwd, ...input } };
+		// Await a slow event. Its own process gives the hook a full clock and lets other tests run.
+		const slow = "authorityDelay" in options && options.authorityDelay;
+		const limits = { cwd: dirname(runner), timeout: slow ? 12_000 : 5_000 };
+		return (slow ? runEventLater : runEvent)([runner, shared.host], sent, limits);
 	};
-	return { ...host, launcher, sibling, cwd, git, write, headA, send, rateClock, nextTurn };
+	return { ...shared, launcher, sibling, cwd, git, write, headA, send, rateClock, nextTurn };
 }
