@@ -3,7 +3,11 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { captureHandoffEvidence, resumeHandoffEvidence } from "../src/local/handoff-evidence.js";
+import {
+	captureHandoffEvidence,
+	readHandoffCheckout,
+	resumeHandoffEvidence,
+} from "../src/local/handoff-evidence.js";
 import { resolveLocalCheckout } from "../src/local/scope.js";
 import { handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
 
@@ -35,6 +39,17 @@ it("compares function bodies in existing dirt and a later commit, with exact cal
 		const identity = resolveLocalCheckout(directory, analyzer.reader);
 		if (identity.kind !== "checkout") throw new Error("Fixture checkout was not verified");
 		const signal = AbortSignal.timeout(25_000);
+		if (process.platform !== "win32") {
+			// A caller's limit covers the whole read, the checkout recheck included.
+			const reader = join(directory, ".git", "stuck-reader");
+			writeFileSync(reader, "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
+			const started = performance.now();
+			const read = (reader: string, until: number) =>
+				readHandoffCheckout(identity.checkout, { ...analyzer, reader }, signal, until)?.branch;
+			expect(read(reader, started + 200)).toBeUndefined();
+			expect(performance.now() - started).toBeLessThan(1_200);
+			expect(read(analyzer.reader, performance.now() + 5_000)).toBe("main");
+		}
 		const baseline = await captureHandoffEvidence(identity.checkout, analyzer, signal);
 		expect(baseline).toMatchObject({
 			branch: "main",

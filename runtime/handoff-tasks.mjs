@@ -1,4 +1,13 @@
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { memoryClientRoot, projectMemoryUndoSession } from "../project-memory/client-settings.mjs";
 import * as store from "../project-memory/handoff-store.mjs";
+import {
+	ensurePrivateDirectory,
+	readRuntimeJSON,
+	runtimeLock,
+	writeRuntimeJSON,
+} from "./runtime-storage.mjs";
 
 const opaque = /^[a-zA-Z0-9_-]{32}$/;
 const parameters = {
@@ -181,4 +190,106 @@ export async function runHandoffTasks(
 			return { status: "unavailable", message: "Choose --client codex or --client claude-code." };
 		return unavailable();
 	}
+}
+
+// What Pharaoh last said about this account's plan, kept on this device so a new chat can read
+// it without asking. It never grants access: every save and resume still asks Pharaoh.
+const REPEAT_WRITE_MS = 10 * 60_000;
+// Past this, someone may have upgraded since, so the plan counts as unknown.
+const FRESH_MS = 24 * 60 * 60_000;
+const QUIET_MS = 7 * FRESH_MS;
+const LIMIT = 1_024;
+
+const digest = (parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+// A clock set back by a lot must not keep an old time in force.
+const within = (time, span) => Number.isSafeInteger(time) && Math.abs(Date.now() - time) < span;
+
+/** One private file per repo and server. Only the lock holder may write it. */
+function planFile(home, repo, credentials) {
+	const signIn = projectMemoryUndoSession(credentials);
+	if (!signIn) return;
+	const directory = memoryClientRoot(home);
+	const { origin } = new URL(credentials.sse_url);
+	const name = `handoff-plan-${digest([origin, repo.toLowerCase()])}.json`;
+	return {
+		signIn: digest([signIn]),
+		read: () => readRuntimeJSON(join(directory, name), LIMIT) ?? undefined,
+		update(change) {
+			ensurePrivateDirectory(join(home, ".pharaoh"));
+			ensurePrivateDirectory(directory);
+			return runtimeLock(
+				directory,
+				() => change((value) => writeRuntimeJSON(directory, name, value, LIMIT)),
+				Date.now(),
+				10_000,
+				`${name}.lock`,
+			);
+		},
+	};
+}
+
+function remember(home, repo, credentials, at, authority) {
+	try {
+		const file = planFile(home, repo, credentials);
+		if (!file) return;
+		const { canOpen, ...account } = authority ?? {};
+		const next = { signIn: file.signIn, account, canOpen, at };
+		const same = (saved) =>
+			saved?.signIn === next.signIn &&
+			saved.canOpen === canOpen &&
+			JSON.stringify(saved.account) === JSON.stringify(account);
+		const settled = (saved) => same(saved) && Math.abs(at - saved.at) < REPEAT_WRITE_MS;
+		if (settled(file.read())) return;
+		file.update((write) => {
+			const saved = file.read();
+			// A slow answer never replaces one from a check that began after it.
+			if (saved?.signIn === next.signIn && saved.at > at && saved.at <= Date.now()) return;
+			write({ ...next, shownAt: saved?.shownAt });
+		});
+	} catch {
+		// The answer still reaches the caller when it can't be kept.
+	}
+}
+
+/**
+ * Run the live access check and remember its answer. Give it only the request itself: an
+ * answer reused from an earlier check would look new here.
+ */
+export async function rememberHandoffPlan(check, repo, credentials, options) {
+	const at = Date.now();
+	const keep = (authority) =>
+		options?.home && remember(options.home, repo, credentials, at, authority);
+	try {
+		const authority = await check(repo, credentials, options);
+		keep(authority);
+		return authority;
+	} catch (error) {
+		// The sign-in was refused, or access to the repo is gone. Pro wouldn't fix either.
+		if (error?.status === 401 || error?.status === 404) keep(undefined);
+		throw error;
+	}
+}
+
+/**
+ * The account Pharaoh recently said can't open saved work, for this sign-in only, and
+ * whether this week's line is still to be shown.
+ */
+export function lockedHandoffPlan(home, repo, credentials) {
+	const file = planFile(home, repo, credentials);
+	const saved = file?.read();
+	if (saved?.canOpen === false && saved.signIn === file.signIn && within(saved.at, FRESH_MS))
+		return { account: saved.account, due: !within(saved.shownAt, QUIET_MS) };
+}
+
+/** True once a week per repo, for whichever chat asks first. */
+export function claimLockedHandoffLine(home, repo, credentials) {
+	const file = planFile(home, repo, credentials);
+	return (
+		file?.update((write) => {
+			const saved = file.read();
+			if (saved?.canOpen !== false || within(saved.shownAt, QUIET_MS)) return false;
+			write({ ...saved, shownAt: Date.now() });
+			return true;
+		}) === true
+	);
 }

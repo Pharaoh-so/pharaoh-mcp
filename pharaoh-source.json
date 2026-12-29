@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "45308e8a0e0da60eef3a4d34dab333d49ae12448",
-  "payloadSha256": "f9aaa78d7d2e1ab47080908ca6ff55b266b2c31af69f032d526f8ffef33380d5",
+  "commit": "db4e11b9a1b2c1cd53b41167259ca625ea8b03a3",
+  "payloadSha256": "8fdce4e5636bad7abd73f570c27c6d52c58ee7ba70593f24cb17e43e4fb57596",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "943bc8e1356c57504c0a92b7dbbbf11d398df753b4417f704bb60c3d2d9f8c36",
+      "sha256": "2ccfdaaa4872b5d6f6d0e9f764b227d7bca4469d0a19bc98749b04670eb565db",
       "mode": "100644"
     },
     {
@@ -446,12 +446,12 @@
     },
     {
       "path": "runtime/handoff-tasks.d.mts",
-      "sha256": "7a1f7ee120244a87b2567757f4edc5417384bd6dcda93de9a8307889b11751b2",
+      "sha256": "053dda576633b4bc714c51aa740badbc81be10a771429fe08ac9410c445bde78",
       "mode": "100644"
     },
     {
       "path": "runtime/handoff-tasks.mjs",
-      "sha256": "f66b82745ae37ac798ff30944d3822c43a2fc7141025e2d118f13568dccb10ff",
+      "sha256": "76d7141116c6d870f294301ff75bcf9f9d19cceb6e798ea8cfd12c970a82d96f",
       "mode": "100644"
     },
     {
@@ -471,12 +471,12 @@
     },
     {
       "path": "runtime/handoff.d.mts",
-      "sha256": "3b9985d0981103a5944d8584533349e1ef551d152ad2f62b17ff8f53dde2c2da",
+      "sha256": "c246c5cfe7379162b47b5267df54077db5586f76c2e89606aea9df50dedb42b2",
       "mode": "100644"
     },
     {
       "path": "runtime/handoff.mjs",
-      "sha256": "a3645006dabc7018a826335a9a9d320b60412e0b846169060e5f0fdc10844a8c",
+      "sha256": "7696e0cd1f5ee9e7b22b1fda35745ade80ef3e7c9da174a37478b5634bfecd0c",
       "mode": "100644"
     },
     {
@@ -496,7 +496,7 @@
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "a4bb89bfbcfc85c02bdfcbff74a346157d3b5979d9f67ca63bb6b299009ecb34",
+      "sha256": "47c1860bedd82a52fc6b9a8fbc5f9f5b02192de40c5881c4265965698607a12b",
       "mode": "100644"
     },
     {
@@ -811,7 +811,7 @@
     },
     {
       "path": "src/local-host.ts",
-      "sha256": "e5320fba17235fdef2388348beb06ba110bf76c6fa4d4565e44837d21db4e3e1",
+      "sha256": "3eacad2a891bd891ace28ec4a37d98826aa60689fabf12f359242ee22f269b44",
       "mode": "100644"
     },
     {
@@ -841,7 +841,7 @@
     },
     {
       "path": "src/local/handoff-evidence.ts",
-      "sha256": "b96505c6f3d3704383bdcdb3882f11cf40ae4e68041a2bb5e4a4927817af77e9",
+      "sha256": "ca0f96eeb2325f582ad02311ed93958c047a0dc0651b392ecc3f826c216dd817",
       "mode": "100644"
     },
     {
@@ -851,7 +851,7 @@
     },
     {
       "path": "src/local/scope.ts",
-      "sha256": "cf2fb758483a220a8ea4642ef2ec8090b9cff55c4cd093a7df5f4d963f7aa48f",
+      "sha256": "737f899c90ca7aa73b93fef2218ac6412e144dd30c6ac95240e7cc8f2637a7ca",
       "mode": "100644"
     },
     {
@@ -981,7 +981,7 @@
     },
     {
       "path": "tests/fixtures/handoff-hook-runner.mjs",
-      "sha256": "2718b00384add60c16eeb0421ad9ed3e16a05eb8737797ff690f4d140cfe3699",
+      "sha256": "592f31bcb26a195e56393ce6463e4c7d2f5cb5def7b66b34bdac1d8359115848",
       "mode": "100644"
     },
     {
@@ -1126,7 +1126,7 @@
     },
     {
       "path": "tests/handoff-automatic.test.ts",
-      "sha256": "b1aa8850482de7d8c61a1b5acd0750315a9b4377b982a9e712645b8e67659204",
+      "sha256": "359513edbd8f6d238a17d042aec13784bacb73bcfcaa8c574ad3167f9c4c207e",
       "mode": "100644"
     },
     {
@@ -1136,7 +1136,7 @@
     },
     {
       "path": "tests/handoff-evidence.test.ts",
-      "sha256": "5739b533b84bce08c857b53711f5279e0cf3083152682fd7e9a310b4a05fa0c2",
+      "sha256": "b4fc4fe21e95b5dedf0ea30073e34654c845f628e73c5e4d3e11cab0f72b1de5",
       "mode": "100644"
     },
     {

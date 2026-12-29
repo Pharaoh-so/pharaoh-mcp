@@ -14,7 +14,12 @@ interface NativeCheckout {
 }
 
 export function handoffSessionNotice(
-	options: NativeCheckout & { origin: string },
+	options: NativeCheckout & {
+		origin: string;
+		credentials: object;
+		newChat: boolean;
+		readBranch(): string | null | undefined;
+	},
 ): string | undefined;
 
 export function handoffMoveConsent(
