@@ -101,6 +101,13 @@ const edit = (path: string) => ({
 	tool_input: { file_path: join(root, path) },
 	tool_response: { filePath: join(root, path) },
 });
+/** An edit in Codex, whose shell events report no exit status. */
+const patch = {
+	hook_event_name: "PostToolUse",
+	tool_name: "apply_patch",
+	tool_input: { command: "*** Begin Patch\n*** Update File: src/math.js\n@@\n*** End Patch" },
+	tool_response: "Exit code: 0\nOutput:\nSuccess. Updated the following files:\nM src/math.js\n",
+};
 const stop = (message?: string) => ({
 	hook_event_name: "Stop",
 	stop_hook_active: message !== undefined,
@@ -124,11 +131,12 @@ it.each([
 	["npm test | head -20", filtered],
 	["npm ci && npm test", test],
 	["CI=1 GITHUB_TOKEN=ghp_Zx81kLm2Qp9vRt7Yw3Nb npm test", test],
-	["npm test && npm run lint", clean("npm run lint")],
+	["npm test && npm run lint", { ...clean("npm run lint"), others: "unclear" }],
 	[workspace, clean(workspace)],
 	["npm test && git diff --check", test],
 	["pytest -q", clean("cd server && pytest -q"), "server"],
 	["node_modules/.bin/vitest run", clean("node_modules/.bin/vitest run")],
+	["npx vitest run --root=./api 'src/a b'", clean("npx vitest run --root=./api 'src/a b'")],
 	["cd ROOT/src && npm test", clean("cd src && npm test")],
 	["cd 'ROOT' && npm test", test, "src"],
 	["cd src && npm test", clean("cd src && npm test"), "src"],
@@ -155,6 +163,10 @@ it.each([
 	"cd ROOT/nested && npm test",
 	"cd ROOT/link && npm test",
 	"node_modules/.bin/vitest --help",
+	"npx vitest run --config=/Users/name/vitest.config.ts",
+	"npx vitest run -c/Users/name/vitest.config.ts",
+	"npx vitest run '/Users/name/a.test.ts'",
+	'npx vitest run --root="/Users/name/x"',
 ])("rejects unprovable or sensitive commands like %j", (command) => {
 	otherCheckouts();
 	expect(capture.checkCommand(command.replace("ROOT", root), "", root)).toBeUndefined();
@@ -252,6 +264,36 @@ it.each([
 	}
 });
 
+const two = "npx vitest run a && npx vitest run b";
+// A pipe, or Codex, hides the exit status, so a total an earlier step printed proves nothing.
+it.each([
+	["npx vitest run && npx tsc | tail -5", `${total}\nerror TS2322: x`, undefined],
+	["npx vitest run a.test.ts && npm test | tail -5", `${total}\nSegmentation fault`, undefined],
+	["npx vitest run && npm run lint | tail -5", `${total}\n2 warnings`, undefined],
+	[`${two} | tail -5`, total, undefined],
+	[`${two} | tail -5`, `${total}\n${total}`, "npx vitest run b"],
+	[`${two} | grep Files`, `${total}\n${total}`, "npx vitest run b"],
+	["cat old.log && npx vitest run | tail -5", total, undefined],
+	["git show HEAD:old.log && npm test | cat", total, undefined],
+	["npx vitest run | tail -5 && cat old.log", total, undefined],
+	["git add src && npm ci && npx vitest run | tail -5", total, "npx vitest run"],
+	["npm run lint && npx vitest run | tail -5", total, "npx vitest run"],
+	["npx vitest run | tail -5", total, "npx vitest run"],
+	["npm test | tail -5 && git diff --check", total, "npm test"],
+	["npm test | tail -5 && git -C .. diff --stat", total, "npm test"],
+	["npx vitest run build.test.ts && npm test | tail -5", total, undefined],
+	["npx vitest run && npx tsc", total, "npx tsc", "npx vitest run && npx tsc"],
+] as const)("after %j printing %j, names %s", (command, stdout, named, exitOnly = "") => {
+	for (const client of ["claude-code", "codex"] as const) {
+		const change = client === "codex" ? patch : edit("src/math.js");
+		const events = [change, bash(command, { tool_response: { stdout } }), stop()];
+		const asked = run(client, events).outputs[2]?.reason;
+		if (named && !(exitOnly && client === "codex"))
+			expect(asked).toContain(`changed src/math.js and \`${named}\` then passed`);
+		else expect(asked).toBeUndefined();
+	}
+});
+
 it("saves the note alone when the command isn't safe to keep, and a later failure cancels it", async () => {
 	const passed = bash(loose, { tool_response: { stdout: total } });
 	const failures = [
@@ -295,6 +337,10 @@ it("saves the note alone when the command isn't safe to keep, and a later failur
 		},
 	]);
 	expect(JSON.stringify(alone)).not.toMatch(/ghp_|private\.txt|vitest/);
+	const config = bash("npx vitest run --config=/Users/name/vitest.config.ts", {
+		tool_response: { stdout: total },
+	});
+	expect(await saved("path", [config])).toHaveLength(1);
 	// A pass whose command is safe keeps its procedure when an unreadable pass follows it.
 	expect(await saved("both", [bash("npm test"), passed])).toMatchObject([
 		{ verification: expect.stringContaining("`npm test` exited 0") },
@@ -375,12 +421,6 @@ it("saves nothing without proof: read-only, unproven, stale or declined turns", 
 	// Codex hooks report no exit status: only the runner's own summary proves a pass.
 	const codex = (events: Record<string, unknown>[]) => run("codex", events).outputs.at(-1);
 	expect(codex([bash("npm test", passing), stop()])).toBeUndefined();
-	const patch = {
-		hook_event_name: "PostToolUse",
-		tool_name: "apply_patch",
-		tool_input: { command: "*** Begin Patch\n*** Update File: src/math.js\n@@\n*** End Patch" },
-		tool_response: "Exit code: 0\nOutput:\nSuccess. Updated the following files:\nM src/math.js\n",
-	};
 	expect(codex([patch, bash("npm test", { tool_response: "done" }), stop()])).toBeUndefined();
 	expect(codex([patch, bash("npm test", passing), stop()])).toMatchObject({ decision: "block" });
 	const claude = (events: Event[]) => run("claude-code", events);

@@ -83,6 +83,11 @@ function withoutSecrets(text) {
 /** Steps that may run before the check in an `&&` chain: programs that cannot end the shell. */
 const BEFORE_CHECK =
 	/^(?:(?:npm|pnpm|yarn|bun|npx|node|git|sed|grep|rg|wc|ls|mkdir|cat|cp|touch)(?:\s|$)|echo(?: [A-Za-z=:. -]*)?$)/;
+/** Steps that print no text of their own choosing, so no total can come from them. */
+const QUIET =
+	/^(?:(?:mkdir|cp|touch|ls|wc|sed -i|git (?:-C \S+ )?(?:add|status|fetch|switch|checkout|diff --(?:check|stat))|(?:npm|pnpm|yarn|bun) (?:ci|i|install))(?:\s[^|]*)?|echo[A-Za-z=:. -]*)$/;
+/** An absolute path at the start of a word, or after `=`, a quote or a one-letter option. */
+const ABSOLUTE_PATH = /(?:^|[^\w.-]|(?:^|[\s"'])-\w)\//;
 /** Argument text a procedure may keep: no expansion, substitution, chaining or absolute paths. */
 const SAFE_ARGS = /^[\w@.:=+,%/ "'-]*$/;
 // A runner's own summary. Failures win over passes; an unknown summary proves nothing.
@@ -189,7 +194,8 @@ function enter(root, prefix, path) {
  * The check a shell command ran, safe to keep, or undefined. In an `&&` chain a later
  * step runs only after the check exits 0, so the chain's status is the check's; `;`,
  * `||` and background jobs break that and are refused. So is a step before the check that
- * could end the shell or comment the check out.
+ * could end the shell or comment the check out. `others` says that another step could have
+ * printed a total too: other test runs (`runs`), or something that can't be told apart.
  */
 export function checkCommand(command, prefix = "", root = undefined) {
 	if (typeof command !== "string" || command.length > 400) return;
@@ -200,6 +206,8 @@ export function checkCommand(command, prefix = "", root = undefined) {
 	let directory = prefix;
 	let found;
 	let unknown = false;
+	let runs = 0;
+	let unclear = false;
 	for (const step of chain.split(/\s*&&\s*/)) {
 		const cd = /^cd (["']?)(\/?[\w@.+-]+(?:\/[\w@.+-]+)*)\/?\1$/.exec(step);
 		if (cd && !cd[2].split("/").includes("..")) {
@@ -217,8 +225,10 @@ export function checkCommand(command, prefix = "", root = undefined) {
 		const pipe = /^([^|]+?)\s*\|\s*(tail|cat|head|grep|egrep)\b(?!.*\s-v\b).*$/.exec(step);
 		const raw = pipe ? pipe[1] : step;
 		const text = withoutSecrets(raw);
-		if (!CHECK.test((text ?? raw.replace(ASSIGNMENTS, "")).replace(LOCAL_BIN, ""))) {
+		const name = CHECK.exec((text ?? raw.replace(ASSIGNMENTS, "")).replace(LOCAL_BIN, ""))?.[0];
+		if (!name) {
 			unknown ||= !text || !literal(text) || !BEFORE_CHECK.test(text);
+			unclear ||= !QUIET.test(step);
 			continue;
 		}
 		const kept = text && (directory ? `cd ${directory} && ${text}` : text);
@@ -227,19 +237,25 @@ export function checkCommand(command, prefix = "", root = undefined) {
 			unknown ||
 			!literal(text) ||
 			text.split(/\s+/).some((word) => RUNS_NOTHING.test(word)) ||
-			/(?:^|\s)\//.test(text) ||
+			ABSOLUTE_PATH.test(text) ||
 			text.length > 120 ||
 			!withoutSecrets(kept)
 		)
 			return;
+		const total = !NO_TOTAL.test(name);
+		if (total) runs++;
 		// The last check in the chain ran last.
 		found = {
+			total,
 			command: kept,
 			piped: Boolean(pipe),
 			...(pipe && !["tail", "cat"].includes(pipe[2]) && { narrowed: true }),
 		};
 	}
-	return found;
+	if (!found) return;
+	const { total, ...check } = found;
+	if (unclear || (!total && runs)) return { ...check, others: "unclear" };
+	return runs > 1 ? { ...check, others: "runs" } : check;
 }
 
 /**
@@ -599,6 +615,22 @@ function runnerStatus(input, runner) {
 		: { status: "unknown" };
 }
 
+/** The check a command ran, when it is safe to save, and what its result was. */
+function commandResult(input, client, command, prefix, root) {
+	const check = checkCommand(command, prefix, root);
+	if (!check) return runnerStatus(input, observedRunner(command, prefix, root));
+	const exitHidden = check.piped || client !== "claude-code";
+	// Without an exit status, a total proves this check only if no other step could print it.
+	const { status, evidence } =
+		exitHidden && check.others
+			? runnerStatus(
+					input,
+					check.others === "runs" ? observedRunner(command, prefix, root) : { tests: [] },
+				)
+			: checkStatus(input, client, check.piped, check.narrowed);
+	return { check: check.command, status, evidence };
+}
+
 function turnId(input) {
 	const id = input.turn_id ?? input.prompt_id;
 	return typeof id === "string" && id.length <= 256 ? id : undefined;
@@ -782,15 +814,12 @@ export function recordToolEvent(input, options) {
 		}
 		if (prefix.startsWith("..") || isAbsolute(prefix)) return;
 		const command = input.tool_input?.command ?? input.tool_input?.cmd;
-		const check = checkCommand(command, prefix, target.root);
-		const { status, evidence } = check
-			? checkStatus(input, client, check.piped, check.narrowed)
-			: runnerStatus(input, observedRunner(command, prefix, target.root));
+		const { check, status, evidence } = commandResult(input, client, command, prefix, target.root);
 		// An unread command that settles nothing leaves the earlier result standing.
 		if (!check && status === "unknown") return;
 		entry = {
 			type: "check",
-			...(check && { check: check.command }),
+			...(check && { check }),
 			status,
 			...(evidence && { evidence }),
 		};

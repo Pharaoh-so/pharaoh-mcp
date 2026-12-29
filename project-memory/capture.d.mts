@@ -24,7 +24,7 @@ export function checkCommand(
 	prefix?: string,
 	/** This checkout: allows `cd` to an absolute folder in it, and refuses one outside. */
 	root?: string,
-): { command: string; piped: boolean; narrowed?: true } | undefined;
+): { command: string; piped: boolean; narrowed?: true; others?: "runs" | "unclear" } | undefined;
 export function beginTurn(input: HookInput, options: CaptureOptions): void;
 export function recordToolEvent(input: HookInput, options: CaptureOptions): string | undefined;
 export function stopDecision(

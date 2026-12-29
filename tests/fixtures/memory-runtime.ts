@@ -43,7 +43,7 @@ export function indexedSignIn(
 }
 
 /** Stage the workspace dependency as a regular npm installation for the production verifier. */
-export function handoffFixtureAnalyzer(finish = onTestFinished) {
+export function handoffFixtureAnalyzer(finish: (clean: () => void) => void = onTestFinished) {
 	let proxyRoot = process.env.PHARAOH_HANDOFF_FIXTURE_PROXY;
 	if (!proxyRoot) {
 		const directory = fs.mkdtempSync(join(tmpdir(), "pharaoh-handoff-proxy-"));
@@ -98,24 +98,6 @@ export function buildHookHost(home: string) {
 	}
 	compiledHost = files;
 	return { source, installed, dist };
-}
-
-/** Compile the current host once, then start a fresh Node process for each native event. */
-export function handoffHookFixture(home: string, finish = onTestFinished) {
-	const { analyzer, proxyRoot } = handoffFixtureAnalyzer(finish);
-	const { source, installed, dist } = buildHookHost(home);
-	fs.symlinkSync(join(source, "runtime"), join(installed, "runtime"));
-	const runner = fileURLToPath(new URL("./handoff-hook-runner.mjs", import.meta.url));
-	const run = (event: Record<string, unknown>) =>
-		JSON.parse(
-			execFileSync(process.execPath, [runner, join(dist, "local-host.js")], {
-				cwd: dirname(runner),
-				encoding: "utf8",
-				timeout: event.authorityDelay ? 12_000 : 5_000,
-				input: JSON.stringify({ ...event, home, proxyRoot }),
-			}),
-		);
-	return { analyzer, run, proxyRoot, runner, host: join(dist, "local-host.js") };
 }
 
 /** Run Claude's registered command with its real argv, stdin and checkout, in a made-up home. */

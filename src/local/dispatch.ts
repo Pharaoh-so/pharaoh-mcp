@@ -48,7 +48,7 @@ interface LocalBlastQuery {
 	readonly entityType: "function" | "file" | "module";
 	/** Maximum caller hops (1–5). */
 	readonly depth: number;
-	/** Exact one-hop invocation rows, with no partial answer. */
+	/** Exact one-hop invocation rows: each one proven, and labelled partial when others may exist. */
 	readonly oneHop?: true;
 }
 
