@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { memoryClientRoot } from "./client-settings.mjs";
+import { memoryOff } from "./graph-cues.mjs";
 import { handleEvent, memoryReminder, skipMemoryPrompt } from "./hook-events.mjs";
 import { memoryScopeMatches, setMemoryInstallScope } from "./install-scope.mjs";
 import {
@@ -127,6 +128,8 @@ try {
 			);
 		}
 		if (!eligible || performance.now() >= deadline) process.exit(0);
+		// Memory off stops only the notes: none is asked for, saved or shown.
+		const off = memoryOff(credentials);
 		let reviewRuntime;
 		let reviewOptions;
 		if (
@@ -171,7 +174,7 @@ try {
 		};
 		// Off clears the logs under this lock. Never recreate them from an earlier choice.
 		function observe(work) {
-			if (!proof || performance.now() >= deadline) return;
+			if (!proof || off || performance.now() >= deadline) return;
 			try {
 				return withMemoryInstallLock(options.home, () => {
 					const latest = readHookPreferences()[client];
@@ -271,6 +274,7 @@ try {
 			target: eligible,
 			binding: projectMemorySession(credentials),
 			stateDirectory: memoryClientRoot(),
+			off,
 		};
 		if (reminder) {
 			// Open the log before any shell edits, including ones that emit no edit hook.

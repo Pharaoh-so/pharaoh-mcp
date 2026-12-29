@@ -14,12 +14,17 @@ import * as turn from "../project-memory/execute-turn.mjs";
 import {
 	memoryCue,
 	memoryLockGeneration,
+	memoryOff,
 	primeAnchoredMemory,
 	recordMemoryLock,
 	refreshAnchoredMemory,
 	retrievalLocked,
 } from "../project-memory/graph-cues.mjs";
-import { PilotError, requestMemory } from "../project-memory/memory-api.mjs";
+import {
+	PilotError,
+	requestMemory,
+	requestMemoryReadiness,
+} from "../project-memory/memory-api.mjs";
 import * as preferences from "../project-memory/preferences.mjs";
 import { captureGuard, checkoutMemoryHint } from "../project-memory/user-target.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
@@ -327,10 +332,10 @@ it.each([
 	const fetchList = (request: () => Promise<unknown>, binding = session) =>
 		refreshAnchoredMemory(repo, { directory: stateDirectory, binding, now, request });
 	const refresh = () => fetchList(async () => ({ records }));
-	const cue = (session_id: string = randomUUID()) =>
+	const cue = (session_id: string = randomUUID(), extra = {}) =>
 		memoryCue(
 			{ ...edit("src/math.js"), session_id },
-			{ ...options, client: "claude-code", target: { repo, root } },
+			{ ...options, ...extra, client: "claude-code", target: { repo, root } },
 		);
 	const owner = { directory: stateDirectory, repo, session };
 	const lock = () => recordMemoryLock(new PilotError("Fixture", true, 403), owner);
@@ -405,7 +410,8 @@ it.each([
 	lock();
 	primeAnchoredMemory(repo, { ...options, now: now + 299999 });
 	expect(launch).toHaveBeenCalledTimes(change ? 2 : 1);
-	for (let i = 0; i < 2; i++) primeAnchoredMemory(repo, { ...options, now: now + 300000 });
+	// With Memory off an edit still asks. That's how this machine hears it's back on.
+	for (let i = 0; i < 2; i++) cue(undefined, { now: now + 300000, off: true });
 	expect(launch).toHaveBeenCalledTimes(change ? 3 : 2);
 	await fetchList(async () => Promise.reject(new Error("offline")));
 	expect(retrievalLocked(repo, options)).toBe(true);
@@ -413,6 +419,71 @@ it.each([
 	expect(files()).toHaveLength(3);
 	preferences.resetHookPreferences(false, home);
 	expect(files()).toEqual([]);
+});
+
+/** Breaks when: a note leaves this machine after its person switched Memory off, or saving stays off with Memory on. */
+it("saves nothing from the first memory_off answer until the next good one", async () => {
+	// An older version that saves a newer list keeps the reason for an empty one.
+	const leftover = { project_memory_off: true };
+	const isOff = () => memoryOff({ ...readCredentials(credentialPath()), ...leftover }, home);
+	const send = (op: string, body: object, status = 200, meanwhile: () => unknown = () => {}) => {
+		const fetcher = async () => {
+			await meanwhile();
+			return Response.json(body, { status });
+		};
+		const options = { home, binding, credentials, guard: () => {}, fetcher };
+		return requestMemory(op, { repo }, options).catch(() => {});
+	};
+	const refusal = { error: "locked", reason: "memory_off", message: "Fixture" };
+	const refused = (meanwhile?: () => unknown) => send("recall", refusal, 403, meanwhile);
+	const good = () => send("recall", { records: [] });
+	const ready = () => {
+		vi.mocked(pharaohFetch).mockResolvedValueOnce(Response.json({ revision: head() }));
+		return requestMemoryReadiness(repo, credentials, Infinity, undefined, false, home);
+	};
+	const turn = () => run("claude-code", [edit("src/math.js"), bash("npm test"), stop(note)]);
+	const request = vi.fn(async () => candidate(recordA));
+	const sent = (path: string) => capture.sendCapture(path, { credentials, request });
+	const { project_memory_session } = credentials;
+	const unchangedList = async () => {
+		serve([{ repo, revision: head() }]);
+		expect(await applyPages()).toMatchObject({ project_memory_session });
+	};
+	const planLock = () => send("recall", { ...refusal, reason: undefined }, 403);
+	const lock = { binding: project_memory_session, stateDirectory: join(directory, "..") };
+	for (const back of [good, ready, unchangedList, planLock]) {
+		const waiting = queued();
+		// An answer that was already on its way is older news than what came meanwhile.
+		await refused(() => refused().then(good));
+		expect(isOff()).toBe(false);
+		await send("recall", { records: [] }, 200, refused);
+		// An outage says nothing about the switch. Nor does Undo, which works either way.
+		await send("recall", {}, 503);
+		await send("forget", { forgotten: true });
+		expect(isOff()).toBe(true);
+		await back();
+		expect(isOff()).toBe(false);
+		// The plan's own lock is kept apart: it would outlast a list that says Memory is on.
+		expect(retrievalLocked(repo, lock)).toBe(back === planLock);
+		await sent(waiting);
+		expect(fs.existsSync(waiting)).toBe(false);
+	}
+	const waiting = queued("partial");
+	await refused();
+	const quiet = turn();
+	expect(quiet.outputs.at(-1)).toBeUndefined();
+	expect(quiet.launch).not.toHaveBeenCalled();
+	expect(fs.existsSync(waiting)).toBe(false);
+	await expectUndo(recordB);
+	expect(request).not.toHaveBeenCalled();
+	await good();
+	expect(turn().launch).toHaveBeenCalledTimes(1);
+	// Memory goes off again while a note's first half is on its way. The second half stays here.
+	request.mockImplementationOnce(() => refused().then(() => candidate(recordA)));
+	const pair = queued("pair", Date.now() + 1);
+	await sent(pair);
+	expect(request).toHaveBeenCalledTimes(1);
+	expect(fs.existsSync(pair)).toBe(false);
 });
 
 function queued(state: QueueState = "single", createdAt = Date.now(), session = memorySession) {

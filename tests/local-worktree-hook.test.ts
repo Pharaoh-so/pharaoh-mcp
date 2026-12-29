@@ -1619,7 +1619,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 	const marked = (session: string) =>
 		sessionLocalSensitivity(conversationMemoryBinding("claude-code", session), { home });
 
-	const publishes = ["global", "local", "subscribe", "already finished", "indexed"];
+	const publishes = ["global", "local", "subscribe", "already finished", "indexed", "Memory off"];
 	const skipped = [
 		"declined",
 		"no hint",
@@ -1651,10 +1651,12 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		const publish = () => activate(home, { codex: current }, local);
 		const decline = () => writeHookPreferences({ codex: { memory: false } }, home);
 		const hint = [{ repo: checkout.repoSlug, revision: null }];
+		const off = mode === "Memory off";
+		const project_memory = off || mode === "no hint" ? [] : hint;
 		const signIn =
 			mode === "indexed"
 				? indexedSignIn(home, fixtureCredentials(), checkout.repoSlug, null)
-				: { ...fixtureCredentials(), project_memory: mode === "no hint" ? [] : hint };
+				: { ...fixtureCredentials(), project_memory, project_memory_off: off };
 		writeFileSync(join(home, ".pharaoh/credentials.json"), JSON.stringify(signIn));
 		const input = { ...turn, cwd: home, hook_event_name: "UserPromptSubmit", turn_id: "one" };
 		const evidence = { kind: "checkout" as const, checkout: { ...checkout, root: home } };

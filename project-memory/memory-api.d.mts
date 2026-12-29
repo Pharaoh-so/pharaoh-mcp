@@ -8,6 +8,8 @@ export class PilotError extends Error {
 	readonly status: number | undefined;
 	readonly retryAfterMs?: number;
 	readonly mirrorFailure?: "conflict" | "full";
+	/** A 403 about the person's Memory switch: true for off, false for a plan's lock. */
+	readonly memoryOff?: boolean;
 }
 
 type RequestCredentials = { access_token: string; expires_at?: string; sse_url?: string };
@@ -46,13 +48,18 @@ export function requestMemoryReadiness<Metadata extends boolean = false>(
 	deadline?: number,
 	clientName?: string,
 	metadata?: Metadata,
+	home?: string,
+	limit?: number,
 ): Promise<(Metadata extends true ? Readiness : string | null) | undefined>;
+
+export function refusedMemoryOff(response: Response): Promise<boolean | undefined>;
 
 export function requestMemoryPolicy(
 	repo: string,
 	credentials?: MemoryCredentials | null,
 	deadline?: number,
 	clientName?: string,
+	home?: string,
 ): Promise<(DiagnosticPolicy & { control?: DiagnosticControl | null }) | undefined>;
 
 export function requireMemoryEgress(...args: Parameters<typeof memoryEgressDecision>): void;

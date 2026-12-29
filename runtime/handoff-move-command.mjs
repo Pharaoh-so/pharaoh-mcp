@@ -292,7 +292,10 @@ function verifiedAccess(
 				taskScope,
 				generation,
 				head: first.head,
-				pendingSignIn: () => credentials.runtime_session ?? credentials.project_memory_session,
+				pendingSignIn: () =>
+					credentials.runtime_session ??
+					credentials.project_memory_session ??
+					credentials.native_feed_generation,
 				canOpen: authority.canOpen,
 				current: valid,
 				confirm,

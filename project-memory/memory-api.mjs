@@ -8,7 +8,7 @@ import {
 	projectMemorySession,
 	readPrivateMemoryCredentials,
 } from "./client-settings.mjs";
-import { recordMemoryLock } from "./graph-cues.mjs";
+import { memorySwitch, recordMemoryLock } from "./graph-cues.mjs";
 import {
 	diagnosticEventForEgress,
 	memoryEgressDecision,
@@ -39,6 +39,8 @@ const UNCONFIRMED_CAPTURE =
 const UNAVAILABLE = "Pharaoh project memory is temporarily unavailable.";
 const PAYLOAD_REJECTED =
 	"Pharaoh rejected the memory payload. Check its shape, size, and sensitive content.";
+/** Both work with Memory off, so their answers say nothing about the person's switch. */
+const WITHOUT_MEMORY = new Set(["forget", "diagnostics/control"]);
 /** Refusals by HTTP status: the message, and the status a caller can act on. All are rejections. */
 const REFUSALS = new Map([
 	// The shared credential file can now name a different OAuth session. Do
@@ -88,6 +90,15 @@ async function responseJson(response) {
 	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+/** What a 403 says of the person's switch. It's checked before the plan, so a plan's lock means on. */
+const switchedOff = (body) => (body?.error === "locked" ? body.reason === "memory_off" : undefined);
+
+/** For a caller that shows no refusal: true for Memory off, false for on, undefined for neither. */
+export async function refusedMemoryOff(response) {
+	if (response.status === 403) return switchedOff(await responseJson(response).catch(() => null));
+	await response.body?.cancel();
+}
+
 /** fetch over Pharaoh's hybrid-only TLS (runtime/pharaoh-tls.mjs). */
 async function pharaohFetch(url, init) {
 	const { pharaohFetch: send } = await import(TRANSPORT.href);
@@ -114,13 +125,16 @@ export async function requestMemoryReadiness(
 	deadline = Infinity,
 	clientName,
 	metadata = false,
+	home,
+	limit = READY_TIMEOUT_MS,
 ) {
 	const expiresAt = Date.parse(credentials?.expires_at);
 	if (typeof credentials?.access_token !== "string" || !(expiresAt > Date.now())) return;
-	const timeout = Math.min(READY_TIMEOUT_MS, Math.floor(deadline - performance.now()));
+	const timeout = Math.min(limit, Math.floor(deadline - performance.now()));
 	if (timeout < 1) return;
 	try {
 		if (new URL(credentials.sse_url).origin !== PROJECT_MEMORY_ORIGIN) return;
+		const heard = memorySwitch(credentials, home);
 		const response = await pharaohFetch(`${PROJECT_MEMORY_ORIGIN}/api/project-memory/readiness`, {
 			method: "POST",
 			redirect: "error",
@@ -132,10 +146,11 @@ export async function requestMemoryReadiness(
 			signal: AbortSignal.timeout(timeout),
 		});
 		if (!response.ok) {
-			await response.body?.cancel();
+			heard(await refusedMemoryOff(response));
 			return;
 		}
 		const result = await responseJson(response);
+		heard(false);
 		return metadata ? result : result?.revision;
 	} catch {
 		// Pending, denied, unavailable and timed-out lookups leave hooks dormant.
@@ -143,8 +158,14 @@ export async function requestMemoryReadiness(
 }
 
 /** Server policy is independent of local consent; absent policy never enables collection. */
-export async function requestMemoryPolicy(repo, credentials, deadline = Infinity, clientName) {
-	const result = await requestMemoryReadiness(repo, credentials, deadline, clientName, true);
+export async function requestMemoryPolicy(
+	repo,
+	credentials,
+	deadline = Infinity,
+	clientName,
+	home,
+) {
+	const result = await requestMemoryReadiness(repo, credentials, deadline, clientName, true, home);
 	const policy = result?.diagnosticsPolicy;
 	if (!policy || typeof policy !== "object") return;
 	if (!clientName) return policy;
@@ -443,10 +464,12 @@ export async function requestMemory(
 		if (!payload) return { acceptedEventIds: [], rejectedEventIds: [] };
 	}
 	let dispatched;
+	let heard;
 	const dispatch = (transport, current) => {
 		const remaining = anchored ? Math.floor(deadline - performance.now()) : timeoutMs;
 		if (anchored && remaining < 1) throw new PilotError(UNAVAILABLE);
 		dispatched = projectMemorySession(current);
+		if (!WITHOUT_MEMORY.has(operation)) heard = memorySwitch(current, home);
 		return send(transport, operation, payload, current, remaining);
 	};
 	let response;
@@ -474,6 +497,7 @@ export async function requestMemory(
 	}
 	if (!response.ok) {
 		const error = await refusal(response, operation);
+		heard?.(error.memoryOff);
 		if (error.status === 403 && ["recall", "expand", "anchored"].includes(operation))
 			recordMemoryLock(error, {
 				repo: payload.repo,
@@ -483,6 +507,7 @@ export async function requestMemory(
 		throw error;
 	}
 	const result = await answer(response, operation);
+	heard?.(false);
 	return checkedAnswer(operation, payload, result, () =>
 		memoryEgressDecision(binding, operation, privacy),
 	);
@@ -809,9 +834,11 @@ async function refusal(response, operation) {
 		// The repo's plan keeps memories without giving them back: show Pharaoh's one line.
 		const body = await responseJson(response).catch(() => null);
 		const locked = body?.error === "locked" && typeof body.message === "string";
-		return locked
+		const error = locked
 			? new PilotError(body.message.slice(0, 500), true, 403)
 			: new PilotError(UNAVAILABLE, true);
+		error.memoryOff = switchedOff(body);
+		return error;
 	}
 	if (operation === "handoff/authority" && response.status === 404) {
 		const body = await responseJson(response).catch(() => null);

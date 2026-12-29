@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The progress bar in Pharaoh's card is now a mesh without gaps. Its color alone shows how far along it is.
 - A button in Pharaoh's card that opens a page outside Claude now has an external link icon on its right.
 
+### Fixed
+- When you switch Memory off in settings, the package stops asking your agent for notes and stops showing old ones. Switch it back on and both return by themselves.
+- Updates that arrive while Memory is off now install fully, so answers from your saved files and Handoff keep working.
+- If Pharaoh runs out of time to update its hooks, it now says so once and tries again next session.
+
 ## [0.3.143] - 2026-12-28 (prepared)
 
 ### Changed

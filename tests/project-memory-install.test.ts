@@ -46,6 +46,8 @@ import {
 import { executeTurn } from "../project-memory/execute-turn.mjs";
 import {
 	memoryCue,
+	memoryOff,
+	memorySwitch,
 	primeAnchoredMemory,
 	refreshAnchoredMemory,
 	retrievalLocked,
@@ -275,6 +277,7 @@ async function retrieval(binding: string, locked = false) {
 		},
 	});
 }
+const SWITCHED_OFF = { error: "locked", reason: "memory_off", message: "Fixture" };
 const SESSION = "5a0f3d1e-6c2b-4e8a-9f71-0b3c2d4e5f60";
 function signIn(session: string = randomUUID(), capture?: string) {
 	return writeCredentials(
@@ -508,6 +511,15 @@ it.each([
 	expect(await read()).toBeUndefined();
 	send.mockResolvedValueOnce(Response.json({ ...packet, repo: "wrong/repo" }));
 	expect(await read()).toBeUndefined();
+	// With Memory off the request itself is refused. What it says holds until the next good answer.
+	const off = () => memoryOff(readJson(path), home);
+	const offered = () => firstPromptHistory(client, home, scope, readJson(path)).offerRecord;
+	send.mockResolvedValueOnce(Response.json(SWITCHED_OFF, { status: 403 }));
+	expect([await read(), off(), offered()]).toEqual([undefined, true, false]);
+	expect(render?.(design)).toContain("Contrast on dark surfaces.");
+	expect(render?.(design)).not.toContain("Keyboard focus remains visible.");
+	expect((await read())?.(design)).toContain("Keyboard focus remains visible.");
+	expect(off()).toBe(false);
 	send.mockImplementationOnce(async () => new Promise<Response>(() => {}));
 	expect(await read(50)).toBeUndefined();
 	expect(send.mock.calls.at(-1)?.[1].signal?.aborted).toBe(true);
@@ -582,12 +594,12 @@ it.each([
 	writeCredentials({ ...credentials, project_memory_session: randomUUID() }, path);
 	expect(render?.(design)).toBe("");
 	// Recorded history offers to write an answer into a commit only while capture runs.
-	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(true);
+	expect(offered()).toBe(true);
 	setMemoryCapture(false, home);
-	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(false);
+	expect(offered()).toBe(false);
 	send.mockClear();
 	writeHookPreferences({ [client]: { memory: false } }, home);
-	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(false);
+	expect(offered()).toBe(false);
 	expect(await read()).toBeUndefined();
 	expect(send).not.toHaveBeenCalled();
 	// Every Git proof started inside its own 100 ms budget.
@@ -675,6 +687,73 @@ it.each([
 	await repairInstalledMemoryRuntimes(credentials, repairOptions());
 	expect(installedFiles()).toBe(after);
 	expect(send).toHaveBeenCalledTimes(1);
+});
+
+// Breaks when: an update while Memory is off keeps the old hook files. Answers from saved files, the
+// first prompt's design guidance and moving a hand-off all need every file to match this version.
+it.each([
+	["the list", { project_memory: [], project_memory_off: true }, 0],
+	["a refusal", {}, 1],
+	["an empty list", { project_memory: [], project_memory_off: false }, 0],
+] as const)("updates the hooks with Memory off, known from %s", async (known, fields, requests) => {
+	const scope = { kind: "global" } as const;
+	installPrevious({ clients: ["codex"] });
+	Object.assign(credentials, fields);
+	const send = vi.fn(async () => Response.json(SWITCHED_OFF, { status: 403 }));
+	vi.stubGlobal("fetch", send);
+	const { feedAccess, ...options } = repairOptions();
+	const [access, starting] = [vi.fn(feedAccess), vi.fn()];
+	vi.spyOn(performance, "now").mockReturnValue(0);
+	const limit = vi.spyOn(AbortSignal, "timeout");
+	await repairInstalledMemoryRuntimes(credentials, { ...options, starting, feedAccess: access });
+	const repaired = known !== "an empty list";
+	expect(localWorktreeDiagnosticsReady(home, scope)).toBe(repaired);
+	// A Codex prompt waits for the repair whether or not it sends anything.
+	expect(starting).toHaveBeenCalledTimes(repaired ? 1 : 0);
+	// Neither request may name a repo that the saved list doesn't.
+	expect([access, send].map(({ mock }) => mock.calls.length)).toEqual([requests, requests]);
+	// The check for a mapped commit may take all the time the repair has.
+	expect(limit.mock.calls).toEqual(requests ? [[3000]] : []);
+});
+
+it("says once that a repair ran out of time, and nothing when Pharaoh just refuses", async () => {
+	configure({ enable: true });
+	const { launch, proxy, client, start } = managedLaunch("claude-code");
+	upgrade();
+	const LATE = "ran out of time to update its hooks";
+	const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+	const said = () => stderr.mock.calls.filter(([line]) => String(line).includes(LATE)).length;
+	const call = async () =>
+		JSON.stringify(await client.callTool({ name: "get_codebase_map", arguments: {} }));
+	const now = performance.now.bind(performance);
+	let [elapsed, slow] = [0, 0];
+	vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+	vi.stubGlobal("fetch", async () => {
+		elapsed += slow;
+		return new Response(null, { status: 503 });
+	});
+	try {
+		await start(credentials);
+		expect([said(), (await call()).includes(LATE)]).toEqual([0, false]);
+		slow = 3000;
+		for (let i = 0; i < 2; i++) await proxy.setMemoryCredentials(credentials);
+		expect(said()).toBe(1);
+		// The hooks are still old after a refusal, so the line stays until someone has seen it.
+		const later = managedMemoryRepair(launch);
+		await later.run(credentials);
+		slow = 0;
+		await proxy.setMemoryCredentials(credentials);
+		await later.run(credentials);
+		expect(await call()).toContain(LATE);
+		expect(await call()).not.toContain(LATE);
+		expect(later.notices).toHaveLength(1);
+		// It goes once the hooks are up to date.
+		allowRepair();
+		await later.run(credentials);
+		expect(later.notices).toEqual([]);
+	} finally {
+		await client.close();
+	}
 });
 
 it("clears only the denied native feed revision before the next boundary", async () => {
@@ -2774,7 +2853,10 @@ it("turns memory reminders on at proxy start once, visibly, and never over a dec
 	const claude = join(home, ".claude/settings.json");
 	const codex = join(home, ".codex/hooks.json");
 	expect(ensure("claude-code", { ...credentials, ...grantLost })).toEqual([]);
+	memorySwitch(credentials, home)(true);
+	expect(ensure("claude-code")).toEqual([]);
 	expect(existsSync(claude)).toBe(false);
+	memorySwitch(credentials, home)(false);
 	expect(ensure("claude-code")).toEqual([
 		expect.stringContaining("run `npx @pharaoh-so/mcp --disable-memory-hooks`"),
 	]);
@@ -3577,17 +3659,21 @@ it.each([
 	setMemoryCapture(false, home);
 	await retrieval(readiness, true);
 	const target = { root: checkout, repo };
-	const event = handleEvent(
-		{
-			hook_event_name: "UserPromptSubmit",
-			cwd: checkout,
-			session_id: "fixture-explicit",
-			turn_id: "fixture-turn",
-			prompt: "Fix the rounding rule.",
-		},
-		{ ...target, home, client: "codex", credentials: original, hasBuild: true },
-	);
-	const context = event?.hookSpecificOutput.additionalContext;
+	const prompt = (turn_id: string) =>
+		handleEvent(
+			{
+				hook_event_name: "UserPromptSubmit",
+				cwd: checkout,
+				session_id: "fixture-explicit",
+				turn_id,
+				prompt: "Fix the rounding rule.",
+			},
+			{ ...target, home, client: "codex", credentials: original, hasBuild: true },
+		);
+	memorySwitch(original, home)(true);
+	expect(prompt("switched-off")).toBeUndefined();
+	memorySwitch(original, home)(false);
+	const context = prompt("fixture-turn")?.hookSpecificOutput.additionalContext;
 	expect(context).not.toContain("recall --turn");
 	const token = context?.match(/capture --turn ([a-f0-9]{64})/)?.[1];
 	expect(token).toBeTruthy();
@@ -4324,6 +4410,36 @@ it("counts shell edits only after the first bound observation when Codex lost it
 	const cue = check();
 	expect(cue).toContain("changed after.ts");
 	expect(cue).not.toContain("before.ts");
+});
+
+/** Breaks when: an installed hook reminds, shows, asks for or saves a note with Memory off, or stays quiet once it's on. */
+it("keeps every installed hook quiet while Memory is off, and only then", async () => {
+	writeFileSync(new URL("project-memory/diagnostics-sender.mjs", packageRoot), "export {};\n");
+	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
+	const directory = memoryClientRoot(home);
+	const request = async () => ({ records: [recoveryNote] });
+	await refreshAnchoredMemory(repo, { directory, binding: SESSION, request });
+	const file_path = join(checkout, recoveryNote.paths[0]);
+	mkdirSync(dirname(file_path));
+	const last_assistant_message = "Pharaoh memory: Keep the proof.\nWhy: Removed members stayed.";
+	const stop = { hook_event_name: "Stop", stop_hook_active: true, last_assistant_message };
+	const turn = (id: string) => {
+		const own = { session_id: id, prompt_id: id };
+		const edit = { ...own, tool_name: "Edit", tool_input: { file_path }, tool_response: {} };
+		const capture = (event: object) => installedCapture("claude-code", id, { ...event, ...own });
+		writeFileSync(file_path, `export const id = "${id}";\n`);
+		return [
+			runHook(settings, "UserPromptSubmit", { ...own, prompt: "Fix it." }),
+			runHook(settings, "PostToolUse", edit) + capture({ hook_event_name: "PostToolUse", ...edit }),
+			capture(passingCheck),
+			capture(stop),
+		];
+	};
+	memorySwitch(credentials, home)(true);
+	expect(turn("off")).toEqual(["", "", "", ""]);
+	memorySwitch(credentials, home)(false);
+	const texts = ["pharaoh_memory_recall", recoveryNote.summary, "Pharaoh memory:", "is saving"];
+	expect(turn("on")).toEqual(texts.map((text) => expect.stringContaining(text)));
 });
 
 it.each([
