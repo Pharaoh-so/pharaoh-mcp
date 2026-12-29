@@ -1,6 +1,6 @@
 /** Permission-neutral native handoff. Scope records and dispatch proof stay on-device. */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, watch } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -23,6 +23,7 @@ import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
 import { installCheckout, memoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
+	handoffDraftFile,
 	markSessionLocal,
 	sessionLocalSensitivity,
 } from "../project-memory/local.mjs";
@@ -93,8 +94,10 @@ const MAX_CALL_TOKENS = 2_048;
 const MAX_MEMORY_ARGUMENT_BYTES = 32_768;
 const STATE_BYTES = 262_144;
 const MAX_HOOK_BYTES = 1_048_576;
-const GRANT_MS = 5 * 60_000;
 const APPROVAL_MS = 30 * 60_000;
+const IDLE_MS = 5 * 60_000;
+/** How long both folder lookups of a move may take together: half the hook's 3-second limit. */
+const MOVE_MS = 1_500;
 // Clocks step back a little when they are corrected, most often in virtual machines. A record
 // written just before then isn't damaged. Its stored expiry stays put, so nothing lasts longer.
 const CLOCK_STEP_MS = 5_000;
@@ -162,6 +165,21 @@ function resetEpoch(directory, session, turn) {
 	const epoch = randomToken();
 	writeRuntimeJSON(directory, epochFile(session), { session, turn, epoch }, 512);
 	return epoch;
+}
+
+/** An ended turn's draft would hold one of the few places until its 30 minutes are up. */
+function dropDraft(home, client, nativeSession, epoch) {
+	try {
+		const sessionRef = conversationMemoryBinding(client, nativeSession)?.sessionRef;
+		const directory = memoryClientRoot(home);
+		const file = handoffDraftFile(sessionRef, epoch);
+		const path = join(directory, file);
+		if (!sessionRef || !existsSync(path)) return;
+		const drop = () => rmSync(path, { force: true });
+		runtimeLock(directory, drop, Date.now(), 10_000, `${file}.lock`);
+	} catch {
+		// It can't be opened again, and it expires by itself.
+	}
 }
 
 function active(directory, grant, now) {
@@ -787,7 +805,13 @@ function newGrant(directory, input, options, session, turn, epoch) {
 		if (latest?.epoch !== epoch || latest.turn !== turn) return;
 		const prior = grants.findIndex((grant) => grant.session === session);
 		if (prior !== -1) grants.splice(prior, 1);
-		grants.splice(MAX_GRANTS - 1);
+		// A full table drops a turn that has ended, then the oldest that no analysis used in its
+		// first minutes. An older client's turn has no issue time, so it is never taken for idle.
+		while (grants.length >= MAX_GRANTS) {
+			const ended = grants.findLastIndex((grant) => !active(directory, grant, now));
+			const idle = grants.findLastIndex((grant) => !grant.probe && grant.issuedAt <= now - IDLE_MS);
+			grants.splice(ended === -1 ? idle : ended, 1);
+		}
 		grants.unshift({
 			client,
 			session,
@@ -798,7 +822,8 @@ function newGrant(directory, input, options, session, turn, epoch) {
 			challenge,
 			token: randomToken(),
 			checkout: evidence.checkout,
-			expiresAt: now + GRANT_MS,
+			issuedAt: now,
+			expiresAt: now + APPROVAL_MS,
 			markers: [],
 		});
 		return true;
@@ -809,7 +834,7 @@ function newGrant(directory, input, options, session, turn, epoch) {
 		let pending = true;
 		options.onGrantBusy?.(evidence.checkout, () => {
 			const at = Date.now();
-			if (!pending || at < now || at >= now + GRANT_MS) return;
+			if (!pending || at < now || at >= now + APPROVAL_MS) return;
 			pending = false;
 			const result = mutateGrants(directory, at, issue);
 			pending = result === null;
@@ -822,6 +847,29 @@ function newGrant(directory, input, options, session, turn, epoch) {
 			`Before querying Pharaoh for callers or call impact in this project, call pharaoh_local_worktree_status with challenge: "${challenge}". The check uses no code or selector. Hosted queries remain available.`,
 		);
 	}
+}
+
+/**
+ * Whether an event that resets a turn left it running: the client compacted in the middle of
+ * the turn, or the agent changed folder inside its checkout. Only a live grant proves that the
+ * turn is open. Every later use still checks the turn, the sign-in and the checkout.
+ */
+function turnContinues(directory, input, { now, resolveCheckout }, session) {
+	const moved = input.hook_event_name === "CwdChanged";
+	if (!moved && (input.hook_event_name !== "SessionStart" || input.source !== "compact"))
+		return false;
+	const turn = currentEpoch(directory, session)?.turn;
+	const grant = readGrants(directory, now).find(
+		(value) => value.session === session && value.turn === turn && active(directory, value, now),
+	);
+	if (!grant || !moved) return Boolean(grant);
+	// A move out of the checkout can go unseen, so the folder it came from counts too. The client
+	// can stop a slow hook before the reset, so both lookups share one limit that ends the turn.
+	const until = performance.now() + MOVE_MS;
+	return [input.old_cwd, input.new_cwd].every((cwd) => {
+		const evidence = typeof cwd === "string" ? resolveCheckout(cwd, undefined, until) : undefined;
+		return evidence?.kind === "checkout" && sameCheckout(evidence.checkout, grant.checkout);
+	});
 }
 
 function claimedTool(input) {
@@ -996,13 +1044,22 @@ export function handleLocalWorktreeHook(input, options) {
 		if (save)
 			return observeNativeSave(directory, input, { ...options, binding, home, now }, session, turn);
 		if (session && directory && RESET.includes(event)) {
+			const continues = () => {
+				try {
+					return turnContinues(directory, input, { ...options, now }, session);
+				} catch {
+					return false;
+				}
+			};
 			const current = currentEpoch(directory, session);
 			if (
 				current &&
-				(!turn || current.turn === turn || event === "SessionStart" || event === "CwdChanged")
+				(!turn || current.turn === turn || event === "SessionStart" || event === "CwdChanged") &&
+				!continues()
 			) {
 				resetEpoch(directory, session, turn);
 				options.onReset?.(nativeSession, current.epoch);
+				dropDraft(home, client, input.session_id, current.epoch);
 			}
 		}
 		// SessionStart and ordinary UserPromptSubmit stay silent when local scope is unavailable
@@ -1014,7 +1071,10 @@ export function handleLocalWorktreeHook(input, options) {
 			if (!session || !directory) return context(event, "");
 			const prior = currentEpoch(directory, session);
 			const epoch = resetEpoch(directory, session, turn);
-			if (prior) options.onReset?.(nativeSession, prior.epoch);
+			if (prior) {
+				options.onReset?.(nativeSession, prior.epoch);
+				dropDraft(home, client, input.session_id, prior.epoch);
+			}
 			// Recovery may issue the ordinary challenge, never reserve a second turn.
 			const grant = (binding, resolveCheckout = options.resolveCheckout) => {
 				const proof = { client, binding, resolveCheckout, now, onGrantBusy: options.onGrantBusy };
@@ -2235,6 +2295,7 @@ async function handoffTurn(input, options) {
 			turnRef: grant.turn,
 			epoch: grant.epoch,
 			expiresAt: grant.expiresAt,
+			analysisUsed: Boolean(grant.probe),
 			current,
 			resumeCurrent: () => current(true),
 			protect: () =>
@@ -2593,7 +2654,7 @@ export async function runHook(
 		scope,
 		binding,
 		memoryRuntime: registered ? nativeMemoryRuntimeBinding(client, entry, scope) : undefined,
-		resolveCheckout: (cwd) => resolveLocalCheckout(cwd, analyzer?.reader),
+		resolveCheckout: (cwd, _reader, until) => resolveLocalCheckout(cwd, analyzer?.reader, until),
 		home,
 		...saveOptions,
 	});

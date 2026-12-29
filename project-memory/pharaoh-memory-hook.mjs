@@ -106,8 +106,9 @@ try {
 			["Bash", "exec_command", "functions.exec_command"].includes(input.tool_name)
 		) {
 			// Most shell commands are not checks: leave before reading git or the sign-in.
-			const { checkCommand } = await import("./capture.mjs");
-			if (!checkCommand(input.tool_input?.command ?? input.tool_input?.cmd)) process.exit(0);
+			const { checkCommand, observedRunner } = await import("./capture.mjs");
+			const command = input.tool_input?.command ?? input.tool_input?.cmd;
+			if (!checkCommand(command) && !observedRunner(command)) process.exit(0);
 		}
 		if (diagnosticOnly) protectLocalShellAttempt(client, input);
 		const credentials = await readMemoryCredentials();

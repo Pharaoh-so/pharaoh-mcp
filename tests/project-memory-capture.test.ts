@@ -128,8 +128,13 @@ it.each([
 	[workspace, clean(workspace)],
 	["npm test && git diff --check", test],
 	["pytest -q", clean("cd server && pytest -q"), "server"],
+	["node_modules/.bin/vitest run", clean("node_modules/.bin/vitest run")],
+	["cd ROOT/src && npm test", clean("cd src && npm test")],
+	["cd 'ROOT' && npm test", test, "src"],
+	["cd src && npm test", clean("cd src && npm test"), "src"],
 ] as const)("keeps only a provable check from %j", (command, expected, prefix = "") => {
-	expect(capture.checkCommand(command, prefix)).toEqual(expected);
+	const local = command.includes("ROOT") || prefix === "src" ? root : undefined;
+	expect(capture.checkCommand(command.replace("ROOT", root), prefix, local)).toEqual(expected);
 });
 
 it.each([
@@ -143,8 +148,158 @@ it.each([
 	"cd /tmp/x && npm test",
 	"pnpm vitest run --token=$TOKEN",
 	"git status",
+	"true # && npm test",
+	"exit 0 && npm test",
+	"git commit -m 'a && npm test' && npm test",
+	"cd ROOT/../other && npm test",
+	"cd ROOT/nested && npm test",
+	"cd ROOT/link && npm test",
+	"node_modules/.bin/vitest --help",
 ])("rejects unprovable or sensitive commands like %j", (command) => {
-	expect(capture.checkCommand(command, "")).toBeUndefined();
+	otherCheckouts();
+	expect(capture.checkCommand(command.replace("ROOT", root), "", root)).toBeUndefined();
+});
+
+/** A checkout beside this one, one nested in it, and a link that leads out. */
+function otherCheckouts() {
+	for (const path of ["../other", "nested/.git"])
+		fs.mkdirSync(join(root, path), { recursive: true });
+	fs.symlinkSync(join(home, "other"), join(root, "link"));
+}
+
+const total = " Test Files  2 passed (2)\n      Tests  9 passed (9)";
+const broken = " Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 8 passed (9)";
+const packages = "ok  \tx/a\t0.1s\nok  \tx/b\t(cached)";
+const crate = "test result: ok. 4 passed; 0 failed";
+const secret = "ghp_Zx81kLm2Qp9vRt7Yw3Nb";
+const loose = `export API=${secret}\ncat > /tmp/private.txt <<'EOF'\nit's text\nEOF\nnpx vitest run 2>&1 | tail -5`;
+// Each command is one `checkCommand` can't read, so only the runner's own total can prove it.
+it.each([
+	[loose, total, true],
+	["cd ROOT/src; ../node_modules/.bin/vitest run | grep Test", total, true],
+	['B=ROOT/node_modules/.bin; "$B/vitest" run > /tmp/log; tail -4 /tmp/log', total, true],
+	['OUT=$(timeout 60 pnpm --filter api exec vitest run 2>&1); echo "$OUT"', total, true],
+	["cd src || exit 1; node --test; echo done", "ℹ pass 3\nℹ fail 0", true],
+	["pytest -q; echo done", "\u001b[32m3 passed\u001b[0m in 0.12s", true],
+	["go test ./...; echo done", packages, true],
+	["cargo test; echo done", "test result: ok. 0 passed; 0 failed", false],
+	["cargo test; echo done", crate, true],
+	["npx vitest run; echo done", "done", false],
+	["npx vitest run; echo done", broken, false],
+	["npx vitest run; echo done", `\u001b[31m1 failed\u001b[0m\n${total}`, false],
+	["npx vitest run | tail; npx tsc | tail", `${total}\na.ts(1,1): error TS2345: no`, false],
+	["npx vitest run a; npx vitest run b", total, false],
+	["npx vitest run a; npx vitest run b", `${total}\n${total}`, true],
+	["go test ./...; pytest -q >/dev/null 2>&1; echo done", packages, false],
+	["go test ./...; pytest -q; echo done", `${packages}\n3 passed in 0.12s`, true],
+	["go test ./...; go test ./c >/dev/null; echo done", packages, false],
+	["go test ./...; npm test >/dev/null; echo done", packages, false],
+	["cargo test; pytest -q >/dev/null; echo done", `${crate}\n${crate}`, false],
+	["npm test; npm run test:api >/dev/null; echo done", `${total}\n${total}`, false],
+	["npm test; pytest -q; echo done", `${total}\n3 passed in 0.12s`, true],
+	["for f in a b; do npx vitest run $f; done", total, false],
+	["npx vitest run | grep Tests; echo done", "Tests  9 passed (9)", false],
+	["npx mocha | grep passing; echo done", "  9 passing (1s)", false],
+	["npm test >/dev/null; echo '1 passed'", "1 passed", false],
+	["npm test >/dev/null; echo 'Test Files 1 passed'", "Test Files 1 passed", false],
+	["npx vitest run; sed -i s/a/b/ src/math.js", total, false],
+	["npx vitest run; echo x > src/math.js", total, false],
+	["npx vitest run; rm -r src", total, false],
+	["npx vitest run; rm -fr ./src/old && echo cleaned", total, false],
+	["npx vitest run; rm -rf /tmp/out", total, true],
+	["npm test >/dev/null; printf '%d passed in 1s' 3", "3 passed in 1s", false],
+	["N=3; npm test >/dev/null; printf '%s passed in 1s' $N", "3 passed in 1s", false],
+	["npm test >/dev/null; printf '# pass 1\\n# fail 0\\n'", "# pass 1\n# fail 0", false],
+	["npx vitest run & cat old.log", total, false],
+	["cat old.log; : npx vitest run", total, false],
+	["cat old.log; # npx vitest run", total, false],
+	["cat old.log\necho npx vitest run", total, false],
+	["cat old.log <<EOF\nnpx vitest run\nEOF", total, false],
+	["cat old.log | grep vitest", total, false],
+	["cat old.log || npx vitest run", total, false],
+	["cat old.log || { npm ci; npx vitest run; }", total, false],
+	["cat old.log || echo $(npm ci; npx vitest run)", total, false],
+	["cat old.log; if [ -f x ]; then npm ci; npx vitest run; fi", total, false],
+	["if npx vitest run; then echo ok; else exit 1; fi", total, true],
+	["cat old.log; npx vitest --version", total, false],
+	["node_modules/.bin/vitest --help", "", false],
+	["npx jest --listTests", "a.test.js", false],
+	["cat old.log; npx tsc --noEmit", total, false],
+	["cat old.log; exit 0; npx vitest run", total, false],
+	["cat old.log && exit 0 && npx vitest run", total, false],
+	["cd ROOT/../other; npx vitest run", total, false],
+	["cd ROOT/nested; npx vitest run", total, false],
+	["cd $ELSEWHERE; npx vitest run", total, false],
+	["cd ROOT/../other; (cd ROOT; ls); npx vitest run", total, false],
+	['cd ROOT/../other; echo "$(cd ROOT && ls)"; npx vitest run', total, false],
+	["(cd ROOT/../other; ls); npx vitest run", total, true],
+	["pnpm -C ../other exec vitest run; echo done", total, false],
+	["npx vitest run; echo 'unclosed", total, false],
+] as const)("asks after %j printing %j: %s", (command, stdout, asks) => {
+	otherCheckouts();
+	const event = bash(command.replaceAll("ROOT", root), { tool_response: { stdout } });
+	const { outputs } = run("claude-code", [edit("src/math.js"), event]);
+	expect(Boolean(outputs[1])).toBe(asks);
+	if (asks) expect(outputs[1]).toContain("changed src/math.js and a test run then passed");
+	const failed = { ...event, hook_event_name: "PostToolUseFailure" };
+	const background = bash(loose, {
+		tool_input: { command: loose, run_in_background: true },
+		tool_response: { stdout: total },
+	});
+	for (const [index, never] of [failed, background].entries()) {
+		const events = [edit("src/math.js"), never].map((e) => ({ ...e, prompt_id: `never-${index}` }));
+		expect(run("claude-code", events).outputs[1]).toBeUndefined();
+	}
+});
+
+it("saves the note alone when the command isn't safe to keep, and a later failure cancels it", async () => {
+	const passed = bash(loose, { tool_response: { stdout: total } });
+	const failures = [
+		{ ...bash(loose), hook_event_name: "PostToolUseFailure" },
+		bash(loose, { tool_response: { stdout: broken } }),
+	];
+	for (const [index, failure] of failures.entries())
+		for (const [step, pass] of [bash("npm test"), passed].entries()) {
+			const events = [edit("src/math.js"), pass, failure, stop(note)];
+			const id = `cancelled-${index}-${step}`;
+			const { launch } = run(
+				"claude-code",
+				events.map((event) => ({ ...event, prompt_id: id })),
+			);
+			expect(launch).not.toHaveBeenCalled();
+		}
+	const saved = async (id: string, events: Event[]) => {
+		const turn = [edit("src/math.js"), ...events, stop(note)];
+		const { launch } = run(
+			"claude-code",
+			turn.map((event) => ({ ...event, prompt_id: id })),
+		);
+		for (const name of fs.readdirSync(directory))
+			expect(fs.readFileSync(join(directory, name), "utf8")).not.toMatch(
+				/ghp_|private\.txt|vitest/,
+			);
+		const request = vi.fn(async (_operation: string, payload: { operationId?: string }) => ({
+			record: { id: payload.operationId, status: "candidate", version: 1 },
+		}));
+		await capture.sendCapture(launch.mock.calls[0][0], { request, credentials });
+		return request.mock.calls.map(([, payload]) => payload);
+	};
+	const alone = await saved("alone", [passed]);
+	expect(alone).toMatchObject([
+		{
+			kind: "lesson",
+			provenance: "agent_reported",
+			verification: expect.stringMatching(
+				/^The test runner reported passing tests and no failures after the change \(/,
+			),
+		},
+	]);
+	expect(JSON.stringify(alone)).not.toMatch(/ghp_|private\.txt|vitest/);
+	// A pass whose command is safe keeps its procedure when an unreadable pass follows it.
+	expect(await saved("both", [bash("npm test"), passed])).toMatchObject([
+		{ verification: expect.stringContaining("`npm test` exited 0") },
+		{ summary: "To check a change to math.js, run `npm test`." },
+	]);
 });
 
 it("asks once when a check proves the edit, then saves the note and the observed procedure, with an undo", async () => {
@@ -245,6 +400,10 @@ it("saves nothing without proof: read-only, unproven, stale or declined turns", 
 		tool_response: { stdout: "Tests  2 failed | 1 passed" },
 	});
 	expect(claude([edit("src/math.js"), piped, stop()]).outputs.at(-1)).toBeUndefined();
+	const nothing = bash("cargo test", {
+		tool_response: { stdout: "test result: ok. 0 passed; 0 failed" },
+	});
+	expect(turnOf("zero", [edit("src/math.js"), nothing, stop()])).toBeUndefined();
 	const decline = stop("Pharaoh memory: none");
 	const declined = claude([edit("src/math.js"), bash("npm test"), stop(), decline]);
 	expect(declined.outputs[2]).toMatchObject({ decision: "block" });

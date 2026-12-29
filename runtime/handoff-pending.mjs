@@ -10,6 +10,7 @@ import {
 	legacyDraftPruner,
 } from "../project-memory/handoff-store.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
+import { handoffDraftFile, handoffDraftRef } from "../project-memory/local.mjs";
 import {
 	ensurePrivateDirectory,
 	privatePath,
@@ -101,10 +102,6 @@ const GIT_LIMIT =
 // "Fix the git push documentation" names a topic. "Run git push" gives an order.
 const GIT_REQUEST =
 	/(?:^|[:,]\s*|\b(?:then|now|actually|and|please|may|can|must|should|run|execute|to)\s+)(?:git\s+|force[- ]|(?:create|make) (?:a )?)?(commit|push)\b/gi;
-const draftRef = (sessionRef, epoch) =>
-	createHash("sha256")
-		.update(JSON.stringify([sessionRef, epoch]))
-		.digest("hex");
 const draftFile = (sessionRef) => `handoff-turn-${sessionRef}.json`;
 const DRAFT_FILE = /^handoff-turn-(?:[a-f0-9]{2}|[a-f0-9]{64}|v2-[a-f0-9]{64})\.json$/;
 const SESSION = /^[a-f0-9]{64}$/;
@@ -411,8 +408,11 @@ export function pendingHandoffLocator(home, installation, sessionRef, epoch) {
 		const directory = memoryClientRoot(home);
 		privatePath(dirname(directory), true);
 		privatePath(directory, true);
-		const ref = draftRef(sessionRef, epoch);
-		const envelope = readRuntimeJSON(join(directory, draftFile(`v2-${ref}`)), MAX_BYTES);
+		const ref = handoffDraftRef(sessionRef, epoch);
+		const envelope = readRuntimeJSON(
+			join(directory, handoffDraftFile(sessionRef, epoch)),
+			MAX_BYTES,
+		);
 		if (envelope?.ref === ref) return handoffDraftLocator(installation, envelope, home);
 	} catch {
 		// Unreadable or expired drafts take ordinary admission.
@@ -459,14 +459,14 @@ export function pendingHandoffTurn({
 }) {
 	if (!SESSION.test(sessionRef)) throw new Error("Invalid Handoff draft session.");
 	const directory = memoryClientRoot(home);
-	const file = draftFile(`v2-${draftRef(sessionRef, epoch)}`);
+	const file = handoffDraftFile(sessionRef, epoch);
 	const path = join(directory, file);
 	const identity = {
 		binding: createHash("sha256")
 			.update(JSON.stringify([scope, sessionRef, epoch, nativeTurn, consentGeneration]))
 			.digest("hex"),
 		group: draftGroup(scope.localInstallation, scope.checkout),
-		ref: draftRef(sessionRef, epoch),
+		ref: handoffDraftRef(sessionRef, epoch),
 	};
 	// Recheck under the draft lock. A funded pair on a new commit can replace
 	// the locator between the caller's probe and the synchronous catalog update.

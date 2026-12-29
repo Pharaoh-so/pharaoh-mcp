@@ -77,6 +77,7 @@ const NOTICE = [
 	"Send Pharaoh handoff consent to enable it, then Pharaoh handoff resume to reopen a saved task.",
 ].join("\n\n");
 const RETRY = "Send the Handoff command again in a new turn.";
+const EDIT_MS = 5 * 60_000;
 const EXPIRED_EDIT =
 	"The time to confirm this edit expired. Stop all work here and check your files. To clear all pending drafts in this checkout, send Pharaoh handoff off. Then send Pharaoh handoff setup.";
 const RESTATE =
@@ -998,6 +999,8 @@ export async function runHandoff(input, options) {
 			);
 		};
 		const editId = (origin, call) => digest([binding.sessionRef, turnRef, origin, call]);
+		// An edit that never finishes blocks another session's resume, so it expires well before
+		// its turn does. A turn that ran local analysis always gave its edits the longer time.
 		const reserve = (pending, taskScope, before, guard) =>
 			pending.observe(
 				nativeCall,
@@ -1009,7 +1012,10 @@ export async function runHandoff(input, options) {
 						{
 							id: editId(origin, nativeCall),
 							patchDigest,
-							expiresAt,
+							expiresAt: options.analysisUsed
+								? expiresAt
+								: Math.min(expiresAt, Date.now() + EDIT_MS),
+							turnExpiresAt: expiresAt,
 							origin,
 							expected,
 							turnRef,

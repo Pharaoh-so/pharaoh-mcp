@@ -936,7 +936,18 @@ function editGuard(paths, catalog, guard) {
 /** Serialize native edit admission with both checkpoint updates and writer transfer. */
 export function reserveHandoffEdit(
 	scope,
-	{ id, origin, sessionRef, turnRef, expected, client, grantRef, expiresAt, patchDigest },
+	{
+		id,
+		origin,
+		sessionRef,
+		turnRef,
+		expected,
+		client,
+		grantRef,
+		expiresAt,
+		turnExpiresAt,
+		patchDigest,
+	},
 	{ home = homedir(), guard } = {},
 ) {
 	if (
@@ -1012,6 +1023,7 @@ export function reserveHandoffEdit(
 			client,
 			patchDigest,
 			expiresAt,
+			...(turnExpiresAt > expiresAt && { turnExpiresAt }),
 			grantRef,
 			scope: paths.scopeDigest,
 			checkout: checkoutGroup(scope.localInstallation, scope.checkout),
@@ -1060,7 +1072,8 @@ export function settleHandoffEdit(
 		catalog.noChange ??= {};
 		catalog.noChange[`${paths.scopeDigest}:${id}`] = {
 			checkout: row.checkout,
-			expiresAt: row.expiresAt ?? Date.now() + LEGACY_APPROVAL_MS,
+			// Outlive the turn's draft, which could otherwise admit the same call again.
+			expiresAt: row.turnExpiresAt ?? row.expiresAt ?? Date.now() + LEGACY_APPROVAL_MS,
 		};
 		return writeCatalog(paths, catalog) ? { status: "settled" } : { status: "limit" };
 	});
@@ -1122,7 +1135,7 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 				reservation.writerRef !== input.writerRef
 			)
 				return { status: "stale" };
-			input = { ...input, draftExpiresAt: reservation.expiresAt };
+			input = { ...input, draftExpiresAt: reservation.turnExpiresAt ?? reservation.expiresAt };
 			catalog.reservations = catalog.reservations.filter((row) => row !== reservation);
 		}
 		const admitted = turnOwner(tasks, input.turnRef);
@@ -1859,7 +1872,7 @@ export function continueHandoff(
 		const pending = pendingForTask(catalog, task);
 		if (
 			pending &&
-			catalog.unresolved?.includes(pending) &&
+			(catalog.unresolved?.includes(pending) || pending.expiresAt <= Date.now()) &&
 			(upgrading || writer.sessionRef !== sessionRef || !writer.ref)
 		)
 			return { status: "unresolved", reason: "compacted" };
