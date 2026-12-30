@@ -1,7 +1,7 @@
 {
 	"name": "@pharaoh-so/mcp",
 	"mcpName": "so.pharaoh/pharaoh",
-	"version": "0.3.146",
+	"version": "0.3.147",
 	"description": "Pharaoh developer install for Claude Code, Codex, Claude Desktop and Cursor: architecture tools and shell queries.",
 	"type": "module",
 	"main": "dist/index.js",
@@ -71,11 +71,11 @@
 		"smol-toml": "1.9.0"
 	},
 	"optionalDependencies": {
-		"@pharaoh-so/local-analyzer": "0.1.23"
+		"@pharaoh-so/local-analyzer": "0.1.24"
 	},
 	"pharaohUpdatesItself": true,
 	"pharaohLocalAnalyzer": {
-		"version": "0.1.23",
+		"version": "0.1.24",
 		"files": [
 			{
 				"path": "LICENSE",
@@ -107,11 +107,11 @@
 			},
 			{
 				"path": "dist/bin/win32-arm64/capture.exe",
-				"sha256": "679ad9ad9ac7be8594351732eca293a235c8ea7644d0a2e374b8a36c0bf6db9f"
+				"sha256": "eb89b9ebc05188d122aceb7651caf7ced0eeb6a5c210307b2d781002b408a200"
 			},
 			{
 				"path": "dist/bin/win32-x64/capture.exe",
-				"sha256": "803fe13ef29eaacd5162754885a500acd1039d543329a511b36eca285037f24e"
+				"sha256": "a02ebb395789af705945a6c7af162740fb86bd6a1526a39afb4c04b3c391b5f5"
 			},
 			{
 				"path": "dist/wasm/tree-sitter-python.wasm",
@@ -131,7 +131,7 @@
 			},
 			{
 				"path": "package.json",
-				"sha256": "e32e9c23a819a797ded20c657dab80ac710f862e8d0563768455637d2e1dbb85"
+				"sha256": "64e7ee533f5a11a4dd0389dfff44ce07530b7c9547cef39f62d0e79a7984006f"
 			}
 		]
 	},
