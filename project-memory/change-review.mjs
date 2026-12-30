@@ -45,7 +45,7 @@ const ID = /^[a-f0-9-]{36}$/;
 const CODE = /\.(?:[cm]?[jt]s|[jt]sx|py|go|rs|java|kt|rb|php|cs|swift|c|cc|cpp|h|hpp|vue|svelte)$/i;
 const TEST = /(?:^|\/)(?:tests?|__tests__|fixtures)(?:\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 const GRAPH =
-	/(?:^|__)(get_codebase_map|get_module_context|get_blast_radius|get_unused_code|search_functions|pharaoh_recon)$/;
+	/(?:^|__)(get_codebase_map|get_module_context|get_blast_radius|get_unused_code|search_functions|pharaoh_recon|pharaoh_local_worktree_status)$/;
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 
 /** Directory for private local review state; it is never a telemetry queue. */

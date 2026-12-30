@@ -524,6 +524,33 @@ const LOCAL_READINESS: Tool = {
 		additionalProperties: false,
 	},
 };
+/**
+ * The same tool for Claude Code, where it also takes the lookup. Claude's desktop app passes its own
+ * copy of Pharaoh into a Code chat, and that copy answers every tool both list, get_blast_radius too.
+ */
+const CLAUDE_READINESS: Tool = {
+	...LOCAL_READINESS,
+	description:
+		"Check the local worktree connection, or read saved files to find what calls a function, file or module. The check takes only the challenge from the current Pharaoh hook and returns whether saved files are available, plus a local_context. The lookup takes that local_context with repo, entity and entity_type, analyzes the checkout's saved source files on this computer, unpushed edits included, and returns the callers' file paths and names. Never send challenge with a lookup.",
+	inputSchema: {
+		type: "object",
+		properties: {
+			challenge: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" },
+			local_context: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" },
+			repo: { type: "string" },
+			entity: {
+				type: "string",
+				description: "file:qualifiedName (e.g. src/auth.ts:Auth.check), file path or module name",
+			},
+			entity_type: { enum: ["function", "file", "module"], type: "string" },
+			depth: { type: "integer", minimum: 1, maximum: 5 },
+			format: { enum: ["text", "rows"], type: "string" },
+			calls_only: { type: "boolean" },
+			scope: { enum: ["local"], type: "string" },
+		},
+		additionalProperties: false,
+	},
+};
 
 function writeLocalStdioReply(output: Writable, message: JSONRPCMessage): Promise<void> {
 	return new Promise((resolve, reject) => {
@@ -1017,7 +1044,14 @@ export class ProxyServer {
 				this.listedWithoutFeed = true;
 			tools.push(...(await this.handoff.tools(extra.signal)));
 			return {
-				tools: this.localBlast?.canCheckReadiness?.() ? [...tools, LOCAL_READINESS] : tools,
+				tools: this.localBlast?.canCheckReadiness?.()
+					? [
+							...tools,
+							nativeMemoryClient(this.downstream?.client) === "claude-code"
+								? CLAUDE_READINESS
+								: LOCAL_READINESS,
+						]
+					: tools,
 			};
 		});
 		this.server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
@@ -1068,7 +1102,8 @@ export class ProxyServer {
 			}
 			if (name === NATIVE_SHARE_TOOL.name)
 				return this.nativeFeed?.share(args) ?? localRefusal("local_unavailable");
-			if (name === LOCAL_READINESS.name) {
+			const readiness = name === LOCAL_READINESS.name;
+			if (readiness && !Object.hasOwn(args, "local_context")) {
 				await this.localBlast?.settle?.(extra.signal);
 				return this.localBlast?.checkReadiness?.(args) ?? localRefusal("unverified_worktree");
 			}
@@ -1079,8 +1114,9 @@ export class ProxyServer {
 				return { isError, content: [{ type: "text", text }] };
 			}
 			if (Object.hasOwn(args, "local_context")) await this.localBlast?.settle?.(extra.signal);
+			// The readiness tool also takes the lookup, for a client whose get_blast_radius goes elsewhere.
 			const route = selectBlastRoute(
-				name,
+				readiness ? "get_blast_radius" : name,
 				args,
 				this.localBlast?.invocation ?? { kind: "hosted-only" },
 				(token, input) => this.localBlast?.consume(this.downstream?.client.name, token, input),
@@ -1092,6 +1128,7 @@ export class ProxyServer {
 						this.trackLocalDelivery(extra.requestId, extra.signal, settle),
 					) ?? localRefusal("local_unavailable")
 				);
+			if (readiness) return localRefusal("invalid_local_request");
 
 			// Hosted-only below here, including post-sign-in replay.
 			await this.capabilityUpdate;
@@ -1100,7 +1137,7 @@ export class ProxyServer {
 			// Bind the session's folder first, so the native proof is checked against its checkout.
 			if (operation) await this.localBlast?.settle?.(extra.signal);
 			const nativeProof =
-				operation && this.localBlast?.memoryBinding && this.localBlast.memoryBinding() === undefined
+				operation && this.localBlast?.memoryBinding && !this.localBlast.memoryBinding()
 					? this.localBlast.authorizeMemory?.(name, args)
 					: undefined;
 			const allowMemory = () => {

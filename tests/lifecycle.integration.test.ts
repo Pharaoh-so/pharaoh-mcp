@@ -13,41 +13,11 @@
  * refresh round-trip is actually exercised — no fetch mocks.
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Credentials } from "../src/credentials.js";
-
-interface TestServer {
-	url: string;
-	close: () => Promise<void>;
-}
-
-function startTestServer(handler: {
-	status: number;
-	body: Record<string, unknown>;
-}): Promise<TestServer> {
-	return new Promise((resolve, reject) => {
-		const server: Server = createServer((_req, res) => {
-			res.statusCode = handler.status;
-			res.setHeader("Content-Type", "application/json");
-			res.end(JSON.stringify(handler.body));
-		});
-		server.listen(0, "127.0.0.1", () => {
-			const addr = server.address() as AddressInfo;
-			resolve({
-				url: `http://127.0.0.1:${addr.port}`,
-				close: () =>
-					new Promise<void>((r) => {
-						server.close(() => r());
-					}),
-			});
-		});
-		server.on("error", reject);
-	});
-}
+import { startTestServer, type TestServer } from "./json-server.js";
 
 function writeExpiredCreds(path: string, overrides: Partial<Credentials> = {}): Credentials {
 	const creds: Credentials = {

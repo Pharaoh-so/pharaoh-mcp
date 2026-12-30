@@ -311,7 +311,7 @@ export function updateUserHooks(
 				"PostToolUse",
 				group(
 					command("--review"),
-					"^mcp__.*__(?:get_codebase_map|get_module_context|search_functions|get_blast_radius|get_unused_code|pharaoh_recon)$",
+					"^mcp__.*__(?:get_codebase_map|get_module_context|search_functions|get_blast_radius|get_unused_code|pharaoh_recon|pharaoh_local_worktree_status)$",
 				),
 			);
 		if (capture || (review && client === "claude-code"))

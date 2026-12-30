@@ -2,6 +2,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
+	admitAppMemoryCall,
 	consumeLocalWorktreeContext,
 	consumeNativeMemoryCall,
 	type LocalRuntimeGeneration,
@@ -222,6 +223,8 @@ export function createLocalBlastRuntime(
 	// The connection's latest generation. Once one existed it stays set, even released, so memory
 	// never reads as a proven hosted transport (null) after local scope closes.
 	let generation: LocalRuntimeGeneration | undefined;
+	// Claude's desktop app connects under its own name. Its Code chats' hooks leave records for it.
+	let codingClient = true;
 	const managed = (client: LocalRuntimeGeneration["client"]) =>
 		host.managedClients().includes(client);
 	const inScope = (checkout: VerifiedCheckout) =>
@@ -290,6 +293,7 @@ export function createLocalBlastRuntime(
 		},
 		connect(name) {
 			const client = runtimeClient(name);
+			codingClient = Boolean(client);
 			if (!client || !managed(client)) return;
 			const evidence = currentCheckout();
 			if (evidence.kind === "checkout") {
@@ -333,17 +337,27 @@ export function createLocalBlastRuntime(
 			const callerRows = analyzer.oneHopCallersV1
 				? " For exact local invocation rows use scope local, a file-qualified function, depth 1, calls_only true and format rows."
 				: "";
+			// Claude's desktop app passes its own copy of Pharaoh into a Code chat. That copy answers
+			// every tool both list and can't read the checkout; this tool is only on this connection.
+			const appCopy = client === "claude-code" && host.desktopApp === true;
+			const lookup = appCopy
+				? `call pharaoh_local_worktree_status again with local_context "${verified.token}", repo, entity and entity_type`
+				: `call get_blast_radius with local_context "${verified.token}"`;
+			const hosted = appCopy
+				? "Use get_blast_radius with scope hosted for an independent default-branch query."
+				: "Choose scope hosted for an independent default-branch query.";
 			return {
 				content: [
 					{
 						type: "text",
-						text: `Pharaoh can analyze saved files in this worktree. For callers or impact in ${verified.checkout.repoSlug}, call get_blast_radius with local_context "${verified.token}".${callerRows} Choose scope hosted for an independent default-branch query.`,
+						text: `Pharaoh can analyze saved files in this worktree. For callers or impact in ${verified.checkout.repoSlug}, ${lookup}.${callerRows} ${hosted}`,
 					},
 				],
 			};
 		},
 		memoryBinding: () => (generation ? runtimeConversationBinding(generation) : null),
 		authorizeMemory(name, args) {
+			if (!codingClient) return admitAppMemoryCall(entry, name, args);
 			const client = use()?.client;
 			if (!client || !managed(client)) return undefined;
 			const proof = consumeNativeMemoryCall(generation, name, args);

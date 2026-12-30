@@ -9,13 +9,12 @@
  * machine suite, focused on the "browser side effect is optional" property.
  */
 
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createGateway } from "../src/gateway.js";
+import { startTestServer, type TestServer } from "./json-server.js";
 
 // Stub openBrowser at the module boundary so mutated fallbacks can never
 // reach the real execFile("open", ...) call during mutation testing.
@@ -24,42 +23,22 @@ vi.mock("../src/auth.js", async () => {
 	return { ...actual, openBrowser: vi.fn() };
 });
 
-function startDeviceCodeServer(): Promise<{ url: string; close: () => Promise<void> }> {
-	return new Promise((resolve, reject) => {
-		const server: Server = createServer((_req, res) => {
-			res.setHeader("Content-Type", "application/json");
-			res.end(
-				JSON.stringify({
-					device_code: "dev_headless_fixture",
-					user_code: "ZZZZ-YYYY",
-					verification_uri: "https://mcp.pharaoh.so/activate",
-					verification_uri_complete: "https://mcp.pharaoh.so/activate?code=ZZZZ-YYYY",
-					expires_in: 300,
-					interval: 5,
-				}),
-			);
-		});
-		server.listen(0, "127.0.0.1", () => {
-			const addr = server.address() as AddressInfo;
-			resolve({
-				url: `http://127.0.0.1:${addr.port}`,
-				close: () =>
-					new Promise<void>((r) => {
-						server.close(() => r());
-					}),
-			});
-		});
-		server.on("error", reject);
-	});
-}
+const deviceCode = {
+	device_code: "dev_headless_fixture",
+	user_code: "ZZZZ-YYYY",
+	verification_uri: "https://mcp.pharaoh.so/activate",
+	verification_uri_complete: "https://mcp.pharaoh.so/activate?code=ZZZZ-YYYY",
+	expires_in: 300,
+	interval: 5,
+};
 
 describe("gateway in headless environment", () => {
-	let server: Awaited<ReturnType<typeof startDeviceCodeServer>>;
+	let server: TestServer;
 	let dir: string;
 	let credsPath: string;
 
 	beforeEach(async () => {
-		server = await startDeviceCodeServer();
+		server = await startTestServer({ status: 200, body: deviceCode });
 		dir = mkdtempSync(join(tmpdir(), "pharaoh-headless-"));
 		credsPath = join(dir, "credentials.json");
 	});
@@ -87,9 +66,7 @@ describe("gateway in headless environment", () => {
 		expect(response._meta.expires_in_seconds).toBe(300);
 		// Text path — agents / clients that only surface content[0].text still
 		// see the full URL so the user can copy-paste.
-		expect(response.content[0]?.text).toContain(
-			"https://mcp.pharaoh.so/activate?code=ZZZZ-YYYY",
-		);
+		expect(response.content[0]?.text).toContain("https://mcp.pharaoh.so/activate?code=ZZZZ-YYYY");
 		expect(response.content[0]?.text).toContain("ZZZZ-YYYY");
 	});
 
@@ -108,8 +85,6 @@ describe("gateway in headless environment", () => {
 		if (response === null) throw new Error("expected auth response, got null");
 
 		expect(response._meta.auth_url).toBe("https://mcp.pharaoh.so/activate?code=ZZZZ-YYYY");
-		expect(response.content[0]?.text).toContain(
-			"https://mcp.pharaoh.so/activate?code=ZZZZ-YYYY",
-		);
+		expect(response.content[0]?.text).toContain("https://mcp.pharaoh.so/activate?code=ZZZZ-YYYY");
 	});
 });

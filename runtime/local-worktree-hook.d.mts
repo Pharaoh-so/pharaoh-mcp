@@ -39,6 +39,8 @@ interface LocalWorktreeHookOptions {
 	binding?: string;
 	/** Stable identity of the exact managed launch for ordinary native memory calls. */
 	memoryRuntime?: string;
+	/** The key for memory calls that Claude's desktop app sends to its own copy. */
+	appMemoryRuntime?: string;
 	/** Resolver called only on native or previously verified directories. */
 	resolveCheckout(cwd: string): CheckoutEvidence;
 	/** Eligibility shared with saved-source snapshots. */
@@ -250,6 +252,9 @@ export function localWorktreeBinding(
 	scope?: { kind: "global" } | { kind: "local"; root: string },
 ): string | undefined;
 
+/** The desktop app's own copy keeps a separate key: the chat's server never takes its records. */
+export function appMemoryRuntimeBinding(launchEntry: string): string | undefined;
+
 /** Derive a stable managed launch reference that survives normal sign-in replay. */
 export function nativeMemoryRuntimeBinding(
 	client: string,
@@ -310,6 +315,14 @@ export function consumeNativeMemoryCall(
 	args: Readonly<Record<string, unknown>>,
 	options?: { now?: number },
 ): NativeMemoryCallProof | undefined;
+
+/** Admit a memory call the desktop app's copy received; run the returned check before every send. */
+export function admitAppMemoryCall(
+	launchEntry: string,
+	name: string,
+	args: Readonly<Record<string, unknown>>,
+	options?: { home?: string },
+): () => boolean;
 
 /** Recheck a native memory proof before first send or retry. */
 export function nativeMemoryCallCurrent(

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "daccdd663e60bbba17cce7bf0140eb721041d7ce",
-  "payloadSha256": "c5e99898bbcab158f17c8804ea91211367399d1ebdb7915ccdee896f86ad5964",
+  "commit": "72e16013d1cd99326a470fecb0498b18110aa64d",
+  "payloadSha256": "781f8e6c61bad77d9ea61ffa0bafa9e63daf778d0f86c8c21725c937ce1c65f6",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "bc3a47a01f4df659b967f899076bc927d8877e80aac75f807d5b2326c132953c",
+      "sha256": "674e6f8fcf9ef36fc863f3d1110635fa708d9a10aa779eac3d06d6319403405d",
       "mode": "100644"
     },
     {
@@ -146,7 +146,7 @@
     },
     {
       "path": "project-memory/change-review.mjs",
-      "sha256": "df357c489ee6540686485829b001deb305095c658ded301bc0a65fdf60f257e6",
+      "sha256": "42b1f818cfd7a5c45c99efd3645f82d1deb5f593e15923fe6f784d161ab81545",
       "mode": "100644"
     },
     {
@@ -196,7 +196,7 @@
     },
     {
       "path": "project-memory/hook-config.mjs",
-      "sha256": "96f023ce9ae0a8c72eea196ed60c11775564783f63e58fe9606c182cce07ffb7",
+      "sha256": "f8aab14c1f3dac270e129b2d3fd171624f4c582e18176b8e8be5866d4b688d4e",
       "mode": "100644"
     },
     {
@@ -491,12 +491,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "66873cf4dcde4cfae0e2eaf95285e820f50cfa49783c2fd39cc3e46388b68507",
+      "sha256": "c53e64739e62efdbe5f9a3e4d67dcd50a16aa21de392457aa7877e0b9a29b258",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "1063ffb90e3b411ec87bcb400e91eda4b10f1046cfd32cbf21f0a148f067db8d",
+      "sha256": "585ccaeab483bc989c560b32010f20f167049c7dd6ce40398aed618a61cc53ff",
       "mode": "100644"
     },
     {
@@ -506,12 +506,12 @@
     },
     {
       "path": "runtime/native-feed-hook.mjs",
-      "sha256": "8fd9f6280ce55de64cb72773f6eca862335709c06f1aa380839892f9bc71e530",
+      "sha256": "dda91d5ce1da3608b3122e98aba77afd733c851806c9aa6935e33f6ecfffa1cd",
       "mode": "100644"
     },
     {
       "path": "runtime/native-feed-hook.source.mjs",
-      "sha256": "0e8b942563ff614a2c8f202a8c8178d4c6b64bfadd50cf1f5ab68c36c004ac20",
+      "sha256": "7e1b06db32dc3f9c3ab1b83a19bac12cd76911c57d45d20d6a02e29c1fa82044",
       "mode": "100644"
     },
     {
@@ -816,7 +816,7 @@
     },
     {
       "path": "src/local-host.ts",
-      "sha256": "3eacad2a891bd891ace28ec4a37d98826aa60689fabf12f359242ee22f269b44",
+      "sha256": "f0820e417c769f8db25de26e83fa33425a78e505555cb604169414bcf1eab38d",
       "mode": "100644"
     },
     {
@@ -826,7 +826,7 @@
     },
     {
       "path": "src/local/contracts.ts",
-      "sha256": "5b8e41fa90bf3bc9d134d1c1805cb450b735336a2a4a98f00ba46fa5fb2ffa5a",
+      "sha256": "4f9b3dcd5536b90f8892cc3753514514b397ee6ecc405caf42df89c5ab9b59e0",
       "mode": "100644"
     },
     {
@@ -851,7 +851,7 @@
     },
     {
       "path": "src/local/runtime.ts",
-      "sha256": "034535faa45481d074350252b86c397689cb12ba09bbfa21ebf41bd6d9fc34a5",
+      "sha256": "435f55977d05dcce376bc41589cecd7c2b7fdf6864dbc0a0e8be11eda4b304fd",
       "mode": "100644"
     },
     {
@@ -891,7 +891,7 @@
     },
     {
       "path": "src/proxy-server.ts",
-      "sha256": "99fa88d89a56244485c5f4b90c5d61bc3311ceb8e6d3475c7b0616176d7f4ad9",
+      "sha256": "ae270f191e3caea7697d46b29cf070d7409f436682f7c2b5ae520c7c70570a22",
       "mode": "100644"
     },
     {
@@ -956,7 +956,7 @@
     },
     {
       "path": "tests/change-review-proof.test.ts",
-      "sha256": "dc4b4324712facfc1160cbdb3636df70be60639e770911698a1a041bcc7ead40",
+      "sha256": "e8169d7891e6f759305533f43f5059e051136fb05d36a27bca5b1acf7b553c9f",
       "mode": "100644"
     },
     {
@@ -1295,8 +1295,13 @@
       "mode": "100644"
     },
     {
+      "path": "tests/json-server.ts",
+      "sha256": "145e18d60fbcd67580db0bbd43833f3b58d26e98a0a391f752b2960345aaa10e",
+      "mode": "100644"
+    },
+    {
       "path": "tests/lifecycle.integration.test.ts",
-      "sha256": "668f57f20fe6de7d6da73dac1b1204a8bfb1cceb0c685fc6540d2be9b6c42da7",
+      "sha256": "b690d1a4957ffa61084979856be9ca5e80a1ca4bdec594ac01982f596ad268e4",
       "mode": "100644"
     },
     {
@@ -1316,12 +1321,12 @@
     },
     {
       "path": "tests/local-worktree-hook.test.ts",
-      "sha256": "ed0fc6b8f97eb55c911a06a8b4a86a02b7c52008cf8c82bf6fc8c61427c1e784",
+      "sha256": "9123a4b49be23b9c2bc6b26a1640fc8b315a667305363b01eece009b45eef22a",
       "mode": "100644"
     },
     {
       "path": "tests/local-worktree-roots.test.ts",
-      "sha256": "cc84dbcf34cfa6d491b3a7d19df8e777558aa4d8653a2e513d180a22ef1dd94d",
+      "sha256": "a3c7bbd6ac417e0c1c63a03247b697d906274018f2c2e2dd6ba6f4e1593f99ba",
       "mode": "100644"
     },
     {
@@ -1336,7 +1341,7 @@
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "7e2bad7eafa0eb040be1bff1c35801ce7f84feaa208eb15598cd115bc09faeb8",
+      "sha256": "722489fb982269b0269917d73c1c25d6dbaa8796855de377e7f0488016d1749e",
       "mode": "100644"
     },
     {
@@ -1376,12 +1381,12 @@
     },
     {
       "path": "tests/proxy-headless.test.ts",
-      "sha256": "8cc4c6dbd574674d5e2f431a736ee0ecb2395c8b7456850da91b5c3f353cbbd2",
+      "sha256": "dd272fbb9557a5f92521323c1342afcd24e63a4d22faac36cb2ac049fe845a66",
       "mode": "100644"
     },
     {
       "path": "tests/refresh.integration.test.ts",
-      "sha256": "c9143e47acf6b86c2fe37cc69f48f1f0fc47d44cec1ef7a602b4143202869f63",
+      "sha256": "bc251a8fb6e5ace6d71a81cc16639200d9a06ac4a109c1031d904671dd66bcd9",
       "mode": "100644"
     },
     {

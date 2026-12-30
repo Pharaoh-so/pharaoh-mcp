@@ -117,7 +117,28 @@ const context = (event, text) => ({
 	hookSpecificOutput: { hookEventName: event, additionalContext: text },
 });
 const RETRY_CUE =
-	"Verify Pharaoh scope again before sending a local query. Hosted queries use the default-branch map.";
+	"Call pharaoh_local_worktree_status with the challenge from this turn, then send the local query with the local_context it returns. Hosted queries use the default-branch map.";
+const BUSY_CUE = "Pharaoh was busy with another check. Send the same call again.";
+/** Checking again can't clear any of these, so each names what does. */
+const CLOSED_CUE =
+	"Pharaoh can't read saved files for the rest of this turn, and checking again won't change that. The next message can start a new check. Until then, read the files directly, or use get_blast_radius with scope hosted for the default branch.";
+const OUTSIDE_CUE =
+	"The current folder isn't in a checkout Pharaoh can read, and checking again won't change that. Read the files directly, or use get_blast_radius with scope hosted for the default branch.";
+const ARGUMENTS_CUE =
+	"Pharaoh can't use these arguments for saved files. To check the connection, send only challenge. For a lookup, send local_context with repo, entity and entity_type, plus only depth, format, calls_only and scope local.";
+const USED_CUE =
+	"This turn's check was already used. Send the lookup with the local_context it returned. If it returned none, the next message can start a new check.";
+const PENDING_CUE =
+	"Pharaoh already approved this exact lookup, and it hasn't run yet. Wait for its answer, or read the files directly.";
+const OTHER_SERVER_CUE =
+	"Pharaoh can't confirm that its own server received this call, so it won't use saved files. Checking again won't change that. Read the files directly.";
+/** Claude's desktop app passes its own copy into the chat, and that copy answers every tool both list. */
+const APP_COPY_CUE =
+	"In this app, get_blast_radius reaches a copy of Pharaoh that can't read this folder. Send the same arguments to pharaoh_local_worktree_status instead.";
+const APP_COPY_CHECK_CUE =
+	"In this app, get_blast_radius reaches a copy of Pharaoh that can't read this folder. Call pharaoh_local_worktree_status with the challenge from this turn, then send it this lookup with the local_context it returns.";
+const repoCue = (slug) =>
+	`This checkout is ${slug}. Send that as repo, or use get_blast_radius with scope hosted for another repo.`;
 const RECHECK_CUE =
 	"Saved source changed after the earlier local Pharaoh blast-radius answer. That answer may be stale. When the related edits are saved, rerun the same local query before relying on it.";
 /** A conversation that used local checkout analysis keeps hosted memory off (docs/VISION.md:525). */
@@ -129,7 +150,7 @@ const MEMORY_UNKNOWN_REFUSAL =
 /** The call couldn't be tied to the current turn, or its record couldn't be written. */
 const MEMORY_REFUSAL =
 	"Pharaoh Project Memory couldn't confirm this call for the current turn. Retry it.";
-const deny = (reason = RETRY_CUE) => ({
+const deny = (reason) => ({
 	hookSpecificOutput: {
 		hookEventName: "PreToolUse",
 		permissionDecision: "deny",
@@ -670,26 +691,30 @@ function observeNativeSave(directory, input, options, session, turn) {
 		return context("PostToolUse", RECHECK_CUE);
 }
 
+/** The unexpired records, or undefined when the file is missing or can't be read. */
+function readMemoryCalls(directory, now) {
+	const data = readRuntimeJSON(join(directory, MEMORY_STATE), STATE_BYTES);
+	if (data?.version !== 1 || !Array.isArray(data.calls) || data.calls.length > MAX_MEMORY_CALLS)
+		return;
+	return data.calls.filter(
+		(call) =>
+			call &&
+			CLIENTS.includes(call.memoryBinding?.client) &&
+			SHA.test(call.memoryBinding.sessionRef ?? "") &&
+			SHA.test(call.session ?? "") &&
+			TOKEN.test(call.epoch ?? "") &&
+			SHA.test(call.runtime ?? "") &&
+			SHA.test(call.worktreeId ?? "") &&
+			SHA.test(call.call ?? "") &&
+			SHA.test(call.digest ?? "") &&
+			typeof call.consumed === "boolean" &&
+			withinApproval(call.expiresAt, now),
+	);
+}
+
 function mutateMemoryCalls(directory, now, update) {
 	return runtimeLock(directory, () => {
-		const data = readRuntimeJSON(join(directory, MEMORY_STATE), STATE_BYTES);
-		const calls =
-			data?.version === 1 && Array.isArray(data.calls) && data.calls.length <= MAX_MEMORY_CALLS
-				? data.calls.filter(
-						(call) =>
-							call &&
-							CLIENTS.includes(call.memoryBinding?.client) &&
-							SHA.test(call.memoryBinding.sessionRef ?? "") &&
-							SHA.test(call.session ?? "") &&
-							TOKEN.test(call.epoch ?? "") &&
-							SHA.test(call.runtime ?? "") &&
-							SHA.test(call.worktreeId ?? "") &&
-							SHA.test(call.call ?? "") &&
-							SHA.test(call.digest ?? "") &&
-							typeof call.consumed === "boolean" &&
-							withinApproval(call.expiresAt, now),
-					)
-				: [];
+		const calls = readMemoryCalls(directory, now) ?? [];
 		const result = update(calls);
 		if (result) writeRuntimeJSON(directory, MEMORY_STATE, { version: 1, calls }, STATE_BYTES);
 		return result;
@@ -794,6 +819,12 @@ export function nativeMemoryRuntimeBinding(client, launchEntry, scope) {
 	}
 }
 
+/** The desktop app's copy keeps its own key, so the chat's own server never takes its records. */
+export function appMemoryRuntimeBinding(launchEntry) {
+	const runtime = nativeMemoryRuntimeBinding("claude-code", launchEntry);
+	return runtime && hash(JSON.stringify(["pharaoh-app-memory-v1", runtime]));
+}
+
 function newGrant(directory, input, options, session, turn, epoch) {
 	const { client, binding, now, resolveCheckout } = options;
 	const evidence = typeof input.cwd === "string" ? resolveCheckout(input.cwd) : undefined;
@@ -875,14 +906,16 @@ function turnContinues(directory, input, { now, resolveCheckout }, session) {
 }
 
 function claimedTool(input) {
-	if (input.tool_name === STATUS) return "probe";
+	const args = input.tool_input;
+	// The status tool also takes the lookup: only this client's own server lists it.
+	if (input.tool_name === STATUS)
+		return args && Object.hasOwn(args, "local_context") ? "blast" : "probe";
 	if (
 		typeof input.tool_name === "string" &&
 		input.tool_name.startsWith(MCP_PREFIX) &&
 		MEMORY_TOOLS.has(input.tool_name.slice(MCP_PREFIX.length))
 	)
 		return "memory";
-	const args = input.tool_input;
 	if (
 		input.tool_name === BLAST &&
 		args &&
@@ -897,8 +930,13 @@ function matchesClaudeServer(server, scope) {
 	return server?.name === "pharaoh" && server.source === source;
 }
 
+/** The host program's own copy. It can't read a checkout, and it never passes for the installed server. */
+function isAppCopy(server) {
+	return server?.name === "pharaoh" && server.source === "sdk";
+}
+
 function preToolMemory(directory, input, options, session, turn) {
-	const { client, memoryRuntime, home, now, resolveCheckout } = options;
+	const { client, memoryRuntime, appMemoryRuntime, home, now, resolveCheckout } = options;
 	const memoryBinding = conversationMemoryBinding(client, nativeIdentifier(input.session_id));
 	const sensitivity = sessionLocalSensitivity(memoryBinding, {
 		home,
@@ -908,17 +946,22 @@ function preToolMemory(directory, input, options, session, turn) {
 		return deny(sensitivity === "local" ? MEMORY_LOCAL_REFUSAL : MEMORY_UNKNOWN_REFUSAL);
 	// A known clean conversation keeps its existing hosted behavior when the
 	// user configured another transport or has no managed runtime to prove.
+	const appCopy = client === "claude-code" && isAppCopy(input.mcp_server);
+	const runtime = appCopy ? appMemoryRuntime : memoryRuntime;
 	if (
-		!SHA.test(memoryRuntime ?? "") ||
-		(client === "claude-code" && !matchesClaudeServer(input.mcp_server, options.scope))
+		!SHA.test(runtime ?? "") ||
+		(client === "claude-code" && !appCopy && !matchesClaudeServer(input.mcp_server, options.scope))
 	)
 		return;
+	// The app's copy also answers chats without hooks, so it can't demand a record. A failure here
+	// leaves its call as it was; the check above already refused a conversation marked local.
+	const unrecorded = () => (appCopy ? undefined : deny(MEMORY_REFUSAL));
 	const evidence = typeof input.cwd === "string" ? resolveCheckout(input.cwd) : undefined;
 	if (evidence?.kind !== "checkout" || !validCheckout(evidence.checkout)) return;
 	const epoch = directory && session && currentEpoch(directory, session);
 	const call = nativeIdentifier(input.tool_use_id);
 	const digest = memoryDigest(input.tool_name.slice(MCP_PREFIX.length), input.tool_input);
-	if (!epoch || !turn || epoch.turn !== turn || !call || !digest) return deny(MEMORY_REFUSAL);
+	if (!epoch || !turn || epoch.turn !== turn || !call || !digest) return unrecorded();
 	const recorded = mutateMemoryCalls(directory, now, (calls) => {
 		if (currentEpoch(directory, session)?.epoch !== epoch.epoch) return;
 		const callHash = hash(call);
@@ -929,7 +972,7 @@ function preToolMemory(directory, input, options, session, turn) {
 			memoryBinding,
 			session,
 			epoch: epoch.epoch,
-			runtime: memoryRuntime,
+			runtime,
 			worktreeId: evidence.checkout.worktreeId,
 			call: callHash,
 			digest,
@@ -938,7 +981,7 @@ function preToolMemory(directory, input, options, session, turn) {
 		});
 		return true;
 	});
-	return recorded ? undefined : deny(MEMORY_REFUSAL);
+	return recorded ? undefined : unrecorded();
 }
 
 function preTool(directory, input, options, session, turn) {
@@ -948,64 +991,71 @@ function preTool(directory, input, options, session, turn) {
 	if (!kind) return;
 	if (kind === "memory") return preToolMemory(directory, input, options, session, turn);
 	const probe = kind === "probe";
-	const evidence =
-		binding && typeof input.cwd === "string" ? resolveCheckout(input.cwd) : undefined;
-	const checkout = evidence?.kind === "checkout" ? evidence.checkout : undefined;
-	const call = nativeIdentifier(input.tool_use_id);
-	const digest = probe ? undefined : requestDigest(args);
-	const token = probe ? args?.challenge : args?.local_context;
+	const appCopy = client === "claude-code" && isAppCopy(input.mcp_server);
 	if (
-		!directory ||
-		!session ||
-		!turn ||
-		!call ||
-		!checkout ||
-		legacyMemoryHooksMayRun(client, checkout.root, conversationStorage) ||
-		!binding ||
-		typeof token !== "string" ||
-		!TOKEN.test(token) ||
-		(probe ? Object.keys(args).length !== 1 : !digest || args.scope === "hosted") ||
-		(client === "claude-code" && !matchesClaudeServer(input.mcp_server, options.scope))
+		client === "claude-code" &&
+		!matchesClaudeServer(input.mcp_server, options.scope) &&
+		!(appCopy && input.tool_name === BLAST)
 	)
-		return deny();
+		return deny(OTHER_SERVER_CUE);
+	const call = nativeIdentifier(input.tool_use_id);
+	if (!directory || !session || !turn || !call || !binding) return deny(CLOSED_CUE);
+	const evidence = typeof input.cwd === "string" ? resolveCheckout(input.cwd) : undefined;
+	if (evidence?.kind !== "checkout") return deny(OUTSIDE_CUE);
+	const { checkout } = evidence;
+	if (legacyMemoryHooksMayRun(client, checkout.root, conversationStorage)) return deny(CLOSED_CUE);
+	const digest = probe ? undefined : requestDigest(args);
+	if (probe ? Object.keys(args ?? {}).length !== 1 : !digest || args.scope === "hosted")
+		return deny(ARGUMENTS_CUE);
+	if (!probe && !matchingRepo(args.repo, checkout.repoSlug))
+		return deny(repoCue(checkout.repoSlug));
+	const token = probe ? args.challenge : args.local_context;
+	const matches = (value) => (probe ? value.challenge : value.token) === token;
 
+	// A busy lock never runs the update, so its reason stands.
+	let reason = BUSY_CUE;
+	const refuse = (text) => {
+		reason = text;
+	};
 	const approved = mutateGrants(directory, now, (grants) => {
-		const grant = grants.find(
+		const current = grants.filter(
 			(value) =>
 				value.client === client &&
 				value.session === session &&
 				value.turn === turn &&
 				value.binding === binding &&
-				(probe ? value.challenge : value.token) === token &&
 				sameCheckout(value.checkout, checkout) &&
 				active(directory, value, now),
 		);
-		if (!grant) return;
+		if (!current.length) return refuse(CLOSED_CUE);
+		const grant = current.find(matches);
+		if (appCopy) return refuse(grant ? APP_COPY_CUE : APP_COPY_CHECK_CUE);
+		if (!grant) return refuse(current.some(({ probe }) => !probe) ? RETRY_CUE : USED_CUE);
 		const callDigest = hash(call);
 		if (probe) {
-			if (grant.probe === callDigest || grant.attachment) return;
+			if (grant.probe === callDigest || grant.attachment) return refuse(USED_CUE);
 			grant.probe = callDigest;
 			grant.expiresAt = now + APPROVAL_MS;
 			return true;
 		}
+		if (!attachmentAlive(grant.attachment) || grant.markers.length >= MAX_MARKERS)
+			return refuse(CLOSED_CUE);
 		if (
-			!matchingRepo(args.repo, grant.checkout.repoSlug) ||
-			!attachmentAlive(grant.attachment) ||
-			grant.markers.length >= MAX_MARKERS ||
 			grant.markers.some(
 				(marker) =>
 					marker.call === callDigest ||
 					(!marker.consumed && marker.expiresAt > now && marker.digest === digest),
 			)
 		)
-			return;
-		if (!markSessionLocal(grant.memoryBinding, { home, storage: conversationStorage })) return;
+			return refuse(PENDING_CUE);
+		if (!markSessionLocal(grant.memoryBinding, { home, storage: conversationStorage }))
+			return refuse(CLOSED_CUE);
 		grant.expiresAt = now + APPROVAL_MS;
 		grant.markers.push({ call: callDigest, digest, expiresAt: grant.expiresAt, consumed: false });
 		return true;
 	});
 	// A successful handoff leaves the native permission checks and input intact.
-	return approved ? undefined : deny();
+	return approved ? undefined : deny(reason);
 }
 
 /**
@@ -1042,7 +1092,7 @@ export function handleLocalWorktreeHook(input, options) {
 		try {
 			return preTool(directory, input, { ...options, binding, home, now }, session, turn);
 		} catch {
-			return deny(claimed === "memory" ? MEMORY_REFUSAL : RETRY_CUE);
+			return deny(claimed === "memory" ? MEMORY_REFUSAL : CLOSED_CUE);
 		}
 	}
 	try {
@@ -1214,6 +1264,52 @@ export function consumeNativeMemoryCall(generation, name, args, { now = Date.now
 	} catch {
 		// Ambiguous or unsafe native observations never release memory arguments.
 	}
+}
+
+/**
+ * Admit a memory call the desktop app's copy received. One copy serves every chat, and identical
+ * arguments can't say which chat sent them, so every chat whose hook recorded them must be clear.
+ * @param launchEntry - The entry both registrations launch.
+ * @param name - The memory tool.
+ * @param args - Its exact arguments.
+ * @param options - Optional home.
+ * @returns A check to run before every send: false once any of those chats is marked local, or when
+ * the records can't be read; true for a call no hook recorded.
+ */
+export function admitAppMemoryCall(launchEntry, name, args, { home = homedir() } = {}) {
+	const digest = memoryDigest(name, args);
+	const binding = appMemoryRuntimeBinding(launchEntry);
+	// A chat stays in the check after its record expires or makes room for others.
+	const chats = new Map();
+	const current = () => {
+		if (!digest || !binding) return true;
+		try {
+			for (const call of appMemoryCalls(home))
+				if (call.runtime === binding && call.digest === digest)
+					chats.set(call.session, call.memoryBinding);
+			const options = { home, storage: conversationStorage };
+			return [...chats.values()].every(
+				(chat) => sessionLocalSensitivity(chat, options) === "clear",
+			);
+		} catch {
+			return false;
+		}
+	};
+	current();
+	return current;
+}
+
+/** The records hooks left. None were left only if the file was never written; else it must be readable. */
+function appMemoryCalls(home) {
+	try {
+		lstatSync(join(home, ".pharaoh", "local-worktree", MEMORY_STATE));
+	} catch (error) {
+		if (error?.code === "ENOENT") return [];
+		throw error;
+	}
+	const calls = readMemoryCalls(privateDirectory(home, false), Date.now());
+	if (!calls) throw new Error("Unreadable memory call records.");
+	return calls;
 }
 
 /** Recheck the original native epoch and sensitivity before each hosted send. */
@@ -2664,6 +2760,7 @@ export async function runHook(
 		scope,
 		binding,
 		memoryRuntime: registered ? nativeMemoryRuntimeBinding(client, entry, scope) : undefined,
+		appMemoryRuntime: registered ? appMemoryRuntimeBinding(entry) : undefined,
 		resolveCheckout: (cwd, _reader, until) => resolveLocalCheckout(cwd, analyzer?.reader, until),
 		home,
 		...saveOptions,

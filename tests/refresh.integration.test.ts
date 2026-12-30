@@ -37,7 +37,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,6 +68,7 @@ import { updateMemoryHint, watchMemoryHint } from "../src/memory-hint.js";
 import { loadAndRefresh, originBoundRefresh, refreshIfNeeded } from "../src/refresh.js";
 import { loadStartupSignIn, withProtectedProfile } from "../src/runtime.js";
 import { getPackageVersion } from "../src/version.js";
+import { startTestServer, type TestServer } from "./json-server.js";
 
 // Keep the real filesystem, with spies at the atomic rename and release-state write.
 vi.mock("node:fs", async (load) => ({ ...(await load<object>()) }));
@@ -77,52 +78,6 @@ vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
 	...(await load<object>()),
 	pharaohFetch: (...request: Parameters<typeof fetch>) => fetch(...request),
 }));
-
-interface TestServer {
-	url: string;
-	close: () => Promise<void>;
-	lastRequestBody: () => string | null;
-}
-
-interface TokenReply {
-	status: number;
-	body: Record<string, unknown> | string;
-	location?: string;
-}
-
-/** Share the actual HTTP round trip between fixed replies and the rotation fixture. */
-function startTestServer(
-	reply: TokenReply | ((request: string) => TokenReply),
-	delayMs = 0,
-): Promise<TestServer> {
-	let capturedBody: string | null = null;
-	return new Promise((resolve, reject) => {
-		const server: Server = createServer((req, res) => {
-			let body = "";
-			req.on("data", (chunk) => {
-				body += chunk;
-			});
-			req.on("end", async () => {
-				capturedBody = body;
-				const handler = typeof reply === "function" ? reply(body) : reply;
-				if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
-				res.statusCode = handler.status;
-				res.setHeader("Content-Type", "application/json");
-				if (handler.location) res.setHeader("Location", handler.location);
-				res.end(typeof handler.body === "string" ? handler.body : JSON.stringify(handler.body));
-			});
-		});
-		server.listen(0, "127.0.0.1", () => {
-			const addr = server.address() as AddressInfo;
-			resolve({
-				url: `http://127.0.0.1:${addr.port}`,
-				close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-				lastRequestBody: () => capturedBody,
-			});
-		});
-		server.on("error", reject);
-	});
-}
 
 /** Credentials fixture with an expired access token and valid refresh token. */
 function expiredAccessCreds(overrides: Partial<Credentials> = {}): Credentials {

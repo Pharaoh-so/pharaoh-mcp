@@ -206,7 +206,9 @@ function patchSelection(payload, input) {
 }
 function pharaohFileSelector(tool, input, repo) {
 	if (
-		tool === "mcp__pharaoh__get_blast_radius" &&
+		// Beside the desktop app's own copy, the lookup goes to the readiness tool.
+		(tool === "mcp__pharaoh__get_blast_radius" ||
+			(tool === "mcp__pharaoh__pharaoh_local_worktree_status" && input.local_context)) &&
 		input.entity_type === "file" &&
 		matchesVerifiedRepo(input.repo, repo, input.scope !== "hosted")
 	)
