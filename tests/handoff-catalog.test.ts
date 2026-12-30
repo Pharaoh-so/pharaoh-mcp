@@ -22,6 +22,7 @@ import {
 	reserveHandoffEdit,
 	retireHandoff,
 	saveHandoff,
+	withHandoffManagerState,
 } from "../project-memory/handoff-store.mjs";
 import { type HandoffTaskRequest, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
 
@@ -51,57 +52,68 @@ afterEach(() => {
 	vi.useRealTimers();
 	rmSync(home, { recursive: true, force: true });
 });
+const save = (input: Parameters<typeof saveHandoff>[1]) => saveHandoff(scope, input, { home });
 function saved(
 	n: number,
 	links?: { logicalId?: string; parentId?: string; blockedBy?: string[] },
 	baseline?: { worktreeId: string; branch: string; head: string },
 	sourceClient: "claude-code" | "codex" = "claude-code",
 ) {
-	const task = saveHandoff(
-		scope,
-		{
-			sessionRef: ref(n),
-			cursor: 0,
-			eventId: ref(n),
-			sourceClient,
-			links,
-			checkpoint: {
-				objective: "PRIVATE_SENTINEL",
-				baseline,
-				observedChanges: [{ path: "src/parcel-" + n + ".ts", change: "modified" }],
-			},
+	const task = save({
+		sessionRef: ref(n),
+		cursor: 0,
+		eventId: ref(n),
+		sourceClient,
+		links,
+		checkpoint: {
+			objective: "PRIVATE_SENTINEL",
+			baseline,
+			observedChanges: [{ path: "src/parcel-" + n + ".ts", change: "modified" }],
 		},
-		{ home },
-	);
+	});
 	if (task.status !== "saved") throw new Error("Expected save, got " + task.status);
 	return task;
 }
+function finishTask(
+	{ taskId, pin }: ReturnType<typeof saved>,
+	claim: { sessionRef: string; explicit?: true },
+) {
+	const writer = continueHandoff(scope, { pin, ...claim }, { home });
+	if (writer.status !== "continued") throw new Error("missing writer");
+	const close = { taskId, pin, writerRef: writer.writerRef };
+	const receipt = closeHandoffTask(scope, close, { home });
+	if (receipt.status !== "finished") throw new Error("missing closure");
+	const record = (result: Parameters<typeof recordHandoffResultReceipt>[1]["result"]) =>
+		recordHandoffResultReceipt(scope, { taskId, closureId: receipt.closureId, result }, { home });
+	return { close, receipt, record };
+}
+const managerOptions = () => ({ home, current, canOpen: true, generation: "generation" });
+const taskSession = () => ({
+	...managerOptions(),
+	taskScope: scope,
+	head: "a".repeat(40),
+	confirm: async () => true,
+	reconcile,
+	withConsent: <T>(action: () => T) => action(),
+});
+const nativeTurn = (n: number) => ({
+	client: "codex" as const,
+	sessionRef: ref(1),
+	turnRef: ref(n),
+	...taskSession(),
+});
 const run = (request: HandoffTaskRequest, options = {}) =>
-	runHandoffTasks(request, {
-		access: async () => ({
-			home,
-			taskScope: scope,
-			generation: "generation",
-			head: "a".repeat(40),
-			canOpen: true,
-			current,
-			confirm: async () => true,
-			reconcile,
-			withConsent: <T>(action: () => T) => action(),
-			...options,
-		}),
-	});
-const catalog = () =>
-	readFileSync(
-		join(
-			home,
-			".pharaoh",
-			"project-memory-client",
-			"handoff-v1",
-			scope.localInstallation + ".json",
-		),
-		"utf8",
-	);
+	runHandoffTasks(request, { access: async () => ({ ...taskSession(), ...options }) });
+const organize = async (action: "pin" | "archive" | "restore", pins: string[]) => {
+	const { version } = await run({ action: "list" });
+	return run({ action, pins, version });
+};
+const select = (page: { version?: string }, pins: string[], options = {}) =>
+	run({ action: "select", version: page.version, pins }, options);
+const catalogPath = () =>
+	join(home, ".pharaoh", "project-memory-client", "handoff-v1", `${scope.localInstallation}.json`);
+const catalog = () => readFileSync(catalogPath(), "utf8");
+const writeCatalog = (state: unknown) => writeFileSync(catalogPath(), JSON.stringify(state));
 
 it("prepares exactly the requested commands and preserves every writer and head", async () => {
 	const rows = Array.from({ length: 10 }, (_, i) => saved(i + 1));
@@ -114,14 +126,11 @@ it("prepares exactly the requested commands and preserves every writer and head"
 		(n) => result.tasks?.find((t) => t.title.includes("parcel-" + n + ".ts"))?.pin ?? "missing",
 	);
 	expect(pins).toEqual([rows[1].pin, rows[4].pin, rows[7].pin]);
-	expect(
-		(await run({ action: "select", version: result.version, pins })).tasks?.map((t) => t.command),
-	).toEqual(pins.map((p) => "Pharaoh handoff resume " + p));
+	expect((await select(result, pins)).tasks?.map((t) => t.command)).toEqual(
+		pins.map((p) => "Pharaoh handoff resume " + p),
+	);
 	expect(catalog()).toBe(before);
-	expect(
-		(await run({ action: "select", version: result.version, pins }, { head: "c".repeat(40) }))
-			.status,
-	).toBe("stale");
+	expect((await select(result, pins, { head: "c".repeat(40) })).status).toBe("stale");
 	expect(
 		(await run({ action: "list" }, { taskScope: { ...scope, actorId: 68 } })).counts?.ready,
 	).toBe(0);
@@ -183,11 +192,7 @@ it("projects age without writing, protects dependencies, and retains scope-local
 	const child = saved(2, { logicalId: id(2), parentId: id(1) });
 	saved(3, { logicalId: id(3) });
 	const pinned = saved(4);
-	const pin = await run({
-		action: "pin",
-		pins: [pinned.pin],
-		version: (await run({ action: "list" })).version,
-	});
+	const pin = await organize("pin", [pinned.pin]);
 	expect(pin.status).toBe("ok");
 	const before = catalog();
 	const manifest = handoffManifest(scope, { home });
@@ -202,47 +207,26 @@ it("projects age without writing, protects dependencies, and retains scope-local
 			?.map((t) => t.pin)
 			.sort(),
 	).toEqual([root.pin, child.pin].sort());
-	expect(
-		(await run({ action: "select", version: page.version, pins: [root.pin] })).tasks?.[0].reason,
-	).toBeTruthy();
+	expect((await select(page, [root.pin])).tasks?.[0].reason).toBeTruthy();
 	saved(5);
 	expect(handoffManifest(scope, { home })?.taskIds).not.toContain(child.taskId);
-	expect(
-		(
-			await run({
-				action: "restore",
-				pins: [child.pin],
-				version: (await run({ action: "list" })).version,
-			})
-		).status,
-	).toBe("ok");
+	expect((await organize("restore", [child.pin])).status).toBe("ok");
 	expect(openHandoff(scope, { home, pin: child.pin }).status).toBe("available");
 });
 
 it("retains receipts separately, erases on confirmed deletion, and refuses delayed proof", async () => {
 	const task = saved(1);
-	const writer = continueHandoff(scope, { pin: task.pin, sessionRef: ref(2) }, { home });
-	if (writer.status !== "continued") throw new Error("missing writer");
-	const close = { taskId: task.taskId, pin: task.pin, writerRef: writer.writerRef };
-	const receipt = closeHandoffTask(scope, close, { home });
-	if (receipt.status !== "finished") throw new Error("missing closure");
+	const { close, receipt, record } = finishTask(task, { sessionRef: ref(2) });
 	expect(closeHandoffTask(scope, close, { home })).toEqual(receipt);
 	expect((await run({ action: "list" })).tasks?.[0].result).toBeUndefined();
-	const proof = {
-		taskId: task.taskId,
-		closureId: receipt.closureId,
-		result: { summary: "Made-up result", reference: "example/1" },
-	};
-	for (let i = 0; i < 2; i++)
-		expect(recordHandoffResultReceipt(scope, proof, { home }).status).toBe("recorded");
-	expect(
-		recordHandoffResultReceipt(scope, { ...proof, result: { summary: "Other" } }, { home }).status,
-	).toBe("stale");
+	const result = { summary: "Made-up result", reference: "example/1" };
+	for (let i = 0; i < 2; i++) expect(record(result).status).toBe("recorded");
+	expect(record({ summary: "Other" }).status).toBe("stale");
 	expect(catalog()).not.toContain("Made-up result");
 	expect((await run({ action: "list" })).tasks?.[0]).toMatchObject({
 		state: "finished",
 		verification: "Awaiting verification",
-		result: proof.result,
+		result,
 	});
 	const access = { canOpen: false };
 	const page = await run({ action: "list" }, access);
@@ -254,7 +238,7 @@ it("retains receipts separately, erases on confirmed deletion, and refuses delay
 	const remove = { ...request, confirmation: preview.confirmation };
 	expect((await run(remove, { ...access, generation: "second" })).status).toBe("stale");
 	expect((await run(remove, access)).status).toBe("ok");
-	expect(recordHandoffResultReceipt(scope, proof, { home }).status).toBe("stale");
+	expect(record(result).status).toBe("stale");
 	expect(catalog()).not.toMatch(/"meta"|"result"|"sealed"/);
 });
 it("checks expiration and stale transitions before any mutation or publication", async () => {
@@ -263,24 +247,29 @@ it("checks expiration and stale transitions before any mutation or publication",
 	const request = { action: "delete" as const, purge: true as const, version: page.version };
 	const preview = await run(request);
 	const before = catalog();
+	const submit = (turn: number, confirmation?: string) =>
+		runHandoffTasks(
+			{ ...request, confirmation },
+			{ access: async () => taskSession(), native: nativeTurn(turn) },
+		);
+	const warned = await submit(1);
+	expect(warned.status).toBe("confirm");
+	expect((await submit(1, warned.confirmation)).status).toBe("stale");
+	expect((await submit(2, preview.confirmation)).status).toBe("stale");
 	vi.setSystemTime(Date.now() + 10 * 60_000);
+	expect((await submit(3, warned.confirmation)).status).toBe("stale");
 	reconcile.mockClear();
 	expect((await run({ ...request, confirmation: preview.confirmation })).status).toBe("stale");
 	expect(catalog()).toBe(before);
 	expect(reconcile).not.toHaveBeenCalled();
-	expect(
-		(
-			await run({
-				action: "snooze",
-				pins: [task.pin],
-				version: page.version,
-				until: Date.now() + day,
-			})
-		).status,
-	).toBe("ok");
-	expect((await run({ action: "select", pins: [task.pin], version: page.version })).status).toBe(
-		"stale",
-	);
+	const snooze = {
+		action: "snooze" as const,
+		pins: [task.pin],
+		version: page.version,
+		until: Date.now() + day,
+	};
+	expect((await run(snooze)).status).toBe("ok");
+	expect((await select(page, [task.pin])).status).toBe("stale");
 	vi.setSystemTime(Date.now() + day);
 	expect((await run({ action: "list" })).counts?.ready).toBe(1);
 });
@@ -301,28 +290,20 @@ it("fences older clients only at durable migration and preserves both scopes", a
 	};
 	const old = oldReader(2);
 	expect(old.version).toBe(2);
-	const path = join(
-		home,
-		".pharaoh",
-		"project-memory-client",
-		"handoff-v1",
-		scope.localInstallation + ".json",
-	);
 	old.version = 1;
 	for (const task of old.tasks) {
 		delete task.progressAt;
 		delete task.meta;
 		delete task.protection;
 	}
-	writeFileSync(path, JSON.stringify(old));
+	writeCatalog(old);
 	expect(openHandoff(scope, { home, pin: a.pin }).status).toBe("available");
 	expect(openHandoff(other, { home, pin: b.pin }).status).toBe("available");
 	expect((await run({ action: "list" })).migrationRequired).toBe(true);
 	expect(oldReader(1).version).toBe(1);
 	const c = saved(3);
 	expect(oldReader(2).version).toBe(2);
-	const version = (await run({ action: "list" })).version;
-	expect((await run({ action: "archive", pins: [c.pin], version })).status).toBe("ok");
+	expect((await organize("archive", [c.pin])).status).toBe("ok");
 	for (const version of [1, 2]) expect(() => oldReader(version)).toThrow("Unsupported catalog");
 	expect(openHandoff(scope, { home, pin: a.pin }).status).toBe("available");
 	expect(openHandoff(other, { home, pin: b.pin }).status).toBe("available");
@@ -332,10 +313,7 @@ it("paginates by snapshot, finds a descendant on the second page and refuses sta
 	const root = saved(1, { logicalId: id(1) });
 	const child = saved(2, { logicalId: id(2), parentId: id(1) });
 	const archive = async (pins: string[]) =>
-		expect(
-			(await run({ action: "archive", pins, version: (await run({ action: "list" })).version }))
-				.status,
-		).toBe("ok");
+		expect((await organize("archive", pins)).status).toBe("ok");
 	await archive([child.pin]);
 	for (let i = 0; i < 4; i++)
 		await archive(Array.from({ length: 12 }, (_, j) => saved(3 + i * 12 + j).pin));
@@ -380,17 +358,13 @@ it("retains an admitted edit at day 14, charges the next real change and ignores
 	};
 	vi.setSystemTime(Date.now() + 13 * day);
 	expect(reserveHandoffEdit(scope, reservation, { home }).status).toBe("admitted");
-	const compacted = saveHandoff(
-		scope,
-		{
-			sessionRef: ref(2),
-			taskId: idle.taskId,
-			expectedPin: idle.pin,
-			cursor: 1,
-			checkpoint: { compaction: "fixture" },
-		},
-		{ home },
-	);
+	const compacted = save({
+		sessionRef: ref(2),
+		taskId: idle.taskId,
+		expectedPin: idle.pin,
+		cursor: 1,
+		checkpoint: { compaction: "fixture" },
+	});
 	expect(compacted.status).toBe("saved");
 	vi.setSystemTime(Date.now() + day);
 	const page = await run({ action: "list" });
@@ -399,29 +373,44 @@ it("retains an admitted edit at day 14, charges the next real change and ignores
 		(await run({ action: "archive", version: page.version, pins: [changed.pin] })).status,
 	).toBe("blocked");
 	expect(
-		saveHandoff(
-			scope,
-			{
-				sessionRef: ref(1),
-				taskId: changed.taskId,
-				expectedPin: changed.pin,
-				turnRef: reservation.turnRef,
-				receiptId: reservation.id,
-				cursor: 1,
-				checkpoint: { change: "made-up bytes" },
-			},
-			{ home },
-		).status,
+		save({
+			sessionRef: ref(1),
+			taskId: changed.taskId,
+			expectedPin: changed.pin,
+			turnRef: reservation.turnRef,
+			receiptId: reservation.id,
+			cursor: 1,
+			checkpoint: { change: "made-up bytes" },
+		}).status,
 	).toBe("saved");
 	expect((await run({ action: "list" })).counts).toMatchObject({ ready: 1, archived: 1 });
 	expect(handoffManifest(scope, { home })?.taskIds).toEqual([changed.taskId]);
 });
+it("refuses a seventeenth active task before offering a native upgrade", async () => {
+	const { pin } = saved(1);
+	const legacy = JSON.parse(catalog());
+	// Keep the older task readable, but outside the active set while seeding the other sixteen.
+	legacy.tasks[0].archivedAt = Date.now();
+	writeCatalog(legacy);
+	for (let n = 2; n <= 17; n++) saved(n);
+	const full = JSON.parse(catalog());
+	delete full.tasks[0].archivedAt;
+	full.tasks[0].progressAt = Date.now() - 15 * day;
+	writeCatalog(full);
+	const before = catalog();
+	const { version, counts } = await run({ action: "list" });
+	expect(counts).toMatchObject({ ready: 16, archived: 1 });
+	const request = { action: "restore" as const, pins: [pin], version };
+	const access = async () => taskSession();
+	const result = await runHandoffTasks(request, { access, native: nativeTurn(1) });
+	expect(result.status).toBe("limit");
+	expect(result.continuation).toBeUndefined();
+	expect(catalog()).toBe(before);
+});
+
 it("keeps full capacity and erased replay guards through more than 64 retirements", async () => {
 	const first = saved(1);
-	const list = await run({ action: "list" });
-	expect((await run({ action: "archive", version: list.version, pins: [first.pin] })).status).toBe(
-		"ok",
-	);
+	expect((await organize("archive", [first.pin])).status).toBe("ok");
 	const batch = Array.from({ length: 16 }, (_, i) => saved(i + 2));
 	const all = await run({ action: "list" });
 	const before = catalog();
@@ -437,18 +426,15 @@ it("keeps full capacity and erased replay guards through more than 64 retirement
 		expect(retireHandoff(scope, saved(n).pin, { home }).status).toBe("retired");
 	expect(JSON.parse(catalog()).tasks).toHaveLength(64);
 	expect(
-		saveHandoff(
-			scope,
-			{ sessionRef: ref(1), eventId: ref(1), cursor: 0, checkpoint: { duplicate: true } },
-			{ home },
-		).status,
+		save({ sessionRef: ref(1), eventId: ref(1), cursor: 0, checkpoint: { duplicate: true } })
+			.status,
 	).toBe("retired");
 	expect((await run({ action: "list" })).counts?.ready).toBe(0);
 });
 
 it.each([
 	3, 4,
-])("bounds repeated receipt metadata without losing live, undated or unresolved proof in v%i", async (format) => {
+])("bounds repeated receipt metadata without losing live, undated or unresolved proof in v%i", (format) => {
 	const expiresAt = Date.now() + 300_000;
 	const origin = ref(3000);
 	const sessionRef = ref(700);
@@ -468,10 +454,8 @@ it.each([
 			eventId: cursor ? id : origin,
 			checkpoint: { madeUp: cursor },
 		};
-		const receipt = saveHandoff(
-			scope,
+		const receipt = save(
 			expected ? { ...edit, taskId: expected.taskId, expectedPin: expected.pin } : edit,
-			{ home },
 		);
 		if (receipt.status !== "saved") throw new Error("Expected edit " + cursor);
 		expected = { taskId: receipt.taskId, pin: receipt.pin };
@@ -479,13 +463,7 @@ it.each([
 		if (cursor === 63) {
 			expect(JSON.parse(catalog()).version).toBe(2);
 			if (format === 4) {
-				const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
-				withHandoffManagerState(
-					scope,
-					{ home, current, canOpen: true, generation: "generation" },
-					true,
-					() => {},
-				);
+				withHandoffManagerState(scope, managerOptions(), true, () => {});
 			}
 		}
 	}
@@ -518,24 +496,37 @@ it.each([
 		).status,
 	).toBe("completed");
 	expect(
-		saveHandoff(
-			scope,
-			{ ...grant, receiptId: ref(1), cursor: 401, eventId: ref(1), checkpoint: { replay: true } },
-			{ home },
-		).status,
+		save({
+			...grant,
+			receiptId: ref(1),
+			cursor: 401,
+			eventId: ref(1),
+			checkpoint: { replay: true },
+		}).status,
 	).toBe("stale");
 }, 20000);
 
-it("refuses delivery when work or caller changes during authorization", async () => {
+it.each([
+	"select",
+	"delete",
+	"sibling upgrade",
+] as const)("refuses delivery when work changes during authorization (%s)", async (scenario) => {
 	const a = saved(1);
 	const { version } = await run({ action: "list" });
-	const request = { action: "select" as const, version, pins: [a.pin] };
-	const result = await run(request, {
-		confirm: async () => {
-			saved(2);
-			return true;
-		},
-	});
+	const session = taskSession();
+	const action = scenario === "select" ? "select" : "delete";
+	const confirm = async () => {
+		if (scenario === "sibling upgrade") {
+			const sibling = { ...scope, branch: "sibling" };
+			withHandoffManagerState(sibling, managerOptions(), true, () => {});
+		} else saved(2);
+		return true;
+	};
+	const access = async () => ({ ...session, confirm });
+	const result = await runHandoffTasks(
+		{ action, version, pins: [a.pin] },
+		{ access, native: action === "delete" ? nativeTurn(2) : undefined },
+	);
 	expect(result.status).toBe("stale");
 	expect(result.tasks).toBeUndefined();
 	let cancelled = false;
@@ -545,17 +536,14 @@ it("refuses delivery when work or caller changes during authorization", async ()
 		version: (await run({ action: "list" })).version,
 	};
 	const before = catalog();
-	expect(
-		(
-			await run(commit, {
-				withConsent: (action: () => unknown) => {
-					cancelled = true;
-					return action();
-				},
-				current: () => !cancelled,
-			})
-		).status,
-	).toBe("unavailable");
+	const cancelledWrite = await run(commit, {
+		withConsent: (action: () => unknown) => {
+			cancelled = true;
+			return action();
+		},
+		current: () => !cancelled,
+	});
+	expect(cancelledWrite.status).toBe("unavailable");
 	expect(catalog()).toBe(before);
 });
 
@@ -564,9 +552,7 @@ it("keeps missing parents independent and rejects duplicate identities and ances
 	const unrelated = saved(2, { logicalId: id(3) });
 	const page = await run({ action: "list" });
 	const pins = [first.pin, unrelated.pin];
-	expect(
-		(await run({ action: "select", pins, version: page.version })).tasks?.map((t) => t.pin),
-	).toEqual(pins);
+	expect((await select(page, pins)).tasks?.map((t) => t.pin)).toEqual(pins);
 	expect(
 		(await run({ action: "detail", branch: first.pin, version: page.version })).tasks?.map(
 			(t) => t.pin,
@@ -575,11 +561,7 @@ it("keeps missing parents independent and rejects duplicate identities and ances
 	const before = catalog();
 	for (const links of [{ logicalId: id(3) }, { logicalId: id(2), parentId: id(1) }]) {
 		expect(
-			saveHandoff(
-				scope,
-				{ sessionRef: ref(3), cursor: 0, links, checkpoint: { madeUp: true } },
-				{ home },
-			).status,
+			save({ sessionRef: ref(3), cursor: 0, links, checkpoint: { madeUp: true } }).status,
 		).toBe("invalidated");
 		expect(catalog()).toBe(before);
 	}
@@ -590,16 +572,7 @@ it("returns no batch commands if a selected sealed head is unreadable", async ()
 	const { version } = await run({ action: "list" });
 	const broken = JSON.parse(catalog());
 	broken.tasks[1].revisions[0].sealed = "broken";
-	writeFileSync(
-		join(
-			home,
-			".pharaoh",
-			"project-memory-client",
-			"handoff-v1",
-			scope.localInstallation + ".json",
-		),
-		JSON.stringify(broken),
-	);
+	writeCatalog(broken);
 	reconcile.mockClear();
 	const result = await run({ action: "select", pins, version });
 	expect(result.status).toBe("unavailable");
@@ -610,11 +583,7 @@ it("returns no batch commands if a selected sealed head is unreadable", async ()
 it("fences a v2 reader and writer before a delayed first save can recreate withdrawn work", () => {
 	const task = saved(1);
 	const callback = () =>
-		saveHandoff(
-			scope,
-			{ sessionRef: ref(1), eventId: ref(1), cursor: 0, checkpoint: { madeUp: "retry" } },
-			{ home },
-		);
+		save({ sessionRef: ref(1), eventId: ref(1), cursor: 0, checkpoint: { madeUp: "retry" } });
 	// v2 only checks the original identity. A digest without the format fence looks brand new.
 	const oldWriter = () => {
 		const state = JSON.parse(catalog());
@@ -632,15 +601,11 @@ it("fences a v2 reader and writer before a delayed first save can recreate withd
 });
 
 it("preserves unverified v2 dependencies beyond the upgrade grace period", async () => {
-	const blocked = saveHandoff(
-		scope,
-		{
-			sessionRef: ref(1),
-			cursor: 0,
-			checkpoint: { nativeCards: [{ id: "7", status: "in_progress", blockedBy: ["88"] }] },
-		},
-		{ home },
-	);
+	const blocked = save({
+		sessionRef: ref(1),
+		cursor: 0,
+		checkpoint: { nativeCards: [{ id: "7", status: "in_progress", blockedBy: ["88"] }] },
+	});
 	if (blocked.status !== "saved") throw new Error("missing fixture");
 	const legacy = JSON.parse(catalog());
 	expect(legacy.version).toBe(2);
@@ -648,16 +613,7 @@ it("preserves unverified v2 dependencies beyond the upgrade grace period", async
 	delete task.meta;
 	delete task.protection;
 	delete task.progressAt;
-	writeFileSync(
-		join(
-			home,
-			".pharaoh",
-			"project-memory-client",
-			"handoff-v1",
-			scope.localInstallation + ".json",
-		),
-		JSON.stringify(legacy),
-	);
+	writeCatalog(legacy);
 	saved(2);
 	vi.setSystemTime(Date.now() + 15 * day);
 	expect((await run({ action: "list" })).counts).toMatchObject({ ready: 1, archived: 1 });
@@ -679,23 +635,8 @@ it("acknowledges confirmed deletion without details after final authorization fa
 
 it("fences a selected writer, including older catalog readers, in the manager transaction", async () => {
 	const task = saved(19);
-	const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
-	const options = { home, current, canOpen: true, generation: "generation" };
-	const before = catalog();
-	expect(() =>
-		withHandoffManagerState(scope, options, true, (state, store) => {
-			expect(
-				store.reserveWriter(
-					{ authority: store.authority },
-					{ id: task.taskId, pin: task.pin, launchId: "fixture", generation: 1 },
-				),
-			).toBe(true);
-			state.runs.push({ id: "fictional", authority: store.authority, assignments: [] });
-			throw new Error("rollback");
-		}),
-	).toThrow("rollback");
-	expect(catalog()).toBe(before);
-	withHandoffManagerState(scope, options, true, (state, store) => {
+	const options = managerOptions();
+	const reserve: HandoffManagerTransaction<void> = (state, store) => {
 		expect(
 			store.reserveWriter(
 				{ authority: store.authority },
@@ -703,7 +644,16 @@ it("fences a selected writer, including older catalog readers, in the manager tr
 			),
 		).toBe(true);
 		state.runs.push({ id: "fictional", authority: store.authority, assignments: [] });
-	});
+	};
+	const before = catalog();
+	expect(() =>
+		withHandoffManagerState(scope, options, true, (state, store) => {
+			reserve(state, store);
+			throw new Error("rollback");
+		}),
+	).toThrow("rollback");
+	expect(catalog()).toBe(before);
+	withHandoffManagerState(scope, options, true, reserve);
 	expect(JSON.parse(catalog()).version).toBe(4);
 	expect(catalog()).not.toContain("fictional");
 	const view = await run({ action: "list" });
@@ -717,41 +667,15 @@ it("fences a selected writer, including older catalog readers, in the manager tr
 
 it("reconciles external receipts by operation and requires independent live evidence", async () => {
 	const task = saved(7);
-	const writer = continueHandoff(scope, { pin: task.pin, sessionRef: ref(8) }, { home });
-	if (writer.status !== "continued") throw new Error("fixture writer");
-	const closed = closeHandoffTask(
-		scope,
-		{ taskId: task.taskId, pin: task.pin, writerRef: writer.writerRef },
-		{ home },
-	);
-	if (closed.status !== "finished") throw new Error("fixture closure");
+	const { record } = finishTask(task, { sessionRef: ref(8) });
 	const dependent = saved(70, { blockedBy: [task.taskId] });
-	const store = await import("../project-memory/handoff-store.mjs");
 	const observe = () =>
-		store.withHandoffManagerState(
-			scope,
-			{ home, current, canOpen: true, generation: "generation" },
-			false,
-			(_s, view) => {
-				const row = view.task(task.taskId);
-				return { pending: view.pendingExternal(row), proof: view.verifiedResult(row) };
-			},
-		);
+		withHandoffManagerState(scope, managerOptions(), false, (_s, view) => {
+			const row = view.task(task.taskId);
+			return { pending: view.pendingExternal(row), proof: view.verifiedResult(row) };
+		});
 	const updated = (stage: "merged" | "published" | "live_verified", operationId = id(1)) =>
-		recordHandoffResultReceipt(
-			scope,
-			{
-				taskId: task.taskId,
-				closureId: closed.closureId,
-				result: {
-					stage,
-					operationId,
-					summary: "Fixture observation",
-					reference: "fixture receipt",
-				},
-			},
-			{ home },
-		);
+		record({ stage, operationId, summary: "Fixture observation", reference: "fixture receipt" });
 	expect(updated("merged").status).toBe("recorded");
 	vi.setSystemTime(Date.now() + 15 * day);
 	expect((await run({ action: "detail", pins: [dependent.pin] })).tasks?.[0].state).toBe("ready");
@@ -797,17 +721,10 @@ it("dispatches only an explicit selection through the real private installation 
 		encoding: "utf8",
 	}).trim();
 	const session = {
-		home,
+		...taskSession(),
 		root: realpathSync(origin),
 		client: "codex" as const,
-		taskScope: scope,
-		generation: "generation",
 		head,
-		canOpen: true,
-		current,
-		confirm: async () => true,
-		reconcile,
-		withConsent: <T>(f: () => T) => f(),
 	};
 	const access = async () => session;
 	const task = saved(22, undefined, { worktreeId: scope.checkout, branch: scope.branch, head });
@@ -833,7 +750,6 @@ it("dispatches only an explicit selection through the real private installation 
 	};
 	const { runInstalledHandoffManager, installedHandoffSupervisor, recordHandoffEvent } =
 		await import("../runtime/handoff-manager.mjs");
-	const { withHandoffManagerState } = await import("../project-memory/handoff-store.mjs");
 	const wakes: string[] = [];
 	const deps = {
 		access,
@@ -955,50 +871,20 @@ it("dispatches only an explicit selection through the real private installation 
 
 it("reopens only the verified result and leaves its merged sibling pending through the installed seam", async () => {
 	const { runAuthorizedHandoffManager } = await import("../src/handoff-manager.js");
-	const session = {
-		home,
-		root: home,
-		client: "codex" as const,
-		taskScope: scope,
-		generation: "generation",
-		head: "a".repeat(40),
-		canOpen: true,
-		current,
-		confirm: async () => true,
-		withConsent: <T>(f: () => T) => f(),
-		reconcile,
-	};
+	const session = { ...taskSession(), root: home, client: "codex" as const };
 	const access = async () => session;
 	const tasks = [saved(32), saved(33), saved(34)];
-	const closures: string[] = [];
-	for (const [index, task] of tasks.entries()) {
-		const claim = continueHandoff(
-			scope,
-			{ pin: task.pin, explicit: true, sessionRef: ref(70 + index) },
-			{ home },
-		);
-		if (claim.status !== "continued") throw new Error("fixture claim");
-		const closure = closeHandoffTask(
-			scope,
-			{ taskId: task.taskId, pin: task.pin, writerRef: claim.writerRef },
-			{ home },
-		);
-		if (closure.status !== "finished") throw new Error("fixture closure");
-		closures.push(closure.closureId);
+	const finished = tasks.map((task, index) => {
+		const closure = finishTask(task, { sessionRef: ref(70 + index), explicit: true });
 		const result = {
 			summary: "Fixture result",
 			reference: "fixture result reference",
 			stage: index === 0 ? ("live_verified" as const) : ("merged" as const),
 			operationId: id(70 + index),
 		};
-		expect(
-			recordHandoffResultReceipt(
-				scope,
-				{ taskId: task.taskId, closureId: closure.closureId, result },
-				{ home },
-			).status,
-		).toBe("recorded");
-	}
+		expect(closure.record(result).status).toBe("recorded");
+		return closure;
+	});
 	const { version } = await runHandoffTasks({ action: "list" }, { access });
 	if (!version) throw new Error("Missing fixture catalog version");
 	const runId = "dddf06ce-667e-4b6b-a309-9dee526ef70d";
@@ -1047,20 +933,12 @@ it("reopens only the verified result and leaves its merged sibling pending throu
 		),
 	).toEqual(["verified", "awaiting_result", "awaiting_result"]);
 	expect(
-		recordHandoffResultReceipt(
-			scope,
-			{
-				taskId: tasks[1].taskId,
-				closureId: closures[1],
-				result: {
-					stage: "live_verified",
-					operationId: id(71),
-					summary: "Verified fixture",
-					reference: "fixture target",
-				},
-			},
-			{ home },
-		).status,
+		finished[1].record({
+			stage: "live_verified",
+			operationId: id(71),
+			summary: "Verified fixture",
+			reference: "fixture target",
+		}).status,
 	).toBe("recorded");
 	for (const handle of [runId, plan.runId]) {
 		const refresh = { action: "recover" as const, runId: handle };

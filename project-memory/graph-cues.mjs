@@ -1,19 +1,27 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	closeSync,
 	constants,
 	fstatSync,
 	lstatSync,
+	mkdirSync,
 	openSync,
 	readFileSync,
 	readSync,
 	realpathSync,
-	rmSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { atomicWrite, gitBefore, sessionKey, updateWorktreeCueState } from "./local.mjs";
+import { memoryClientRoot, projectMemorySession } from "./client-settings.mjs";
+import {
+	atomicWrite,
+	gitBefore,
+	sessionKey,
+	updateWorktreeCueState,
+	withLocalStateLock,
+} from "./local.mjs";
 
 const MAP_TOOL = "mcp__pharaoh__get_codebase_map";
 const SHA = /^(?!0{40}$)[a-f0-9]{40}$/i;
@@ -301,6 +309,133 @@ const ROUTES = {
 	manual: "revised by a person",
 };
 
+// A refusal can overtake an edit or a fetch. Only refusals replace this marker.
+// Keep it separate from the shared list so even an old writer cannot undo a lock.
+const handledLocks = new WeakSet();
+const markerFor = (directory, repo, session) => {
+	const key = digest(`lock\0${repo.toLowerCase()}\0${session}`);
+	return join(directory, `anchored-memory-${key}.json`);
+};
+
+function privateMarker(directory, path) {
+	const root = lstatSync(directory, { throwIfNoEntry: false });
+	if (!root) return false;
+	if (!root.isDirectory() || root.uid !== process.getuid?.() || (root.mode & 0o777) !== 0o700)
+		return false;
+	const file = lstatSync(path, { throwIfNoEntry: false });
+	if (!file) return null;
+	return file.isFile() && file.nlink === 1 && file.uid === root.uid && (file.mode & 0o777) === 0o600
+		? file
+		: false;
+}
+
+/** null means no lock yet (including old installs). Undefined means unsafe state. */
+export function memoryLockGeneration(directory, repo, session, repair = false) {
+	try {
+		const path = markerFor(directory, repo, session);
+		const file = privateMarker(directory, path);
+		if (file === false) return;
+		if (!file) return null;
+		if (file.size <= 128) {
+			const value = JSON.parse(readFileSync(path, "utf8"));
+			if (typeof value === "string" && DIGEST.test(value)) return value;
+		}
+	} catch {
+		// Malformed private markers may be replaced only before a new authorized fetch.
+	}
+	if (repair) return rotateLock(directory, repo, session);
+}
+
+function rotateLock(directory, repo, session) {
+	try {
+		const path = markerFor(directory, repo, session);
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		if (privateMarker(directory, path) === false) return;
+		const generation = randomBytes(32).toString("hex");
+		atomicWrite(path, JSON.stringify(generation));
+		return generation;
+	} catch {
+		// Keep the original refusal even if local state cannot be written.
+	}
+}
+
+/** The injected anchored transport can throw the same classified error as requestMemory. */
+export function recordMemoryLock(error, { repo, session, directory }) {
+	if (error?.status !== 403 || error.memoryOff || handledLocks.has(error)) return;
+	handledLocks.add(error);
+	if (session && typeof repo === "string" && repo) rotateLock(directory, repo, session);
+}
+
+/**
+ * Whether the saved list is empty because the person has Memory off. Older versions keep this
+ * field when they save a newer list, so it never counts once the list names a repo.
+ */
+export const listedOff = (credentials) =>
+	credentials?.project_memory_off === true && !projectMemorySession(credentials);
+
+// The person's own Memory switch, as Pharaoh last answered it. Its name matches the lock
+// markers', so signing out clears it too. `off` names the sign-in and list it was heard
+// under: a newer list read outdates it. `at` stays, for the notes waiting since then.
+const SWITCH = `anchored-memory-${digest("memory switch")}.json`;
+const switchKey = (credentials) =>
+	digest(`${projectMemorySession(credentials)}\0${credentials?.project_memory_checked_at}`);
+
+function readSwitch(directory) {
+	try {
+		const path = join(directory, SWITCH);
+		const file = privateMarker(directory, path);
+		if (file && file.size <= 256) return JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		// A damaged file says nothing. The next refusal replaces it.
+	}
+}
+
+/** Whether the person has Memory off: their saved list says so, or a refusal since it was read. */
+export function memoryOff(credentials, home) {
+	return (
+		listedOff(credentials) || readSwitch(memoryClientRoot(home))?.off === switchKey(credentials)
+	);
+}
+
+/** A note waiting since before Memory went off is never sent, even once it's back on. */
+export function madeBeforeOff(createdAt, home) {
+	return createdAt <= readSwitch(memoryClientRoot(home))?.at;
+}
+
+/**
+ * Take this before a request, then give it what the answer said: `true` for off, `false`
+ * for on. A slow answer never replaces a change that was heard while it was on its way.
+ */
+export function memorySwitch(credentials, home) {
+	const directory = memoryClientRoot(home);
+	const key = switchKey(credentials);
+	const before = readSwitch(directory);
+	return (off) => {
+		// Nearly every answer repeats what is already known.
+		if (off === undefined || off === (before?.off === key)) return;
+		try {
+			const path = join(directory, SWITCH);
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			if (
+				privateMarker(directory, path) === false ||
+				JSON.stringify(readSwitch(directory)) !== JSON.stringify(before)
+			)
+				return;
+			atomicWrite(path, JSON.stringify(off ? { off: key, at: Date.now() } : { at: before.at }));
+		} catch {
+			// The answer still reaches the caller when local state can't be written.
+		}
+	};
+}
+
+function locked(cache, generation) {
+	return (
+		generation === undefined ||
+		(cache?.generation ?? null) !== generation ||
+		cache?.retrieval === "locked"
+	);
+}
+
 function anchoredMemory(directory, repo, binding, now) {
 	try {
 		const path = memoryCache(directory, repo);
@@ -312,16 +447,21 @@ function anchoredMemory(directory, repo, binding, now) {
 			file.size > MAX_MEMORY_BYTES
 		)
 			return;
-		const cache = JSON.parse(readFileSync(path, "utf8"));
+		const contents = readFileSync(path, "utf8");
+		const cache = JSON.parse(contents);
 		if (
 			cache?.version === 1 &&
 			cache.repo === repo.toLowerCase() &&
-			cache.binding === binding &&
+			(binding === undefined || cache.binding === binding) &&
 			Array.isArray(cache.records) &&
 			cache.shown &&
 			typeof cache.shown === "object"
 		)
-			return { ...cache, fresh: cache.fetchedAt <= now && now - cache.fetchedAt < MEMORY_TTL };
+			return {
+				...cache,
+				revision: digest(contents),
+				fresh: cache.fetchedAt <= now && now - cache.fetchedAt < MEMORY_TTL,
+			};
 	} catch {
 		// No private cache for this repo and sign-in.
 	}
@@ -331,7 +471,12 @@ function anchoredMemory(directory, repo, binding, now) {
 const ANCHORED_TIMEOUT_MS = 8_000;
 
 /** The verdict a kept list carries forward: what Pharaoh last said about giving memories back. */
-const verdictOf = (cache) => (cache?.retrieval ? { retrieval: cache.retrieval } : {});
+const verdictOf = (cache) =>
+	cache?.retrieval ? { retrieval: cache.retrieval, generation: cache.generation } : {};
+
+function withListLock(directory, repo, work) {
+	return withLocalStateLock(directory, basename(memoryCache(directory, repo)), work);
+}
 
 function writeAnchoredMemory(directory, repo, binding, records, shown, now, verdict) {
 	atomicWrite(
@@ -350,47 +495,78 @@ function writeAnchoredMemory(directory, repo, binding, records, shown, now, verd
 
 /**
  * Keep the records that cite a file, owner-private, for five minutes; the request names
- * the repo only. A refusal or failure keeps an empty list, so a repo without access is
- * not asked again until it expires. The list keeps Pharaoh's last answer about giving
- * memories back ("allowed", or "locked" for a plan that keeps them without giving them
- * back); a failed request keeps the answer before it.
+ * the repo only. A refusal invalidates the records without advancing their expiry.
+ * Only a new authorized answer can match the new generation. A failed refresh
+ * leaves the placeholder and its previous verdict alone.
  */
 export async function refreshAnchoredMemory(
 	repo,
 	{ directory, binding, request, now = Date.now() },
 ) {
-	let records = [];
-	let retrieval = "allowed";
+	if (!binding) return;
+	const deadline = performance.now() + 9_500;
+	const generation = memoryLockGeneration(directory, repo, binding, true);
+	if (generation === undefined) return;
+	let records;
+	const initial = anchoredMemory(directory, repo, undefined, now);
 	try {
-		({ records } = await request("anchored", { repo }, { timeoutMs: ANCHORED_TIMEOUT_MS }));
+		({ records } = await request(
+			"anchored",
+			{ repo },
+			{
+				timeoutMs: ANCHORED_TIMEOUT_MS,
+				guard(current) {
+					if (projectMemorySession(current) !== binding || performance.now() >= deadline)
+						throw new Error("Stale Memory refresh.");
+				},
+			},
+		));
 	} catch (error) {
-		// Keep the empty list.
-		retrieval = error?.status === 403 ? "locked" : undefined;
+		recordMemoryLock(error, { repo, session: binding, directory });
+		if (error?.status !== 403 || initial) return;
 	}
-	const kept = anchoredMemory(directory, repo, binding, now);
-	writeAnchoredMemory(
-		directory,
-		repo,
-		binding,
-		records,
-		kept?.shown ?? {},
-		now,
-		retrieval ? { retrieval } : verdictOf(kept),
-	);
+	const publish = () => {
+		const kept = anchoredMemory(directory, repo, undefined, now);
+		// Do not restore a cleared list or evict a newer sign-in's claim.
+		if (initial && !kept) return true;
+		if (kept && (!records || (kept.binding !== binding && kept.revision !== initial?.revision)))
+			return true;
+		if (records && memoryLockGeneration(directory, repo, binding) !== generation) return true;
+		writeAnchoredMemory(
+			directory,
+			repo,
+			binding,
+			records ?? [],
+			kept?.binding === binding ? kept.shown : {},
+			now,
+			records ? { retrieval: "allowed", generation } : {},
+		);
+		return true;
+	};
+	while (performance.now() < deadline) {
+		if (withListLock(directory, repo, publish)) return;
+		await delay(25);
+	}
 }
 
 /**
  * Whether Pharaoh last said, for this sign-in, that this repo's plan keeps memories
  * without giving them back; the prompt reminder and the pilot's recall lines stay out
- * then. Otherwise the server decides (VISION.md § Memory saves what a turn proved).
+ * then, and while the person has Memory off. Otherwise the server decides (VISION.md § Memory
+ * saves what a turn proved).
  *
  * @param {string} repo - The checkout's GitHub repo
- * @param {{binding?: string, stateDirectory: string, now?: number}} options - The sign-in and the hook state directory
- * @returns {boolean} True when the last answer was "locked"
+ * @param {{binding?: string, stateDirectory: string, now?: number, off?: boolean}} options - The sign-in, the hook state directory and memoryOff's answer
+ * @returns {boolean} True when the last answer was "locked" or Memory is off
  */
-export function retrievalLocked(repo, { binding, stateDirectory, now = Date.now() }) {
+export function retrievalLocked(repo, { binding, stateDirectory, now = Date.now(), off = false }) {
 	return (
-		Boolean(binding) && anchoredMemory(stateDirectory, repo, binding, now)?.retrieval === "locked"
+		off ||
+		(Boolean(binding) &&
+			locked(
+				anchoredMemory(stateDirectory, repo, binding, now),
+				memoryLockGeneration(stateDirectory, repo, binding),
+			))
 	);
 }
 
@@ -417,21 +593,26 @@ export function primeAnchoredMemory(
 	},
 ) {
 	if (!binding) return;
-	const cache = anchoredMemory(stateDirectory, repo, binding, now);
-	if (cache?.fresh) return cache;
 	try {
-		rmSync(memoryCache(stateDirectory, repo), { force: true });
-		// An empty placeholder stops later hook events from starting a second fetch.
-		writeAnchoredMemory(
-			stateDirectory,
-			repo,
-			binding,
-			[],
-			cache?.shown ?? {},
-			now,
-			verdictOf(cache),
-		);
-		launch(repo);
+		const usable = (cache) =>
+			locked(cache, memoryLockGeneration(stateDirectory, repo, binding)) ? undefined : cache;
+		const before = anchoredMemory(stateDirectory, repo, binding, now);
+		if (before?.fresh) return usable(before);
+		return withListLock(stateDirectory, repo, () => {
+			const cache = anchoredMemory(stateDirectory, repo, binding, now);
+			if (cache?.fresh) return usable(cache);
+			// An empty placeholder stops later hook events from starting a second fetch.
+			writeAnchoredMemory(
+				stateDirectory,
+				repo,
+				binding,
+				[],
+				cache?.shown ?? {},
+				now,
+				verdictOf(cache),
+			);
+			launch(repo);
+		});
 	} catch {
 		// Memory cues are advisory.
 	}
@@ -444,7 +625,7 @@ export function primeAnchoredMemory(
  */
 export function memoryCue(
 	input,
-	{ client, target, binding, stateDirectory, now = Date.now(), launch },
+	{ client, target, binding, stateDirectory, now = Date.now(), launch, off = false },
 ) {
 	const session = sessionKey(client, input.session_id);
 	if (input.hook_event_name !== "PostToolUse" || !session || !binding) return;
@@ -452,8 +633,9 @@ export function memoryCue(
 		path.split(sep).join("/"),
 	);
 	if (!paths.length) return;
+	// The fetch still runs with Memory off: that's how this machine hears it's back on.
 	const cache = primeAnchoredMemory(target.repo, { binding, stateDirectory, now, launch });
-	if (!cache) return;
+	if (!cache || off) return;
 	const seen = Array.isArray(cache.shown[session]) ? cache.shown[session] : [];
 	const matches = cache.records
 		.filter(
@@ -488,15 +670,25 @@ export function memoryCue(
 		].slice(0, MAX_SHOWN_SESSIONS),
 	);
 	try {
-		writeAnchoredMemory(
-			stateDirectory,
-			target.repo,
-			binding,
-			cache.records,
-			shown,
-			cache.fetchedAt,
-			verdictOf(cache),
-		);
+		const saved = withListLock(stateDirectory, target.repo, () => {
+			const current = anchoredMemory(stateDirectory, target.repo, binding, now);
+			if (
+				current?.revision !== cache.revision ||
+				locked(current, memoryLockGeneration(stateDirectory, target.repo, binding))
+			)
+				return false;
+			writeAnchoredMemory(
+				stateDirectory,
+				target.repo,
+				binding,
+				cache.records,
+				shown,
+				cache.fetchedAt,
+				verdictOf(cache),
+			);
+			return true;
+		});
+		if (!saved || locked(cache, memoryLockGeneration(stateDirectory, target.repo, binding))) return;
 	} catch {
 		return;
 	}

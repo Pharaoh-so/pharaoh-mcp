@@ -24,6 +24,7 @@ import {
 } from "../project-memory/setup.mjs";
 import { logUpdate } from "../runtime/launcher-v1.mjs";
 import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
+import { armAutomaticUpdates } from "./auto-update.js";
 import { AuthRequiredBackend, createSseBackend } from "./backend.js";
 import {
 	CLAUDE_DISPATCH,
@@ -45,16 +46,14 @@ import {
 } from "./helpers.js";
 import { gitWorktreeRoot, installScopeArguments } from "./install-scope.js";
 import {
-	allowReadTools,
 	describeAgentInstructionOutcome,
-	describeAllowReadTools,
+	installReadTools,
 	offerAgentInstructionLines,
 	offerNativeDelegationGuidance,
 	runInstallSkills,
 } from "./install-skills.js";
 import type { ClientId, InstallScope } from "./install-types.js";
 import { handleRefreshFailure, tryMidSessionRefresh } from "./lifecycle.js";
-import { updateMemoryHint } from "./memory-hint.js";
 import { NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import {
@@ -63,17 +62,8 @@ import {
 	startInAuthRequiredMode,
 	startInSseMode,
 } from "./proxy-server.js";
-import { loadAndRefresh } from "./refresh.js";
+import { loadStartupSignIn, markedProfileDirectory, withProtectedProfile } from "./runtime.js";
 import { getPackageVersion, launcherInfo, runningEntry } from "./version.js";
-
-const BANNER = [
-	"",
-	"  ___  _  _   _   ___    _    ___  _  _ ",
-	" | _ \\| || | /_\\ | _ \\  /_\\  / _ \\| || |",
-	" |  _/| __ |/ _ \\|   / / _ \\| (_) | __ |",
-	" |_|  |_||_/_/ \\_\\_|_\\/_/ \\_\\\\___/|_||_|",
-	"",
-].join("\n");
 
 function reportMemorySetup(options?: Parameters<typeof syncMemoryHooks>[0]): boolean {
 	try {
@@ -434,6 +424,8 @@ async function refuseRuntime(args: string[], refusal: string): Promise<void> {
 			openssl: process.versions.openssl,
 		};
 		logUpdate(launcher.root, entry);
+		// An update still on trial steps aside: the launcher starts the previous version.
+		if (launcher.trial) process.exit(1);
 	}
 	const { runInspect } = await import("./inspect.js");
 	await runInspect(refusal);
@@ -817,8 +809,6 @@ async function runInteractiveInstall(
 	server: string,
 	serverArgv: string[],
 ): Promise<void> {
-	process.stderr.write(`${BANNER}\n`);
-
 	const { runInstall, validateInstallArguments } = await import("./install.js");
 	const invalid = explicitInstall ? validateInstallArguments(args) : null;
 	if (invalid) {
@@ -828,6 +818,8 @@ async function runInteractiveInstall(
 	}
 	const selectedScope = installScopeArguments(args);
 	process.exitCode = await runInstall({
+		branded: true,
+		explicitInstall,
 		server,
 		serverArgv,
 		scope: selectedScope.kind,
@@ -882,7 +874,7 @@ async function configureExtras(
 	args: string[],
 	credentials: Credentials,
 	clients: string[],
-	note: (...lines: string[]) => void,
+	note: ((...lines: string[]) => void) & { detail?: (...lines: string[]) => void },
 	scope: InstallScope,
 	portable: boolean,
 	codexLaunch?: CodexMemoryLaunch,
@@ -893,10 +885,7 @@ async function configureExtras(
 	);
 	let extraFailures = false;
 	if (clients.length && !installExtraSkills(codingClients, scope, note)) extraFailures = true;
-	if (clients.includes("claude-code")) {
-		const allowed = describeAllowReadTools(allowReadTools(undefined, { scope }), { scope });
-		if (allowed) note(allowed);
-	}
+	if (clients.includes("claude-code")) installReadTools(scope, note, note.detail ?? note);
 	if (!(await offerInstructionLines(codingClients, scope, note))) extraFailures = true;
 	await setupMemoryHooks(
 		credentials,
@@ -916,14 +905,14 @@ function installExtraSkills(
 	scope: InstallScope,
 	note: (...lines: string[]) => void,
 ): boolean {
-	const { errors } = runInstallSkills(undefined, {
+	const { errors, warnings } = runInstallSkills(undefined, {
+		collect: true,
 		silent: true,
 		clients: codingClients,
 		scope,
 	});
-	if (!errors.length) return true;
-	note(...errors);
-	return false;
+	note(...warnings, ...errors);
+	return errors.length === 0;
 }
 
 /** Offer the agent instruction lines (Global installs only). False when one failed. */
@@ -971,9 +960,18 @@ async function runProxy(
 	{ server, serverArgv, feedClient, feedRegistration }: ProxyLaunch,
 	claudeDispatch = false,
 ): Promise<void> {
+	armAutomaticUpdates();
 	const scope = await proxyScope(args, claudeDispatch);
 	setMemoryInstallScope(scope);
-	const outcome = await loadAndRefresh(server);
+	const outcome = await loadStartupSignIn(server);
+	// A changed sign-in or failed refresh must stop startup before optional setup writes.
+	if (outcome && !outcome.ok && outcome.action !== "reauth") {
+		handleRefreshFailure(outcome.action, outcome.message);
+		return;
+	}
+	const protectedParent = outcome?.ok ? markedProfileDirectory(outcome.creds) : undefined;
+	const setupSkills = (current?: () => boolean) =>
+		withProtectedProfile(protectedParent, () => installSkillsQuietly(args, scope, server, current));
 	// Direct registrations keep the existing single-client installer. Only
 	// the signed launcher can establish a release to repair across clients.
 	const launcher = launcherInfo();
@@ -990,17 +988,19 @@ async function runProxy(
 		: undefined;
 	// A launch without feed flags can be shared. Only negotiation can identify
 	// the caller for repair, but an exact Codex registration can defer setup.
+	// An update on trial always defers it: its repair waits for the first answer.
 	const install =
 		launcher &&
 		outcome?.ok &&
-		(feedClient === "codex" ||
+		(launcher.trial ||
+			feedClient === "codex" ||
 			(!feedClient &&
 				verifiedCodingClients({
 					scope,
 					runningLaunch: { command: process.execPath, args: [launcher.path, ...args] },
 					requireExactArgs: true,
 				}).includes("codex")))
-			? (current: () => boolean) => installSkillsQuietly(args, scope, server, current)
+			? setupSkills
 			: undefined;
 	if (!install) await memoryRepair?.run(outcome?.ok ? outcome.creds : null);
 	const nativeFeed =
@@ -1011,25 +1011,18 @@ async function runProxy(
 					server,
 					serverArgv,
 					credentials: outcome?.ok ? outcome.creds : undefined,
+					// Handoff reads the checkout a Codex process started in; its registration stays there.
+					followsRoots: feedClient !== "codex",
 				})
 			: undefined;
-	if (!install) await installSkillsQuietly(args, scope, server);
+	if (!install) await setupSkills();
 
 	// Needs auth: either no creds file OR refresh token is terminally rejected.
 	// Both cases: start in auth-required mode, wait for the user to complete
 	// device flow, then swap to SSE via the onAuthorized callback.
-	if (outcome === null || (!outcome.ok && outcome.action === "reauth")) {
+	if (!outcome?.ok) {
 		await serveUntilAuthorized(server, scope, nativeFeed, memoryRepair);
 		return;
-	}
-
-	// Non-recoverable refresh failure (transient / preserve). Don't delete
-	// creds; the next spawn will retry. Match the pre-Session-C behavior for
-	// these codepaths exactly — if we can't refresh on cold start, we can't
-	// serve any tool calls, so bailing is honest.
-	if (!outcome.ok) {
-		handleRefreshFailure(outcome.action, outcome.message);
-		return; // unreachable — handleRefreshFailure calls process.exit
 	}
 	await serveSignedIn(outcome.creds, server, scope, nativeFeed, memoryRepair, install);
 }
@@ -1138,7 +1131,7 @@ async function serveUntilAuthorized(
 		memoryRepair,
 		onAuthorized: async (creds) => {
 			printLines("Pharaoh: authenticated — swapping to SSE backend.");
-			await useSse(proxy, creds);
+			await useSse(proxy, server, creds);
 		},
 	});
 	// Any MCP client can launch this, not only the ones the installer detects.
@@ -1162,14 +1155,7 @@ async function serveSignedIn(
 	activeCreds = creds;
 	const proxy = await startInSseMode(creds, scope, nativeFeed, memoryRepair, install);
 	if (!memoryRepair) await proxy.setMemoryCredentials(creds);
-	// Sign-ins from before project memory have no hint: ask once, in the background.
-	void updateMemoryHint(server, {
-		background: true,
-		onPartial: (partial) => void proxy.setMemoryCredentials(partial),
-	})
-		.then((updated) => (updated ? proxy.setMemoryCredentials(updated) : undefined))
-		// ALLOWED-CATCH: the memory check is optional; MCP keeps working without it
-		.catch(() => {});
+	proxy.startMemoryChecks(server, creds);
 	await waitForProxyLifetime(proxy, server);
 }
 
@@ -1254,7 +1240,7 @@ async function recoverFromTokenExpired(proxy: ProxyServer, server: string): Prom
 	const result = await tryMidSessionRefresh(rejected, server);
 	if (result.ok) {
 		printLines("Pharaoh: token refreshed mid-session — swapping SSE backend");
-		await useSse(proxy, result.creds);
+		await useSse(proxy, server, result.creds);
 		return true;
 	}
 	// Branch on the explicit classification returned by tryMidSessionRefresh
@@ -1280,11 +1266,13 @@ async function recoverFromTokenExpired(proxy: ProxyServer, server: string): Prom
 let activeCreds: Credentials | null = null;
 
 /** Point the proxy at a fresh SSE backend for `creds`, remembering which creds it uses. */
-async function useSse(proxy: ProxyServer, creds: Credentials): Promise<void> {
+async function useSse(proxy: ProxyServer, server: string, creds: Credentials): Promise<void> {
 	await proxy.setBackend(createSseBackend(creds.sse_url, creds.access_token));
 	activeCreds = creds;
 	proxy.setNativeFeedCredentials(creds);
-	await proxy.setMemoryCredentials(creds);
+	const repair = proxy.setMemoryCredentials(creds);
+	proxy.startMemoryChecks(server, creds);
+	await repair;
 }
 
 /**
@@ -1302,7 +1290,7 @@ async function swapToAuthRequired(proxy: ProxyServer, server: string): Promise<v
 			return;
 		}
 		printLines("Pharaoh: re-authenticated — swapping back to SSE backend.");
-		await useSse(proxy, fresh);
+		await useSse(proxy, server, fresh);
 	});
 	printLines("Pharaoh: re-authentication required — next tool call will surface the URL.");
 	await proxy.setBackend(authBackend);

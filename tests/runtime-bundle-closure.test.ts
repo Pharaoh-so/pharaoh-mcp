@@ -2,14 +2,15 @@
  * The installed runtime-observations hook must load without package-relative imports.
  * In-process tests of runtime-client missed ERR_MODULE_NOT_FOUND under bundles/<hash>/.
  */
-import { randomUUID } from "node:crypto";
+
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { RUNTIME_BUNDLE_FILES, installRuntimeBundle } from "../runtime/runtime-bundle.mjs";
+import { installRuntimeBundle, RUNTIME_BUNDLE_FILES } from "../runtime/runtime-bundle.mjs";
 import { syncRuntimeHooks } from "../runtime/runtime-hook-settings.mjs";
 
 const PACKAGE_ROOT = new URL("../", import.meta.url);
@@ -42,40 +43,19 @@ describe.skipIf(typeof process.getuid !== "function")("runtime observations bund
 		}
 	});
 
-	it("loads the installed UserPromptSubmit hook without MODULE_NOT_FOUND", () => {
+	it.each([
+		["UserPromptSubmit hook", [randomUUID(), "--pharaoh-runtime-v1"]],
+		["--deliver entry", ["--deliver", randomUUID(), randomUUID()]],
+	])("loads the installed %s without MODULE_NOT_FOUND", (_entry, args) => {
 		const home = tempHome();
 		const hook = installRuntimeBundle(home, PACKAGE_ROOT);
-		const generation = randomUUID();
-		const result = spawnSync(
-			process.execPath,
-			[hook, "claude-code", generation, "--pharaoh-runtime-v1"],
-			{
-				input: JSON.stringify({
-					hook_event_name: "UserPromptSubmit",
-					session_id: "session",
-					cwd: home,
-				}),
-				encoding: "utf8",
-				env: { ...process.env, HOME: home },
-				timeout: 5_000,
-			},
-		);
-		expect(result.stderr ?? "").not.toMatch(/ERR_MODULE_NOT_FOUND|Cannot find module/);
-		expect(result.status).toBe(0);
-	});
-
-	it("loads the installed --deliver entry without MODULE_NOT_FOUND", () => {
-		const home = tempHome();
-		const hook = installRuntimeBundle(home, PACKAGE_ROOT);
-		const result = spawnSync(
-			process.execPath,
-			[hook, "claude-code", "--deliver", randomUUID(), randomUUID()],
-			{
-				encoding: "utf8",
-				env: { ...process.env, HOME: home },
-				timeout: 5_000,
-			},
-		);
+		const event = { hook_event_name: "UserPromptSubmit", session_id: "session", cwd: home };
+		const result = spawnSync(process.execPath, [hook, "claude-code", ...args], {
+			input: args.includes("--deliver") ? undefined : JSON.stringify(event),
+			encoding: "utf8",
+			env: { ...process.env, HOME: home },
+			timeout: 5_000,
+		});
 		expect(result.stderr ?? "").not.toMatch(/ERR_MODULE_NOT_FOUND|Cannot find module/);
 		expect(result.status).toBe(0);
 	});

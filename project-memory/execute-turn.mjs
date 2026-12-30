@@ -1,6 +1,6 @@
 import { git, visibleGitIndex } from "./local.mjs";
 import { PilotError, requestMemory, requireMemoryEgress } from "./memory-api.mjs";
-import { projectMemorySession } from "./user-target.mjs";
+import { captureGuard, projectMemoryCaptureSession } from "./user-target.mjs";
 
 const SHA = /^[a-f0-9]{40}$/i;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -188,9 +188,9 @@ export async function executeTurn(
 	const binding = store.conversation(token, target);
 	if (!binding) throw new PilotError("This project memory turn is stale or not eligible.");
 	requireMemoryEgress(binding, operation, { home });
-	function send(payload, credentials) {
+	function send(payload, credentials, guard) {
 		requireMemoryEgress(binding, operation, { home });
-		return request(operation, payload, { binding, credentials, home });
+		return request(operation, payload, { binding, credentials, home, guard });
 	}
 	let input;
 	try {
@@ -231,11 +231,22 @@ export async function executeTurn(
 		if (!SHA.test(gitRev)) throw new PilotError("The checkout has no full Git commit to cite.");
 		const refs = draft.refs ? await citeRefs(target.root, gitRev, draft.refs) : undefined;
 		const credentials = await loadCaptureCredentials?.();
-		const session = projectMemorySession(credentials);
-		if (!session || !(Date.parse(credentials.expires_at) > Date.now()))
+		const memorySession = projectMemoryCaptureSession(credentials);
+		if (!memorySession || !(Date.parse(credentials.expires_at) > Date.now()))
 			throw new PilotError("Reconnect to Pharaoh to save project memory.");
-		const dispatched = store.startCapture(token, target, session, (identity) =>
-			send({ ...draft, gitRev, refs, ...identity, provenance: "agent_reported" }, credentials),
+		const dispatched = store.startCapture(token, target, memorySession, (identity) =>
+			send(
+				{ ...draft, gitRev, refs, ...identity, provenance: "agent_reported" },
+				credentials,
+				captureGuard({
+					root: target.root,
+					repo: target.repo,
+					client: identity.client,
+					memorySession,
+					home,
+					automatic: false,
+				}),
+			),
 		);
 		if (!dispatched)
 			throw new PilotError("This turn is stale, read-only, or has already attempted a capture.");

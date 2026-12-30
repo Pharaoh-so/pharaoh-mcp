@@ -34,6 +34,29 @@ const builtin = createRequire(import.meta.url);
 
 let windowsPrivatePathHelper;
 
+/** What a default install leaves off on native Windows. A feature's name comes out when it ships there. */
+export const WINDOWS_UNAVAILABLE =
+	"On Windows, automatic Memory, design cues, Handoff and agent swarm notices aren't available yet.";
+
+const PRIVATE_STORAGE_REFUSED = "PRIVATE_STORAGE_REFUSED";
+
+/** The reader checked this path and would not trust it, so retrying cannot help. */
+export function privateStorageRefusal(path) {
+	return Object.assign(
+		new Error(
+			`Saved-file answers are off because Pharaoh couldn't confirm that ${path} is private to your Windows account.`,
+		),
+		{ code: PRIVATE_STORAGE_REFUSED },
+	);
+}
+
+/** The refusal's text for the person, or undefined for any other failure. */
+export function privateStorageRefusalText(error) {
+	return error instanceof Error && error.code === PRIVATE_STORAGE_REFUSED
+		? error.message
+		: undefined;
+}
+
 /** Use only the native helper found by the pinned analyzer loader. */
 export function setWindowsPrivatePathHelper(reader) {
 	if (process.platform === "win32" && typeof reader === "string" && isAbsolute(reader))
@@ -54,6 +77,7 @@ function windowsPrivatePath(kind, path) {
 	if (result.status === 0 && !result.error) return;
 	if (result.status === 2 && !result.error)
 		throw Object.assign(new Error("Private runtime path is absent."), { code: "ENOENT" });
+	if (result.status === 1 && !result.error) throw privateStorageRefusal(path);
 	throw new Error("Private Windows runtime state is unavailable.");
 }
 
@@ -63,13 +87,18 @@ export function runtimeRoot(home = homedir()) {
 }
 
 /** Require a regular owner-controlled file/directory, without following links. */
-export function privatePath(path, directory = false) {
+export function privatePath(path, directory = false, retries = 3) {
 	const stat = lstatSync(path);
 	if (process.platform === "win32") {
 		if (directory ? !stat.isDirectory() : !stat.isFile())
 			throw new Error("Runtime observations require an owner-private regular path.");
 		windowsPrivatePath(directory ? "directory" : "file", path);
-		return stat;
+		// The check can hand an administrator session's item back to the user, which updates its times.
+		const checked = lstatSync(path);
+		if (checked.dev === stat.dev && checked.ino === stat.ino) return checked;
+		// Another chat replaced the item while it was checked. Check the new one.
+		if (retries) return privatePath(path, directory, retries - 1);
+		throw new Error("Private Windows runtime state changed during its check.");
 	}
 	if (
 		typeof process.getuid !== "function" ||
@@ -80,6 +109,35 @@ export function privatePath(path, directory = false) {
 		throw new Error("Runtime observations require an owner-private regular path.");
 	}
 	return stat;
+}
+
+/**
+ * Write a new Windows file the user owns, even from an administrator session. The reader refuses an
+ * existing name, and nothing is written unless the opened file is the one that passed the check, so
+ * a link put in its place receives nothing. An older analyzer's reader refuses every create, so
+ * the file is then created here. An administrator session's file fails the check, as it did before.
+ */
+export function writeNewPrivateFile(path, text) {
+	try {
+		windowsPrivatePath("create-file", path);
+	} catch (error) {
+		if (!privateStorageRefusalText(error)) throw error;
+		try {
+			closeSync(openSync(path, "wx"));
+		} catch {
+			throw error;
+		}
+	}
+	const checked = privatePath(path);
+	const fd = openSync(path, "r+");
+	try {
+		const opened = fstatSync(fd);
+		if (opened.dev !== checked.dev || opened.ino !== checked.ino || opened.nlink !== 1)
+			throw new Error("Private Windows runtime state changed before it was written.");
+		writeFileSync(fd, text);
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /** Ensure a single directory exists with an owner-private ACL or mode. */
@@ -116,14 +174,17 @@ export function ensureRuntimeRoot(home = homedir()) {
 	return runtimeRoot(home);
 }
 
-/** Read a bounded private JSON file; absent/unsafe/invalid input is unavailable. */
-export function readRuntimeJSON(path, limit = 16_384) {
+/** Read a bounded private JSON file; absent/unsafe/invalid input is unavailable, a replaced one reread. */
+export function readRuntimeJSON(path, limit = 16_384, retries = 3) {
 	let fd;
 	try {
 		const stat = privatePath(path);
 		if (stat.size > limit) return null;
 		fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		const opened = fstatSync(fd);
+		// Another chat replaced the file between the check and the open. Check the new one.
+		if (retries && (opened.ino !== stat.ino || opened.dev !== stat.dev))
+			return readRuntimeJSON(path, limit, retries - 1);
 		if (
 			!opened.isFile() ||
 			opened.ino !== stat.ino ||

@@ -24,7 +24,12 @@ import {
 import { RUNTIME_CLIENTS, runtimeBuild, runtimeUuid } from "../runtime/runtime-native.mjs";
 import { openBrowser } from "./auth.js";
 import { verifiedCodingClients } from "./client-install.js";
-import { acquireCredentialsLock, readCredentials, writeCredentials } from "./credentials.js";
+import {
+	acquireCredentialsLock,
+	preserveUndoIdentity,
+	readCredentials,
+	writeCredentials,
+} from "./credentials.js";
 import { parseArgs, printLines } from "./helpers.js";
 import { getPackageVersion } from "./version.js";
 
@@ -40,19 +45,21 @@ type Operation = (typeof OPERATIONS)[number];
 const RECEIPT_PROXY_VERSION = "0.3.70";
 
 /** Attach a private binding to an existing sign-in, serialized with refresh and logout. */
-async function bindRuntimeSignIn(server: string): Promise<boolean> {
-	if (!readCredentials()) return false;
-	const release = await acquireCredentialsLock();
+export async function bindRuntimeSignIn(server: string, path?: string): Promise<boolean> {
+	if (!readCredentials(path)) return false;
+	const release = await acquireCredentialsLock(path);
 	try {
-		const credentials = readCredentials();
+		const credentials = readCredentials(path);
 		if (
 			!credentials ||
 			new URL(credentials.sse_url).origin !== new URL(server).origin ||
 			!(Date.parse(credentials.expires_at) > Date.now())
 		)
 			return false;
-		if (!runtimeUuid(credentials.runtime_session))
-			writeCredentials({ ...credentials, runtime_session: randomUUID() });
+		if (!runtimeUuid(credentials.runtime_session)) {
+			if (credentials.runtime_session === undefined) preserveUndoIdentity(credentials);
+			writeCredentials({ ...credentials, runtime_session: randomUUID() }, path);
+		}
 		return true;
 	} finally {
 		release();

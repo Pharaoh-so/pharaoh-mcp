@@ -3,10 +3,14 @@ import { type ExecFileSyncOptionsWithStringEncoding, execFile } from "node:child
 import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
+	constants,
 	existsSync,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
@@ -19,11 +23,16 @@ import {
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { feedHash, privateFeedPath, readFeedJSON } from "../runtime/feed-io.mjs";
+import { feedRootForCredentials, readFeedSignIn, readOpenedFile } from "../runtime/feed-signin.mjs";
 import {
 	LAUNCHER_NAME,
 	newerVersion,
 	PINNED_SIGNERS,
+	packageRoot,
+	RELEASE_LIMITS,
 	RELEASE_MANIFEST,
 	readPointer,
 	releaseSigningRequired,
@@ -37,8 +46,31 @@ import {
 } from "../runtime/launcher-v1.mjs";
 import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
 import { fetchReleaseEvidence, stagePackageJson } from "../runtime/release-evidence.mjs";
+import {
+	isProtectedDirectory,
+	withProtectedDirectory,
+	writableProfileDirectory,
+} from "../runtime/update-notice.mjs";
+import { holdVersion } from "./auto-update.js";
+import {
+	acquireCredentialsLock,
+	CREDENTIALS_PATH,
+	CREDENTIALS_READ_LIMIT,
+	type CredentialSnapshot,
+	type Credentials,
+	isExpired,
+	profileWrites,
+	readCredentialSnapshot,
+	writeCredentials,
+} from "./credentials.js";
 import type { LaunchConfig } from "./install-types.js";
 import { localAnalyzerInstallStatus } from "./local/worker-host.js";
+import {
+	loadAndRefresh,
+	matchesOrigin,
+	type RefreshOutcome,
+	sameCredentialSnapshot,
+} from "./refresh.js";
 import { getPackageVersion, PACKAGE_NAME } from "./version.js";
 
 const RECOVERY = "npx @pharaoh-so/mcp@latest install";
@@ -86,6 +118,8 @@ export type RuntimeRunner = (
 
 export interface RuntimeOptions {
 	home?: string;
+	/** Reused sign-in's existing .pharaoh directory. Never create it or change its mode. */
+	protectedParent?: string;
 	env?: NodeJS.ProcessEnv;
 	execPath?: string;
 	platform?: NodeJS.Platform;
@@ -305,7 +339,10 @@ function npmEntry(candidate: string): string | null {
 }
 
 /** Locate and validate npm without executing a PATH shell wrapper. */
-export async function resolveNpmCli(options: RuntimeOptions = {}): Promise<string> {
+export async function resolveNpmCli(
+	options: RuntimeOptions = {},
+	keep = registryKey,
+): Promise<string> {
 	const executable = options.execPath ?? process.execPath;
 	const node = resolveLaunchNode({ ...options, onDiagnostic: undefined });
 	const nodeDirectory = dirname(realpathSync(executable));
@@ -324,7 +361,7 @@ export async function resolveNpmCli(options: RuntimeOptions = {}): Promise<strin
 		if (!entry) continue;
 		try {
 			const version = (
-				await runNpm(options, node, [entry, "--version"], npmSettings(options))
+				await runNpm(options, node, [entry, "--version"], npmSettings(options, keep))
 			).trim();
 			if (SEMVER.test(version)) return entry;
 		} catch {
@@ -336,20 +373,34 @@ export async function resolveNpmCli(options: RuntimeOptions = {}): Promise<strin
 	);
 }
 
-function privateDirectory(directory: string): void {
-	if (!existsSync(directory)) mkdirSync(directory, { mode: 0o700 });
-	const stat = lstatSync(directory);
-	if (!stat.isDirectory() || stat.isSymbolicLink()) fail("Pharaoh's runtime directory is unsafe.");
+function privateDirectory(directory: string, preserve = false): void {
+	if (!preserve && !existsSync(directory)) mkdirSync(directory, { mode: 0o700 });
+	const stat = lstatSync(directory, { throwIfNoEntry: false });
+	if (!stat?.isDirectory() || stat.isSymbolicLink()) fail("Pharaoh's runtime directory is unsafe.");
 	if (process.getuid && stat.uid !== process.getuid())
 		fail("Pharaoh's runtime directory has another owner.");
+	if (preserve) {
+		const mode = stat.mode & 0o777;
+		if (!process.getuid || (mode !== 0o500 && mode !== 0o700))
+			fail("Pharaoh's runtime directory is unsafe.");
+		return;
+	}
 	if (process.platform !== "win32") chmodSync(directory, 0o700);
 }
 
-function runtimeRoot(home: string): string {
+function runtimeRoot(home: string, protectedParent?: string): string {
 	if (!isAbsolute(home) || !statSync(home).isDirectory())
 		fail("Pharaoh could not access the home directory.");
-	let directory = realpathSync(home);
-	for (const name of [".pharaoh", "runtimes", "mcp"]) {
+	// Only the home may be aliased. Check .pharaoh itself before preparing any descendants.
+	let directory = join(realpathSync(home), ".pharaoh");
+	if (
+		protectedParent !== undefined &&
+		protectedParent !== directory &&
+		protectedParent !== join(home, ".pharaoh")
+	)
+		fail("Pharaoh's runtime directory is unsafe.");
+	privateDirectory(directory, protectedParent !== undefined);
+	for (const name of ["runtimes", "mcp"]) {
 		directory = join(directory, name);
 		privateDirectory(directory);
 	}
@@ -503,7 +554,12 @@ async function registryConfig(
 	if (!global) {
 		try {
 			global = (
-				await runNpm(options, node, [npm, "config", "get", "globalconfig"], npmSettings(options))
+				await runNpm(
+					options,
+					node,
+					[npm, "config", "get", "globalconfig"],
+					npmSettings(options, keep),
+				)
 			).trim();
 		} catch {
 			fail("Pharaoh could not read npm's registry configuration.");
@@ -621,7 +677,7 @@ async function installEvidence(
 }
 
 async function prepareRuntime(options: RuntimeOptions, version: string): Promise<LaunchConfig> {
-	const root = runtimeRoot(options.home ?? homedir());
+	const root = runtimeRoot(options.home ?? homedir(), options.protectedParent);
 	const command = resolveLaunchNode(options);
 	const lock = await acquireLock(root, options.lockTimeoutMs ?? LOCK_TIMEOUT_MS, options.signal);
 	let staging: string | undefined;
@@ -748,7 +804,11 @@ export function ensureRuntime(options: RuntimeOptions = {}): Promise<LaunchConfi
 			new RuntimeSetupError(`Pharaoh could not read its package version. Run ${RECOVERY} again.`),
 		);
 	}
-	const key = `${resolve(options.home ?? homedir())}\0${version}`;
+	const key = JSON.stringify([
+		resolve(options.home ?? homedir()),
+		version,
+		options.protectedParent,
+	]);
 	const active = pending.get(key);
 	if (active) return active;
 	const preparation = prepareRuntime(
@@ -802,6 +862,200 @@ export interface VerifiedRuntimeOptions extends RuntimeOptions {
 	runAsync?: AsyncRuntimeRunner;
 	/** Verified release evidence: the stage installs exactly its lockfile (npm ci) and keeps its manifest. */
 	evidence?: ReleaseEvidence;
+	/** Leave a directory for this version that is already there, however it looks. */
+	onlyNew?: boolean;
+}
+
+/** The updater reports these two lock failures separately from an installation failure. */
+export class RegistryLockError extends RuntimeSetupError {
+	constructor(
+		readonly reason: "no-lockfile" | "off-registry",
+		message: string,
+	) {
+		super(message);
+	}
+}
+
+/**
+ * Every package in the stage's lockfile came from the registry with an sha512
+ * integrity value, and the root package is this exact version from its
+ * canonical tarball URL.
+ *
+ * @returns The root package's integrity value
+ */
+export function registryLockIntegrity(
+	bytes: Buffer,
+	version: string,
+	registry = NPM_REGISTRY,
+): string {
+	let lock: {
+		packages?: Record<string, { resolved?: unknown; integrity?: unknown; link?: unknown }>;
+	};
+	try {
+		lock = JSON.parse(bytes.toString("utf8"));
+	} catch {
+		throw new RegistryLockError("no-lockfile", "npm left no lockfile to check.");
+	}
+	const packages = Object.entries(lock.packages ?? {}).filter(([path]) => path !== "");
+	if (!packages.length) throw new RegistryLockError("no-lockfile", "npm's lockfile lists nothing.");
+	for (const [path, entry] of packages) {
+		if (
+			entry.link ||
+			typeof entry.resolved !== "string" ||
+			!entry.resolved.startsWith(registry) ||
+			typeof entry.integrity !== "string" ||
+			!entry.integrity.startsWith("sha512-")
+		)
+			throw new RegistryLockError("off-registry", `${path} did not come from ${registry}.`);
+	}
+	const root = lock.packages?.["node_modules/@pharaoh-so/mcp"];
+	if (root?.resolved !== `${registry}@pharaoh-so/mcp/-/mcp-${version}.tgz`)
+		throw new RegistryLockError(
+			"off-registry",
+			"The package did not come from its registry tarball.",
+		);
+	return root.integrity as string;
+}
+
+/** Materialize a fresh package under pinned npm settings without publishing it. */
+async function installRegistryStage(
+	options: VerifiedRuntimeOptions,
+	stage: string,
+	command: string,
+	registry: string,
+	keep = transportKey,
+): Promise<VerifiedStage> {
+	const { version } = options;
+	writeFileSync(join(stage, ".runtime-stage.json"), JSON.stringify({ pid: process.pid }), {
+		mode: 0o600,
+	});
+	if (options.evidence) writeEvidence(stage, version, options.evidence);
+	else writeFileSync(join(stage, "package.json"), '{"private":true}\n', { mode: 0o600 });
+	const settings = { ...options, cwd: stage, sourceCwd: options.sourceCwd ?? process.cwd() };
+	const npm = await resolveNpmCli(settings, keep);
+	const npmrc = join(stage, ".npmrc");
+	const emptyConfig = join(stage, ".empty-npmrc");
+	writeFileSync(
+		npmrc,
+		`${await registryConfig(settings, npm, command, keep)}registry=${registry}\n`,
+		{ mode: 0o600 },
+	);
+	writeFileSync(emptyConfig, "", { mode: 0o600 });
+	const pinned = ["--registry", registry, "--strict-ssl=true"];
+	// A tarball that fails its integrity check fails again: retry the network briefly, not for minutes.
+	const retries = [
+		"--fetch-retries=1",
+		"--fetch-retry-mintimeout=1000",
+		"--fetch-retry-maxtimeout=5000",
+	];
+	const npmEnv = { ...npmSettings(settings, keep), cwd: stage, timeout: INSTALL_TIMEOUT_MS };
+	options.onInstall?.(version);
+	try {
+		await runNpm(
+			options,
+			command,
+			options.evidence
+				? installArgs(npm, version, stage, [...pinned, ...retries], npmrc, emptyConfig, true)
+				: installArgs(
+						npm,
+						version,
+						stage,
+						["--package-lock=true", ...pinned, ...retries],
+						npmrc,
+						emptyConfig,
+					),
+			npmEnv,
+		);
+	} catch (error) {
+		if (refusedRemoteTarball(error))
+			throw new OffRegistryTarballError("The package did not come from its registry tarball.");
+		fail("Pharaoh could not install the update from npm's registry.");
+	}
+	const run = options.runAsync ?? runAsync;
+	return {
+		staging: stage,
+		npm: (args) =>
+			run(
+				command,
+				[npm, ...args, ...pinned, "--userconfig", npmrc, "--globalconfig", emptyConfig],
+				npmEnv,
+			),
+	};
+}
+
+function releaseFile(path: string, limit: number): Buffer {
+	const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const stat = fstatSync(fd);
+		if (stat.isFile() && stat.size <= limit) {
+			const bytes = readOpenedFile(fd, stat.size, limit);
+			if (bytes && bytes.length === stat.size) return bytes;
+		}
+		fail("Pharaoh's installed runtime could not be verified.");
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/**
+ * Hash memory files from the authenticated tarball independently of the installed copy.
+ * The caller releases its memory lock for npm and checks the same evidence again at activation.
+ */
+export async function verifyMemoryRelease(
+	options: RuntimeOptions & { version: string; entry: string },
+	digest: (packageRoot: URL) => string,
+) {
+	const { entry, version, signal } = options;
+	const root = join(realpathSync(options.home ?? homedir()), ".pharaoh/runtimes/mcp");
+	const readEvidence = () => {
+		signal?.throwIfAborted();
+		if (
+			!SEMVER.test(version) ||
+			version === "0.0.0" ||
+			entry !== join(packageRoot(root, version), "dist/index.js") ||
+			realpathSync(entry) !== entry ||
+			!isFile(entry)
+		)
+			fail("Pharaoh's installed runtime could not be verified.");
+		return {
+			manifest: releaseFile(join(root, version, RELEASE_MANIFEST), RELEASE_LIMITS.manifest),
+			lock: releaseFile(join(root, version, "package-lock.json"), RELEASE_LIMITS.lock),
+		};
+	};
+	const evidence = readEvidence();
+	const { integrity } = verifyRelease(evidence.manifest, evidence.lock, {
+		version,
+		pins: options.releasePins ?? PINNED_SIGNERS.release,
+	});
+	registryLockIntegrity(evidence.lock, version);
+	const recheck = () => {
+		const current = readEvidence();
+		if (!current.manifest.equals(evidence.manifest) || !current.lock.equals(evidence.lock))
+			fail("Pharaoh's installed runtime could not be verified.");
+	};
+	const stage = mkdtempSync(join(root, ".stage-memory-"));
+	try {
+		privateDirectory(stage);
+		// Even "npm config" can check for npm updates on an empty cache. Disable
+		// that probe while preserving npx's cache and offline policy.
+		const env = { ...(options.env ?? process.env), npm_config_update_notifier: "false" };
+		const keep = (key: string) =>
+			transportKey(key) || /^(cache|offline)$/i.test(key) || key === "update_notifier";
+		const timeout = AbortSignal.timeout(INSTALL_TIMEOUT_MS);
+		const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		await installRegistryStage(
+			{ ...options, env, signal: deadline, evidence },
+			stage,
+			resolveLaunchNode(options),
+			NPM_REGISTRY,
+			keep,
+		);
+		deadline.throwIfAborted();
+		const sha256 = digest(pathToFileURL(`${join(stage, "node_modules", PACKAGE_NAME)}/`));
+		return { version, entry, integrity, sha256, recheck };
+	} finally {
+		rmSync(stage, { recursive: true, force: true });
+	}
 }
 
 /**
@@ -825,7 +1079,7 @@ export async function stageVerifiedRuntime(
 	const { version } = options;
 	if (!SEMVER.test(version) || version === "0.0.0") fail("Pharaoh could not read the version.");
 	const registry = options.registry ?? NPM_REGISTRY;
-	const root = runtimeRoot(options.home ?? homedir());
+	const root = runtimeRoot(options.home ?? homedir(), options.protectedParent);
 	const command = resolveLaunchNode(options);
 	const lock = await acquireLock(root, options.lockTimeoutMs ?? LOCK_TIMEOUT_MS);
 	const destination = join(root, version);
@@ -837,67 +1091,12 @@ export async function stageVerifiedRuntime(
 			const active = readPointer(root, "current.json");
 			return version === active?.version || version === active?.previous;
 		};
-		if (entryExists(destination) && protectedVersion())
+		if (entryExists(destination) && (options.onlyNew || protectedVersion()))
 			fail("Pharaoh already has this version installed.");
 		staging = mkdtempSync(join(root, `.stage-${version}-`));
 		privateDirectory(staging);
 		const stage = staging;
-		writeFileSync(join(stage, ".runtime-stage.json"), JSON.stringify({ pid: process.pid }), {
-			mode: 0o600,
-		});
-		if (options.evidence) writeEvidence(stage, version, options.evidence);
-		else writeFileSync(join(stage, "package.json"), '{"private":true}\n', { mode: 0o600 });
-		const settings = { ...options, cwd: stage, sourceCwd: options.sourceCwd ?? process.cwd() };
-		const npm = await resolveNpmCli(settings);
-		const npmrc = join(stage, ".npmrc");
-		const emptyConfig = join(stage, ".empty-npmrc");
-		writeFileSync(
-			npmrc,
-			`${await registryConfig(settings, npm, command, transportKey)}registry=${registry}\n`,
-			{ mode: 0o600 },
-		);
-		writeFileSync(emptyConfig, "", { mode: 0o600 });
-		const pinned = ["--registry", registry, "--strict-ssl=true"];
-		// A tarball that fails its integrity check fails again: retry the network briefly, not for minutes.
-		const retries = [
-			"--fetch-retries=1",
-			"--fetch-retry-mintimeout=1000",
-			"--fetch-retry-maxtimeout=5000",
-		];
-		const npmEnv = { ...npmSettings(settings, transportKey), cwd: stage, timeout: 120_000 };
-		options.onInstall?.(version);
-		try {
-			await runNpm(
-				options,
-				command,
-				options.evidence
-					? installArgs(npm, version, stage, [...pinned, ...retries], npmrc, emptyConfig, true)
-					: installArgs(
-							npm,
-							version,
-							stage,
-							["--package-lock=true", ...pinned, ...retries],
-							npmrc,
-							emptyConfig,
-						),
-				npmEnv,
-			);
-		} catch (error) {
-			if (refusedRemoteTarball(error))
-				throw new OffRegistryTarballError("The package did not come from its registry tarball.");
-			fail("Pharaoh could not install the update from npm's registry.");
-		}
-		const run = options.runAsync ?? runAsync;
-		// Where the bytes came from is checked first; a well-formed runtime from elsewhere is still refused.
-		await verify({
-			staging: stage,
-			npm: (args) =>
-				run(
-					command,
-					[npm, ...args, ...pinned, "--userconfig", npmrc, "--globalconfig", emptyConfig],
-					npmEnv,
-				),
-		});
+		await verify(await installRegistryStage(options, stage, command, registry));
 		for (const name of [".npmrc", ".empty-npmrc", ".runtime-stage.json"])
 			rmSync(join(stage, name), { force: true });
 		writeFileSync(
@@ -972,20 +1171,33 @@ export function refreshLauncher(
 	return true;
 }
 
+/** The exact version npx was asked to run, from the package.json it keeps beside node_modules. */
+function requestedVersion(record: string): string | undefined {
+	try {
+		const spec = JSON.parse(readFileSync(record, "utf8"))._npx?.packages?.[0];
+		return /^@pharaoh-so\/mcp@(\d+\.\d+\.\d+)$/.exec(spec)?.[1];
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Put a managed runtime behind the stable launcher: copy this package's
  * launcher-v1.mjs beside the version directories (when it differs) and point
  * current.json at the version, under .activate-lock. A staged update no newer
  * than it is dropped. Registrations and hooks then name the launcher, and later
- * updates only move current.json. POSIX only.
+ * updates only move current.json. POSIX only. An install asked for by exact version
+ * (`npx @pharaoh-so/mcp@0.3.120 install`) holds that version.
  *
  * @param launch - The exact-version launch ensureRuntime returned
  * @param platform - Fixtures
+ * @param requested - Fixtures: npx's record of what was asked for
  * @returns The launcher's path, or null (Windows, or not a managed runtime)
  */
 export async function adoptLauncher(
 	launch: LaunchConfig,
 	platform: NodeJS.Platform = process.platform,
+	requested = fileURLToPath(new URL("../../../../package.json", import.meta.url)),
 ): Promise<string | null> {
 	if (platform === "win32") return null;
 	const entry = launch.args[0];
@@ -993,22 +1205,265 @@ export async function adoptLauncher(
 	const root = dirname(versionDir);
 	const version = basename(versionDir);
 	if (basename(root) !== "mcp" || usableVersion(root, version) !== entry) return null;
-	// This package's own copy: install runs the version it installs, and older versions have none.
-	const launcher = placeLauncher(root, ownLauncher());
 	const adopted = await withActivateLock(
 		root,
 		() => {
+			// This package's own copy: install runs the version it installs, and older versions have none.
+			placeLauncher(root, ownLauncher());
+			// Only now is it safe from pruneVersions, which takes this lock too.
+			if (!usableVersion(root, version)) fail("Pharaoh's runtime was removed. Run install again.");
 			const current = readPointer(root, "current.json");
+			// The last version that answered a client, which one still on trial has not.
+			const last = current?.trial ? current.previous : current?.version;
 			writePointer(root, "current.json", {
 				version,
-				previous: current?.version === version ? current?.previous : current?.version,
+				previous:
+					last !== version ? last : current?.version === version ? current?.previous : undefined,
 				appliedAt: new Date().toISOString(),
+				// Releases that didn't start here stay left out, whatever is installed in between.
+				...(current?.failed ? { failed: current.failed } : {}),
 			});
+			// Asked for by exact version: stay on it. Any other install follows new releases.
+			holdVersion(root, requestedVersion(requested) === version ? version : undefined);
 			const pending = readPointer(root, "pending.json");
 			if (pending && !newerVersion(pending.version, version)) removePointer(root, "pending.json");
 		},
 		{ waitMs: 5_000 },
 	);
 	if (!adopted.held) fail("Another Pharaoh update is being applied.");
-	return launcher;
+	return join(root, LAUNCHER_NAME);
+}
+
+/**
+ * Notice hooks and the pinned credential helpers each run independently of the CLI.
+ * Supply the same directory check to both for the duration of this installation,
+ * including work resumed after a network response or a deferred plugin check.
+ */
+export function withProtectedProfile<T>(directory: string | undefined, work: () => T): T {
+	if (!directory) return work();
+	return withProtectedDirectory(directory, () => profileWrites.run(checkProfileWrite, work));
+}
+
+function checkProfileWrite(directory: string, file?: string): boolean {
+	if (!isProtectedDirectory(directory)) return false;
+	if (file ? !writableCredentialProfile(file) : !writableProfileDirectory(directory))
+		throw new Error("Saved profile is unavailable for writes.");
+	return true;
+}
+
+/** Protect an existing native profile throughout setup, even when it needs no repair. */
+export function markedProfileDirectory(
+	creds: Credentials | null,
+	path = CREDENTIALS_PATH,
+): string | undefined {
+	return process.platform !== "win32" &&
+		creds?.native_feed_generation &&
+		!creds.designScope &&
+		basename(path) === "credentials.json"
+		? dirname(path)
+		: undefined;
+}
+
+/** Refuse less private files and owner-only files whose stricter mode would be lost on rename. */
+export function writableCredentialProfile(path: string): boolean {
+	try {
+		return (
+			writableProfileDirectory(dirname(path)) && (privateFeedPath(path).mode & 0o7777) === 0o600
+		);
+	} catch {
+		return false;
+	}
+}
+
+type FeedPublication = "active" | "unpublished" | "invalid";
+
+/**
+ * readFeedSignIn rejects oversized files before reaching their markers. Check the same
+ * identity here, distinguishing a missing optional publication from a contradictory one.
+ * A withdrawn lifecycle must still win when its sign-in marker has been removed.
+ */
+function feedPublication(creds: Credentials, path: string): FeedPublication {
+	const generation = creds.native_feed_generation;
+	if (
+		typeof generation !== "string" ||
+		!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(generation)
+	)
+		return "invalid";
+	try {
+		const root = feedRootForCredentials(path);
+		if (!privateFeedPath(dirname(root), true, true) || !privateFeedPath(root, true, true))
+			return "unpublished";
+		const server = new URL(creds.sse_url).origin;
+		const credentialPath = feedHash(resolve(path));
+		let publication: FeedPublication = "active";
+		for (const name of ["signin.json", "lifecycle.json"]) {
+			const file = join(root, name);
+			if (!privateFeedPath(file, false, true)) {
+				publication = "unpublished";
+				continue;
+			}
+			const record = readFeedJSON(file, 2048) as Record<string, unknown> | null;
+			if (
+				record?.version !== 1 ||
+				record.generation !== generation ||
+				record.server !== server ||
+				record.credentialPath !== credentialPath
+			)
+				return "invalid";
+			if (name === "lifecycle.json" && record.state !== "active") {
+				if (record.state !== "pending") return "invalid";
+				publication = "unpublished";
+			}
+		}
+		return publication;
+	} catch {
+		return "invalid";
+	}
+}
+
+interface UpgradeCandidate {
+	creds: Credentials;
+	publication: FeedPublication;
+}
+
+/** Older injected readers know the credentials but have no evidence of their size. */
+export type CredentialReader = () => CredentialSnapshot | Credentials | null;
+export interface CachedSignIn {
+	read?: CredentialReader;
+	expected?: UpgradeCandidate;
+}
+
+/** Preserve a missing result from the selected reader, including an injected one. */
+export function observeSignIn(read: CredentialReader): CredentialSnapshot | null {
+	const saved = read();
+	return saved && "version" in saved ? { creds: saved } : saved;
+}
+
+/** Remember an oversized sign-in across setup. Ordinary sign-ins can still adopt a peer refresh. */
+export function upgradeCandidate(
+	snapshot: CredentialSnapshot | null,
+	server: string,
+	path = CREDENTIALS_PATH,
+): UpgradeCandidate | undefined {
+	if (!snapshot?.bytes || snapshot.bytes <= CREDENTIALS_READ_LIMIT) return;
+	const { creds } = snapshot;
+	if (markedProfileDirectory(creds, path) && matchesOrigin(creds, server) && !isExpired(creds))
+		return {
+			creds,
+			publication: writableCredentialProfile(path) ? feedPublication(creds, path) : "invalid",
+		};
+}
+
+function signInChanged(): RefreshOutcome {
+	return {
+		ok: false,
+		action: "transient",
+		message: "Could not verify the saved sign-in during upgrade. Try again.",
+	};
+}
+
+function matchesUpgrade(
+	snapshot: CredentialSnapshot | null,
+	original: UpgradeCandidate,
+	server: string,
+	path: string,
+): snapshot is CredentialSnapshot & { bytes: number } {
+	if (!snapshot?.bytes || !writableCredentialProfile(path)) return false;
+	const { creds } = snapshot;
+	return (
+		!!markedProfileDirectory(creds, path) &&
+		sameCredentialSnapshot(creds, original.creds) &&
+		creds.native_feed_generation === original.creds.native_feed_generation &&
+		!isExpired(creds) &&
+		matchesOrigin(creds, server) &&
+		original.publication !== "invalid" &&
+		feedPublication(creds, path) === original.publication
+	);
+}
+
+/** A failed local write is optional only while the verified sign-in still exists. */
+function survivingSignIn(
+	read: CredentialReader,
+	original: UpgradeCandidate,
+	server: string,
+	path: string,
+): RefreshOutcome {
+	const surviving = observeSignIn(read);
+	return matchesUpgrade(surviving, original, server, path)
+		? { ok: true, creds: surviving.creds }
+		: signInChanged();
+}
+
+/** Compact only local hints. Never publish a generation, renew tokens or reauthorize here. */
+async function repairSignIn(
+	read: CredentialReader,
+	original: UpgradeCandidate,
+	server: string,
+	path: string,
+): Promise<RefreshOutcome> {
+	let release: () => void;
+	try {
+		release = await acquireCredentialsLock(path, { existingOnly: true });
+	} catch (error) {
+		// A busy lock or failed guard gives no permission to proceed. A filesystem
+		// error creating the lock leaves the read path available for verification.
+		if (!(error as NodeJS.ErrnoException)?.code) return signInChanged();
+		return survivingSignIn(read, original, server, path);
+	}
+	try {
+		const current = observeSignIn(read);
+		if (!matchesUpgrade(current, original, server, path)) return signInChanged();
+		if (current.bytes > CREDENTIALS_READ_LIMIT) {
+			try {
+				writeCredentials(current.creds, path, () => {
+					const latest = observeSignIn(read);
+					return (
+						matchesUpgrade(latest, original, server, path) &&
+						JSON.stringify(latest.creds) === JSON.stringify(current.creds)
+					);
+				});
+			} catch {
+				return survivingSignIn(read, original, server, path);
+			}
+		}
+		const saved = observeSignIn(read);
+		const feed = readFeedSignIn(path);
+		if (
+			!matchesUpgrade(saved, original, server, path) ||
+			feed?.generation !== original.creds.native_feed_generation ||
+			feed?.server !== new URL(server).origin
+		)
+			return signInChanged();
+		return { ok: true, creds: saved.creds };
+	} catch {
+		return signInChanged();
+	} finally {
+		release();
+	}
+}
+
+/**
+ * Both setup and ordinary proxy startup use the first verified snapshot. Only the CLI
+ * owns upgrade policy. The standalone memory hook still uses the base refresh loader.
+ */
+export function loadStartupSignIn(
+	server: string,
+	path = CREDENTIALS_PATH,
+	strictOrigin = false,
+	{ read = () => readCredentialSnapshot(path), expected }: CachedSignIn = {},
+): Promise<RefreshOutcome | null> {
+	return loadAndRefresh(server, path, strictOrigin, () => {
+		const snapshot = observeSignIn(read);
+		const original = expected ?? upgradeCandidate(snapshot, server, path);
+		if (!original) return { creds: snapshot?.creds ?? null };
+		if (!matchesUpgrade(snapshot, original, server, path)) return { upgrade: signInChanged() };
+		// Authorization succeeds even when publishing the optional feed fails.
+		// Never turn a missing first marker into a new generation or a forced login.
+		if (original.publication === "unpublished") return { creds: snapshot.creds };
+		return {
+			upgrade: withProtectedProfile(dirname(path), () =>
+				repairSignIn(read, original, server, path),
+			),
+		};
+	});
 }

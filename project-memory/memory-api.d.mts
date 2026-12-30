@@ -1,13 +1,15 @@
 import type { memoryEgressDecision } from "./local.mjs";
 
 export const PROJECT_MEMORY_ORIGIN: "https://mcp.pharaoh.so";
-
+export function tryCredentialLock(path: string, owner: string): (() => void) | null;
 export class PilotError extends Error {
 	constructor(message: string, rejected?: boolean, status?: number);
 	readonly rejected: boolean;
 	readonly status: number | undefined;
 	readonly retryAfterMs?: number;
 	readonly mirrorFailure?: "conflict" | "full";
+	/** A 403 about the person's Memory switch: true for off, false for a plan's lock. */
+	readonly memoryOff?: boolean;
 }
 
 type RequestCredentials = { access_token: string; expires_at?: string; sse_url?: string };
@@ -40,19 +42,27 @@ type Readiness = {
 	diagnosticsControl?: DiagnosticControl | null;
 };
 
+export function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal;
+
 export function requestMemoryReadiness<Metadata extends boolean = false>(
 	repo: string,
 	credentials?: MemoryCredentials | null,
 	deadline?: number,
 	clientName?: string,
 	metadata?: Metadata,
+	home?: string,
+	limit?: number,
+	signal?: AbortSignal,
 ): Promise<(Metadata extends true ? Readiness : string | null) | undefined>;
+
+export function refusedMemoryOff(response: Response): Promise<boolean | undefined>;
 
 export function requestMemoryPolicy(
 	repo: string,
 	credentials?: MemoryCredentials | null,
 	deadline?: number,
 	clientName?: string,
+	home?: string,
 ): Promise<(DiagnosticPolicy & { control?: DiagnosticControl | null }) | undefined>;
 
 export function requireMemoryEgress(...args: Parameters<typeof memoryEgressDecision>): void;
@@ -75,6 +85,7 @@ export function requestMemory<Operation extends string>(
 		fetcher?: Fetcher;
 		helper?: RefreshHelper<RequestCredentials>;
 		credentials?: RequestCredentials;
+		guard?: (current: MemoryCredentials) => void;
 		client?: string;
 		binding?: Parameters<typeof memoryEgressDecision>[0];
 		home?: string;
@@ -99,6 +110,18 @@ export class HandoffAuthorityRevoked extends PilotError {
 }
 
 type HandoffPacing = { home: string; rateClock?(): number; launchId?: string };
+export class HandoffPublicationDeferred extends Error {}
+
+interface HandoffResumeRecovery {
+	deadline: number;
+	signal: AbortSignal;
+	arm?(): boolean;
+	/** A shared prompt lock already pinned the checkout before this request. */
+	armed?: boolean;
+	refresh(): Promise<boolean>;
+	canDebit(): boolean;
+	optional?: boolean;
+}
 export function handoffWindowDelay(
 	pacing: HandoffPacing,
 	count?: number,
@@ -122,11 +145,18 @@ export function requestHandoffAuthority(
 		home?: string;
 		rateClock?(): number;
 		launchId?: string;
+		recovery?: HandoffResumeRecovery;
 		canSend?(): boolean;
+		/** Records a refusal for this home without joining its request window. */
+		denialHome?: string;
+		signal?: AbortSignal;
 	},
 ): Promise<HandoffAuthority>;
 
+export function handoffDeniedAt(home: string): number;
+
 type HandoffMetadataOptions = {
+	recovery?: HandoffResumeRecovery;
 	home?: string;
 	rateClock?(): number;
 	launchId?: string;

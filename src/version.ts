@@ -31,6 +31,10 @@ export interface LauncherInfo {
 	root: string;
 	/** The version it selected. */
 	version: string;
+	/** That version is an update yet to answer a client; exiting with an error brings the last one back. */
+	trial?: true;
+	/** On trial only: settles once this version has answered its client and stays the current one; never if it was rolled back. */
+	answered?: Promise<void>;
 }
 
 /** The launcher that started this process, or undefined when a registration ran this version directly. */

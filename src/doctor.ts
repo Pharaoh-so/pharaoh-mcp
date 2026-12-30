@@ -16,6 +16,7 @@ import {
 import { runtimeStatus } from "../runtime/runtime-client.mjs";
 import { deadPharaohHooks } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
+import { describeAutomaticUpdates } from "./auto-update.js";
 import { listClients } from "./client-install.js";
 import { handoffGuidance, INSTALL_COMMAND } from "./helpers.js";
 import { describeHookNode, type HookNodeStart, probeHookNode } from "./hook-node.js";
@@ -138,6 +139,8 @@ interface LocalSetupDiagnosis {
 	parallelAgents: ParallelAgentsStatus;
 	/** While those notices are on or counted, how fast the feed hook's Node starts; never its path. */
 	feedHookNode?: HookNodeStart | "unstartable";
+	/** Whether this install updates itself, and why not. */
+	automaticUpdates: string;
 	/** The last visual prompt's design cue outcome: reason codes, never a path or prompt. */
 	firstPrompt: FirstPromptRecord | undefined;
 }
@@ -180,6 +183,7 @@ export function diagnoseLocalSetup(
 		memoryRuntime: memoryRuntimeFor(home),
 		parallelAgents,
 		feedHookNode: feedHookNodeStart(parallelAgents, home, env),
+		automaticUpdates: describeAutomaticUpdates(home),
 		firstPrompt: readFirstPromptOutcome(home),
 	};
 }
@@ -204,6 +208,7 @@ export function renderLocalSetupDiagnosis(diagnosis: LocalSetupDiagnosis): strin
 	return [
 		`Pharaoh local setup · running package ${diagnosis.proxyVersion}`,
 		"Offline observations; no sign-in, uploads or changes.",
+		diagnosis.automaticUpdates,
 		`Client selection: ${diagnosis.client}`,
 		`Claude Code Pharaoh plugin setting: ${diagnosis.plugin}`,
 		`Claude Code user instruction marker: ${diagnosis.instructions.user}`,
@@ -225,7 +230,7 @@ export function renderLocalSetupDiagnosis(diagnosis: LocalSetupDiagnosis): strin
 		describeParallelAgents(diagnosis.parallelAgents),
 		...(diagnosis.feedHookNode ? [describeHookNode(diagnosis.feedHookNode)] : []),
 		describeFirstPrompt(diagnosis.firstPrompt),
-		...handoffGuidance(),
+		...handoffGuidance("doctor"),
 		"File presence does not establish instruction loading or compliance.",
 		"The configured package pin is not inspected. For a general instruction audit, use Claude Code's /doctor prompt-audit.",
 		...(diagnosis.client === "claude-code"

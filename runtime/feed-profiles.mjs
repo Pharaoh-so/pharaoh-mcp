@@ -20,6 +20,76 @@ export const TESTED_FEED_PROFILES = Object.freeze([
 		events: EVENTS,
 	}),
 	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.175.0",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.176.0",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.176.1",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.177.0",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.177.1",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.177.3",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.177.4",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.178.0",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.179.0",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "codex",
+		name: "codex-mcp-client",
+		version: "0.180.0",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
 		client: "claude-code",
 		name: "claude-code",
 		version: "2.1.327",
@@ -75,6 +145,76 @@ export const TESTED_FEED_PROFILES = Object.freeze([
 		contract: "additional-context-v1",
 		events: EVENTS,
 	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.339",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.340",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.341",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.345",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.346",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.347",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.348",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.349",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.350",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.351",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
 ]);
 /** Claude Code builds that failed the release harness: never admitted, not even as untested. */
 export const DENIED_FEED_VERSIONS = Object.freeze([]);
@@ -101,13 +241,15 @@ export function isLaterPatch(version, qualified, denied = DENIED_FEED_VERSIONS) 
 	);
 }
 
-const QUALIFIED_CLAUDE = TESTED_FEED_PROFILES.filter((p) => p.client === "claude-code").map(
-	(p) => p.version,
-);
+/**
+ * Later patches of this qualified Claude Code build are admitted untested. It stays put when newer
+ * patches qualify, so qualifying one never refuses another. It moves only with a new release line.
+ */
+export const LATER_PATCHES_FROM = "2.1.351";
 
 /**
  * Select a recorded exact native version that supports this event/output contract or, for
- * Claude Code only, a later patch of its newest qualified line, labelled untested-version. Its
+ * Claude Code only, a later patch of LATER_PATCHES_FROM, labelled untested-version. Its
  * payloads go through the same field checks, so one whose shape changed stays quiet.
  */
 export function classifyFeedProfile(name, version, event, contract = "additional-context-v1") {
@@ -126,7 +268,7 @@ export function classifyFeedProfile(name, version, event, contract = "additional
 		name !== "claude-code" ||
 		contract !== "additional-context-v1" ||
 		!EVENTS.includes(event) ||
-		!isLaterPatch(version, QUALIFIED_CLAUDE)
+		!isLaterPatch(version, [LATER_PATCHES_FROM])
 	)
 		return null;
 	return Object.freeze({

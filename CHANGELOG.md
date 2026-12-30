@@ -7,40 +7,168 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.131] - 2026-12-14 (prepared)
+## [0.3.146] - 2026-12-30 (prepared)
+
+### Added
+- Pharaoh now updates itself on macOS and Linux. It checks npm about once a day in the background, verifies the release and runs it in your next session. If a release can't start, your last working version takes over. Turn it off with `npx @pharaoh-so/mcp@latest update --off`.
+- Installing an exact version with `npx @pharaoh-so/mcp@<version> install` now keeps you on that version.
 
 ### Changed
-- Updated `runtime/handoff-pending.mjs`, `runtime/handoff-picker.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `src/client-install.ts`.
+- The README of the Pharaoh plugin in Claude's directory now says when a teammate adds a seat, and which questions need Pro after the trial.
+
+### Fixed
+- Handoff now saves your whole request, up to 480 characters, so a limit like "change only the first place" is there when you reopen the task. If part of it can't be saved, the task says so and tells the agent to ask before editing. Before, it kept one sentence and your commit and push limits, and dropped the rest without a word.
+- A limit you add later, like "Continue, but leave the docs alone", now stays with the task.
+- A reopened task now lists up to 8 files it changed. Before, it listed only the files from the latest edit.
+- Handoff now tells you when a checkout isn't on a branch, and how to make one. Before, it told you to check your sign-in, even when that was fine.
+- When Pharaoh adds a newer Claude Code version, shared notes between helper agents stay on for the version you already have.
+- After an update, Pharaoh's hooks now finish updating in your first session, even on a slow connection or when your checkout doesn't have the latest commits yet. Before, design help, memory and answers from your saved files could stay off for several sessions.
+- On Codex 0.177.3 to 0.180.0, helper agents connect to Pharaoh and share notes again. Before, Pharaoh stayed quiet on any Codex newer than 0.177.1.
+- On Windows, install and `--doctor` now say in one line which features aren't available there yet. If Pharaoh can't confirm that its folder is private to your Windows account, it now names the folder instead of saying the analysis failed.
+- Asking who calls a function in your saved files now takes about 5 seconds in a repo with 2,000 source files, down from 25. Pharaoh reads up to 8,192 files. If it runs out of time, you get the callers it can confirm so far and a count of the files it didn't read. Before, a slow computer could get no answer.
+- Answers from your saved files now work in repos where Git tracks more than about 7,500 files. Before, Pharaoh couldn't read Git's list of them.
+- Asking for the exact lines that call a function now finds calls inside small helper functions too. Calls inside callbacks, which may run later or never, are listed apart from the callers.
+- A long list of callers is now shortened, and Pharaoh says how many it left out. Before, it refused to answer.
+- Pins the local analyzer 0.1.23.
+
+## [0.3.145] - 2026-12-30
+
+### Added
+- Ask for Pharaoh settings and the switches for Memory and PR Guard open in the chat. A flip saves at once. PR Guard's switch shows for account owners, and an app that can't draw the card gets a link to the settings page.
+- A new user's first setup card starts with the same two switches.
+- On the Free plan, a new Claude Code or Codex chat now tells you how many tasks Handoff saved in that checkout, with a link to open them with Pro. You see it at most once a week per repo.
+
+### Fixed
+- Handoff no longer waits on the server for every edit. One access check now covers automatic saves for up to 6 hours. Reopening saved work still checks every time.
+- Two chats that reopen saved work at the same moment on a busy computer now both get it. Before, one could say that Pharaoh reached its request limit when it hadn't.
+- Handoff keeps saving your edits for 30 minutes after your message, up from 5. It also keeps saving after the chat is compacted, or after Claude Code moves to another folder in the same checkout. Before, those edits were lost without a word.
+- Handoff now asks again once when GitHub or Pharaoh is briefly unavailable during an automatic save. Before, that one refusal lost the save without a word.
+- Memory now notices when your tests pass in many more commands, such as ones with pipes or several lines, and asks your agent to save a short note. Before, it missed most of them.
+- Memory no longer counts a check as passed when the passing result came from an earlier command in the same chain. It also stopped saving commands that contain a full path on your computer.
+- In worktrees made by the Claude desktop app, answers from your saved files, design cues and notices between agents now work.
+- Asking who calls a function in your saved files now lists the callers Pharaoh can prove, even when part of the repo can't be traced. Before, one unreadable file could empty the whole list. A list that may be missing callers says so.
+- Design help and questions about your saved files now work in repos with more than 2,048 source files. Pharaoh reads the files closest to your question first, skips tests before anything else, and says when it left files out. Before, it refused to answer.
+- Asking who calls a function in your saved files no longer comes back empty because a test folder has a linked or unreadable `tsconfig.json`.
+- A question about your saved files no longer fails when the first reply from Pharaoh is lost. It asks once more.
+- On Windows, `pharaoh-mcp design context` now works when you run it as administrator, if you signed in as a normal user. Answers about callers from your saved files still need your AI app to run as a normal user.
+- Pharaoh now keeps reconnecting until its server is back, however long your computer sleeps or the network is out. Before, it quit after about a minute, and the Claude desktop app left it off.
+- Pharaoh now shuts down a minute after the app that started it closes or crashes. Before, it could keep running in the background.
+- Pins the local analyzer 0.1.22.
+
+## [0.3.144] - 2026-12-29
+
+### Changed
+- The progress bar in Pharaoh's card is now a mesh without gaps. Its color alone shows how far along it is.
+- A button in Pharaoh's card that opens a page outside Claude now has an external link icon on its right.
+- The first question that Pharaoh's setup card suggests is now 35 words, down from 126.
+
+### Fixed
+- When you switch Memory off in settings, the package stops asking your agent for notes and stops showing old ones. Switch it back on and both return by themselves.
+- Updates that arrive while Memory is off now install fully, so answers from your saved files and Handoff keep working.
+- If Pharaoh runs out of time to update its hooks, it now says so once and tries again next session.
+
+## [0.3.143] - 2026-12-28
+
+### Changed
+- If no repo is mapped yet when you sign in, the installer no longer says "0 mapped repos" or prints a GitHub link. You pick your repos in the browser.
+
+## [0.3.142] - 2026-12-28
+
+### Added
+- In apps that can show Pharaoh's cards, asking to set up Pharaoh now shows a card with your next step. Where the app allows it, the card updates by itself while your repo is being mapped.
+
+### Fixed
+- Two chats working on the same machine no longer lose a Handoff save, or have a resume refused, when one updates a shared Pharaoh file while the other is reading it.
+- A local query is no longer refused with "Verify Pharaoh scope again" when the computer's clock is corrected backwards by a few seconds just after it was approved.
+
+## [0.3.141] - 2026-12-28
+
+### Fixed
+- A tool call made just after a Pharaoh server update now waits for the reconnect and completes instead of failing with "Connection closed". A call that may already have run is never sent twice.
+
+## [0.3.140] - 2026-12-28
+
+### Changed
+- Pharaoh now tells your agent when to use it: before writing new code, before changing code that something else may use, and when reviewing a diff.
+
+## [0.3.139] - 2026-12-28
+
+### Changed
+- The instructions Pharaoh gives your agent are shorter. Nothing else changed.
+
+## [0.3.138] - 2026-12-19
+
+### Fixed
+- In Claude Code desktop worktree sessions, local caller analysis and project memory now work instead of being refused.
+
+## [0.3.137] - 2026-12-19
+
+### Fixed
+- Handoff now saves your first edit even after a long run of tool calls that changed nothing. Before, that edit could be lost.
+- Once Pharaoh's server says your plan no longer includes Memory, saved notes stop showing on your edits. Before, they could show for up to five more minutes.
+
+## [0.3.136] - 2026-12-15
+
+### Fixed
+- Memory now works in all the repos your plan covers when you have more than 200. Before, it could miss the ones past the first 200.
+- When two chats resume Handoff work at the same time, each can get its saved edits back, even if the chat that made them closed early.
+- Listing your Handoff tasks no longer tells you to update every app first. If your plan can't reopen saved work, the reply links to Setup.
+- On macOS and Linux, looking up direct callers in your saved files no longer fails after `pnpm install` fills a large `node_modules` folder that Git ignores.
+
+## [0.3.135] - 2026-12-15
+
+### Fixed
+- Running `npx @pharaoh-so/mcp@latest install` again now updates Memory in Claude Code even if the order of Pharaoh's settings there has changed. Before, Claude Code kept using the old version of Memory.
+
+## [0.3.134] - 2026-12-15
+
+### Fixed
+- After an upgrade, the CLI can repair an oversized saved sign-in the next time you use it.
+
+## [0.3.133] - 2026-12-15
+
+### Changed
+- On an 80×24 terminal, the installer keeps the next action and agent choices in view. Press `d` for setup details.
+
+## [0.3.132] - 2026-12-14
+
+### Changed
+- When you sign in with many mapped repositories, the CLI can shorten the list it saves on disk and still show the full count.
+
+## [0.3.131] - 2026-12-14
+
+### Changed
+- If you close the Handoff picker while it is saving a change, it gives the save time to finish.
 
 ## [0.3.130] - 2026-12-14
 
 ### Changed
-- Updated `runtime/handoff-manager.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff-workers.mjs`, `runtime/launcher-v1.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `runtime/runtime-hooks.d.mts`, `runtime/runtime-hooks.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/local/scope.ts`, `src/proxy-server.ts`, `src/update.ts`.
+- Pharaoh can follow edits you save in a linked Claude Code worktree. If an older installation loses its connection to the project folder, Pharaoh shows how to reconnect it.
 
 ## [0.3.129] - 2026-12-14
 
 ### Changed
-- Updated `project-memory/handoff-store.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `runtime/handoff-manager.mjs`, `runtime/handoff-move-command.d.mts`, `runtime/handoff-move-command.mjs`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `runtime/handoff.d.mts`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`, `src/local-host.ts`, `src/handoff-tools.ts`.
+- When Codex has limited capacity to start workers, selected Handoff tasks can wait in the queue for a slot.
 
 ## [0.3.128] - 2026-12-14
 
 ### Changed
-- Updated `project-memory/handoff-store.mjs`, `runtime/handoff-pending.mjs`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`.
+- After upgrading, you can reopen a Handoff task you saved manually.
 
 ## [0.3.127] - 2026-12-14
 
 ### Changed
-- Updated `project-memory/handoff-store.d.mts`, `project-memory/handoff-store.mjs`, `project-memory/memory-api.d.mts`, `project-memory/memory-api.mjs`, `runtime/handoff-manager.mjs`, `runtime/handoff-move-command.d.mts`, `runtime/handoff-move-command.mjs`, `runtime/handoff-tasks.d.mts`, `runtime/handoff-tasks.mjs`, `runtime/handoff-workers.mjs`, `runtime/handoff.d.mts`, `runtime/handoff.mjs`, `runtime/local-worktree-hook.mjs`, `runtime/runtime-hooks.d.mts`, `runtime/runtime-hooks.mjs`, `src/local-host.ts`, `src/handoff-tools.ts`.
+- From Codex, you can ask Pharaoh to continue several saved Claude tasks in one request.
 
 ## [0.3.126] - 2026-12-13
 
 ### Changed
-- Updated `src/doctor.ts`, `src/helpers.ts`, `src/install.ts`.
+- The installer and offline doctor show how to resume a saved Handoff task.
 
 ## [0.3.125] - 2026-12-13
 
 ### Changed
-- Updated `project-memory/install-scope.d.mts`, `project-memory/install-scope.mjs`, `runtime/local-worktree-hook.d.mts`, `runtime/local-worktree-hook.mjs`, `src/client-install.ts`, `src/index.ts`, `src/local-host.ts`, `src/proxy-server.ts`.
+- You can connect Claude Code to Pharaoh in a linked Git worktree without connecting the other worktrees.
 
 ## [0.3.124] - 2026-12-13
 

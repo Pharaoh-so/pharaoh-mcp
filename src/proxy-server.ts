@@ -40,11 +40,12 @@ import {
 	type JSONRPCMessage,
 	ListToolsRequestSchema,
 	type RequestId,
+	RootsListChangedNotificationSchema,
 	type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { memoryScopeMatches } from "../project-memory/install-scope.mjs";
 import { memoryEgressDecision } from "../project-memory/local.mjs";
-import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
+import { PROJECT_MEMORY_ORIGIN, requestSignal } from "../project-memory/memory-api.mjs";
 import {
 	type MemoryHookClient,
 	memoryDiagnosticsForClient,
@@ -80,7 +81,12 @@ import {
 } from "./backend.js";
 import { loadBundledCatalog } from "./catalog.js";
 import { verifiedCodingClients, verifiedRepairLauncher } from "./client-install.js";
-import { type Credentials, readCredentials } from "./credentials.js";
+import {
+	CREDENTIALS_PATH,
+	type Credentials,
+	firstMemoryIndexHint,
+	readCredentials,
+} from "./credentials.js";
 import { createGateway, type DeviceFlowGateway } from "./gateway.js";
 import { HandoffConnection, type HandoffHost, reservedHandoff } from "./handoff-tools.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
@@ -89,10 +95,11 @@ import { type LocalBlastRuntime, type LocalDelivery, localRefusal } from "./loca
 import { selectBlastRoute } from "./local/dispatch.js";
 import { createLocalBlastRuntime } from "./local/runtime.js";
 import { handoffHost, localHost, reconcileClaudeStartup } from "./local-host.js";
+import { sameSignIn, stillCurrent, watchMemoryHint } from "./memory-hint.js";
 import { NATIVE_SHARE_TOOL, type NativeFeedRuntime } from "./native-feed.js";
 import { TenantSuspendedError, TokenExpiredError } from "./proxy.js";
 import { sameCredentialSnapshot } from "./refresh.js";
-import { resolveLaunchNode } from "./runtime.js";
+import { markedProfileDirectory, resolveLaunchNode, withProtectedProfile } from "./runtime.js";
 import { registerTraceResource } from "./trace-resource.js";
 import { getPackageVersion, launcherInfo } from "./version.js";
 
@@ -195,7 +202,13 @@ async function repairFeedAccess(
 	credentials: Credentials,
 	repo: string,
 	deadline: number,
-	scope: { launch: MemoryLaunch; home: string; projectRoot?: string; current: () => boolean },
+	scope: {
+		launch: MemoryLaunch;
+		home: string;
+		projectRoot?: string;
+		current: () => boolean;
+		signal?: AbortSignal;
+	},
 ): Promise<boolean | "map-only"> {
 	const revoke = repairDenial(scope.launch, scope.home, scope.projectRoot, deadline);
 	if (!scope.current()) return false;
@@ -210,7 +223,7 @@ async function repairFeedAccess(
 			"Content-Type": "application/json",
 		},
 		body: JSON.stringify({ version: 1, repoSlug: repo }),
-		signal: AbortSignal.timeout(timeout),
+		signal: requestSignal(timeout, scope.signal),
 	});
 	if (response.status !== 200 || !response.body) {
 		void response.body?.cancel().catch(() => {});
@@ -253,6 +266,7 @@ function signalRepair(
 	const parent = join(home, ".pharaoh");
 	const directory = join(parent, "project-memory-client");
 	const key = [root, repo.toLowerCase(), version, creds.access_token, creds.project_memory];
+	if (creds.project_memory_index) key.push(creds.project_memory_index.generation);
 	const prefix = `repair-${feedHash(JSON.stringify(key))}`;
 	const name = `${prefix}.json`;
 	const path = join(directory, name);
@@ -324,6 +338,11 @@ function signalRepair(
 	}
 }
 
+/** What the second try gets. Nothing waits for it. */
+const SECOND_TRY_MS = 20_000;
+const REPAIR_TIMED_OUT =
+	"Pharaoh ran out of time to update its hooks. It tries again when your next session starts.";
+
 /** One operation per proxy. Superseded requests can neither commit nor permit fresh enrollment. */
 export function managedMemoryRepair(launch: MemoryLaunch) {
 	const { scope, feedClient } = launch;
@@ -336,11 +355,17 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 	let identified: MemoryHookClient | undefined;
 	let canEnroll: ((client: string, root?: string) => boolean) | undefined;
 	let endSignal: (() => void) | undefined;
+	let late = false;
+	let secondTry: AbortController | undefined;
 	const clearSignal = () => {
 		endSignal?.();
 		endSignal = undefined;
 	};
+	/** For the next answered tool call. The first repair runs before the proxy that carries them. */
+	const notices: string[] = [];
+	let timeoutNoticed = false;
 	return {
+		notices,
 		get credentials() {
 			return credentials;
 		},
@@ -369,31 +394,40 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 			closed = true;
 			canEnroll = undefined;
 			clearSignal();
+			secondTry?.abort();
 		},
-		async run(next: Credentials | null, installing?: Promise<void>) {
+		/** One more try for a repair that ran out of time, in the background with a longer limit. */
+		tryAgain(installing?: Promise<void>) {
+			if (!closed && late) return this.run(credentials, installing, new AbortController());
+		},
+		async run(next: Credentials | null, installing?: Promise<void>, background?: AbortController) {
 			if (closed) return false;
 			const operation = ++generation;
+			late = false;
+			secondTry?.abort();
+			secondTry = background;
 			credentials = next;
 			canEnroll = undefined;
 			clearSignal();
 			if (!next?.access_token) return false;
 			if (!feedClient && !identified) return true; // Wait for the MCP client identity.
-			// A partial hint refresh can change eligibility without rotating either token.
-			const hint = JSON.stringify(next.project_memory);
+			// A peer can replace eligibility without changing either token or the inline hint.
 			const savedCredentials = () => {
 				if (closed || operation !== generation) return null;
 				const saved = readCredentials(path);
-				return saved &&
-					sameCredentialSnapshot(saved, next) &&
-					saved.project_memory_session === next.project_memory_session &&
-					JSON.stringify(saved.project_memory) === hint &&
-					saved.expires_at === next.expires_at &&
-					Date.parse(saved.expires_at) > Date.now()
+				return saved && stillCurrent(saved, next) && Date.parse(saved.expires_at) > Date.now()
 					? saved
 					: null;
 			};
 			const current = () => savedCredentials() !== null;
 			try {
+				// An update on trial may still hand back to the version before it, which must be able
+				// to read this setup. So nothing here may be what the first answer waits for.
+				const answered = launcherInfo()?.answered;
+				if (answered) {
+					await answered;
+					if (!current()) return false;
+				}
 				if (installing) {
 					await installing;
 					if (!current()) return false;
@@ -410,10 +444,32 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 						projectRoot = root;
 						return verifiedRepairClients(launch, home, root, identified);
 					},
-					feedAccess: (repo, deadline) => {
-						if (projectRoot && current())
+					...(background && { limit: SECOND_TRY_MS, signal: background.signal }),
+					starting(repo, deadline) {
+						// A prompt waits for the first try only.
+						if (!background && projectRoot && current())
 							endSignal = signalRepair(home, projectRoot, repo, next, deadline);
-						return repairFeedAccess(next, repo, deadline, { launch, home, projectRoot, current });
+					},
+					feedAccess: (repo, deadline) =>
+						repairFeedAccess(next, repo, deadline, {
+							launch,
+							home,
+							projectRoot,
+							current,
+							signal: background?.signal,
+						}),
+					ended(how) {
+						if (!current()) return;
+						const unseen = notices.indexOf(REPAIR_TIMED_OUT);
+						if (how === "done") {
+							// The hooks are up to date, so a line nobody has seen yet goes.
+							if (unseen >= 0) notices.splice(unseen, 1);
+						} else if (!background) late = true;
+						else if (!timeoutNoticed) {
+							timeoutNoticed = true;
+							notices.push(REPAIR_TIMED_OUT);
+							process.stderr.write(`${REPAIR_TIMED_OUT}\n`);
+						}
 					},
 				});
 				if (!current()) return false;
@@ -497,6 +553,8 @@ const deferredBackends = new WeakSet<Backend>();
 // Native clients can abandon discovery after 30s and keep an empty tool picker.
 const CATALOG_DISCOVERY_MS = 5_000;
 const CATALOG_REFRESH_MS = 90_000;
+/** How long calls still running may take to answer once the client has closed our stdin. */
+const CLIENT_GONE_GRACE_MS = 60_000;
 
 /** Only a hosted operation starts SSE; its availability cannot block local dispatch. */
 function deferHostedBackend(backend: Backend): Backend {
@@ -728,16 +786,19 @@ export class ProxyServer {
 	private downstream: DownstreamClient | null = null;
 	/** The backend sign-in whose memory hint decides startup hooks. */
 	private memoryCredentials: Credentials | null = null;
+	private stopMemoryChecks?: () => void;
 	private repairing?: Promise<boolean>;
 	private installing?: Promise<void>;
+	private installSettled = false;
+	private secondTry?: Promise<boolean>;
 	private installDue = false;
 	private idleInstall?: ReturnType<typeof setTimeout>;
 	private startupRequests = new Set<RequestId>();
 	private feedConnected = false;
 	private listedWithoutFeed = false;
 	private pendingSignIn?: Credentials;
-	/** Lines for the user after hooks were turned on, carried by the next answered tool call. */
-	private memoryNotice: string[] = [];
+	/** Lines for the user about their hooks, carried by the next answered tool call. */
+	private readonly memoryNotice: string[];
 	private memoryMigrationNoticed = false;
 	private capabilityUpdate: Promise<void> = Promise.resolve();
 	private readonly catalogDiscovery = createCatalogDiscovery(
@@ -754,6 +815,8 @@ export class ProxyServer {
 	private transportClosedResolve!: () => void;
 	private readonly deferHosted: boolean;
 	private readonly handoff: HandoffConnection;
+	/** The latest roots request, shared by local scope and the feed; a newer one aborts it. */
+	private clientRoots?: AbortController;
 
 	constructor(
 		initialBackend: Backend,
@@ -771,6 +834,7 @@ export class ProxyServer {
 		this.deferHosted =
 			localBlast?.invocation.kind === "checkout" || localBlast?.canDeferHostedStartup?.() === true;
 		this.backend = this.deferHosted ? deferHostedBackend(initialBackend) : initialBackend;
+		this.memoryNotice = memoryRepair?.notices ?? [];
 		this.server = new Server(
 			{ name: "pharaoh-proxy", version: getPackageVersion() },
 			{
@@ -786,6 +850,11 @@ export class ProxyServer {
 			this.transportClosedResolve = resolve;
 		});
 		this.handoff = new HandoffConnection(this.server, () => this.backend, handoff, credentials);
+		// One handler per method: this replaces HandoffConnection's own and keeps its effect.
+		this.server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
+			this.handoff.rootsChanged();
+			this.followRoots();
+		});
 		this.registerHandlers();
 		registerTraceResource(this.server, () => this.handoff.available());
 		this.server.oninitialized = () => {
@@ -806,7 +875,9 @@ export class ProxyServer {
 			if (this.transport instanceof StdioServerTransport) {
 				this.localBlast?.connect?.(info?.name);
 				this.connectFeed();
+				this.followRoots();
 			}
+			this.retryLateRepair();
 			this.clientCapabilities = this.server.getClientCapabilities() ?? {};
 			const next = this.backend.withClientCapabilities?.(this.clientCapabilities) ?? this.backend;
 			// Only the backend that serves this client is told about it: a warm
@@ -834,6 +905,57 @@ export class ProxyServer {
 			});
 			this.backendSwappedSignal();
 		};
+	}
+
+	/**
+	 * Ask the client which folders this session works in, without waiting. The answer binds local
+	 * scope only inside a later readiness, memory or local call (LocalBlastRuntime.settle); there,
+	 * no roots, a failed request or the 2 s timeout leave the start folder.
+	 */
+	private followRoots(): void {
+		if (this.stopping || !(this.transport instanceof StdioServerTransport)) return;
+		const local = this.localBlast?.followsRoots?.() ? this.localBlast : undefined;
+		const feed = this.nativeFeed?.followsRoots === true;
+		if (!local?.useRoots && !feed) return;
+		const roots = this.requestClientRoots();
+		if (roots) local?.useRoots?.(roots);
+		if (feed) this.followFeedRoots(roots);
+	}
+
+	/** The roots' URIs, or nothing when the client can't list them; no request without support. */
+	private requestClientRoots(): Promise<string[] | undefined> | undefined {
+		if (!this.server.getClientCapabilities()?.roots) return undefined;
+		this.clientRoots?.abort();
+		const controller = new AbortController();
+		this.clientRoots = controller;
+		return this.server.listRoots(undefined, { signal: controller.signal, timeout: 2_000 }).then(
+			({ roots }) => roots.map(({ uri }) => uri),
+			// ALLOWED-CATCH: each caller decides what a client that can't list its roots means.
+			() => undefined,
+		);
+	}
+
+	/**
+	 * Register the feed where the session's hooks look for it. Only a client without roots uses the
+	 * start folder: a wrong folder would send one session's notices to another, so an unanswered
+	 * request leaves no registration and the next heartbeat asks again.
+	 */
+	private followFeedRoots(answer: Promise<string[] | undefined> | undefined): void {
+		const feed = this.nativeFeed;
+		if (!feed) return;
+		if (!answer) {
+			feed.followCheckout("launch");
+			return;
+		}
+		feed.followCheckout(null);
+		const request = this.clientRoots;
+		void answer.then((uris) => {
+			// A newer request answers for this session now.
+			if (this.stopping || request !== this.clientRoots) return;
+			if (uris) feed.followCheckout(uris);
+			else feed.followCheckout(null, () => this.followFeedRoots(this.requestClientRoots()));
+			this.announceFeed();
+		});
 	}
 
 	/** The client's one verified checkout root, when it shares its roots (rootCheckoutDirectory). */
@@ -891,7 +1013,8 @@ export class ProxyServer {
 				// ALLOWED-CATCH: absence of a verified checkout removes this optional local capability.
 			}
 			if (this.nativeFeed?.available()) tools.push(NATIVE_SHARE_TOOL);
-			else if (this.startup && this.nativeFeed) this.listedWithoutFeed = true;
+			else if (this.startup ? this.nativeFeed : this.nativeFeed?.followsRoots)
+				this.listedWithoutFeed = true;
 			tools.push(...(await this.handoff.tools(extra.signal)));
 			return {
 				tools: this.localBlast?.canCheckReadiness?.() ? [...tools, LOCAL_READINESS] : tools,
@@ -945,14 +1068,17 @@ export class ProxyServer {
 			}
 			if (name === NATIVE_SHARE_TOOL.name)
 				return this.nativeFeed?.share(args) ?? localRefusal("local_unavailable");
-			if (name === LOCAL_READINESS.name)
+			if (name === LOCAL_READINESS.name) {
+				await this.localBlast?.settle?.(extra.signal);
 				return this.localBlast?.checkReadiness?.(args) ?? localRefusal("unverified_worktree");
+			}
 			// The hosted tool describes; this proxy verifies and stages the update itself (update.ts).
 			if (name === "pharaoh_update") {
 				const { updateFromTool } = await import("./update.js");
 				const { text, isError } = await updateFromTool(extra.signal);
 				return { isError, content: [{ type: "text", text }] };
 			}
+			if (Object.hasOwn(args, "local_context")) await this.localBlast?.settle?.(extra.signal);
 			const route = selectBlastRoute(
 				name,
 				args,
@@ -971,6 +1097,8 @@ export class ProxyServer {
 			await this.capabilityUpdate;
 			extra.signal.throwIfAborted();
 			const operation = MEMORY_OPERATIONS.get(name);
+			// Bind the session's folder first, so the native proof is checked against its checkout.
+			if (operation) await this.localBlast?.settle?.(extra.signal);
 			const nativeProof =
 				operation && this.localBlast?.memoryBinding && this.localBlast.memoryBinding() === undefined
 					? this.localBlast.authorizeMemory?.(name, args)
@@ -978,7 +1106,9 @@ export class ProxyServer {
 			const allowMemory = () => {
 				if (!operation || !this.localBlast?.memoryBinding) return true;
 				const binding = this.localBlast.memoryBinding();
-				if (binding === undefined && nativeProof) return nativeProof();
+				// A call the native proof admitted keeps needing it at every send and replay.
+				if (nativeProof && !nativeProof()) return false;
+				if (binding === undefined && nativeProof) return true;
 				return (
 					memoryEgressDecision(binding, operation, {
 						storage: WORKTREE_STORAGE,
@@ -1059,12 +1189,40 @@ export class ProxyServer {
 		});
 	}
 
+	/** Follow this sign-in's published Memory results, including checks won by another proxy. */
+	startMemoryChecks(server: string, creds: Credentials, path = CREDENTIALS_PATH): void {
+		this.stopMemoryChecks?.();
+		if (this.stopping) return;
+		let active = true;
+		let adopted = creds;
+		const publish = (next: Credentials) => {
+			if (!active || !sameSignIn(next, adopted)) return;
+			adopted = next;
+			void this.setMemoryCredentials(next).catch(() => {
+				// ALLOWED-CATCH: a disconnected transport cannot receive hook updates.
+			});
+		};
+		try {
+			const stop = withProtectedProfile(markedProfileDirectory(creds, path), () =>
+				watchMemoryHint(server, publish, creds, path),
+			);
+			this.stopMemoryChecks = () => {
+				active = false;
+				this.stopMemoryChecks = undefined;
+				stop();
+			};
+		} catch {
+			// ALLOWED-CATCH: a profile that cannot be watched must not block MCP.
+		}
+	}
+
 	/**
 	 * Use `creds` for start-time memory hooks: at sign-in, after a swap, or once
 	 * memory-hint.ts stored a newer hint. Installs for an already-identified client.
 	 */
 	async setMemoryCredentials(creds: Credentials | null): Promise<void> {
 		if (this.stopping) return;
+		if (!creds) this.stopMemoryChecks?.();
 		this.memoryCredentials = creds;
 		// A client may have cached the list announced during recovery, before credential handback.
 		const notification =
@@ -1096,6 +1254,15 @@ export class ProxyServer {
 			this.connectFeed();
 		}
 		if (this.installDue) this.installOnce();
+		this.retryLateRepair();
+	}
+
+	/** Only once this proxy is serving, and never beside another writer of the same settings. */
+	private retryLateRepair(): void {
+		if (this.stopping || !this.started || !this.clientInitialized || this.repairing) return;
+		if (this.startup && !this.installSettled) return;
+		this.secondTry = this.memoryRepair?.tryAgain(this.installing);
+		if (this.secondTry) void this.finishRepair(this.secondTry);
 	}
 
 	private connectFeed(): void {
@@ -1117,7 +1284,12 @@ export class ProxyServer {
 			feed.connect(info);
 			this.feedConnected = true;
 		}
-		if (this.listedWithoutFeed && feed.available()) {
+		this.announceFeed();
+	}
+
+	/** Ask for a relist once the feed can serve a client whose tool list came first. */
+	private announceFeed(): void {
+		if (this.listedWithoutFeed && this.nativeFeed?.available()) {
 			this.listedWithoutFeed = false;
 			void this.server.sendToolListChanged().catch(() => {
 				// ALLOWED-CATCH: the client can close between activation and notification.
@@ -1144,11 +1316,17 @@ export class ProxyServer {
 			.then(() => (current() ? startup.install(current) : undefined))
 			.catch(() => {
 				// ALLOWED-CATCH: optional installation must release queued repair even on failure.
+			})
+			.finally(() => {
+				this.installSettled = true;
+				this.retryLateRepair();
 			});
 	}
 
 	/** Never prompts and never writes to stdout, which carries MCP. */
 	private ensureHooks(info: { name?: string; version?: string } | undefined): void {
+		// finishRepair comes back here when the second try is done.
+		if (this.repairing && this.repairing === this.secondTry) return;
 		if (!memoryScopeMatches(process.cwd(), this.installScope)) return;
 		const client = nativeMemoryClient(info);
 		if (this.managedHookClients && (!client || !this.managedHookClients().includes(client))) {
@@ -1159,8 +1337,9 @@ export class ProxyServer {
 			if (
 				client &&
 				(state === "absent" || state === "installed") &&
-				this.memoryCredentials.project_memory?.length &&
-				!this.memoryMigrationNoticed
+				!this.memoryMigrationNoticed &&
+				(this.memoryCredentials.project_memory?.length ||
+					firstMemoryIndexHint(CREDENTIALS_PATH, this.memoryCredentials))
 			) {
 				this.memoryMigrationNoticed = true;
 				const notice =
@@ -1170,12 +1349,14 @@ export class ProxyServer {
 			}
 			return;
 		}
-		reconcileClaudeStartup(
-			client ?? undefined,
-			this.installScope,
-			this.designServer,
-			this.memoryCredentials,
-		);
+		// A repair that started after connecting still reads these settings; finishRepair comes back here.
+		if (!this.startup || !this.repairing)
+			reconcileClaudeStartup(
+				client ?? undefined,
+				this.installScope,
+				this.designServer,
+				this.memoryCredentials,
+			);
 		// The MCP identity can arrive before device sign-in finishes.
 		const repair = this.memoryRepair;
 		const identified = client && repair?.identify(client, this.installing);
@@ -1204,8 +1385,7 @@ export class ProxyServer {
 
 	private withMemoryNotice(result: CallToolResult): CallToolResult {
 		if (!this.memoryNotice.length || result.isError) return result;
-		const text = `\n---\n${this.memoryNotice.join("\n")}`;
-		this.memoryNotice = [];
+		const text = `\n---\n${this.memoryNotice.splice(0).join("\n")}`;
 		return { ...result, content: [...(result.content ?? []), { type: "text", text }] };
 	}
 
@@ -1263,12 +1443,14 @@ export class ProxyServer {
 	private closeStartup(): void {
 		if (this.stopping) return;
 		this.stopping = true;
+		this.stopMemoryChecks?.();
 		this.handoff.adopt();
 		clearTimeout(this.idleInstall);
 		this.startupRequests.clear();
 		this.memoryRepair?.close();
 		this.catalogDiscovery.reset();
 		this.nativeFeed?.close();
+		this.clientRoots?.abort();
 		this.localBlast?.disconnect?.();
 	}
 
@@ -1289,7 +1471,16 @@ export class ProxyServer {
 			if (this.backend.start) await this.backend.start();
 			if (this.stopping) return;
 			this.transport = provided ?? new StdioServerTransport();
-			if (!provided) this.nativeFeed?.start();
+			if (!provided) {
+				this.nativeFeed?.start();
+				// The SDK's stdio transport never reports a closed stdin, and the backend
+				// reconnects for as long as it runs: without this, a client that crashed
+				// would leave the proxy holding a place on the server for good. The timer
+				// never holds a proxy open that has nothing left to do.
+				process.stdin.once("end", () => {
+					setTimeout(() => void this.stop(), CLIENT_GONE_GRACE_MS).unref();
+				});
+			}
 			this.wireLocalDelivery(this.transport, provided ? undefined : process.stdout);
 			await this.server.connect(this.transport);
 			if (this.stopping) return;
@@ -1299,6 +1490,7 @@ export class ProxyServer {
 				this.idleInstall.unref();
 				void this.setMemoryCredentials(this.startup.credentials);
 			}
+			this.retryLateRepair();
 		} catch (error) {
 			this.closeStartup();
 			throw error;
@@ -1379,6 +1571,7 @@ export class ProxyServer {
 		}
 		if (this.backend !== next) this.catalogDiscovery.reset();
 		this.backend = next;
+		if (!negotiating) this.stopMemoryChecks?.();
 		// Only a capability upgrade of this exact session keeps its authenticated binding.
 		if (!negotiating) this.handoff.adopt();
 		// Read the client after start: it may have initialized during the await.

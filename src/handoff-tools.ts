@@ -13,6 +13,7 @@ import type { HandoffBatchRequest, HandoffBatchResult } from "../runtime/handoff
 import {
 	handoffResultSummary,
 	handoffVerification,
+	NO_BRANCH,
 	type HandoffTaskRequest as Request,
 	type HandoffTaskResult as Result,
 	type HandoffTaskSummary as Task,
@@ -346,7 +347,7 @@ function projection(result: Result, request: Request, client?: MemoryHookClient)
 				"This selection can't start. Review its checkout and dependencies.",
 				"blocked",
 			);
-		return refusal();
+		return refusal(result.message === NO_BRANCH ? NO_BRANCH : undefined);
 	}
 	const { counts, version, nextCursor, canOpen } = result;
 	const data: Record<string, unknown> = { status: "ok", canOpen: canOpen === true };
@@ -439,9 +440,12 @@ export class HandoffConnection {
 	) {
 		this.adopt(initial);
 		if (host)
-			server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
-				this.epoch++;
-			});
+			server.setNotificationHandler(RootsListChangedNotificationSchema, () => this.rootsChanged());
+	}
+
+	/** The client's roots changed: a pending root answer or edit no longer applies. */
+	rootsChanged(): void {
+		if (this.host) this.epoch++;
 	}
 
 	/** A hint refresh for the same credentials must not invalidate an active request. */

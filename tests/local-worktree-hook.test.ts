@@ -15,11 +15,12 @@ import {
 	renameSync,
 	rmSync,
 	symlinkSync,
+	truncateSync,
 	watch,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	assertMemoryActivationCompatible,
@@ -54,16 +55,18 @@ import {
 	verifyRuntimeSession,
 } from "../runtime/local-worktree-hook.mjs";
 import { handoffDeadline, syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
-import { runtimeLock } from "../runtime/runtime-storage.mjs";
+import { readRuntimeJSON, runtimeLock } from "../runtime/runtime-storage.mjs";
 import { configureClients } from "../src/client-install.js";
 import { visualRequest } from "../src/design-first-prompt.js";
 import type { CheckoutEvidence } from "../src/local/dispatch.js";
 import * as local from "../src/local/scope.js";
+import { captureLocalSnapshot } from "../src/local/snapshot.js";
 import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 import {
 	activate,
 	claudeHookFixture,
 	handoffFixtureAnalyzer,
+	indexedSignIn,
 	memoryRuntime,
 } from "./fixtures/memory-runtime.js";
 import { fixtureCredentials } from "./native-feed-test-support.js";
@@ -380,9 +383,15 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		for (const name of ["objects", "refs"]) writeFileSync(join(nested, name), "contents");
 		expect(resolveCheckout(nested)).toEqual(expected);
 	});
+	function verifiedLinkedCheckout(path: string) {
+		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const current = () => local.resolveLocalCheckout(path, reader);
+		const evidence = current();
+		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
+		return { reader, current, evidence, checkout: evidence.checkout };
+	}
 	it("reads the linked index, detached commit and separate main history from bare storage", () => {
 		const { a, cwd, base } = linkedFixture(true);
-		const reader = handoffFixtureAnalyzer().analyzer.reader;
 		const head = commit(a, "linked");
 		const blob = git(a, "rev-parse", "HEAD:sample.ts");
 		const path = "src/lib/pending.ts";
@@ -390,13 +399,8 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		git(a, "add", path);
 		const staged = git(a, "rev-parse", ":" + path);
 		writeFileSync(join(a, path), "saved");
-		const evidence = local.resolveLocalCheckout(cwd, reader);
-		expect(evidence).toMatchObject({
-			kind: "checkout",
-			checkout: { root: a, repoSlug: "example/work" },
-		});
-		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
-		const { checkout } = evidence;
+		const { reader, checkout } = verifiedLinkedCheckout(cwd);
+		expect(checkout).toMatchObject({ root: a, repoSlug: "example/work" });
 		const deadline = performance.now() + 8000;
 		expect(local.readHandoffGitHead(checkout, reader, deadline)).toEqual({
 			branch: null,
@@ -422,15 +426,212 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		expect(inventory?.paths).toContain(path);
 		expect(readFileSync(join(checkout.root, path), "utf8")).toBe("saved");
 	});
+	it("reads what matters most in a checkout above the file limit", async () => {
+		const { a } = linkedFixture(true);
+		const { reader, checkout } = verifiedLinkedCheckout(a);
+		const add = (path: string, text = "") => {
+			mkdirSync(dirname(join(a, path)), { recursive: true });
+			writeFileSync(join(a, path), text);
+		};
+		const { signal } = new AbortController();
+		const capture = (mode?: "design" | "one-hop", first?: string[], large?: boolean) =>
+			captureLocalSnapshot(checkout, reader, signal, mode, undefined, first, large);
+		// Named to sort last, where a plain cut-off would drop them.
+		const kept = ["zz/caller.ts", "zz/package.json", "zz/theme.css"];
+		for (const path of kept) add(path, "{}");
+		for (let i = 0; i < 2_100; i++) add(`a/tests/t${i}.ts`);
+		const asked = "a/tests/t2099.ts";
+
+		const design = await capture("design", [asked]);
+		const paths = [...design.sources.keys(), ...design.configFiles.keys()];
+		expect(paths).toEqual(expect.arrayContaining([...kept, asked]));
+		expect(paths.length).toBeLessThanOrEqual(2_048);
+		expect(design).toMatchObject({ incomplete: true, leftOut: expect.any(Array) });
+		expect(design.leftOut?.every((path) => path.startsWith("a/tests/"))).toBe(true);
+		expect((await capture()).incomplete).toBe(true);
+		// Exact callers never come from tests, so naming the unread ones keeps that answer whole.
+		const exact = await capture("one-hop");
+		expect(exact.sources.has("zz/caller.ts")).toBe(true);
+		expect(exact.incomplete).toBe(false);
+		expect(exact.omittedSources?.length).toBeGreaterThan(50);
+
+		// Too much production code: the files around the question win, and the answer is partial.
+		for (let i = 0; i < 2_100; i++) add(`b/f${i}.ts`);
+		add("zz.ts");
+		// A bare name is no file, and a file at the top says nothing about distant folders.
+		for (const first of [["zz/new.tsx"], ["zz/new.tsx", "run"], ["zz/new.tsx", "top.ts"]]) {
+			const near = await capture("design", first);
+			expect(near.sources.has("zz/caller.ts")).toBe(true);
+			expect(near.leftOut?.some((path) => path.startsWith("b/"))).toBe(true);
+		}
+		expect((await capture("design", ["top.ts"])).sources.has("zz.ts")).toBe(true);
+
+		// An analyzer for large repos gets every file, over several runs of the reader.
+		const large = await capture(undefined, [asked], true);
+		expect(large.sources.size).toBeGreaterThan(4_200);
+		expect(large).toMatchObject({ incomplete: false });
+		expect(large.leftOut).toBeUndefined();
+		expect((await capture("one-hop", [asked], true)).omittedSources).toBeUndefined();
+		// More bytes than one run returns. The asked-for file survives a full capture.
+		for (let i = 0; i < 40; i++) add(`c/big${i}.ts`, " ".repeat(900_000));
+		const bytes = async (big: boolean) => {
+			const { sources } = await capture(undefined, ["c/big39.ts"], big);
+			expect(sources.has("c/big39.ts")).toBe(true);
+			return [...sources.values()].reduce((sum, source) => sum + source.byteLength, 0);
+		};
+		expect(await bytes(true)).toBeGreaterThan(36_000_000);
+		expect(await bytes(false)).toBeLessThanOrEqual(32 * 1024 * 1024);
+	});
+	it.each([
+		900_000, 450_000,
+	])("keeps nearer files first when files of %i bytes fill several runs", async (size) => {
+		const { a } = linkedFixture(true);
+		const { reader, checkout } = verifiedLinkedCheckout(a);
+		const add = (path: string, bytes: number) => {
+			mkdirSync(dirname(join(a, path)), { recursive: true });
+			writeFileSync(join(a, path), "");
+			truncateSync(join(a, path), bytes);
+		};
+		// The first run fills up on near files, and the second returns as much from far ones.
+		const near = Array.from({ length: 40_500_000 / size }, (_, i) => `near/b${i}.ts`);
+		for (let i = 0; i < 1_900; i++) add(`near/a${i}.ts`, 0);
+		for (const path of near) add(path, size);
+		add("near/huge.ts", 1_100_000);
+		for (let i = 0; i < 180_000_000 / size; i++) add(`zz/far/deep/f${i}.ts`, size);
+		const run = vi.spyOn(child, "spawn");
+		onTestFinished(() => run.mockRestore());
+		const capture = async (mode?: "design" | "one-hop", large?: boolean) => {
+			run.mockClear();
+			const { signal } = new AbortController();
+			const asked = ["near/a0.ts"];
+			const { sources, incomplete } = await captureLocalSnapshot(
+				...[checkout, reader, signal, mode, undefined, asked, large],
+			);
+			let bytes = 0;
+			for (const source of sources.values()) bytes += source.byteLength;
+			expect(sources.has("near/huge.ts")).toBe(false);
+			expect(incomplete).toBe(true);
+			return { sources, bytes, runs: run.mock.calls.filter(([file]) => file === reader).length };
+		};
+		for (const mode of [undefined, "one-hop"] as const) {
+			const { sources, bytes, runs } = await capture(mode, true);
+			expect(near.filter((path) => !sources.has(path))).toEqual([]);
+			// Two runs, then one more for what they refused. The far files never all fit.
+			expect(runs).toBe(3);
+			expect(bytes).toBeLessThanOrEqual(60 * 1024 * 1024);
+			expect(bytes).toBeGreaterThan(60 * 1024 * 1024 - 1_000_000);
+		}
+		// One run holds all a standard capture may keep, so nothing is read twice.
+		for (const mode of [undefined, "design"] as const) {
+			const { bytes, runs } = await capture(mode);
+			expect(runs).toBe(1);
+			expect(bytes).toBeGreaterThan(32 * 1024 * 1024 - 1_000_000);
+		}
+	});
+	it("preserves one-hop saved paths, callers and omissions across the entry limit", async () => {
+		const { a, parent } = linkedFixture(true);
+		const { reader, checkout } = verifiedLinkedCheckout(a);
+		const deps = join(a, "node_modules");
+		const ignore = join(a, ".gitignore");
+		const visible = "node_modules/visible.ts";
+		const caller = "export function savedCaller() { return target(); }";
+		writeFileSync(join(a, "sample.ts"), caller);
+		const saved = () => local.listSavedCheckoutPaths(checkout, reader);
+		const direct = () => local.listOneHopCheckoutPaths(checkout, reader);
+		const capture = (inventory?: ReturnType<typeof saved>) =>
+			captureLocalSnapshot(checkout, reader, new AbortController().signal, "one-hop", inventory);
+		async function compare(omitted?: string, installed = false) {
+			const parked = join(home, "installed");
+			if (installed) renameSync(deps, parked);
+			const control = saved();
+			if (!control) throw new Error("Missing saved walk control");
+			const { fingerprint, omittedSources, incomplete } = await capture(control);
+			if (installed) renameSync(parked, deps);
+			expect(direct()).toEqual(control);
+			const snapshot = await capture();
+			expect(snapshot.fingerprint).toBe(fingerprint);
+			expect(snapshot.omittedSources).toEqual(omittedSources);
+			expect(snapshot.incomplete).toBe(incomplete);
+			expect(snapshot.incomplete).toBe(false);
+			expect(snapshot.omittedSources).toEqual(omitted ? [omitted] : undefined);
+			expect(new TextDecoder().decode(snapshot.sources.get("sample.ts"))).toBe(caller);
+		}
+		// A refused file stays known: a source by its path, a config as doubt over every import.
+		const refused = [(await capture()).fingerprint];
+		for (const [file, config, expected] of [
+			["src/lib/big.ts", undefined, { omittedSources: ["src/lib/big.ts"] }],
+			["tsconfig.json", undefined, { configReadRefused: true }],
+			["base.json", '{ "extends": "./base.json" }', { configReadRefused: true }],
+		] as const) {
+			writeFileSync(join(a, file), " ".repeat(1_000_001));
+			if (config) writeFileSync(join(a, "tsconfig.json"), config);
+			const { fingerprint, incomplete, omittedSources, configReadRefused } = await capture();
+			expect({ incomplete, omittedSources, configReadRefused }).toEqual({
+				incomplete: true,
+				...expected,
+			});
+			refused.push(fingerprint);
+			rmSync(join(a, file));
+			rmSync(join(a, "tsconfig.json"), { force: true });
+		}
+		expect(new Set(refused).size).toBe(4);
+		// A linked config in a test folder casts no doubt, until a config outside that folder extends it.
+		const fixture = "tests/fixtures/app";
+		mkdirSync(join(a, fixture), { recursive: true });
+		writeFileSync(join(a, fixture, "tsconfig.json"), '{ "extends": "./tsconfig.base.json" }');
+		symlinkSync("../base.json", join(a, fixture, "tsconfig.base.json"));
+		const doubt = async () => (await capture()).configReadRefused;
+		expect(await doubt()).toBeUndefined();
+		for (const base of ["tsconfig.base.json", "tsconfig.json"]) {
+			writeFileSync(join(a, "tsconfig.json"), JSON.stringify({ extends: `./${fixture}/${base}` }));
+			expect(await doubt()).toBe(true);
+		}
+		rmSync(join(a, "tsconfig.json"));
+		rmSync(join(a, "tests"), { recursive: true });
+		mkdirSync(deps);
+		writeFileSync(join(a, visible), "target();");
+		const include = "node_modules/*\n!node_modules/visible.ts\n";
+		writeFileSync(ignore, include);
+		await compare(visible);
+		writeFileSync(ignore, "node_modules/\n");
+		git(a, "add", "-f", visible);
+		await compare(visible);
+		renameSync(join(a, visible), join(home, "missing.ts"));
+		await compare();
+		renameSync(join(home, "missing.ts"), join(a, visible));
+		git(a, "rm", "--cached", visible);
+		// Count the directories and .git as well as regular files.
+		const entries = fs.readdirSync(a, { recursive: true }).length;
+		for (let i = entries; i < 25_000; i++) writeFileSync(join(deps, String(i)), "");
+		expect(saved()?.paths).toContain("sample.ts");
+		writeFileSync(join(deps, "extra"), "");
+		expect(saved()).toBeUndefined();
+		git(a, "add", "-f", visible);
+		await expect(capture()).rejects.toThrow("Worktree inventory unavailable");
+		git(a, "rm", "--cached", visible);
+		writeFileSync(ignore, include);
+		expect(direct()).toBeUndefined();
+		writeFileSync(ignore, "node_modules/\n");
+		await compare(undefined, true);
+		writeFileSync(join(a, "pending.ts"), "target();");
+		git(a, "add", "-N", "pending.ts");
+		await compare(undefined, true);
+		git(parent, "worktree", "add", "-q", "--detach", join(a, "nested"));
+		await compare(undefined, true);
+		const blob = git(a, "rev-parse", "HEAD:sample.ts");
+		const hidden = "nested/hidden.ts";
+		git(a, "update-index", "--add", "--cacheinfo", "100644", blob, hidden);
+		await compare(hidden, true);
+		renameSync(join(a, "nested"), join(home, "outside"));
+		symlinkSync(join(home, "outside"), join(a, "nested"));
+		symlinkSync(join(home, "absent"), join(a, "src/.gitignore"));
+		await compare(hidden, true);
+	});
 	it("rechecks bare config, origin, overrides and both reciprocal links before reading", () => {
 		const { a, parent, admin } = linkedFixture(true);
-		const reader = handoffFixtureAnalyzer().analyzer.reader;
+		const { reader, current, evidence, checkout } = verifiedLinkedCheckout(a);
 		const head = git(a, "rev-parse", "HEAD");
 		const blob = git(a, "rev-parse", "HEAD:sample.ts");
-		const current = () => local.resolveLocalCheckout(a, reader);
-		const evidence = current();
-		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
-		const { checkout } = evidence;
 		const config = join(parent, "config");
 		const valid = readFileSync(config, "utf8");
 		const withoutBare = valid.replace(/^\s*bare\s*=\s*true\s*$/im, "");
@@ -463,6 +664,53 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		rejects(config, valid.replace("example/work", "example/other"), true);
 		writeFileSync(join(admin, "config.worktree"), "[core]\n ignorecase = true\n");
 		rejects(config, valid + "\n[extensions]\n worktreeConfig = true\n");
+	});
+	it("accepts only the inert config.worktree settings desktop apps write", () => {
+		const { a, admin } = linkedFixture(false);
+		const { reader, evidence } = verifiedLinkedCheckout(a);
+		git(a, "config", "extensions.worktreeConfig", "true");
+		git(a, "config", "--worktree", "core.longpaths", "true");
+		git(a, "config", "--worktree", "core.hooksPath", "C:\\made up\\hooks");
+		const saved = readFileSync(join(admin, "config.worktree"), "utf8");
+		const accepted = [
+			saved,
+			"",
+			"[codex]\n localEnvironmentConfigPath = /made up/env.toml\n",
+			"[core]\n\thooksPath = /made up/.git/hooks\n\tuntrackedCache = true\n",
+			'[core]\r\n  longpaths = true\r\n  hooksPath = "C:\\\\made up\\\\hooks"\r\n',
+			"[Core]\n\tHOOKSPATH=hooks\n\tLongPaths = off",
+		];
+		const refused = [
+			"[core]\n\tfsmonitor = /made/up\n",
+			"[core]\n\tworktree = /made/up\n",
+			"[core]\n\tlongpaths = true\n\tlongPaths = true\n",
+			"[core]\n\tlongpaths = true\n[core]\n\tuntrackedCache = true\n",
+			"[codex]\n localEnvironmentConfigPath = /a\n[core]\n\tlongpaths = true\n",
+			"[core]\n\tlongpaths = true\n[include]\n\tpath = extra\n",
+			'[includeIf "gitdir:/"]\n\tpath = extra\n',
+			'[core "x"]\n\tlongpaths = true\n',
+			"[core] longpaths = true\n",
+			"\tlongpaths = true\n",
+			"[core]\n\tlongpaths\n",
+			"[core]\n\tuntrackedCache = keep\n",
+			"[core]\n\tlongpaths = true # note\n",
+			"[core]\n\t; note\n",
+			"[core]\n\thooksPath =\n",
+			"[core]\n\thooksPath = /a;b\n",
+			"[core]\n\thooksPath = C:\\made\n",
+			"[core]\n\thooksPath = /a\\\n\tfsmonitor = /b\n",
+			'[core]\n\thooksPath = "/a\\n"\n',
+			'[core]\n\thooksPath = "/a" b\n',
+			"[core]\n\thooksPath = /a\u0001\n",
+		];
+		const kinds = (texts: string[]) =>
+			texts.map((text) => {
+				writeFileSync(join(admin, "config.worktree"), text);
+				const current = local.resolveLocalCheckout(a, reader);
+				return [text, current.kind === "checkout" && current];
+			});
+		expect(kinds(accepted)).toEqual(accepted.map((text) => [text, evidence]));
+		expect(kinds(refused)).toEqual(refused.map((text) => [text, false]));
 	});
 	it.each(
 		variants,
@@ -741,26 +989,29 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		const edit = (
 			id: string,
 			file = path,
-			{ post = false, add = false, fail = false, cwd = checkout.root } = {},
+			{ post = false, add = false, fail = false, cwd = checkout.root, now = START } = {},
 		) =>
-			handle({
-				cwd,
-				hook_event_name: post ? "PostToolUse" : "PreToolUse",
-				tool_use_id: id,
-				...(client === "claude-code"
-					? {
-							tool_name: add ? "Write" : "Edit",
-							tool_input: { file_path: file },
-							tool_response: { success: !fail },
-						}
-					: {
-							tool_name: "apply_patch",
-							tool_input: {
-								command: `*** Begin Patch\n*** ${add ? "Add" : "Update"} File: ${file}\n*** End Patch\n`,
-							},
-							tool_response: fail ? "Patch failed" : "Success. Updated the following files:",
-						}),
-			});
+			handle(
+				{
+					cwd,
+					hook_event_name: post ? "PostToolUse" : "PreToolUse",
+					tool_use_id: id,
+					...(client === "claude-code"
+						? {
+								tool_name: add ? "Write" : "Edit",
+								tool_input: { file_path: file },
+								tool_response: { success: !fail },
+							}
+						: {
+								tool_name: "apply_patch",
+								tool_input: {
+									command: `*** Begin Patch\n*** ${add ? "Add" : "Update"} File: ${file}\n*** End Patch\n`,
+								},
+								tool_response: fail ? "Patch failed" : "Success. Updated the following files:",
+							}),
+				},
+				now,
+			);
 		const claimAgain = () => {
 			const approval = handle({ ...tool, tool_use_id: "another-native-call", tool_input: args });
 			expect(approval).toBeUndefined();
@@ -947,6 +1198,30 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(edit("new-call", file, { post: true })?.hookSpecificOutput.additionalContext).toContain(
 			"Saved source changed",
 		);
+	});
+
+	it.each([
+		{ why: "one swap", swaps: 1, mode: 0o600, opens: 2, read: { left: 0 } },
+		{ why: "three swaps", swaps: 3, mode: 0o600, opens: 4, read: { left: 0 } },
+		{ why: "gives up after the last try", swaps: 9, mode: 0o600, opens: 4, read: null },
+		{ why: "refuses a readable-by-others swap", swaps: 1, mode: 0o644, opens: 1, read: null },
+	])("rereads a shared file replaced mid-read: $why", (row) => {
+		const file = join(home, "shared.json");
+		const replace = (left: number, mode: number) => {
+			writeFileSync(`${file}.next`, JSON.stringify({ left }), { mode });
+			renameSync(`${file}.next`, file);
+		};
+		replace(row.swaps, 0o600);
+		let left = row.swaps;
+		const original = fs.openSync;
+		const open = vi.spyOn(fs, "openSync").mockImplementation((...args) => {
+			if (left > 0) replace(--left, row.mode);
+			return original(...args);
+		});
+		const read = readRuntimeJSON(file);
+		const opens = open.mock.calls.length;
+		open.mockRestore();
+		expect({ read, opens }).toEqual({ read: row.read, opens: row.opens });
 	});
 
 	it("separates cue writes from live grants and reports a busy recorder without private details", () => {
@@ -1336,6 +1611,65 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		expect(localWorktreeClaimCurrent(claimed, delayed.now)).toBe(false);
 	});
 
+	it("keeps a turn through a compaction, and never reopens one that ended", () => {
+		const args = { ...query, local_context: attach().token };
+		const memory = { terms: ["parser"], repo: checkout.repoSlug };
+		const at = START + 10 * 60_000;
+		const send = (event: object) =>
+			handleLocalWorktreeHook({ ...turn, ...event }, options(at))?.hookSpecificOutput
+				.permissionDecision;
+		const recall = (session_id = turn.session_id) =>
+			send({ ...memoryTool, session_id, tool_use_id: "recall", tool_input: memory });
+		const compact = { hook_event_name: "SessionStart", source: "compact", prompt_id: undefined };
+		send(compact);
+		// Local analysis closes a session to memory, so ask for memory first.
+		expect(recall()).toBeUndefined();
+		expect(preTool(args, at)).toBeUndefined();
+		const session_id = "no-analysis";
+		prompt({ ...turn, session_id }, at);
+		for (const event of [{ hook_event_name: "Stop" }, compact]) {
+			send(event);
+			send({ ...event, session_id });
+		}
+		expect(preTool(args, at, { tool_use_id: "late" })?.hookSpecificOutput.permissionDecision).toBe(
+			"deny",
+		);
+		expect(recall(session_id)).toBe("deny");
+	});
+
+	it.each([
+		{ why: "idle", minute: 6 },
+		{ why: "idle and nearly over", minute: 26 },
+		{ why: "over", minute: 1 },
+	])("drops a turn that is $why before one that analysis still uses", ({ why, minute }) => {
+		const args = { ...query, local_context: attach().token };
+		const later = START + minute * 60_000;
+		const other = (n: number, now: number) => prompt({ ...turn, session_id: `other-${n}` }, now);
+		other(0, START);
+		if (why === "over") {
+			const ended = { ...turn, session_id: "other-0", hook_event_name: "Stop" };
+			handleLocalWorktreeHook(ended, options(later));
+		}
+		for (let n = 1; n <= 31; n++) expect(other(n, later)).toContain("challenge");
+		expect(preTool(args, later)).toBeUndefined();
+	});
+
+	it("never takes an older client's new turn for an idle one", () => {
+		attach();
+		const other = (n: number) => prompt({ ...turn, session_id: `other-${n}` });
+		other(0);
+		// An older client gives a turn 5 minutes.
+		const path = join(home, ".pharaoh", "local-worktree", "grants.json");
+		const table = JSON.parse(readFileSync(path, "utf8"));
+		table.grants[0].expiresAt = START + 5 * 60_000;
+		delete table.grants[0].issuedAt;
+		writeFileSync(path, JSON.stringify(table), { mode: 0o600 });
+		for (let n = 1; n <= 31; n++) other(n);
+		const kept: { expiresAt: number }[] = JSON.parse(readFileSync(path, "utf8")).grants;
+		expect(kept).toHaveLength(32);
+		expect(kept.at(-1)?.expiresAt).toBe(START + 5 * 60_000);
+	});
+
 	it("binds exact one-hop invocation rows into the native worktree claim", () => {
 		const { token } = attach();
 		const args = { ...query, local_context: token, format: "rows", depth: 1, calls_only: true };
@@ -1414,6 +1748,34 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		}
 	});
 
+	it.each([
+		{ from: 2_250, to: 0, open: false },
+		{ from: 0, to: 2_250, open: false },
+		{ from: 1_000, to: 1_000, open: false },
+		{ from: 300, to: 300, open: true },
+	])("ends the turn when a move's lookups are slow ($from ms, $to ms)", ({ from, to, open }) => {
+		const { token } = attach();
+		let clock = 0;
+		const timer = vi.spyOn(performance, "now").mockImplementation(() => clock);
+		const inner = `${checkout.root}/inner`;
+		const move = { hook_event_name: "CwdChanged", old_cwd: checkout.root, new_cwd: inner };
+		handleLocalWorktreeHook(
+			{ ...turn, ...move, cwd: inner },
+			{
+				...options(),
+				resolveCheckout: (cwd: string, _reader?: string, until = Infinity) => {
+					clock = Math.min(until, clock + (cwd === inner ? to : from));
+					return clock < until ? evidence : { kind: "unverified" };
+				},
+			},
+		);
+		timer.mockRestore();
+		// The client stops the hook after 3 seconds, and the reset must come before that.
+		expect(clock).toBeLessThan(2_000);
+		const denied = preTool({ ...query, local_context: token });
+		expect(denied?.hookSpecificOutput.permissionDecision).toBe(open ? undefined : "deny");
+	});
+
 	it("keeps conversation provenance after disconnection and refuses stale local proof", () => {
 		const { token, memoryBinding } = attach();
 		const args = { ...query, local_context: token };
@@ -1441,6 +1803,33 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		});
 		expect(ready?.memoryBinding).toEqual(prior.memoryBinding);
 		expect(ready?.token).not.toEqual(prior.token);
+	});
+
+	it.each([
+		[5_000, true],
+		[5_001, false],
+	])("keeps approvals when the clock steps back %i ms: %s", (back, kept) => {
+		const now = START - back;
+		const args = { ...query, local_context: attach().token };
+		expect(preTool(args, now) === undefined).toBe(kept);
+		const input = { repo: checkout.repoSlug, terms: ["x"] };
+		const signedIn = {
+			...options(),
+			memoryRuntime: nativeMemoryRuntimeBinding("claude-code", launch),
+		};
+		const connection = observeRuntimeGeneration("claude-code", undefined, checkout, signedIn);
+		const identity = { ...turn, session_id: "memory-session" };
+		handleLocalWorktreeHook({ ...identity, hook_event_name: "UserPromptSubmit" }, signedIn);
+		const mcp_server = { name: "pharaoh", source: "user" };
+		const request = { ...identity, ...memoryTool, mcp_server, tool_input: input };
+		expect(handleLocalWorktreeHook(request, signedIn)).toBeUndefined();
+		const call = consumeNativeMemoryCall(connection, "pharaoh_memory_recall", input, { now });
+		expect(Boolean(call)).toBe(kept);
+		const { after, path, fingerprints, deliver, edit } = recheckFixture("claude-code");
+		expect(deliver()).toBe("recorded");
+		edit("save");
+		fingerprints.set(path, after);
+		expect(Boolean(edit("save", path, { post: true, now }))).toBe(kept);
 	});
 
 	it("refuses approval after expiry or a worktree identity change", () => {
@@ -1499,7 +1888,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 	const marked = (session: string) =>
 		sessionLocalSensitivity(conversationMemoryBinding("claude-code", session), { home });
 
-	const publishes = ["global", "local", "subscribe", "already finished"];
+	const publishes = ["global", "local", "subscribe", "already finished", "indexed", "Memory off"];
 	const skipped = [
 		"declined",
 		"no hint",
@@ -1531,7 +1920,12 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		const publish = () => activate(home, { codex: current }, local);
 		const decline = () => writeHookPreferences({ codex: { memory: false } }, home);
 		const hint = [{ repo: checkout.repoSlug, revision: null }];
-		const signIn = { ...fixtureCredentials(), project_memory: mode === "no hint" ? [] : hint };
+		const off = mode === "Memory off";
+		const project_memory = off || mode === "no hint" ? [] : hint;
+		const signIn =
+			mode === "indexed"
+				? indexedSignIn(home, fixtureCredentials(), checkout.repoSlug, null)
+				: { ...fixtureCredentials(), project_memory, project_memory_off: off };
 		writeFileSync(join(home, ".pharaoh/credentials.json"), JSON.stringify(signIn));
 		const input = { ...turn, cwd: home, hook_event_name: "UserPromptSubmit", turn_id: "one" };
 		const evidence = { kind: "checkout" as const, checkout: { ...checkout, root: home } };
@@ -1546,6 +1940,7 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		const root = mode === "other checkout" ? checkout.root : home;
 		const release = mode === "old release" ? "0.3.117" : version;
 		const key = [root, checkout.repoSlug, release, signIn.access_token, signIn.project_memory];
+		if ("project_memory_index" in signIn) key.push(signIn.project_memory_index.generation);
 		const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
 		const prefix = join(memoryClientRoot(home), `repair-${digest}`);
 		const signal = `${prefix}.json`;

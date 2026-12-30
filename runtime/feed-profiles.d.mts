@@ -10,6 +10,7 @@ export interface FeedProfile {
 }
 export const TESTED_FEED_PROFILES: readonly FeedProfile[];
 export const DENIED_FEED_VERSIONS: readonly string[];
+export const LATER_PATCHES_FROM: string;
 export function isLaterPatch(
 	version: string,
 	qualified: readonly string[],

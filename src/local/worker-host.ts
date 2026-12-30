@@ -20,6 +20,10 @@ import type { LocalSnapshot } from "./snapshot.js";
 
 const ANALYZER = "@pharaoh-so/local-analyzer";
 const WORKER_DEADLINE_MS = 30_000;
+/** The published worker refuses more: every file's bytes plus the omitted paths. */
+const MAX_INPUT_BYTES = 32 * 1_024 * 1_024;
+/** The same limit in an analyzer with `largeRepoCallersV1`. */
+const MAX_LARGE_INPUT_BYTES = 64 * 1_024 * 1_024;
 const MAX_ROWS = 2_048;
 const MAX_TEXT = 1_024;
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[a-z\d.-]+)?$/i;
@@ -50,6 +54,10 @@ export interface LocalAnalyzer {
 	readonly designAnalysisV1?: true;
 	/** Exact invocation evidence from the one-hop worker protocol. */
 	readonly oneHopCallersV1?: true;
+	/** One-hop answers list their proven callers even when others may be missing. */
+	readonly partialCallersV1?: true;
+	/** Caller questions take up to 8,192 files, list calls inside callbacks and shorten long results. */
+	readonly largeRepoCallersV1?: true;
 }
 
 /** Transient confined bytes and the digest computed from those same bytes. */
@@ -103,7 +111,15 @@ export interface LocalAnalysisResult {
 	targets: Location[];
 	/** Known callers and their shortest positive distances. */
 	callers: CallerLocation[];
+	/** Functions with a callback that calls the target. Nothing proves the callback runs. */
+	callbacks?: CallerLocation[];
+	/** How many rows, and lines within them, didn't fit in the result. */
+	cut?: { targets?: number; callers?: number; callbacks?: number; callLines?: number };
+	/** Files there was no time to read. */
+	unread?: number;
 }
+
+const CUT_KEYS = ["targets", "callers", "callbacks", "callLines"];
 
 function regular(path: string): boolean {
 	const metadata = lstatSync(path, { throwIfNoEntry: false });
@@ -163,9 +179,28 @@ function location(value: unknown): value is Location & Record<string, unknown> {
 	});
 }
 
+function validCallers(rows: unknown, depth: number): rows is CallerLocation[] {
+	return (
+		Array.isArray(rows) &&
+		rows.length <= MAX_ROWS &&
+		rows.every(
+			(row: unknown) =>
+				location(row) &&
+				typeof row.depth === "number" &&
+				Number.isInteger(row.depth) &&
+				row.depth >= 1 &&
+				row.depth <= depth,
+		)
+	);
+}
+
+function validCount(value: unknown): boolean {
+	return Number.isSafeInteger(value) && Number(value) > 0;
+}
+
 function validResult(value: unknown): value is LocalAnalysisResult {
 	if (!object(value)) return false;
-	const { status, coverage, depth, targets, callers } = value;
+	const { status, coverage, depth, targets, callers, callbacks, cut, unread } = value;
 	return (
 		typeof status === "string" &&
 		["answered", "empty", "missing", "ambiguous", "incomplete"].includes(status) &&
@@ -177,16 +212,18 @@ function validResult(value: unknown): value is LocalAnalysisResult {
 		Array.isArray(targets) &&
 		targets.length <= MAX_ROWS &&
 		targets.every(location) &&
-		Array.isArray(callers) &&
-		callers.length <= MAX_ROWS &&
-		callers.every(
-			(row: unknown) =>
-				location(row) &&
-				typeof row.depth === "number" &&
-				Number.isInteger(row.depth) &&
-				row.depth >= 1 &&
-				row.depth <= depth,
-		)
+		validCallers(callers, depth) &&
+		(callbacks === undefined || validCallers(callbacks, depth)) &&
+		(cut === undefined ||
+			(object(cut) &&
+				Object.entries(cut).every(
+					([key, count]) => CUT_KEYS.includes(key) && validCount(count),
+				))) &&
+		(unread === undefined || validCount(unread)) &&
+		// An answer with anything but targets cut, or with files unread, can't claim to be complete.
+		(coverage === "incomplete" ||
+			(unread === undefined &&
+				(!object(cut) || Object.keys(cut).every((key) => key === "targets"))))
 	);
 }
 
@@ -201,25 +238,42 @@ function validOneHopResult(
 	snapshot: LocalSnapshot,
 	repoName: string,
 	entity: string,
+	partialRows: boolean,
 ): value is LocalAnalysisResult {
 	if (!validResult(value) || value.depth !== 1) return false;
-	if (value.status !== "answered" && value.status !== "empty") return value.callers.length === 0;
+	const { status, coverage, callers, callbacks = [] } = value;
+	// Complete coverage is a claim about every file, so an incomplete capture can't carry it.
+	const settled = status === "answered" || status === "empty" || status === "missing";
+	if (settled !== (coverage === "complete") || (settled && snapshot.incomplete)) return false;
+	// Nothing proves a callback runs, so a list with one is never complete.
+	if (status !== "incomplete" && callbacks.length > 0) return false;
+	if (status === "missing" || status === "ambiguous") return callers.length === 0;
+	if (status === "incomplete" && callers.length + callbacks.length === 0) return true;
+	if (status === "incomplete" && !partialRows) return false;
 	const target = value.targets[0];
 	if (
-		value.coverage !== "complete" ||
-		snapshot.incomplete ||
 		value.targets.length !== 1 ||
 		!target ||
 		!snapshot.sources.has(target.file) ||
 		target.uid !== `${repoName}:${target.file}:${target.name}` ||
 		(target.uid !== entity && target.uid !== `${repoName}:${entity}`) ||
-		(value.status === "empty") !== (value.callers.length === 0)
+		(status !== "incomplete" && (status === "empty") !== (callers.length === 0))
 	) {
 		return false;
 	}
 	const lineCounts = new Map<string, number>();
+	return [callers, callbacks].every((rows) => capturedRows(rows, snapshot, repoName, lineCounts));
+}
+
+/** Whether each row names one function in the capture, with call lines that exist there. */
+function capturedRows(
+	rows: readonly CallerLocation[],
+	snapshot: LocalSnapshot,
+	repoName: string,
+	lineCounts: Map<string, number>,
+): boolean {
 	const identities = new Set<string>();
-	for (const { uid, file, name, line, callLines } of value.callers) {
+	for (const { uid, file, name, line, callLines } of rows) {
 		const bytes = snapshot.sources.get(file);
 		if (!bytes || uid !== `${repoName}:${file}:${name}` || identities.has(uid)) return false;
 		identities.add(uid);
@@ -430,6 +484,12 @@ function findInstalledAnalyzer(
 					...(installed.pharaohCapabilities?.oneHopCallersV1 === true
 						? { oneHopCallersV1: true as const }
 						: {}),
+					...(installed.pharaohCapabilities?.partialCallersV1 === true
+						? { partialCallersV1: true as const }
+						: {}),
+					...(installed.pharaohCapabilities?.largeRepoCallersV1 === true
+						? { largeRepoCallersV1: true as const }
+						: {}),
 				};
 		}
 	} catch {
@@ -484,15 +544,42 @@ export async function runLocalAnalyzer(
 ): Promise<LocalAnalysisResult> {
 	if (query.oneHop && analyzer.oneHopCallersV1 !== true)
 		throw new Error("The installed analyzer does not support one-hop caller rows.");
+	// The reader refuses every file past its budget, and their paths then have no room left.
+	const maxBytes = analyzer.largeRepoCallersV1 ? MAX_LARGE_INPUT_BYTES : MAX_INPUT_BYTES;
+	if (query.oneHop && inputBytes(snapshot) > maxBytes)
+		return { status: "incomplete", coverage: "incomplete", depth: 1, targets: [], callers: [] };
 	return runBoundedWorker(
 		analyzer,
-		{ input: savedInput(snapshot, repoName), query },
+		{
+			input: {
+				...savedInput(snapshot, repoName),
+				// Sent only where it is understood. It also says this proxy labels partial rows.
+				...(query.oneHop &&
+					analyzer.partialCallersV1 && {
+						configReadRefused: snapshot.configReadRefused ?? false,
+					}),
+			},
+			query,
+		},
 		query.oneHop
 			? (value): value is LocalAnalysisResult =>
-					validOneHopResult(value, snapshot, repoName, query.entity)
+					validOneHopResult(
+						value,
+						snapshot,
+						repoName,
+						query.entity,
+						analyzer.partialCallersV1 === true,
+					)
 			: validResult,
 		signal,
 	);
+}
+
+function inputBytes({ sources, configFiles, omittedSources = [] }: LocalSnapshot): number {
+	let bytes = 0;
+	for (const part of [...sources.values(), ...configFiles.values(), ...omittedSources])
+		bytes += Buffer.byteLength(part);
+	return bytes;
 }
 
 function savedInput(snapshot: LocalSnapshot, repoName: string) {

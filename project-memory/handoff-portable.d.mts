@@ -18,6 +18,10 @@ type DestinationIdentity = Pick<GitIdentity, "repo" | "githubRepoId"> & {
 	branch: string | null;
 	head: string | null;
 };
+export const REQUEST_LIMIT: number;
+export const REQUEST_CAUTION: string;
+export function portableRequest<T>(task: T): T | string;
+export function safePath(value: unknown): value is string;
 export function newPortableSalt(): string;
 export function savedWorkState(baseline: unknown): PortableEdits;
 export function encodePortableBrief(brief: unknown): Buffer;

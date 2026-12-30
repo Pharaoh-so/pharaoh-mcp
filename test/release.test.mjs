@@ -1228,6 +1228,146 @@ test("reads authenticated Fulcio identity extensions from a real npm provenance 
 	assert.equal(result.claims[14], "refs/tags/v1.26.0");
 });
 
+test("only cold, unsharded quality runs start both long handoff files first", async () => {
+	const { BaseSequencer } = await import("vitest/node");
+	async function loadConfig(overrides) {
+		const original = process.env;
+		try {
+			process.env = {
+				...original,
+				GITHUB_ACTIONS: "true",
+				GITHUB_REPOSITORY: REPOSITORY,
+				GITHUB_JOB: "quality",
+				GITHUB_EVENT_NAME: "pull_request",
+				GITHUB_REF: "refs/pull/1/merge",
+				...overrides,
+			};
+			const config = await import(`../vitest.config.ts?${new URLSearchParams(overrides)}`);
+			return config.default.test;
+		} finally {
+			process.env = original;
+		}
+	}
+
+	const { projects, sequence } = await loadConfig({});
+	const Sequencer = sequence?.sequencer;
+	assert.ok(Sequencer?.prototype instanceof BaseSequencer);
+	const main = { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" };
+	assert.ok((await loadConfig(main)).sequence?.sequencer?.prototype instanceof BaseSequencer);
+	for (const overrides of [
+		{ GITHUB_ACTIONS: "false" },
+		{ GITHUB_REPOSITORY: "fork/pharaoh-mcp" },
+		{ GITHUB_JOB: "design-smoke" },
+		{ ...main, GITHUB_EVENT_NAME: "workflow_dispatch" },
+		{ ...main, GITHUB_REF: "refs/heads/topic" },
+	]) {
+		assert.equal((await loadConfig(overrides)).sequence?.sequencer, undefined);
+	}
+
+	const root = join(tmpdir(), "proxy");
+	const [unit, latency] = projects.map(({ test }) => ({
+		name: test.name,
+		config: { isolate: true, ...test },
+	}));
+	const sizes = new Map();
+	const results = new Map();
+	function spec(path, size, project = unit) {
+		sizes.set(`${project.name}:${path}`, { size });
+		return { project, moduleId: join(root, path) };
+	}
+	const automatic = spec("tests/handoff-automatic.test.ts", 10);
+	const move = spec("tests/handoff-machine-move.test.ts", 20);
+	const nested = spec("tests/nested/tests/handoff-automatic.test.ts", 30);
+	const large = spec("tests/ordinary.test.ts", 40);
+	const native = spec("tests/native-feed-hook.test.ts", 50, latency);
+	const other = spec("tests/other.test.ts", 5, {
+		name: "other",
+		config: { ...unit.config, name: "other" },
+	});
+	const files = [native, move, large, automatic, nested];
+	const ctx = {
+		config: { root },
+		cache: {
+			getFileStats: (key) => sizes.get(key),
+			getFileTestResults: (key) => results.get(key),
+		},
+	};
+	const base = new BaseSequencer(ctx);
+	const quality = new Sequencer(ctx);
+	async function check(selection, expected) {
+		const order = expected ?? (await base.sort(selection));
+		const actual = await quality.sort(selection);
+		assert.equal(actual.length, order.length);
+		for (const [index, file] of order.entries()) assert.equal(actual[index], file);
+	}
+
+	await check(files, [automatic, move, large, nested, native]);
+	await check([...files, other], [other, automatic, move, large, nested, native]);
+	await check([large, move, automatic], [automatic, move, large]);
+	await check([]);
+	await check([large, nested, move]);
+	await check([large, automatic]);
+	await check([...files, { ...automatic }]);
+	await check([...files, move]);
+	await check([large, automatic, { ...move, project: { ...unit } }]);
+
+	const medium = spec("tests/medium.test.ts", 25);
+	const small = spec("tests/small.test.ts", 15);
+	const auth = spec("tests/auth-flow-e2e.integration.test.ts", 12);
+	const workers = spec("tests/handoff-workers.test.ts", 8);
+	const cold = [...files, other, medium, small, auth, workers];
+	await check(cold, [other, automatic, move, large, nested, auth, medium, small, workers, native]);
+	await check(
+		[...files, medium, auth, workers],
+		[automatic, move, large, nested, auth, medium, workers, native],
+	);
+	for (const ahead of [[], [large], [large, nested]]) {
+		await check(
+			[workers, auth, ...ahead, move, automatic],
+			[automatic, move, ...ahead, auth, workers],
+		);
+	}
+
+	async function checkPairOnly(tail, foreign) {
+		const selection = [...files, medium, ...tail];
+		const expected = [automatic, move, large, nested, medium, ...tail, native];
+		if (foreign) {
+			selection.push(foreign);
+			const order = await base.sort(selection);
+			expected.splice(order.indexOf(foreign), 0, foreign);
+		}
+		await check(selection, expected);
+	}
+	const nestedAuth = spec("tests/nested/tests/auth-flow-e2e.integration.test.ts", 12);
+	const nestedWorkers = spec("tests/nested/tests/handoff-workers.test.ts", 8);
+	const secondUnit = { ...unit };
+	const otherAuth = { ...auth, project: secondUnit };
+	const otherWorkers = { ...workers, project: secondUnit };
+	await checkPairOnly([auth]);
+	await checkPairOnly([workers]);
+	await checkPairOnly([nestedAuth, workers]);
+	await checkPairOnly([auth, nestedWorkers]);
+	await checkPairOnly([auth, { ...auth }, workers]);
+	await checkPairOnly([auth, workers, { ...workers }]);
+	await checkPairOnly([workers], otherAuth);
+	await checkPairOnly([auth], otherWorkers);
+	await checkPairOnly([auth, workers], otherAuth);
+	await checkPairOnly([auth, workers], otherWorkers);
+
+	ctx.config.shard = { index: 1, count: 1 };
+	await check(files);
+	await check(cold);
+	delete ctx.config.shard;
+	results.set("unit:tests/nested/tests/handoff-automatic.test.ts", { failed: true, duration: 1 });
+	await check(files);
+	await check(cold);
+	results.clear();
+	results.set("native-feed-latency:tests/native-feed-hook.test.ts", { failed: false, duration: 1 });
+	await check(files);
+	await check(cold);
+	await check([...cold, otherWorkers]);
+});
+
 test("publish permissions are separated from package builds and write access", () => {
 	const workflow = readFileSync(
 		new URL("../.github/workflows/publish-mcp-proxy.yml", import.meta.url),

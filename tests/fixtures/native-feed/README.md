@@ -13,3 +13,43 @@ Identifiers, paths, tool inputs and responses here are synthetic. There are no c
 Codex's shell hook payload names the tool `Bash`, although the underlying API tool is `exec_command`. Its exact release's schema and hook tests are at commit `6ff1e1ca3b30fc8b914720681fcf5fe62e95f856`. Patch handling was not exercised by the interactive read-only transport check and needs a separate release fixture before being advertised as verified.
 
 The sibling-save pilot has a narrower producer contract. On 2026-12-03 a fresh macOS Claude Code 2.1.328 probe recorded the field names and types from three successful local PostToolUse callbacks. Write returned `type=create` or `type=update`, `filePath`, `content`, `originalFile`, `structuredPatch` and `userModified`. Edit returned `filePath`, `oldString`, `newString`, `replaceAll`, `originalFile`, `structuredPatch` and `userModified`. All three included an invocation ID and matched the absolute requested file path. The synthetic hook tests reproduce these shapes. Codex 0.166.0's patch callback can represent a remote executor and does not identify the executor. That profile cannot originate a verified sibling-save notice.
+
+The daily release check qualified Claude Code 2.1.339 with the release harness.
+
+The daily release check qualified Claude Code 2.1.340 with the release harness.
+
+The daily release check qualified Claude Code 2.1.341 with the release harness.
+
+The daily release check qualified Claude Code 2.1.345 with the release harness.
+
+The daily release check qualified Claude Code 2.1.346 with the release harness.
+
+The daily release check qualified Codex 0.175.0 with the release harness.
+
+The daily release check qualified Codex 0.176.0 with the release harness.
+
+The daily release check qualified Codex 0.176.1 with the release harness.
+
+The daily release check qualified Codex 0.177.0 with the release harness.
+
+The daily release check qualified Codex 0.177.1 with the release harness.
+
+The daily release check qualified Claude Code 2.1.347 with the release harness.
+
+The daily release check qualified Claude Code 2.1.348 with the release harness.
+
+The daily release check qualified Claude Code 2.1.349 with the release harness.
+
+The daily release check qualified Claude Code 2.1.350 with the release harness.
+
+The daily release check qualified Claude Code 2.1.351 with the release harness.
+
+The daily release check qualified Codex 0.177.3 with the release harness.
+
+The daily release check qualified Codex 0.177.4 with the release harness.
+
+The daily release check qualified Codex 0.178.0 with the release harness.
+
+The daily release check qualified Codex 0.179.0 with the release harness.
+
+The daily release check qualified Codex 0.180.0 with the release harness.
