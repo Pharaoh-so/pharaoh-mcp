@@ -25,6 +25,7 @@ import {
 	createHandoffMoveAccess,
 	runHandoffMoveCommand,
 } from "../runtime/handoff-move-command.mjs";
+import { NO_BRANCH, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
 import { supervisorInstallation } from "../runtime/handoff-workers.mjs";
 import * as scope from "../runtime/runtime-scope.mjs";
 import * as host from "../src/local-host.js";
@@ -139,6 +140,26 @@ it("never bumps or publishes changed membership after an older manifest conflict
 	expect(sent).toEqual([original]);
 	expect(handoffManifest(scope, { home })).toMatchObject({ sequence: 2, taskIds: [] });
 	expect(handoffRetirementPending(scope, { home })).toBe(true);
+});
+
+it("names a missing branch, but never in place of a refused sign-in", async () => {
+	const { transport } = mirrorFixture();
+	let branch: string | null = null;
+	const readHandoffCheckout = () => ({ ...transport.analysis.readHandoffCheckout(), branch });
+	const deps = { ...transport, analysis: { ...transport.analysis, readHandoffCheckout } };
+	const list = (options = {}) =>
+		runHandoffTasks(
+			{ action: "list" },
+			{ access: createHandoffCatalogAccess({ ...deps, ...options }) },
+		);
+	expect(await list()).toEqual({ status: "unavailable", message: NO_BRANCH });
+	for (const status of [401, 404]) {
+		const fetcher = async () => Response.json({ error: "no" }, { status });
+		expect((await list({ fetcher })).message).toMatch(/sign-in/);
+	}
+	await expect(createHandoffMoveAccess(deps)()).rejects.toMatchObject({ code: "no-branch" });
+	branch = "main";
+	expect(await list()).toMatchObject({ status: "ok" });
 });
 
 function preflightFixture() {

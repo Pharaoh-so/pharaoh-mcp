@@ -13,7 +13,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { saveHandoff } from "../project-memory/handoff-store.mjs";
-import { type HandoffTaskRequest, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
+import { type HandoffTaskRequest, NO_BRANCH, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
 import type { Backend } from "../src/backend.js";
 import type { Credentials } from "../src/credentials.js";
 import type { PickerQuery } from "../src/handoff-controller.js";
@@ -251,6 +251,18 @@ it("rejects stale or mismatched selections before showing any command", async ()
 		expect(result.isError).toBe(true);
 		expect(JSON.stringify(result)).not.toMatch(/manager |Fictional run|private/);
 	}
+});
+
+it("names a missing branch and passes on no other refusal text", async () => {
+	const { run, call } = await harness();
+	const refused = async (message: string) => {
+		run.mockResolvedValueOnce({ status: "unavailable", message });
+		const result = await call();
+		expect(result.isError).toBe(true);
+		return result.structuredContent?.message;
+	};
+	expect(await refused(NO_BRANCH)).toBe(NO_BRANCH);
+	expect(await refused("private detail")).toMatch(/checkout and sign-in/);
 });
 
 it("keeps direct access closed on a one-shot or unverified client, mixed roots or a global unbound directory", async () => {

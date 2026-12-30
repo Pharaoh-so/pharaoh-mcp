@@ -117,6 +117,10 @@ function visibleTasks(result) {
 	};
 }
 
+/** Saved work is filed by checkout and branch, so a checkout without a branch has nowhere to keep it. */
+export const NO_BRANCH =
+	"Handoff saves work by branch, and this checkout isn't on one. Make a branch with git switch -c NAME, then try again.";
+
 const unavailable = () => ({
 	status: "unavailable",
 	message: "Check your Pharaoh sign-in and the current checkout, then try again.",
@@ -188,6 +192,7 @@ export async function runHandoffTasks(
 		if (managerRead) throw error;
 		if (error?.code === "choose-client")
 			return { status: "unavailable", message: "Choose --client codex or --client claude-code." };
+		if (error?.code === "no-branch") return { status: "unavailable", message: NO_BRANCH };
 		return unavailable();
 	}
 }

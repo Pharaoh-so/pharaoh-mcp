@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Handoff now tells you when a checkout isn't on a branch, and how to make one. Before, it told you to check your sign-in, even when that was fine.
+
 ## [0.3.145] - 2026-12-29 (prepared)
 
 ### Added

@@ -18,6 +18,7 @@ import {
 	withHandoffMoveOwnership,
 } from "../project-memory/handoff-store.mjs";
 import { selectMoveFile } from "./handoff-move-file.mjs";
+import { NO_BRANCH } from "./handoff-tasks.mjs";
 
 const fields = {
 	objective: "Objective",
@@ -48,6 +49,7 @@ const messages = {
 	"in-flight": "Finish the running work before moving the project.",
 	stale: "The project changed after review. Start the move again.",
 	"choose-client": "Choose the client for this move with --client codex or --client claude-code.",
+	"no-branch": NO_BRANCH,
 	"terminal-required": "Open a terminal to review the Handoff.",
 	"invalid-brief": "The brief failed its content or format checks.",
 	"file-unavailable":
@@ -140,7 +142,7 @@ function authorizedSteps(access) {
 		try {
 			session = await access();
 		} catch (error) {
-			fail(error?.code === "choose-client" ? "choose-client" : "unavailable");
+			fail(["choose-client", "no-branch"].includes(error?.code) ? error.code : "unavailable");
 		}
 		requireCurrent(session?.current());
 		const guarded = session.withConsent(() => {
