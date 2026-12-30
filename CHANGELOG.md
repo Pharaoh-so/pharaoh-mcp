@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Handoff now tells you when a checkout isn't on a branch, and how to make one. Before, it told you to check your sign-in, even when that was fine.
 - After an update, Pharaoh's hooks now finish updating in your first session, even on a slow connection or when your checkout doesn't have the latest commits yet. Before, design help, memory and answers from your saved files could stay off for several sessions.
+- On Codex 0.177.3 to 0.180.0, helper agents connect to Pharaoh and share notes again. Before, Pharaoh stayed quiet on any Codex newer than 0.177.1.
 
 ## [0.3.145] - 2026-12-29 (prepared)
 
