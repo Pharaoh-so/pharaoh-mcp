@@ -186,10 +186,31 @@ function currentEpoch(directory, session) {
 	return value?.session === session && TOKEN.test(value.epoch ?? "") ? value : undefined;
 }
 
-function resetEpoch(directory, session, turn) {
+/** `turn` and `epoch` are for approvals. `message` and `ended` only follow the chat's running turn. */
+function resetEpoch(directory, session, turn, ended, message) {
 	const epoch = randomToken();
-	writeRuntimeJSON(directory, epochFile(session), { session, turn, epoch }, 512);
+	const record = { session, turn, epoch, message: message ?? turn ?? epoch, ended };
+	writeRuntimeJSON(directory, epochFile(session), record, 512);
 	return epoch;
+}
+
+/**
+ * Where the hook records one Claude Code chat's messages. Two chats can share a file; each reads
+ * only its own record, so the one written over has none until its next message. A record from a hook
+ * older than `ended` leaves it out.
+ */
+export function chatMessages(chat, home = homedir()) {
+	const id = nativeIdentifier(chat);
+	if (!id) return;
+	const session = hash(JSON.stringify(["claude-code", id]));
+	const directory = privateDirectory(home, true);
+	const latest = () => {
+		const record = currentEpoch(directory, session);
+		return (
+			record && { message: record.message ?? record.turn ?? record.epoch, ended: record.ended }
+		);
+	};
+	return { directory, file: epochFile(session), latest };
 }
 
 /** An ended turn's draft would hold one of the few places until its 30 minutes are up. */
@@ -1109,14 +1130,19 @@ export function handleLocalWorktreeHook(input, options) {
 				}
 			};
 			const current = currentEpoch(directory, session);
-			if (
-				current &&
-				(!turn || current.turn === turn || event === "SessionStart" || event === "CwdChanged") &&
-				!continues()
-			) {
-				resetEpoch(directory, session, turn);
+			const resets =
+				!turn || current?.turn === turn || event === "SessionStart" || event === "CwdChanged";
+			if (current && resets && !continues()) {
+				// A compaction or a new folder resets the turn without ending it.
+				const goesOn = event === "CwdChanged" || input.source === "compact";
+				if (goesOn) resetEpoch(directory, session, turn, current.ended, current.message);
+				else resetEpoch(directory, session, turn, true);
 				options.onReset?.(nativeSession, current.epoch);
 				dropDraft(home, client, input.session_id, current.epoch);
+			} else if (current && !resets && !current.turn && current.message === turn) {
+				// A compaction without the turn's id left a record that no approval can use. The turn's
+				// end still ends its message, and the record stays without a turn.
+				resetEpoch(directory, session, undefined, true, turn);
 			}
 		}
 		// SessionStart and ordinary UserPromptSubmit stay silent when local scope is unavailable
@@ -1131,7 +1157,7 @@ export function handleLocalWorktreeHook(input, options) {
 		if (event === "UserPromptSubmit") {
 			if (!session || !directory) return context(event, "");
 			const prior = currentEpoch(directory, session);
-			const epoch = resetEpoch(directory, session, turn);
+			const epoch = resetEpoch(directory, session, turn, false);
 			if (prior) {
 				options.onReset?.(nativeSession, prior.epoch);
 				dropDraft(home, client, input.session_id, prior.epoch);

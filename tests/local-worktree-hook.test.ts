@@ -1652,6 +1652,13 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 			"deny",
 		);
 		expect(recall(session_id)).toBe("deny");
+		// With no approval for saved files left, a compaction without the turn's id ends the memory one.
+		prompt({ ...turn, session_id }, at - 40 * 60_000);
+		expect(recall(session_id)).toBeUndefined();
+		send({ ...compact, session_id });
+		expect(recall(session_id)).toBe("deny");
+		send({ hook_event_name: "Stop", session_id });
+		expect(recall(session_id)).toBe("deny");
 	});
 
 	it.each([

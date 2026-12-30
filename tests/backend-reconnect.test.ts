@@ -211,15 +211,8 @@ describe("SseProxyBackend reconnect loop", () => {
 	// delays stop repeating at 32s, the loop ends while the outage lasts, or a
 	// successful reconnect doesn't start the schedule over.
 	it("waits 2, 4, 8, 16, then 32s between attempts until the network is back", async () => {
-		const { backend, client, connect, drop } = await droppedBackend([
-			false,
-			false,
-			false,
-			false,
-			false,
-			false,
-			true,
-		]);
+		const failures = Array(6).fill(false);
+		const { backend, client, connect, drop } = await droppedBackend([...failures, true]);
 		let ended = false;
 		void backend.waitForExit().then(() => {
 			ended = true;
@@ -422,6 +415,23 @@ describe("a call made just after a deploy", () => {
 		expect(await slow).toEqual(answer("slow"));
 		expect(server.ran.sort()).toEqual(["a", "b", "slow"]);
 		await expect.poll(() => server.streams.map((s) => s.closed)).toEqual([true, false]);
+	});
+
+	it("marks a tool list as old after a reconnect, a hosted list change or a stop", async () => {
+		await using server = await deployedBackend();
+		const { backend, streams } = server;
+		const first = backend.listSource();
+		await server.call("a");
+		expect(backend.listSource()).toBe(first);
+		const changed = '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}';
+		streams[0].write(`event: message\ndata: ${changed}\n\n`);
+		await expect.poll(() => backend.listSource() !== first).toBe(true);
+		const second = backend.listSource();
+		server.swap();
+		await server.call("b");
+		expect([undefined, first, second]).not.toContain(backend.listSource());
+		await backend.stop();
+		expect(backend.listSource()).toBeUndefined();
 	});
 
 	it("is not sent again when a check now refuses it, or when the second send gets a 410 too", async () => {

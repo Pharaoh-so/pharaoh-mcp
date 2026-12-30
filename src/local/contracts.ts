@@ -31,6 +31,8 @@ export interface LocalHost {
 	readonly entry: string;
 	/** Claude's desktop app started this chat, so its own copy of Pharaoh answers shared tools. */
 	readonly desktopApp?: boolean;
+	/** The native id of the Claude Code chat that started this process. */
+	readonly chat?: string;
 	/** The coding clients whose registration runs exactly `entry`. */
 	managedClients(): ReadonlyArray<"claude-code" | "codex">;
 }
@@ -43,6 +45,12 @@ export interface LocalBlastRuntime {
 	canDeferHostedStartup?(): boolean;
 	/** Observe an actual stdio connection and its workspace upper bound. */
 	connect?(client: string | undefined): void;
+	/** This chat's native id, when Claude's desktop app runs its own copy of Pharaoh beside it. */
+	besideAppCopy?(): string | undefined;
+	/** The sign-in saved on this machine now. */
+	signIn?(): Credentials | null;
+	/** Repeat a first look at the start folder that couldn't finish; a finished one stays as it is. */
+	lookAgain?(): void;
 	/** Whether this connection's local scope follows the client's MCP roots (it started in a checkout). */
 	followsRoots?(): boolean;
 	/**

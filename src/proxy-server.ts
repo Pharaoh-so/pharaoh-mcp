@@ -87,6 +87,7 @@ import {
 	firstMemoryIndexHint,
 	readCredentials,
 } from "./credentials.js";
+import { followChat, keepHostedList } from "./desktop-chat.js";
 import { createGateway, type DeviceFlowGateway } from "./gateway.js";
 import { HandoffConnection, type HandoffHost, reservedHandoff } from "./handoff-tools.js";
 import { claudePluginState, instructionStates } from "./install-skills.js";
@@ -621,6 +622,7 @@ function deferHostedBackend(backend: Backend): Backend {
 		name: "sse",
 		matchesCredentials: (credentials) =>
 			!stopped && backend.matchesCredentials?.(credentials) === true,
+		listSource: () => (stopped ? undefined : backend.listSource?.()),
 		async listTools(options) {
 			try {
 				await ensureStarted();
@@ -828,11 +830,16 @@ export class ProxyServer {
 	private readonly memoryNotice: string[];
 	private memoryMigrationNoticed = false;
 	private capabilityUpdate: Promise<void> = Promise.resolve();
+	private readonly hostedList = keepHostedList(() => {
+		if (!this.localBlast?.besideAppCopy?.()) return;
+		const [connection, signIn] = [this.backend.listSource?.(), this.localBlast.signIn?.()];
+		return connection && signIn ? { connection, signIn } : undefined;
+	});
 	private readonly catalogDiscovery = createCatalogDiscovery(
 		async (signal) => {
 			await this.capabilityUpdate;
 			signal.throwIfAborted();
-			return this.backend.listTools({ signal });
+			return this.hostedList.list(() => this.backend.listTools({ signal }));
 		},
 		() => this.server.sendToolListChanged(),
 	);
@@ -844,6 +851,7 @@ export class ProxyServer {
 	private readonly handoff: HandoffConnection;
 	/** The latest roots request, shared by local scope and the feed; a newer one aborts it. */
 	private clientRoots?: AbortController;
+	private unfollowChat?: () => void;
 
 	constructor(
 		initialBackend: Backend,
@@ -903,6 +911,8 @@ export class ProxyServer {
 				this.localBlast?.connect?.(info?.name);
 				this.connectFeed();
 				this.followRoots();
+				const chat = this.localBlast?.besideAppCopy?.();
+				if (chat) this.unfollowChat = followChat(chat, () => this.listAgain());
 			}
 			this.retryLateRepair();
 			this.clientCapabilities = this.server.getClientCapabilities() ?? {};
@@ -932,6 +942,18 @@ export class ProxyServer {
 			});
 			this.backendSwappedSignal();
 		};
+	}
+
+	/** The app's copy of Pharaoh may have replaced this chat's tools: have the client merge both. */
+	private listAgain(): void {
+		if (this.localBlast?.canCheckReadiness?.() === false) {
+			this.localBlast.lookAgain?.();
+			if (this.localBlast.canCheckReadiness()) this.followRoots();
+		}
+		this.hostedList.noticed();
+		void this.server.sendToolListChanged().catch(() => {
+			// ALLOWED-CATCH: the client can close before this notice.
+		});
 	}
 
 	/**
@@ -1501,6 +1523,7 @@ export class ProxyServer {
 		// Use the protocol-level hook so the SDK transport chain remains intact.
 		this.server.onclose = () => {
 			this.closeStartup();
+			this.unfollowChat?.();
 			for (const id of this.localDeliveries.keys()) void this.takeLocalDelivery(id)?.(false);
 			this.transportClosedResolve();
 		};

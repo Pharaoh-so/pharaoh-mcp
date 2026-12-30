@@ -247,6 +247,8 @@ export function createLocalBlastRuntime(
 	let used = false;
 	let roots: { answer: Promise<readonly string[] | undefined>; version: number } | undefined;
 	let applied = 0;
+	// The client whose first look at the start folder couldn't finish, as on a slow disk.
+	let unfinished: LocalRuntimeGeneration["client"] | undefined;
 	const observe = (client: LocalRuntimeGeneration["client"], checkout: VerifiedCheckout) =>
 		observeRuntimeGeneration(
 			client,
@@ -257,6 +259,18 @@ export function createLocalBlastRuntime(
 				memoryRuntime: nativeMemoryRuntimeBinding(client, entry, host.scope),
 			},
 		);
+	let desktopChat: string | undefined;
+	const look = (client: LocalRuntimeGeneration["client"]) => {
+		const evidence = currentCheckout();
+		if (evidence.kind === "checkout") {
+			generation = observe(client, evidence.checkout);
+			if (generation) {
+				start = { directory: process.cwd(), checkout: evidence.checkout };
+				bound = evidence.checkout;
+			}
+		}
+		unfinished = generation || evidence.kind === "hosted-only" ? undefined : client;
+	};
 	/** The one checkout the roots name, the start folder's when they name none, else none. */
 	const rootTarget = (answer: readonly string[] | undefined): VerifiedCheckout | undefined => {
 		if (!start || answer === undefined) return start?.checkout;
@@ -295,14 +309,13 @@ export function createLocalBlastRuntime(
 			const client = runtimeClient(name);
 			codingClient = Boolean(client);
 			if (!client || !managed(client)) return;
-			const evidence = currentCheckout();
-			if (evidence.kind === "checkout") {
-				generation = observe(client, evidence.checkout);
-				if (generation) {
-					start = { directory: process.cwd(), checkout: evidence.checkout };
-					bound = evidence.checkout;
-				}
-			}
+			if (client === "claude-code" && host.desktopApp) desktopChat = host.chat;
+			look(client);
+		},
+		besideAppCopy: () => desktopChat,
+		signIn: () => host.signIn.read(),
+		lookAgain() {
+			if (unfinished) look(unfinished);
 		},
 		followsRoots: () => start !== undefined,
 		useRoots(answer) {

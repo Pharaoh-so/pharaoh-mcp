@@ -277,6 +277,18 @@ export function handleLocalWorktreeHook(
 	  }
 	| undefined;
 
+/** The private folder and file of one Claude Code chat's messages, and the latest one. */
+export function chatMessages(
+	chat: string,
+	home?: string,
+):
+	| {
+			directory: string;
+			file: string;
+			latest: () => { message: string; ended?: boolean } | undefined;
+	  }
+	| undefined;
+
 /** Observe the exact initialized local connection and its checkout upper bound. */
 export function observeRuntimeGeneration(
 	client: "claude-code" | "codex",
