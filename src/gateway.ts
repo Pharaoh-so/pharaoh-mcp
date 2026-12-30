@@ -16,6 +16,7 @@
  */
 
 import {
+	activationLink,
 	openBrowser,
 	type PollResult,
 	pollOnce,
@@ -94,6 +95,7 @@ function buildAuthResponse(device: {
 	expires_in: number;
 	errorMessage?: string;
 }): ToolAuthResponse {
+	const { url, instruction } = activationLink(device);
 	// Stryker disable next-line StringLiteral: user-facing UX copy; wording
 	// changes are deliberate and covered by manual review, not mutation testing.
 	const prefix = device.errorMessage ? `${device.errorMessage}\n\n` : "";
@@ -101,16 +103,16 @@ function buildAuthResponse(device: {
 		// Stryker disable next-line StringLiteral: user-facing UX copy
 		`${prefix}Pharaoh authentication required.\n\n` +
 		// Stryker disable next-line StringLiteral: user-facing UX copy
-		`  1. Visit ${device.verification_uri_complete}\n` +
+		`  1. Visit ${url}\n` +
 		// Stryker disable next-line StringLiteral: user-facing UX copy
-		`  2. Enter code: ${device.user_code}\n` +
+		`  2. ${instruction}: ${device.user_code}\n` +
 		// Stryker disable next-line StringLiteral: user-facing UX copy
 		`  3. Re-run this tool after authorizing.`;
 	return {
 		content: [{ type: "text", text }],
 		isError: true,
 		_meta: {
-			auth_url: device.verification_uri_complete,
+			auth_url: url,
 			user_code: device.user_code,
 			expires_in_seconds: device.expires_in,
 		},
@@ -148,15 +150,15 @@ export function createGateway(opts: {
 	/** Start a new device-flow cycle: POST /device, open browser, cache state. */
 	async function startNewCycle(): Promise<ToolAuthResponse> {
 		const device = await requestDeviceCode(opts.server);
+		const response = buildAuthResponse(device);
 		// Browser-open is opportunistic. Headless environments (SSH, containers,
 		// CI runners with no DE) are first-class — the URL surfaces in the tool
 		// response regardless, so a throwing opener must not mask it.
 		try {
-			openBrowserImpl(device.verification_uri_complete);
+			openBrowserImpl(response._meta.auth_url);
 		} catch {
 			// ALLOWED-CATCH: browser-open failures are non-fatal by design
 		}
-		const response = buildAuthResponse(device);
 		// last_poll_at is seeded with now() — the cycle start counts as a
 		// server round-trip, so the next tool call shouldn't immediately
 		// re-hit /device/token within the interval window. This is what

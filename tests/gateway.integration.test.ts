@@ -170,24 +170,33 @@ describe("gateway state machine (real HTTP)", () => {
 		return { gateway: gatewayOn({ now: () => clock.now }), clock };
 	}
 
-	it("first tool call requests a device code and returns auth URL in content and _meta", async () => {
-		const gateway = gatewayOn();
-
-		const response = await gateway.handleToolCall();
-
-		expect(response).not.toBeNull();
-		if (response === null) throw new Error("unreachable");
-		// Exactly one /device hit
+	const bare = "/activate";
+	const prefilled = "/activate?code=WDJB-MJHT";
+	it.each([
+		[prefilled, prefilled, "Compare"],
+		[bare, bare, "Enter"],
+		[undefined, bare, "Enter"],
+		["", bare, "Enter"],
+		["/activate?code=OTHER", bare, "Enter"],
+	])("uses the same activation link for browser, text and _meta with '%s'", async (path, target, verb) => {
+		const body = defaultDeviceBody(server.url);
+		body.verification_uri_complete = path && server.url + path;
+		server.setDeviceHandler({ status: 200, body });
+		const openBrowser = vi.fn();
+		const response = await gatewayOn({ openBrowser }).handleToolCall();
+		const url = server.url + target;
 		expect(server.deviceCallCount()).toBe(1);
 		expect(server.tokenCallCount()).toBe(0);
-		// Both surfaces carry the URL — _meta for MCP clients that inspect it,
-		// content[0].text for fallback human-readable display.
-		expect(response.content[0].text).toContain("WDJB-MJHT");
-		expect(response.content[0].text).toContain("activate?code=WDJB-MJHT");
-		expect(response._meta.auth_url).toBe(`${server.url}/activate?code=WDJB-MJHT`);
-		expect(response._meta.user_code).toBe("WDJB-MJHT");
-		expect(response._meta.expires_in_seconds).toBe(900);
-		expect(response.isError).toBe(true);
+		expect(openBrowser).toHaveBeenCalledExactlyOnceWith(url);
+		expect(response?.content[0].text).toContain(`Visit ${url}\n`);
+		expect(response?.content[0].text).toContain(`${verb} this code in your browser: WDJB-MJHT`);
+		expect(response?.content[0].text).toContain("Re-run this tool after authorizing.");
+		expect(response?._meta).toEqual({
+			auth_url: url,
+			user_code: "WDJB-MJHT",
+			expires_in_seconds: 900,
+		});
+		expect(response?.isError).toBe(true);
 	});
 
 	it.each([
@@ -463,17 +472,6 @@ describe("gateway state machine (real HTTP)", () => {
 		expect(denied._meta.auth_url).toBe(`${server.url}/activate`);
 		expect(denied._meta.user_code).toBe("WDJB-MJHT");
 		expect(denied._meta.expires_in_seconds).toBe(0);
-	});
-
-	it("injected openBrowser is invoked exactly once with the verification URL", async () => {
-		// Kills BlockStatement mutation on the try/catch around openBrowserImpl.
-		// Without this assertion, mutating the try body to `{}` (never calls
-		// openBrowser) has no observable effect on the response shape.
-		const openBrowserSpy = vi.fn();
-		const gateway = gatewayOn({ openBrowser: openBrowserSpy });
-		await gateway.handleToolCall();
-		expect(openBrowserSpy).toHaveBeenCalledTimes(1);
-		expect(openBrowserSpy).toHaveBeenCalledWith(`${server.url}/activate?code=WDJB-MJHT`);
 	});
 
 	it("default now() factory — rapid calls without time injection don't double-poll", async () => {

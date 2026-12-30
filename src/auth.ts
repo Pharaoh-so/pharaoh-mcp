@@ -282,9 +282,16 @@ type ActivationDevice = Pick<
 	"user_code" | "verification_uri" | "verification_uri_complete" | "expires_in"
 >;
 
-/** The link to open: the one with the code already in it when the server sent one. */
-function activationLink(device: ActivationDevice): string {
-	return device.verification_uri_complete || device.verification_uri;
+/** Keep the browser link and the instruction in sync, even if the complete URL lacks the code. */
+export function activationLink(device: ActivationDevice): { url: string; instruction: string } {
+	const code = URL.parse(device.verification_uri_complete)?.searchParams.get("code");
+	if (code && code === device.user_code) {
+		return {
+			url: device.verification_uri_complete,
+			instruction: "Compare this code in your browser",
+		};
+	}
+	return { url: device.verification_uri, instruction: "Enter this code in your browser" };
 }
 
 /**
@@ -295,14 +302,15 @@ function activationLink(device: ActivationDevice): string {
  * @returns The box, one string per line, every framed line the same width.
  */
 export function activationBox(device: ActivationDevice): string[] {
+	const { url, instruction } = activationLink(device);
 	const wait =
 		device.expires_in > 0 ? ` (${Math.max(1, Math.round(device.expires_in / 60))} min)` : "";
 	const content = [
-		`Your code:  ${device.user_code}`,
+		instruction,
+		device.user_code,
 		"",
-		"A browser window should open automatically.",
-		"If needed, open this link in your browser:",
-		activationLink(device),
+		"If your browser didn’t open, use this link.",
+		url,
 		"",
 		`Keep this running until sign-in is approved${wait}.`,
 	];
@@ -331,7 +339,7 @@ export function printActivationPrompt(
 	},
 ): void {
 	show(activationBox(device));
-	openBrowser(activationLink(device));
+	openBrowser(activationLink(device).url);
 }
 
 /** Where the privacy line points. See docs/gitbook/concepts/security.md. */

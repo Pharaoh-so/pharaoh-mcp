@@ -264,12 +264,13 @@ describe("NPX developer install", () => {
 	}
 
 	const codexLaunch = { client: "codex", command: "codex", args: [SETUP_TOOL_PROMPT] };
-	const device = activationBox({
+	const activation = {
 		user_code: "TEST-0000",
 		verification_uri: "https://example.test/activate",
 		verification_uri_complete: "https://example.test/activate?code=TEST-0000",
 		expires_in: 300,
-	});
+	};
+	const device = activationBox(activation);
 
 	/** Use the shipping scope, progress, consent and launch controls against isolated client files. */
 	function terminal(mode = "color") {
@@ -352,7 +353,7 @@ describe("NPX developer install", () => {
 			expect(scope).toContain("Where should Pharaoh run?\n❯ Global (recommended)\n  Local");
 			expect(scope).not.toContain("details");
 			if (!reused) {
-				expect(waiting).toContain("Your code:  TEST-0000");
+				expect(waiting).toMatch(/Compare this code in your browser[ │]*TEST-0000/);
 				expect(waiting).toContain("https://example.test/activate?code=TEST-0000");
 				expect(waiting).toContain("Keep this running until sign-in is approved");
 			}
@@ -2603,13 +2604,17 @@ describe("NPX developer install", () => {
 	// in it, drops the code's lifetime, stops telling whoever runs it (often an agent) to keep it
 	// running until approval, or breaks its frame.
 	it("shows the link with the code and asks to keep running until approval", () => {
-		const box = device;
-		const text = box.join("\n");
+		const text = device.join("\n");
+		expect(text).toMatch(/│ {2}TEST-0000 +│/);
+		expect(text).toContain("If your browser didn’t open, use this link.");
 		expect(text).toContain("https://example.test/activate?code=TEST-0000");
 		expect(text).not.toMatch(/activate\s*│/);
 		expect(text).toContain("approved (5 min)");
-		const framed = box.filter((line) => line.length > 0);
+		const framed = device.filter((line) => line.length > 0);
 		expect(new Set(framed.map((line) => line.length)).size).toBe(1);
+		const manual = activationBox({ ...activation, verification_uri_complete: "" }).join("\n");
+		expect(manual).toMatch(/Enter this code in your browser[\s\S]*TEST-0000/);
+		expect(manual).toContain(activation.verification_uri);
 	});
 
 	// Breaks when the sign-in line claims no prompts or code while a client shares diagnostics
