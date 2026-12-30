@@ -34,6 +34,29 @@ const builtin = createRequire(import.meta.url);
 
 let windowsPrivatePathHelper;
 
+/** What a default install leaves off on native Windows. A feature's name comes out when it ships there. */
+export const WINDOWS_UNAVAILABLE =
+	"On Windows, automatic Memory, design cues, Handoff and agent swarm notices aren't available yet.";
+
+const PRIVATE_STORAGE_REFUSED = "PRIVATE_STORAGE_REFUSED";
+
+/** The reader checked this path and would not trust it, so retrying cannot help. */
+export function privateStorageRefusal(path) {
+	return Object.assign(
+		new Error(
+			`Saved-file answers are off because Pharaoh couldn't confirm that ${path} is private to your Windows account.`,
+		),
+		{ code: PRIVATE_STORAGE_REFUSED },
+	);
+}
+
+/** The refusal's text for the person, or undefined for any other failure. */
+export function privateStorageRefusalText(error) {
+	return error instanceof Error && error.code === PRIVATE_STORAGE_REFUSED
+		? error.message
+		: undefined;
+}
+
 /** Use only the native helper found by the pinned analyzer loader. */
 export function setWindowsPrivatePathHelper(reader) {
 	if (process.platform === "win32" && typeof reader === "string" && isAbsolute(reader))
@@ -54,6 +77,7 @@ function windowsPrivatePath(kind, path) {
 	if (result.status === 0 && !result.error) return;
 	if (result.status === 2 && !result.error)
 		throw Object.assign(new Error("Private runtime path is absent."), { code: "ENOENT" });
+	if (result.status === 1 && !result.error) throw privateStorageRefusal(path);
 	throw new Error("Private Windows runtime state is unavailable.");
 }
 

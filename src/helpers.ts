@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { stripVTControlCharacters } from "node:util";
+import { WINDOWS_UNAVAILABLE } from "../runtime/runtime-storage.mjs";
 import type { TokenResponse } from "./auth.js";
 import type { Credentials, MemoryCatalog, MemoryRow } from "./credentials.js";
 import { isExpired } from "./credentials.js";
@@ -33,6 +34,8 @@ export const INSTALL_COMMAND = "npx @pharaoh-so/mcp@latest install";
 
 /** Explain Handoff without inspecting a checkout or claiming its hooks are running. */
 export function handoffGuidance(surface: "installer" | "doctor" = "installer"): string[] {
+	// Install prints the Windows line itself, with the hooks it covers.
+	if (process.platform === "win32") return surface === "doctor" ? [WINDOWS_UNAVAILABLE] : [];
 	const command = `${NPX_COMMAND}@latest handoff`;
 	const doctor = surface === "doctor";
 	return [

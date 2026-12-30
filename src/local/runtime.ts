@@ -16,6 +16,7 @@ import {
 	verifyRuntimeSession,
 } from "../../runtime/local-worktree-hook.mjs";
 import { runtimeClient } from "../../runtime/runtime-native.mjs";
+import { privateStorageRefusalText } from "../../runtime/runtime-storage.mjs";
 import type { Credentials } from "../credentials.js";
 import { createLocalAuthorization, LocalAuthorizationError } from "./authorization.js";
 import {
@@ -163,7 +164,8 @@ async function answerLocal(
 			signal.aborted ? "local_cancelled" : "local_unavailable",
 			signal.aborted
 				? "Local worktree analysis was cancelled."
-				: "Local worktree analysis could not finish. Make a fresh local call.",
+				: (privateStorageRefusalText(error) ??
+						"Local worktree analysis could not finish. Make a fresh local call."),
 		);
 	} finally {
 		if (authorization && permit && !settled)
