@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- On Windows, when Pharaoh can't add its hooks because an app's settings aren't private to your account, install now names the folder or file and says what to change. `--doctor` points it out too. Before, install only said the hooks could not be configured.
+
 ## [0.3.148] - 2026-12-30 (prepared)
 
 ### Fixed

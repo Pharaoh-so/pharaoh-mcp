@@ -14,7 +14,7 @@ import {
 	readFirstPromptOutcome,
 } from "../runtime/local-worktree-hook.mjs";
 import { runtimeStatus } from "../runtime/runtime-client.mjs";
-import { deadPharaohHooks } from "../runtime/runtime-hooks.mjs";
+import { deadPharaohHooks, refusedHookSettings } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
 import { describeAutomaticUpdates } from "./auto-update.js";
 import { listClients } from "./client-install.js";
@@ -131,8 +131,9 @@ interface LocalSetupDiagnosis {
 	instructions: ReturnType<typeof instructionStates>;
 	/** Offline consent and receipt coverage, without reading credential records. */
 	runtime: Array<{ client: string; status: ReturnType<typeof runtimeStatus> }>;
-	/** Pharaoh-marked user hooks whose Node or script is missing; a count, never the paths. */
-	deadHooks: Array<{ client: string; count: number }>;
+	/** Pharaoh-marked user hooks whose Node or script is missing; a count, never the paths. `refused`:
+	 * Windows settings the hook writers won't trust, so their hooks can't be counted. */
+	deadHooks: Array<{ client: string; count: number; refused: boolean }>;
 	/** Each client's memory runtime against the version the hooks run; a state, never a path or digest. */
 	memoryRuntime: MemoryRuntimeState[];
 	/** Claude Code's parallel-agent notices: local state and the last negotiated build, if one was recorded. */
@@ -179,6 +180,7 @@ export function diagnoseLocalSetup(
 		deadHooks: RUNTIME_CLIENTS.map((name) => ({
 			client: name,
 			count: deadPharaohHooks(name, { home, env }).length,
+			refused: refusedHookSettings(name, { home, env }).length > 0,
 		})),
 		memoryRuntime: memoryRuntimeFor(home),
 		parallelAgents,
@@ -218,11 +220,14 @@ export function renderLocalSetupDiagnosis(diagnosis: LocalSetupDiagnosis): strin
 			({ client, status }) =>
 				`Runtime observations (${client}): ${status.consent}; receipt coverage ${status.receiptCoverage}; token coverage ${status.tokenCoverage}.`,
 		),
-		...diagnosis.deadHooks.map(({ client, count }) =>
-			count
-				? `Pharaoh hooks that can't run (${client}): ${count}; their Node or script is missing. npx @pharaoh-so/mcp@latest install rewrites the ones it manages.`
-				: `Pharaoh hooks that can't run (${client}): none.`,
-		),
+		...diagnosis.deadHooks.map(({ client, count, refused }) => {
+			const label = `Pharaoh hooks that can't run (${client})`;
+			if (refused)
+				return `${label}: unknown. Pharaoh adds none because this app's settings may be open to other Windows accounts. ${INSTALL_COMMAND} says what to change.`;
+			return count
+				? `${label}: ${count}; their Node or script is missing. ${INSTALL_COMMAND} rewrites the ones it manages.`
+				: `${label}: none.`;
+		}),
 		...diagnosis.memoryRuntime.map(
 			({ client, state }) => `Memory runtime (${client}): ${MEMORY_RUNTIME_WORDS[state]}.`,
 		),

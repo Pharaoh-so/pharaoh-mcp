@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "a7aa9217c0851365993b7eaad34ad3fe420e0d2a",
-  "payloadSha256": "a653a50077731445b243f0682bfad4abc31e062a3710d136459847b35c993153",
+  "commit": "a37b269ee54f77d015cef4ccbcc9c95d214e8d3d",
+  "payloadSha256": "712e032c3c01fd54b2c0c670da8391266f452ca590c80584a0842b5ac784575a",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "824e56d2d68012cd0cbe59715c5bdd3a2e0ee79369da69ac80773f70180f7107",
+      "sha256": "2bea4811c954f44c1cb6e1c0129d213df6aaf8d16b2dacda0880b03b7fa159f5",
       "mode": "100644"
     },
     {
@@ -581,12 +581,12 @@
     },
     {
       "path": "runtime/runtime-hooks.d.mts",
-      "sha256": "a0b69e748b596b20f07806a8eda62c13d85bde0bda8cd38face6fd7edb41235f",
+      "sha256": "d40771ad58f8af2ece8431c094d5cb912830996192c2eef2471c71b60d95c140",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-hooks.mjs",
-      "sha256": "3a14b166bd2aff9a2923d768c000b53e5d3da0aa12f0f696e791eadfabd622cc",
+      "sha256": "2d96ffef65f11438086d1f9df89a92ad3b63b1980a19ead21d858d6ccb29b85a",
       "mode": "100644"
     },
     {
@@ -741,7 +741,7 @@
     },
     {
       "path": "src/doctor.ts",
-      "sha256": "7ed5237332035bd51979def185956fb1dbfdafe2c9eecb027fad7e89d28da4dc",
+      "sha256": "925f7abbd6b4ad1e801bd2cff1a1c68d8c8763d8d1192a31914ece6be66d223b",
       "mode": "100644"
     },
     {
@@ -811,7 +811,7 @@
     },
     {
       "path": "src/install.ts",
-      "sha256": "9f28ebd9f7b1429a8736ff2d943f27bf6ba3e00e0dcaabbd9393d1db87b1e3d3",
+      "sha256": "81e9448b894f9663ea8ca0d2baea5a0b0319bdfc9a8f5671a69fb950857490c2",
       "mode": "100644"
     },
     {
@@ -996,7 +996,7 @@
     },
     {
       "path": "tests/fixtures/handoff-hook-runner.mjs",
-      "sha256": "088826b67b223642b2d12778aefb4c90f4e9b45f2fb833cb898790f8dd8ba1a3",
+      "sha256": "2df4d0ddfdfbe1042e5ced8faecdccad9eab31bd0472826a21d8c4a6581d2d16",
       "mode": "100644"
     },
     {
@@ -1221,7 +1221,7 @@
     },
     {
       "path": "tests/handoff-move-command.test.ts",
-      "sha256": "40327813de756de84ae52b4eee9adbcc45d15836a4c6708f0b33dac5c9a3a9fc",
+      "sha256": "ceb43b7f8b413181ab3bc966df94a4c9ca3301488e8d1c1e40bf0e64d86ba56a",
       "mode": "100644"
     },
     {
@@ -1301,7 +1301,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "bbe579fc4fda1a79d4c8fcdbcc1fdd2874c22533fb7e63eb3e6f6a0be8c17081",
+      "sha256": "2f445e34b66213adc6e84e521327d833afc8c039e56fdadf34a3113ee95f8ecd",
       "mode": "100644"
     },
     {

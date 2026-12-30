@@ -77,6 +77,17 @@ export function syncUpdateNoticeHook(
 	},
 ): void;
 
+/** The client's settings folder and file that Windows reader checks refuse; empty elsewhere. */
+export function refusedHookSettings(
+	client: "claude-code" | "codex",
+	options?: {
+		settingsPath?: string;
+		home?: string;
+		env?: NodeJS.ProcessEnv;
+		scope?: { kind: "global" } | { kind: "local"; root: string };
+	},
+): string[];
+
 /** Pharaoh-marked hooks whose absolute Node or script path is missing: one entry per handler. */
 export function deadPharaohHooks(
 	client: "claude-code" | "codex",

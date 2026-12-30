@@ -32,9 +32,11 @@ import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/
 import {
 	deadPharaohHooks,
 	guardedPharaohHooks,
+	refusedHookSettings,
 	syncUpdateNoticeHook,
 	updateRuntimeHooks,
 } from "../runtime/runtime-hooks.mjs";
+import { setWindowsPrivatePathHelper } from "../runtime/runtime-storage.mjs";
 import {
 	copyUpdateNoticeHook,
 	readUpdateState,
@@ -51,6 +53,7 @@ import {
 } from "../src/auth.js";
 import { restartDesktop } from "../src/client-install.js";
 import type { Credentials } from "../src/credentials.js";
+import { diagnoseLocalSetup, renderLocalSetupDiagnosis } from "../src/doctor.js";
 import { abortOnEnter, askYesNo, printLines, showProgress } from "../src/helpers.js";
 import {
 	type AgentLaunch,
@@ -690,6 +693,94 @@ describe("NPX developer install", () => {
 		hooks.Stop[0].hooks[0].timeout = 9;
 		expect(readJson(path)).toEqual({ hooks });
 	});
+
+	// The fake reader is a shell script, so this runs where the platform is only pretended.
+	it.skipIf(process.platform === "win32")(
+		"names the settings Windows refused and what to change, then adds the hooks once they pass",
+		async () => {
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			const windows = () =>
+				Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			for (const name of ["CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(name, undefined);
+			vi.stubEnv("HOME", home);
+			const reader = join(home, "reader");
+			writeFileSync(reader, '#!/bin/sh\n. "$0.answer"\n', { mode: 0o755 });
+			// A busy Mac can spend longer vetting a new program than one check is allowed to take.
+			spawnSync(reader);
+			const codex = join(home, ".codex", "hooks.json");
+			const claude = join(home, ".claude", "settings.json");
+			for (const path of [codex, claude]) writeFileSync(path, "{}");
+			const advice = (label: string, paths: string) =>
+				`${label} hooks are off: ${paths} may be open to other Windows accounts. In Properties > Security > Advanced, make yourself the owner. Keep yourself, SYSTEM and Administrators, remove anyone else, then run npx @pharaoh-so/mcp@latest install.`;
+			// The reader's answer, the installer's line, the client the doctor can't count, the files hooked.
+			const steps: Array<[string, string[], string[], string[]]> = [
+				// Codex first ran as administrator: its folder and file are named together.
+				[
+					"*/.codex*) exit 1",
+					[advice("Codex", `${dirname(codex)} and ${codex}`)],
+					["codex"],
+					[claude],
+				],
+				// Only a file was replaced as administrator.
+				["*/hooks.json) exit 1", [advice("Codex", codex)], ["codex"], [claude]],
+				// A check that couldn't run says nothing about the owner.
+				[
+					"*/.codex) exit 3",
+					[
+						"Codex: saved-worktree hooks could not be configured. Hosted queries remain available. Run npx @pharaoh-so/mcp@latest install to try again.",
+					],
+					[],
+					[claude],
+				],
+				["none) ", [], [], [codex, claude]],
+			];
+			for (const [rule, lines, uncounted, hooked] of steps) {
+				writeFileSync(
+					`${reader}.answer`,
+					`case "$3" in ${rule};; esac\n[ "$2" = create-file ] && : > "$3"\n[ -e "$3" ] || exit 2\nexit 0\n`,
+				);
+				output.length = 0;
+				try {
+					const status = await installWith({
+						discover: () => [
+							{ client: "codex", path: join(home, ".codex", "config.toml") },
+							claudeTarget(),
+						],
+						verifiedRuntimeClients: () => ["codex", "claude-code"],
+						updateNotice: async () => {},
+						nativeFeedHooks: () => {},
+						// The first step that needs the reader; registration before it stays on this platform.
+						localAnalyzer: () => {
+							windows();
+							setWindowsPrivatePathHelper(reader);
+							return { root: home, entry: "fixture", reader };
+						},
+					});
+					expect(status).toBe(0);
+					// A relative profile path names no settings: doctor still reports, for the other client too.
+					for (const [env, reported] of [
+						[{}, uncounted],
+						[{ CLAUDE_CONFIG_DIR: "claude" }, uncounted],
+						[{ CODEX_HOME: "./codex" }, []],
+					] as const) {
+						const doctor = renderLocalSetupDiagnosis(diagnoseLocalSetup({ home, env }));
+						const unknown = [...doctor.matchAll(/can't run \((.+)\): unknown\./g)];
+						expect(unknown.map((match) => match[1])).toEqual(reported);
+						expect(doctor).not.toContain(home);
+					}
+					const local = { scope: { kind: "local", root: "repo" } } as const;
+					expect(refusedHookSettings("codex", local)).toEqual([]);
+				} finally {
+					Object.defineProperty(process, "platform", platform);
+				}
+				expect(output.filter((line) => /hooks (?:are off|could not)/.test(line))).toEqual(lines);
+				expect(
+					[codex, claude].filter((path) => readFileSync(path, "utf8").includes("local-worktree")),
+				).toEqual(hooked);
+			}
+		},
+		30_000,
+	);
 
 	it("requires an explicit Global install for the delegation pilot", () => {
 		expect(validateInstallArguments(["--native-delegation"])).toContain("--scope global");
