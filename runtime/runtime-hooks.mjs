@@ -1169,6 +1169,28 @@ export function handoffHooksRegistered(client, hookPath, options) {
 }
 
 /**
+ * Whether Codex gives the installed prompt hook today's time. An update keeps the three seconds of
+ * an older install, because Codex would ask the person to trust a changed hook again.
+ */
+export function codexPromptHookHasTime(hookPath, options) {
+	try {
+		const { config } = readHookSettings(
+			"codex",
+			runtimeSettingsPath("codex", options),
+			undefined,
+			true,
+		);
+		const expected = expectedWorktreeHandlers("codex", hookPath, options);
+		const ours = config.hooks.UserPromptSubmit.flatMap((group) => group.hooks).filter((entry) =>
+			expected.some((candidate) => sameWorktreeHandler(entry, candidate)),
+		);
+		return ours.length > 0 && ours.every((entry) => entry.timeout >= RESUME_HOOK_SECONDS);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Add or remove the session-start update notice (runtime/update-notice.mjs): one
  * SessionStart handler, beside every unrelated hook. Codex asks the person to
  * trust it once; the command stays the same across updates.

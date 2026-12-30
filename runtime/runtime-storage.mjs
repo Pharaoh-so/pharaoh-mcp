@@ -36,7 +36,7 @@ let windowsPrivatePathHelper;
 
 /** What a default install leaves off on native Windows. A feature's name comes out when it ships there. */
 export const WINDOWS_UNAVAILABLE =
-	"On Windows, automatic Memory, design cues, Handoff and agent swarm notices aren't available yet.";
+	"On Windows, automatic Memory, Handoff and agent swarm notices aren't available yet.";
 
 const PRIVATE_STORAGE_REFUSED = "PRIVATE_STORAGE_REFUSED";
 

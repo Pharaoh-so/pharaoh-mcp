@@ -14,9 +14,21 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { handleLocalWorktreeHook, runHook } from "../runtime/local-worktree-hook.mjs";
+import {
+	nativeFeedDependencyMode,
+	setNativeFeedEnabled,
+	setNativeFeedPreviewEnabled,
+	syncNativeFeedHooks,
+} from "../runtime/feed-hooks.mjs";
+import {
+	handleLocalWorktreeHook,
+	readFirstPromptOutcome,
+	runHook,
+} from "../runtime/local-worktree-hook.mjs";
 import { writeHookSettings } from "../runtime/runtime-hook-settings.mjs";
+import { syncLocalWorktreeHooks } from "../runtime/runtime-hooks.mjs";
 import {
 	privatePath,
 	readRuntimeJSON,
@@ -25,6 +37,7 @@ import {
 	writeRuntimeJSON,
 } from "../runtime/runtime-storage.mjs";
 import { safeDesignError } from "../src/design-cli.js";
+import { visualRequest } from "../src/design-first-prompt.js";
 import { handoffGuidance } from "../src/helpers.js";
 
 /** Runs between a file's check and its open, where another process could swap it. */
@@ -232,5 +245,99 @@ describe.skipIf(process.platform === "win32")("on native Windows", () => {
 		expect(handoffAuthority).not.toHaveBeenCalled();
 		expect(handoffGuidance("doctor")).toEqual([WINDOWS_UNAVAILABLE]);
 		expect(handoffGuidance()).toEqual([]);
+	});
+
+	const prompt = async (client: "claude-code" | "codex", text = "Restyle the pricing card") => {
+		mkdirSync(join(home, ".git"), { recursive: true });
+		const signIn = { refresh_token: "made-up", sse_url: "https://example.test/sse" };
+		writeFileSync(join(folder, "credentials.json"), JSON.stringify(signIn));
+		// A hook's clock starts with its process, so the design read keeps its default time limit.
+		vi.spyOn(performance, "now").mockReturnValue(500);
+		const read = vi.fn(async (..._args: unknown[]) => ({ text: "Reuse ui/Card.tsx." }));
+		const checkout = { root: home, repoSlug: "example/work", worktreeId: "a".repeat(64) };
+		const output = await runHook(
+			client,
+			async () => ({
+				visualRequest,
+				readFirstPromptDesign: read,
+				resolveLocalCheckout: () => ({ kind: "checkout", checkout }),
+				verifiedCodingClients: () => [client],
+				installedLocalAnalyzer: () => ({ reader: helper }),
+			}),
+			{
+				readInput: async () => ({
+					hook_event_name: "UserPromptSubmit",
+					session_id: "one",
+					...(client === "codex" ? { turn_id: "p" } : { prompt_id: "p" }),
+					cwd: home,
+					prompt: text,
+				}),
+				argv: [],
+				home,
+			},
+		);
+		return { read, text: output?.hookSpecificOutput?.additionalContext ?? "" };
+	};
+	/** Codex's prompt hook as installed, with the limit it has now or one an older version wrote. */
+	const codexHooks = (promptSeconds = 20) => {
+		mkdirSync(join(home, ".codex"), { recursive: true });
+		const settings = join(home, ".codex", "hooks.json");
+		const script = fileURLToPath(new URL("../runtime/local-worktree-hook.mjs", import.meta.url));
+		syncLocalWorktreeHooks("codex", null, { home });
+		syncLocalWorktreeHooks("codex", script, { home });
+		const config = JSON.parse(readFileSync(settings, "utf8"));
+		expect(config.hooks.UserPromptSubmit[0].hooks[0].timeout).toBe(20);
+		config.hooks.UserPromptSubmit[0].hooks[0].timeout = promptSeconds;
+		writeFileSync(settings, JSON.stringify(config));
+	};
+	const works =
+		'[ "$2" = ensure-directory ] && mkdir -p "$3"; [ "$2" = create-file ] && : > "$3"; [ -e "$3" ] || exit 2; exit 0';
+
+	it.each([
+		"claude-code",
+		"codex",
+	] as const)("shows %s design references by default, and never after a saved off", async (client) => {
+		reader(works);
+		if (client === "codex") codexHooks();
+		const shown = await prompt(client);
+		expect(shown.text).toContain('challenge: "');
+		expect(shown.text).toContain("Reuse ui/Card.tsx.");
+		// Neither hosted project history nor Git history is read here yet.
+		expect(shown.read.mock.calls[0].slice(3, 6)).toEqual([4000, undefined, undefined]);
+		expect(readFirstPromptOutcome(home)).toMatchObject({ client, shown: true });
+		expect((await prompt(client, "Rename the parser")).read).not.toHaveBeenCalled();
+
+		setNativeFeedEnabled(client, false, { home });
+		syncNativeFeedHooks(client, null, { home });
+		const off = await prompt(client);
+		expect(off.text).toContain('challenge: "');
+		expect(off.read).not.toHaveBeenCalled();
+		setNativeFeedEnabled(client, true, { home });
+		expect((await prompt(client)).text).toContain("Reuse ui/Card.tsx.");
+		// The other notices this switch covers elsewhere stay off on Windows.
+		expect(nativeFeedDependencyMode("claude-code", { home })).toBeNull();
+		expect(() => setNativeFeedPreviewEnabled(client, true, { home })).toThrow("unavailable");
+		expect(() => syncNativeFeedHooks(client, helper, { home })).toThrow("unavailable");
+	});
+
+	it("looks for no references while Codex keeps an older install's three seconds", async () => {
+		reader(works);
+		for (const seconds of [3, 19, 20]) {
+			codexHooks(seconds);
+			const { read, text } = await prompt("codex");
+			expect(text).toContain('challenge: "');
+			expect(read).toHaveBeenCalledTimes(seconds === 20 ? 1 : 0);
+		}
+		// Settings that can't be read don't say how long the hook has.
+		rmSync(join(home, ".codex"), { recursive: true });
+		expect((await prompt("codex")).read).not.toHaveBeenCalled();
+	});
+
+	it("shows no references in a conversation it can't mark local, and keeps the rest", async () => {
+		reader(`case "$3" in *conversation-v1*) exit 1;; esac; ${works}`);
+		const { read, text } = await prompt("claude-code");
+		expect(read).toHaveBeenCalled();
+		expect(text).toContain('challenge: "');
+		expect(text).not.toContain("Reuse");
 	});
 });

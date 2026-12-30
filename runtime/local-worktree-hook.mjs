@@ -2361,8 +2361,9 @@ export async function runHook(
 		home = homedir(),
 		env = process.env,
 		quotaCurrent,
-		// Design cues and the quota adapter keep their original share of three seconds.
-		designDeadline = 2400,
+		// Design cues and the quota adapter keep their original share of three seconds. On Windows
+		// each private-file check starts a process, and a prompt hook with 20 seconds is required.
+		designDeadline = process.platform === "win32" ? 4000 : 2400,
 	} = {},
 ) {
 	if (!CLIENTS.includes(client)) return;
@@ -2784,7 +2785,6 @@ export async function runHook(
 	if (
 		performance.now() < designDeadline &&
 		result?.hookSpecificOutput?.hookEventName === "UserPromptSubmit" &&
-		process.platform !== "win32" &&
 		verified &&
 		analyzer &&
 		nativeIdentifier(input.session_id) &&
@@ -2795,7 +2795,10 @@ export async function runHook(
 	) {
 		const abort = new AbortController();
 		let timer;
+		// Automatic Memory and recorded Git history aren't read on native Windows yet.
+		const windows = process.platform === "win32";
 		const memory =
+			!windows &&
 			binding &&
 			currentTurn &&
 			(!server || (URL.canParse(server) && new URL(server).origin === PROJECT_MEMORY_ORIGIN))
@@ -2831,6 +2834,18 @@ export async function runHook(
 			});
 			const request = firstPromptRequest(input.prompt, memory);
 			visual = visualRequest(request.prompt);
+			// Codex stops an older install's hook after three seconds, and everything it had to say
+			// is lost. The private-file checks around a design read can take that long on Windows.
+			if (visual && windows && client === "codex") {
+				const { codexPromptHookHasTime } = await import("./runtime-hooks.mjs");
+				visual = codexPromptHookHasTime(launcher ?? fileURLToPath(import.meta.url), {
+					home,
+					scope,
+					server,
+					env,
+					viaLauncher: Boolean(launcher),
+				});
+			}
 			if (visual) {
 				// The design read closes the hosted window itself, leaving time for its final local checks.
 				const design = await Promise.race([
@@ -2840,7 +2855,7 @@ export async function runHook(
 						abort.signal,
 						designDeadline,
 						request.prepare,
-						firstPromptHistory(client, home, scope, credentials),
+						windows ? undefined : firstPromptHistory(client, home, scope, credentials),
 						(value) => {
 							outcome = value;
 						},
@@ -2870,6 +2885,7 @@ export async function runHook(
 		// again before marking the session. Hosted renderers also recheck sign-in.
 		if (automaticHandoff) await automaticHandoff();
 		try {
+			if (!visual && !recall) return result;
 			if (!enabled() || (automaticHandoff && (!managed() || (currentTurn && !currentTurn()))))
 				return result;
 			if (visual) {

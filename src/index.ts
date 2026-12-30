@@ -571,6 +571,12 @@ async function runFlagCommand(args: string[]): Promise<boolean> {
 	return true;
 }
 
+/** On Windows, Pharaoh's private files can be read only once the pinned analyzer is found. */
+async function loadWindowsReader(): Promise<void> {
+	if (process.platform === "win32")
+		(await import("./local/worker-host.js")).installedLocalAnalyzer();
+}
+
 /** --doctor: the local setup's diagnosis, for one client with --client. */
 async function runDoctor(args: string[]): Promise<void> {
 	const { diagnoseLocalSetup, heldMemoryRuntimes, renderLocalSetupDiagnosis } = await import(
@@ -578,6 +584,7 @@ async function runDoctor(args: string[]): Promise<void> {
 	);
 	const clientFlag = args.indexOf("--client");
 	const clientName = clientFlag >= 0 ? args[clientFlag + 1] : undefined;
+	await loadWindowsReader();
 	const diagnosis = diagnoseLocalSetup({ clientName });
 	process.stdout.write(`${renderLocalSetupDiagnosis(diagnosis)}\n`);
 	// Scripts can tell when a stale memory runtime holds design guidance and recall back.
@@ -696,6 +703,7 @@ async function runNativeContextSwitch(args: string[]): Promise<void> {
 	const selected = clientIndex < 0 ? ["codex", "claude-code"] : [args[clientIndex + 1]];
 	if (selected.some((client) => client !== "codex" && client !== "claude-code"))
 		throw new Error("Invalid native context client.");
+	await loadWindowsReader();
 	for (const client of selected) {
 		const adapter = client as "codex" | "claude-code";
 		if (preview) setNativeFeedPreviewEnabled(adapter, enabled);
@@ -708,7 +716,7 @@ async function runNativeContextSwitch(args: string[]): Promise<void> {
 		preview
 			? `Pharaoh: native context preview ${enabled ? "enabled" : "disabled"}.`
 			: enabled
-				? "Pharaoh: native context enabled. Run the install command to restore its hooks."
+				? `Pharaoh: native context enabled.${process.platform === "win32" ? "" : " Run the install command to restore its hooks."}`
 				: "Pharaoh: native context disabled.",
 	);
 }

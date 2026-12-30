@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "e244e7befd3329c1aa37b2584c38cf0573f98779",
-  "payloadSha256": "b6e176355f8988521eb3aa9d64b3dcdac711e83f8fd279c53fea638c29ccc544",
+  "commit": "daccdd663e60bbba17cce7bf0140eb721041d7ce",
+  "payloadSha256": "c5e99898bbcab158f17c8804ea91211367399d1ebdb7915ccdee896f86ad5964",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "bc828219f6dd51ee6f4db73f68f91081ea315f1e5ef2e156455a72f767dd9412",
+      "sha256": "bc3a47a01f4df659b967f899076bc927d8877e80aac75f807d5b2326c132953c",
       "mode": "100644"
     },
     {
@@ -306,7 +306,7 @@
     },
     {
       "path": "runtime/feed-hooks.mjs",
-      "sha256": "c46f1a6d51390b1101f12820564ffee5c70b66862210ac85a0b908092be1c6fa",
+      "sha256": "ac5c1d08f49d09fa01f71843b36b40aa03be28ed7162684aa7444fd2edae73dd",
       "mode": "100644"
     },
     {
@@ -491,12 +491,12 @@
     },
     {
       "path": "runtime/local-worktree-hook.d.mts",
-      "sha256": "fb20d61794c1ca132947741cb5d2dabdf355d96e3b0c27adb5e5f8004ee7d87d",
+      "sha256": "66873cf4dcde4cfae0e2eaf95285e820f50cfa49783c2fd39cc3e46388b68507",
       "mode": "100644"
     },
     {
       "path": "runtime/local-worktree-hook.mjs",
-      "sha256": "e224abf7d3a97466cd647d7c389839473cb51605a63832ee5d0ba6a66fb3cd21",
+      "sha256": "1063ffb90e3b411ec87bcb400e91eda4b10f1046cfd32cbf21f0a148f067db8d",
       "mode": "100644"
     },
     {
@@ -581,12 +581,12 @@
     },
     {
       "path": "runtime/runtime-hooks.d.mts",
-      "sha256": "3476a03856d2d8fc1bb089c4df7cc8a2aeb8b4dfdcb2014547778ba0ded1f5b3",
+      "sha256": "a0b69e748b596b20f07806a8eda62c13d85bde0bda8cd38face6fd7edb41235f",
       "mode": "100644"
     },
     {
       "path": "runtime/runtime-hooks.mjs",
-      "sha256": "bd6dbe48352b6d49039f155cc085578173c677ac6b4d301bccb5d2408a72ebfd",
+      "sha256": "3a14b166bd2aff9a2923d768c000b53e5d3da0aa12f0f696e791eadfabd622cc",
       "mode": "100644"
     },
     {
@@ -626,7 +626,7 @@
     },
     {
       "path": "runtime/runtime-storage.mjs",
-      "sha256": "aae8710850f78e5fb95adb5719ecc096888f2d9a171fa7d338feb50309b1aad4",
+      "sha256": "4815bb0c1243c44017c1711159429e94dad26237ea5c838a0cf6687f0008dfd9",
       "mode": "100644"
     },
     {
@@ -781,7 +781,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "662986f1062774efca32e7072ff7a27d621e43eb99e7f9b35d41cc682e9ba13d",
+      "sha256": "51dafd8affc5063906b921ed5da50e089a1a71a17eb097cbb083a9690b49eaff",
       "mode": "100644"
     },
     {
@@ -1291,7 +1291,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "e023a243271008f57f512c107bdc097fd00605bc102848ad0b1443023a5bcd94",
+      "sha256": "bbe579fc4fda1a79d4c8fcdbcc1fdd2874c22533fb7e63eb3e6f6a0be8c17081",
       "mode": "100644"
     },
     {
@@ -1416,7 +1416,7 @@
     },
     {
       "path": "tests/windows-messages.test.ts",
-      "sha256": "b21331e5ae6c2c3078f875af90595ca92e2e30d07952f2931d1dd452f29fc719",
+      "sha256": "b075859595b1ce6ddd393fcace0e9ff270c55e93136433af08884526ddf2266a",
       "mode": "100644"
     },
     {

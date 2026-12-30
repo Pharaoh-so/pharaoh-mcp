@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- On Windows, Pharaoh now shows your agent the components, callers and style tokens to reuse before it starts on a design request. Turn it off with `npx @pharaoh-so/mcp@latest --disable-native-context`.
+
+### Fixed
+- On Windows, setting Pharaoh up as administrator no longer turns off answers from your saved files in your normal sessions. If that already happened to you, it now fixes itself.
+
 ## [0.3.146] - 2026-12-30 (prepared)
 
 ### Added

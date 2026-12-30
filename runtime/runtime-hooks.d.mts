@@ -56,6 +56,12 @@ export function claudeQuotaEntryOwned(
 	options?: LocalWorktreeHookOptions,
 ): boolean;
 
+/** Whether Codex's installed prompt hook has today's time limit, not an older install's three seconds. */
+export function codexPromptHookHasTime(
+	hookPath: string,
+	options?: LocalWorktreeHookOptions,
+): boolean;
+
 /** Add or remove the session-start update notice's one SessionStart handler. */
 export function syncUpdateNoticeHook(
 	client: "claude-code" | "codex",
