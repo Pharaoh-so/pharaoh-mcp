@@ -1896,7 +1896,9 @@ nativeTest(
 		expect(refreshed).toMatchObject({ status: "saved", pin: expect.any(String) });
 		expect(refreshed.pin).not.toBe(first.pin);
 		expect(event(edit).context).toBe("");
-		expect(event({ ...edit, tool_use_id: "no-op" }).context).toBe("");
+		expect(event({ ...edit, tool_use_id: "no-op" }).context).toContain(
+			"can't confirm what changed",
+		);
 		event({ hook_event_name: "Stop", session_id: "sender", turn_id: lastTurn() });
 		write("target.ts", "export function target() { return 4; }\n");
 		expect(event({ ...edit, tool_use_id: "late" }).context).toBe("");
@@ -2120,7 +2122,7 @@ nativeTest(
 		const quotaPost = { ...claudePost, ...quotaTurn, tool_use_id: "quota-edit" };
 		const askOnce = askEveryTime(home);
 		expect(claude(quotaPost, "confirmation-unavailable")).toMatchObject({
-			context: "",
+			context: expect.stringContaining("didn't save this edit"),
 			authorityRequests: 3,
 		});
 		askOnce();

@@ -51,6 +51,8 @@ import {
 	continuationRequest,
 	discardHandoffCheckoutDrafts,
 	extendRequest,
+	handoffCallSettled,
+	handoffTurnOpen,
 	isHandoffContinuation,
 	pendingHandoffLocator,
 	pendingHandoffTurn,
@@ -104,6 +106,12 @@ const SYNTAX =
 	"Send Pharaoh handoff setup or Pharaoh handoff resume. To open a specific revision, add a space and its 32-character pin after resume.";
 const CHECKPOINT =
 	"Start with Pharaoh handoff checkpoint. For updates, keep the same task ID after checkpoint on the first line. Put JSON with task, nextAction and selector (file:function) on the next line.";
+const UNCHECKED = "Handoff couldn't check access to this repo, so it";
+const REPLY_MS = 300;
+const LOST_MESSAGE = `${UNCHECKED} won't save this message's edits. To save them, send the message again.`;
+const LOST_EDIT = `${UNCHECKED} didn't save this edit. The next edit tries again.`;
+const LOST_START =
+	"Handoff has no copy from before this edit, so it can't confirm what changed and saved nothing. The next edit tries again.";
 const CARD_GAP = "card-evidence-unavailable";
 const CARD_ID = /^[A-Za-z0-9_-]{32}$/;
 const FULL_HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -896,17 +904,23 @@ export async function runHandoff(input, options) {
 	const respond = (value) => request && (typeof value === "string" ? value : quoted(value));
 	let authorityRevoked = false;
 	let failure = RETRY;
+	// Set only while Pharaoh or the network is failing. A refusal or a choice to turn Handoff off
+	// stays quiet, because the person already knows or decided that.
+	let unreachable = false;
+	let lostSave = () => undefined;
 	const unavailable = () =>
-		authorityRevoked && current()
-			? respond({
-					status: "revoked",
-					message:
-						"Handoff access was revoked. Ask an admin to restore access before trying again.",
-				})
-			: respond({
-					status: "unavailable",
-					message: failure !== RETRY && current() ? failure : RETRY,
-				});
+		!request && unreachable && !authorityRevoked && current()
+			? lostSave()
+			: authorityRevoked && current()
+				? respond({
+						status: "revoked",
+						message:
+							"Handoff access was revoked. Ask an admin to restore access before trying again.",
+					})
+				: respond({
+						status: "unavailable",
+						message: failure !== RETRY && current() ? failure : RETRY,
+					});
 	if (!checkout || !binding || !analysis?.handoffAuthority) return unavailable();
 	const beforeEdit = automaticEdit && input.hook_event_name === "PreToolUse";
 	if (!beforeEdit && !current()) return unavailable();
@@ -982,6 +996,23 @@ export async function runHandoff(input, options) {
 		)
 			return respond({ status: "notice_required", message: SETUP });
 		// Boundaries, unmatched edits and quota callbacks cannot start a task.
+		lostSave = () => {
+			if (
+				!activeChoice(saved) ||
+				!enabled(choice, saved.owner, saved.generation) ||
+				!allowed() ||
+				locator ||
+				hasNativeManagerSession(lookup, routeOptions)
+			)
+				return;
+			if (input.hook_event_name === "UserPromptSubmit")
+				return screened?.task || continuation
+					? quoted({ status: "unsaved", message: LOST_MESSAGE })
+					: undefined;
+			return handoffTurnOpen(home, binding.sessionRef, epoch) && editedSource()
+				? quoted({ status: "unsaved", message: LOST_EDIT })
+				: undefined;
+		};
 		const firstUse =
 			saved === undefined &&
 			mayEdit &&
@@ -1008,6 +1039,12 @@ export async function runHandoff(input, options) {
 			input.tool_response?.success === false ||
 			input.tool_response?.is_error === true ||
 			input.tool_response?.isError === true;
+		const editedSource = () =>
+			nativeCall &&
+			input.hook_event_name === "PostToolUse" &&
+			eligibleCheckpoint &&
+			!failedPost &&
+			Boolean(editFingerprints(true)?.length);
 		const eligibleGlobal = () => scope?.kind === "global" && options.rawGlobal?.() === true;
 		const inputRef = nativeCall && eligibleGlobal() && options.completeEdit?.();
 		const originalGrant =
@@ -1332,7 +1369,7 @@ export async function runHandoff(input, options) {
 				}
 			};
 			try {
-				return await analysis.handoffAuthority(checkout.repoSlug, credentials, {
+				const latest = await analysis.handoffAuthority(checkout.repoSlug, credentials, {
 					fetcher,
 					home,
 					canSend: () => canRequest() && consented(),
@@ -1340,9 +1377,17 @@ export async function runHandoff(input, options) {
 					background,
 					launchId,
 					recovery,
-					timeoutMs: Math.max(1, Math.floor(deadline - performance.now())),
+					// A check that uses up the hook's time leaves none to say the save is lost.
+					timeoutMs: Math.max(
+						1,
+						Math.floor(deadline - performance.now() - (background && !launchId ? REPLY_MS : 0)),
+					),
 				});
+				unreachable = false;
+				return latest;
 			} catch (error) {
+				unreachable =
+					transportFailed || !error?.rejected || error.status === 429 || error.status >= 500;
 				if (error instanceof HandoffPublicationDeferred) throw error;
 				if (!(error instanceof HandoffAuthorityRevoked)) {
 					// The evidence reader can catch a failed confirmation before we reply.
@@ -2621,6 +2666,8 @@ export async function runHandoff(input, options) {
 				(receipt.input !== inputRef || receipt.tool !== input.tool_name)
 			)
 				return;
+			if (!receipt && !quota && !handoffCallSettled(pendingEdit, call) && editedSource())
+				return stillEnabled() ? quoted({ status: "unsaved", message: LOST_START }) : undefined;
 			if (!receipt || receipt.conflicted || (editFailure && receipt.after)) return;
 			const samePatch = receipt.patchDigest === patchDigest;
 			if (!samePatch && receipt.patchDigest !== undefined) return;

@@ -695,8 +695,15 @@ native.each(["codex", "claude-code"])(
 		expect(reply(edit(29 * MINUTE)).status).toBe("saved");
 		expect(catalog().tasks).toHaveLength(1);
 		expect(revisions()).toBe(3);
-		expect(edit(31 * MINUTE).context).toBe("");
+		// Another chat's message clears old drafts. The late edit is still reported, and only once.
+		send(submission("Fix the made-up lexer."), 31 * MINUTE, 1, "premium", "another-chat");
+		expect(reply(edit(31 * MINUTE))).toEqual({
+			status: "unsaved",
+			message: expect.stringContaining("30 minutes after a message"),
+		});
+		expect(edit(32 * MINUTE).context).toBe("");
 		expect(revisions()).toBe(3);
+		expect(edit(48 * 60 * MINUTE).context).toBe("");
 	},
 	40000,
 );
@@ -830,6 +837,7 @@ native.each(
 		(
 			[
 				["pre", "flaky-1", 2, true],
+				["pre", "flaky-1-2", 2, false],
 				["post", "flaky-1", 3, true],
 				["post", "flaky-2", 3, true],
 				["post", "flaky-1-2", 2, false],
@@ -848,10 +856,58 @@ native.each(
 		const post = finish(0, stage === "post" ? plan : "trial");
 		expect((stage === "pre" ? pre : post).authorityRequests).toBe(checks);
 		if (saves) expect(reply(post).status).toBe("saved");
+		// An outage says so. A refusal, or Handoff turned off, stays quiet.
+		else if (/^flaky-1-\d$/.test(plan))
+			expect(reply(post)).toEqual({
+				status: "unsaved",
+				message: expect.stringContaining(
+					stage === "pre" ? "can't confirm what changed" : "didn't save this edit",
+				),
+			});
 		else expect(post.context).toBe("");
 		expect(catalog().tasks).toHaveLength(saves ? 1 : 0);
 	},
 	20000,
+);
+
+native.each(["codex", "claude-code"])(
+	"says when an outage keeps a message's edits from being saved (%s)",
+	(client) => {
+		const { home, send, begin } = longTurn(client);
+		askEveryTime(home);
+		const told = (prompt: string, turn: number, plan = "authority-unavailable") => {
+			// Repeated failures share a growing pause. Start each message without one.
+			rmSync(join(memoryClientRoot(home), "request-window.json"), { force: true });
+			return send(submission(prompt), 0, turn, plan).context.includes(
+				"won't save this message's edits",
+			);
+		};
+		expect(told("Fix the made-up lexer.", 2)).toBe(true);
+		expect(told("Please continue the saved task.", 3)).toBe(true);
+		for (const plan of ["timeout", "limited", "incomplete"])
+			expect(told("Fix the made-up lexer.", 4, plan), plan).toBe(true);
+		expect(told("Explain the made-up lexer.", 5)).toBe(false);
+		expect(told("Fix the made-up lexer.", 6, "access-revoked")).toBe(false);
+		expect(told("Fix the made-up lexer.", 7, "premium")).toBe(false);
+		// This turn's message was never to be saved, so an outage on its edit says nothing.
+		expect(begin(0, "authority-unavailable").finish(0, "authority-unavailable").context).toBe("");
+	},
+	40000,
+);
+
+native(
+	"still says so when the server outlasts the hook",
+	async () => {
+		const { home, session } = longTurn("codex");
+		askEveryTime(home);
+		const slow = session(
+			{ session_id: "long-turn", turn_id: "turn-2" },
+			{ client: "codex", plan: "premium", authorityDelay: 9_000 },
+		);
+		const { context } = await slow(submission("Fix the made-up lexer."));
+		expect(context).toContain("won't save this message's edits");
+	},
+	20_000,
 );
 
 const privacyPrompts = [
@@ -1428,7 +1484,9 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 		}
 		if (!crossClient && !example && !continuingTask) {
 			expect(summary()).toEqual(empty);
-			expect(runEdit("PostToolUse", "unmatched").context).toBe("");
+			// Nothing recorded this file first, so Handoff can't tell whether it changed.
+			expect(runEdit("PostToolUse", "unmatched").context).toContain("can't confirm what changed");
+			expect(summary()).toEqual(empty);
 			runEdit("PreToolUse", "noop");
 			expect(runEdit("PostToolUse", "noop").context).toBe("");
 			expect(summary()).toEqual(empty);
@@ -1539,7 +1597,10 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 			expect(runEdit("PostToolUse", "changed", {}, 43).context).toBe("");
 			const failedConfirmation = retry("confirmation-unavailable");
 			// An automatic edit asks once more before it gives up.
-			expect(failedConfirmation).toEqual({ context: "", authorityRequests: 3 });
+			expect(failedConfirmation).toEqual({
+				context: expect.stringContaining("didn't save this edit"),
+				authorityRequests: 3,
+			});
 			expect(await retry("confirmation-revoked", "ready")).toEqual({
 				context: "",
 				authorityRequests: 2,
