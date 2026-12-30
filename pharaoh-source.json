@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "ed808ce62d99d78913c016b3eec98d92d82842aa",
-  "payloadSha256": "0b69f346f0c51255d92712db3018bd45a8449d4d66d7ee57e2c07be3968e8f66",
+  "commit": "b8250e9e712ceec51f5301f59c4b80fec4ce8260",
+  "payloadSha256": "6d8b44d59238c2afdf1429ddbce3f3d30a104660c1e190f4f1093997dfca6bb6",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "24848dd6d16ac2ca88d5914d8b885e61cf3d921140a9d364a10de81052c0dd07",
+      "sha256": "e101fb7a1823d46b042f280f2b7dbf6531ce2a8b85fd047a134060c624af1bf0",
       "mode": "100644"
     },
     {
@@ -51,7 +51,7 @@
     },
     {
       "path": "inspect-tools.json",
-      "sha256": "1f580e9796ad1d58ea28a7ff2d3e726608d604393121a728255108f77440aaca",
+      "sha256": "519436309bfbaf01e94157c966b7e55f7b9c48f01a4e72adbf7a90ea55414d56",
       "mode": "100644"
     },
     {
@@ -661,7 +661,7 @@
     },
     {
       "path": "src/auth.ts",
-      "sha256": "a88f3d79f70c62b6436d284bc7a747cd93c01ee5f92f89644a2b73505491f011",
+      "sha256": "42d9626c48070d7bf4c2846afa6abacca1b99894aee82634e18af6490bf2364b",
       "mode": "100644"
     },
     {
@@ -746,7 +746,7 @@
     },
     {
       "path": "src/gateway.ts",
-      "sha256": "c910e0842749f1909363bdc5cea213eaf744726b5541ef63a7d41f077730071e",
+      "sha256": "69055acb355ee02aa0a6830b7bbbd3cc80e0428f9408f2b2699b7bfc9fd31a78",
       "mode": "100644"
     },
     {
@@ -1186,7 +1186,7 @@
     },
     {
       "path": "tests/gateway.integration.test.ts",
-      "sha256": "adba20db0e7b855bd0a4e1efdf2abe6fa8ec554852c0eb533b61d6d19ecfe592",
+      "sha256": "2b4efc6dabaeb1244559022b092818a39beb40825befa0cbd07bffe7d756789b",
       "mode": "100644"
     },
     {
@@ -1301,7 +1301,7 @@
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "2f445e34b66213adc6e84e521327d833afc8c039e56fdadf34a3113ee95f8ecd",
+      "sha256": "d69284e77356c6ed5a1dee90680b3a5e076a99b55e3e09e7ef729eeb91d84319",
       "mode": "100644"
     },
     {
@@ -1436,7 +1436,7 @@
     },
     {
       "path": "trace-app.html",
-      "sha256": "78570cd4bea169330da511867c5bda9325d95be88b6857f4b18ca37d6d6a9881",
+      "sha256": "e07c1ccc8597437b3db9a498ea1266bc034db96dfd5cc8993f4db5da2d0bd69f",
       "mode": "100644"
     },
     {

@@ -91,6 +91,7 @@
     .setup { display:flex; align-items:center; gap:8px; margin-top:10px; min-height:33px; }
     #trace:is([data-setup],[data-settings]):not([data-state="ready"]) > .setup { visibility:hidden; }
     .setup .action { padding:6px 10px; border:1px solid var(--gold); border-radius:var(--radius); }
+    #setup-action { min-width:0; white-space:normal; overflow-wrap:anywhere; }
     .setup .action[aria-disabled] { cursor:default; opacity:.7; }
     #trace[data-setup] .num { color:inherit; font:inherit; }
     #setup-address { flex:1; min-width:96px; padding:6px 10px; border:var(--line); border-radius:var(--radius); background:none; color:var(--text); font:var(--regular) var(--type-caption) var(--mono); }
@@ -216,7 +217,13 @@
       @keyframes activity-label-in { from { opacity:0; visibility:hidden; } to { opacity:1; visibility:visible; } }
     }
     @media(max-width:400px) { #trace { padding:8px 10px; } #summary { margin-left:0; } #summary:not([hidden]) { display:block; } .tree summary,.leaf { grid-template-columns:minmax(0,1fr); gap:0; } .badge { text-align:left; } }
-    @media(max-width:520px) { #trace[data-setup] #summary { display:block; margin-left:0; } #trace[data-setup] #summary:empty::before { content:"\a0"; } }
+    @media(max-width:640px) {
+      #trace[data-setup] #summary { display:block; margin-left:0; min-height:1lh; }
+      #trace[data-setup] #summary:empty::before { content:"\a0"; }
+    }
+    @media(max-width:440px) {
+      #trace[data-setup] #summary { min-height:2lh; }
+    }
     /* Room for a line that wraps. */
     @media(max-width:600px) { #trace[data-settings] { --row:76px; } }
     /* The longest one still wraps only once. */
@@ -301,6 +308,7 @@
       // Word for word what setup's text answer suggests (tools/pharaoh-setup.ts).
       const setupRequest = (repo) =>
         `Use Pharaoh to find one thing worth building in ${repo}. Start with its map, check the idea against the code, and link what you found. Say who it helps, and ask before you build it.`;
+      const mapRequest = (repo) => "How is {repo} organized?".replace("{repo}",repo);
       const PROTOCOL_VERSION = "2026-01-26";
       // Kept in parity with TRACE_LIMITS in trace-contract.ts by the resource test.
       const LIMITS = { bytes:65536, nodes:120, depth:6, label:512, detail:2048, badge:128, summary:1024, notes:16, note:1024, repo:256, segments:8, valueText:256, valueScope:1024, valueUrl:2048 };
@@ -795,6 +803,7 @@
         if (!record(setup)) return false;
         if (setup.repo !== undefined && !string(setup.repo,LIMITS.repo)) return false;
         const {link,progress,building} = setup;
+        if (setup.checkStatus !== undefined && setup.checkStatus !== true) return false;
         if (building !== undefined && building !== true) return false;
         if (link !== undefined && !(record(link) && string(link.label,LIMITS.badge) && pageUrl(link.url))) return false;
         return progress === undefined || (record(progress) && Number.isFinite(progress.done) && Number.isFinite(progress.total) && progress.total > 0 && progress.done >= 0 && progress.done <= progress.total);
@@ -976,18 +985,18 @@
         setupClick = click;
       }
       // Each step ends with the same button: open a page, look at the map again, or ask the first question.
-      function fillSetup(setup,question,wait) {
+      function fillSetup(setup,offer,wait) {
         const {repo = "",link,progress} = setup;
         const check = () => askAgent(REPO_SLUG.test(repo) ? `Check my Pharaoh map for ${repo}.` : "Check my Pharaoh setup.");
-        setupCheck = () => setupButton("Check again",check);
+        setupCheck = () => setupButton(setup.checkStatus ? "Check status" : "Check again",check);
         setupOpened = null;
         clearTimeout(openTimer);
         fields["setup-address"].hidden = true;
-        if (follow(setup,wait)) {
+        if (follow(setup,wait) && !setup.checkStatus) {
           setupButton("",null);
           fields["setup-action"].hidden = true;
         }
-        else if (question) setupButton("Find something worth building",() => askAgent(question));
+        else if (offer) setupButton(offer.label,() => askAgent(offer.question));
         else if (!link) setupCheck();
         else if (!canOpenLinks) setupContinue(link.url,check);
         else setupButton(link.label,() => {
@@ -998,7 +1007,7 @@
           });
         },true);
         fields.bar.hidden = false;
-        addBar(fields.bar,[],progress ? progress.done / progress.total : question ? 1 : setup.building ? undefined : 0);
+        addBar(fields.bar,[],progress ? progress.done / progress.total : offer ? 1 : setup.building ? undefined : 0);
       }
       function openPage(url,opened) {
         setupOpened = opened;
@@ -1293,15 +1302,24 @@
         }
         const view = record(params._meta) ? params._meta[META_KEY] : undefined;
         if (validView(view)) {
-          const offered = params._meta[SETUP_OPPORTUNITY_KEY] === true && /^[\w.-]+(?:\/[\w.-]+)?$/.test(view.repo || "");
+          const {repo,setup,settings} = view;
+          const ask = setup?.ask;
+          const build = {label:"Find something worth building",question:setupRequest(repo)};
+          // Old results carry just a flag. Never turn a malformed new offer into the old action.
+          let offered;
+          if (record(ask) && !setup.link && !setup.building && !setup.checkStatus && repo === setup.repo && REPO_SLUG.test(repo) && string(ask.label,LIMITS.label)) {
+            if ((ask.label === `Ask about ${repo}` && ask.question === mapRequest(repo)) ||
+                (ask.label === build.label && ask.question === build.question)) offered = ask;
+          } else if (ask === undefined && !setup?.link && !setup?.building && !setup?.checkStatus &&
+                     params._meta[SETUP_OPPORTUNITY_KEY] === true &&
+                     (!setup?.repo || repo === setup.repo) && /^[\w.-]+(?:\/[\w.-]+)?$/.test(repo || "")) offered = build;
           const onSetup = Boolean(view.setup || offered);
           const show = wait => {
             // Setup shows its own words only, whatever else came along: no Details, commit or notes.
             renderView(onSetup ? {version:view.version,title:view.title,summary:view.summary,setup:view.setup,nodes:[]} : view);
             setupMode(onSetup);
-            if (onSetup) fillSetup(view.setup || {},offered ? setupRequest(view.repo) : "",wait);
+            if (onSetup) fillSetup(view.setup || {},offered,wait);
           };
-          const {settings,setup} = view;
           // Without a way to save, the first switches would only stand in the way.
           if (settings && !(settings.first && !canRefresh)) openSettings(settings,setup?.link,settings.first && show);
           else show();

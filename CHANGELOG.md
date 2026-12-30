@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Your terminal or chat now tells you when to compare the sign-in code in your browser and when to type it in.
+
 ## [0.3.149] - 2026-12-30 (prepared)
 
 ### Fixed
