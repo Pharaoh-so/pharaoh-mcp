@@ -48,7 +48,9 @@ import {
 } from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
 import {
+	continuationRequest,
 	discardHandoffCheckoutDrafts,
+	extendRequest,
 	isHandoffContinuation,
 	pendingHandoffLocator,
 	pendingHandoffTurn,
@@ -89,7 +91,7 @@ const EDIT_MS = 5 * 60_000;
 const EXPIRED_EDIT =
 	"The time to confirm this edit expired. Stop all work here and check your files. To clear all pending drafts in this checkout, send Pharaoh handoff off. Then send Pharaoh handoff setup.";
 const RESTATE =
-	"Handoff didn't save this request. Restate the task in plain language without private details, then make a verified edit.";
+	"Handoff didn't save this request. Restate the task in plain language, without private details or pasted text, then make a verified edit.";
 const SETUP =
 	"Send Pharaoh handoff setup in this session and read the notice before sending Pharaoh handoff consent.";
 const MIGRATION_NOTICE =
@@ -796,6 +798,14 @@ function observedChanges(before, after) {
 	});
 }
 
+// A task's saves add up. The latest edit leads, and each file keeps its latest state.
+function mergeChanges(latest, earlier) {
+	if (!latest || !earlier) return latest ?? earlier;
+	const seen = new Set(latest.map(({ path }) => path));
+	const merged = [...latest, ...earlier.filter(({ path }) => !seen.has(path))];
+	return merged.slice(0, Math.max(8, latest.length));
+}
+
 function captureTime(milliseconds) {
 	return Number.isSafeInteger(milliseconds) ? new Date(milliseconds).toJSON() : null;
 }
@@ -860,7 +870,7 @@ export async function runHandoff(input, options) {
 	const interruption = ["StopFailure", "Interrupt"].includes(input.hook_event_name);
 	const child = request?.operation === "child";
 	const screened = child
-		? screenHandoffPrompt(request.body)
+		? screenHandoffPrompt(request.body, request.body, { child: true })
 		: screenHandoffPrompt(automaticPrompt, input.prompt);
 	if (
 		child &&
@@ -2434,7 +2444,22 @@ export async function runHandoff(input, options) {
 				pin: matching.pin,
 				writerRef: matching.writerRef,
 			};
-			await retryBusyLock(deadline, () => startDraft(screened, expected));
+			// Repeating a request keeps whatever a later message added to its task.
+			let objective = screened;
+			if (matching?.child)
+				objective = screenHandoffPrompt(automaticPrompt, input.prompt, { child: true });
+			else if (matching && screened.task) {
+				const { task, nextAction } = matching.checkpoint.authored;
+				const extended = extendRequest(
+					task,
+					screened.task,
+					screened.nextAction ?? nextAction,
+					automaticPrompt,
+				);
+				if (!extended) return;
+				objective = { ...screened, task: extended };
+			}
+			await retryBusyLock(deadline, () => startDraft(objective, expected));
 			if (assignedObjective) {
 				await options.promptReady;
 				if (await confirm(false, live.head))
@@ -2444,13 +2469,19 @@ export async function runHandoff(input, options) {
 		}
 		if (!request && automaticPrompt) {
 			if (active && continuation && stillEnabled() && sameCheckout()) {
+				const { automatic, authored, goalRef } = active.checkpoint;
+				const added = automatic && !active.child && continuationRequest(automaticPrompt);
+				const task =
+					added && extendRequest(authored.task, added, authored.nextAction, automaticPrompt);
+				// A message that contradicts the task's Git limits leaves the saved task alone.
+				if (added && !task) return;
 				const admission = admitHandoff(
 					taskScope,
 					{ ...active, turnRef, cardCursor: admissionCursor() },
 					{ home },
 				);
 				if (admission.status === "admitted")
-					startDraft(undefined, {
+					startDraft(task ? { ...authored, task, goalRef } : undefined, {
 						taskId: active.taskId,
 						pin: active.pin,
 						writerRef: active.writerRef,
@@ -2878,7 +2909,9 @@ export async function runHandoff(input, options) {
 							transcript,
 							...(automatic && {
 								automatic,
-								observedChanges: changes ?? prior?.checkpoint.observedChanges,
+								observedChanges: prior?.child
+									? (changes ?? prior.checkpoint.observedChanges)
+									: mergeChanges(changes, prior?.checkpoint.observedChanges),
 							}),
 						};
 			const storeCheckpoint = () => {

@@ -11,13 +11,20 @@ import {
 	sameLocalCheckout,
 } from "./scope.js";
 
-const MAX_FILES = 2_048;
+/** What one capture may hold. `omitted` counts the names of files it leaves out. */
+const STANDARD_LIMITS = { files: 2_048, bytes: 32 * 1_024 * 1_024, omitted: 2_048 };
+/** For an analyzer that reads on several threads. It takes 64 MiB, names of omitted files included. */
+const LARGE_LIMITS = { files: 8_192, bytes: 60 * 1_024 * 1_024, omitted: 50_000 };
+/** What the native reader returns from one run. */
+const READER_FILES = 2_048;
+const READER_BYTES = 32 * 1_024 * 1_024;
 const MAX_PATH_BYTES = 4_096;
 const MAX_FILE_BYTES = 1_000_000;
-const MAX_BYTES = 32 * 1_024 * 1_024;
 const MAX_EXTENDS_DEPTH = 16;
 const MAX_EXTENDS_FILES = 32;
 const FRAME_BYTES = 5;
+/** The reader's status for a file over its size limit, or past what one run may return. */
+const TOO_LARGE = 3;
 const READER_TIMEOUT_MS = 10_000;
 const SOURCE_EXTENSIONS = new Set([
 	".ts",
@@ -114,14 +121,14 @@ function candidates(paths: readonly string[], design: boolean): Candidate[] {
 }
 
 /**
- * The files one capture reads. Above the limit it keeps the asked-for files, then configs, then
+ * The files one capture reads, most useful first: the asked-for files, then configs, then
  * production sources, then the rest with tests last. Files nearest the asked-for ones go first.
  * @param files - Every eligible file, in inventory order
  * @param first - Files the question names
- * @returns What to read, in inventory order, and what the limit left out
+ * @param limit - The most files one capture may hold
+ * @returns What to read, in inventory order and by usefulness, and what the limit left out
  */
-function withinLimit(files: readonly Candidate[], first: ReadonlySet<string>) {
-	if (files.length <= MAX_FILES) return { read: files, leftOut: [] };
+function withinLimit(files: readonly Candidate[], first: ReadonlySet<string>, limit: number) {
 	const folderOf = (path: string) => path.split("/").slice(0, -1).join("/");
 	const asked = [...new Set([...first].map(folderOf))].map((folder) => folder.split("/"));
 	const steps = new Map<string, number>();
@@ -147,18 +154,16 @@ function withinLimit(files: readonly Candidate[], first: ReadonlySet<string>) {
 		if (isTestPath(path)) return 4;
 		return nonProduction.test(path) ? 3 : 2;
 	};
-	const kept = new Set(
-		files
-			.map((file) => ({ file, rank: rank(file), distance: distance(file.path) }))
-			.sort(
-				(a, b) => a.rank - b.rank || (a.distance < b.distance ? -1 : +(a.distance > b.distance)),
-			)
-			// Leave room for the configs that other configs extend.
-			.slice(0, MAX_FILES - MAX_EXTENDS_FILES)
-			.map(({ file }) => file),
-	);
+	const byUse = files
+		.map((file) => ({ file, rank: rank(file), distance: distance(file.path) }))
+		.sort((a, b) => a.rank - b.rank || (a.distance < b.distance ? -1 : +(a.distance > b.distance)))
+		.map(({ file }) => file);
+	if (files.length <= limit) return { read: files, byUse, leftOut: [] };
+	// Leave room for the configs that other configs extend.
+	const kept = new Set(byUse.slice(0, limit - MAX_EXTENDS_FILES));
 	return {
 		read: files.filter((file) => kept.has(file)),
+		byUse: [...kept],
 		leftOut: files.filter((file) => !kept.has(file)),
 	};
 }
@@ -179,7 +184,7 @@ async function readConfined(
 	checkout: VerifiedCheckout,
 	items: readonly Candidate[],
 	signal: AbortSignal,
-	maxBytes = MAX_BYTES,
+	maxBytes = READER_BYTES,
 ): Promise<Buffer> {
 	if (!isAbsolute(reader)) throw new Error("Local reader unavailable");
 	signal.throwIfAborted();
@@ -221,19 +226,16 @@ async function readConfined(
 	});
 }
 
-interface DecodedSnapshot extends LocalSnapshot {
-	readonly refusedSources: readonly string[];
+/** One file as the native reader answered it. */
+interface Frame {
+	readonly status: number;
+	readonly bytes: Buffer;
 }
 
-function decode(output: Buffer, items: readonly Candidate[]): DecodedSnapshot {
-	const refusedSources: string[] = [];
-	let configReadRefused = false;
-	const sources = new Map<string, Uint8Array>();
-	const configFiles = new Map<string, string>();
-	const fingerprint = createHash("sha256");
-	let incomplete = false;
+function frames(output: Buffer, count: number): Frame[] {
+	const found: Frame[] = [];
 	let offset = 0;
-	for (const { path, kind } of items) {
+	while (found.length < count) {
 		if (offset + FRAME_BYTES > output.length) throw new Error("Incomplete local snapshot frame");
 		const status = output.readUInt8(offset);
 		const size = output.readUInt32BE(offset + 1);
@@ -245,10 +247,72 @@ function decode(output: Buffer, items: readonly Candidate[]): DecodedSnapshot {
 			offset + size > output.length
 		)
 			throw new Error("Invalid local snapshot frame");
-		if (status === 4) throw new Error("Worktree changed while reading");
-		const bytes = output.subarray(offset, offset + size);
+		found.push({ status, bytes: output.subarray(offset, offset + size) });
 		offset += size;
-		fingerprint.update(JSON.stringify([path, kind, status, size])).update(bytes);
+	}
+	if (offset !== output.length) throw new Error("Unexpected local snapshot frame");
+	return found;
+}
+
+/**
+ * Read more files than one run of the native reader returns. An edit between two runs can mix old
+ * and new files here, so callers capture again and compare fingerprints before they answer.
+ * @param byUse - What to read, most useful first
+ * @param maxBytes - The most bytes to keep. Files past it are refused, least useful first
+ * @param read - One run of the reader
+ * @returns The reader's answer for each file
+ */
+async function readBatches(
+	byUse: readonly Candidate[],
+	maxBytes: number,
+	read: (items: readonly Candidate[]) => Promise<Frame[]>,
+): Promise<Map<Candidate, Frame>> {
+	const found = new Map<Candidate, Frame>();
+	// Files a nearly full run refused. They may be small enough for the next one.
+	const refused = new Set<Candidate>();
+	// Two rounds at most: a file refused twice has two full runs of more useful files before it.
+	for (let next = byUse; next.length > 0; ) {
+		const batches: (readonly Candidate[])[] = [];
+		for (let at = 0; at < next.length; at += READER_FILES)
+			batches.push(next.slice(at, at + READER_FILES));
+		await Promise.all(
+			batches.map(async (batch) => {
+				let left = READER_BYTES;
+				for (const [index, answer] of (await read(batch)).entries()) {
+					found.set(batch[index], answer);
+					if (answer.status === TOO_LARGE && left < MAX_FILE_BYTES) refused.add(batch[index]);
+					else refused.delete(batch[index]);
+					left -= answer.bytes.length;
+				}
+			}),
+		);
+		let kept = 0;
+		next = byUse.filter((item) => {
+			const size = found.get(item)?.bytes.length ?? 0;
+			if (kept + size > maxBytes) found.set(item, { status: TOO_LARGE, bytes: Buffer.alloc(0) });
+			else kept += size;
+			// Ask again only where any file would fit after the more useful ones.
+			return refused.has(item) && maxBytes - kept >= MAX_FILE_BYTES;
+		});
+	}
+	return found;
+}
+
+interface DecodedSnapshot extends LocalSnapshot {
+	readonly refusedSources: readonly string[];
+}
+
+function decode(answers: readonly Frame[], items: readonly Candidate[]): DecodedSnapshot {
+	const refusedSources: string[] = [];
+	let configReadRefused = false;
+	const sources = new Map<string, Uint8Array>();
+	const configFiles = new Map<string, string>();
+	const fingerprint = createHash("sha256");
+	let incomplete = false;
+	for (const [index, { path, kind }] of items.entries()) {
+		const { status, bytes } = answers[index];
+		if (status === 4) throw new Error("Worktree changed while reading");
+		fingerprint.update(JSON.stringify([path, kind, status, bytes.length])).update(bytes);
 		if (status !== 0) {
 			// A tracked file can be deleted in the working tree; absence is authoritative.
 			if (status !== 1) {
@@ -261,7 +325,6 @@ function decode(output: Buffer, items: readonly Candidate[]): DecodedSnapshot {
 		} else if (kind === "source") sources.set(path, bytes);
 		else configFiles.set(path, bytes.toString("utf8"));
 	}
-	if (offset !== output.length) throw new Error("Unexpected local snapshot frame");
 	return {
 		sources,
 		configFiles,
@@ -312,10 +375,13 @@ async function captureInheritedConfigs(
 	snapshot: DecodedSnapshot,
 	files: readonly Candidate[],
 	inventory: readonly string[],
-	bytes: number,
-	read: (items: Candidate[]) => Promise<Buffer>,
+	limits: typeof STANDARD_LIMITS,
+	read: (items: readonly Candidate[]) => Promise<Frame[]>,
 ): Promise<DecodedSnapshot> {
 	const configFiles = new Map(snapshot.configFiles);
+	let bytes = 0;
+	for (const content of [...snapshot.sources.values(), ...configFiles.values()])
+		bytes += Buffer.byteLength(content);
 	const available = new Set(inventory);
 	const visiting = new Set<string>();
 	const visited = new Set<string>();
@@ -333,17 +399,17 @@ async function captureInheritedConfigs(
 			if (
 				!available.has(path) ||
 				additional >= MAX_EXTENDS_FILES ||
-				files.length + additional >= MAX_FILES ||
-				MAX_BYTES - bytes < MAX_FILE_BYTES
+				files.length + additional >= limits.files ||
+				limits.bytes - bytes < MAX_FILE_BYTES
 			) {
 				incomplete = true;
 				return;
 			}
 			const item: Candidate = { path, kind: "config" };
-			const frame = await read([item]);
-			const parent = decode(frame, [item]);
+			const answers = await read([item]);
+			const parent = decode(answers, [item]);
 			additional++;
-			bytes += frame.length - FRAME_BYTES;
+			bytes += answers[0].bytes.length;
 			fingerprint.update(parent.fingerprint);
 			if (parent.incomplete && !TEST_FOLDER.test(root)) configReadRefused = true;
 			content = parent.configFiles.get(path);
@@ -392,6 +458,7 @@ async function captureInheritedConfigs(
  * @param savedInventory - Paths the caller already listed
  * @param first - Files the question names, read before any other when the repo is over the limit.
  *   Anything that isn't a source path is ignored
+ * @param large - Read up to 8,192 files, for an analyzer that takes them
  * @returns Saved-file capture used for one local query
  */
 export async function captureLocalSnapshot(
@@ -401,23 +468,35 @@ export async function captureLocalSnapshot(
 	mode?: "design" | "one-hop",
 	savedInventory?: ReturnType<typeof listSavedCheckoutPaths>,
 	first: Iterable<string> = [],
+	large = false,
 ): Promise<LocalSnapshot> {
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
 	const saved =
 		mode === "one-hop" ? (savedInventory ?? listOneHopCheckoutPaths(checkout, reader)) : undefined;
 	const inventory = mode === "one-hop" ? saved?.paths : listLocalCheckoutPaths(checkout, reader);
 	if (!inventory) throw new Error("Worktree inventory unavailable");
-	const { read: files, leftOut } = withinLimit(
+	const limits = large ? LARGE_LIMITS : STANDARD_LIMITS;
+	const {
+		read: files,
+		byUse,
+		leftOut,
+	} = withinLimit(
 		candidates(inventory, mode === "design"),
 		new Set(candidates([...first], true).map(({ path }) => path)),
+		limits.files,
 	);
-	const output = await readConfined(reader, checkout, files, signal);
+	const read = async (items: readonly Candidate[]) =>
+		frames(await readConfined(reader, checkout, items, signal), items.length);
+	const answers = await readBatches(byUse, limits.bytes, read);
 	const { refusedSources, ...captured } = await captureInheritedConfigs(
-		decode(output, files),
+		decode(
+			files.map((file) => answers.get(file) ?? { status: TOO_LARGE, bytes: Buffer.alloc(0) }),
+			files,
+		),
 		files,
 		inventory,
-		output.length - FRAME_BYTES * files.length,
-		(items) => readConfined(reader, checkout, items, signal),
+		limits,
+		read,
 	);
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
 	const omitted = saved
@@ -446,7 +525,7 @@ export async function captureLocalSnapshot(
 		};
 	}
 	if (omitted.length === 0) return snapshot;
-	if (omitted.length > MAX_FILES) throw new Error("Worktree exceeds the local file limit");
+	if (omitted.length > limits.omitted) throw new Error("Worktree exceeds the local file limit");
 	return {
 		...snapshot,
 		omittedSources: omitted,
@@ -470,7 +549,7 @@ export async function capturePromptDesignSnapshot(
 	if (paths.length > 24) throw new Error("Design neighborhood too large");
 	const selected = candidates(paths, true);
 	const frame = await readConfined(reader, checkout, selected, signal, 2 * 1024 * 1024);
-	const { refusedSources: _, ...snapshot } = decode(frame, selected);
+	const { refusedSources: _, ...snapshot } = decode(frames(frame, selected.length), selected);
 	return { ...snapshot, incomplete: true };
 }
 

@@ -9,6 +9,7 @@ import {
 	encodePortableBrief,
 	encodeProjectMove,
 	newPortableSalt,
+	portableRequest,
 	savedWorkState,
 } from "../project-memory/handoff-portable.mjs";
 import {
@@ -207,7 +208,7 @@ function draftFor(checkpoint, identity) {
 	// Older local checkpoints admit a wider vocabulary. Offer an editable gap
 	// for a field that cannot be shown; never render raw rejected checkpoint text.
 	for (const [key, value] of Object.entries({
-		objective: authored?.task,
+		objective: checkpoint.automatic ? portableRequest(authored?.task) : authored?.task,
 		nextAction: authored?.nextAction,
 	})) {
 		if (typeof value === "string") {

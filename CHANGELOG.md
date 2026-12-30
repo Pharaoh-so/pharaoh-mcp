@@ -15,10 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The README of the Pharaoh plugin in Claude's directory now says when a teammate adds a seat, and which questions need Pro after the trial.
 
 ### Fixed
+- Handoff now saves your whole request, up to 480 characters, so a limit like "change only the first place" is there when you reopen the task. If part of it can't be saved, the task says so and tells the agent to ask before editing. Before, it kept one sentence and your commit and push limits, and dropped the rest without a word.
+- A limit you add later, like "Continue, but leave the docs alone", now stays with the task.
+- A reopened task now lists up to 8 files it changed. Before, it listed only the files from the latest edit.
 - Handoff now tells you when a checkout isn't on a branch, and how to make one. Before, it told you to check your sign-in, even when that was fine.
+- When Pharaoh adds a newer Claude Code version, shared notes between helper agents stay on for the version you already have.
 - After an update, Pharaoh's hooks now finish updating in your first session, even on a slow connection or when your checkout doesn't have the latest commits yet. Before, design help, memory and answers from your saved files could stay off for several sessions.
 - On Codex 0.177.3 to 0.180.0, helper agents connect to Pharaoh and share notes again. Before, Pharaoh stayed quiet on any Codex newer than 0.177.1.
 - On Windows, install and `--doctor` now say in one line which features aren't available there yet. If Pharaoh can't confirm that its folder is private to your Windows account, it now names the folder instead of saying the analysis failed.
+- Asking who calls a function in your saved files now takes about 5 seconds in a repo with 2,000 source files, down from 25. Pharaoh reads up to 8,192 files. If it runs out of time, you get the callers it can confirm so far and a count of the files it didn't read. Before, a slow computer could get no answer.
+- Answers from your saved files now work in repos where Git tracks more than about 7,500 files. Before, Pharaoh couldn't read Git's list of them.
+- Asking for the exact lines that call a function now finds calls inside small helper functions too. Calls inside callbacks, which may run later or never, are listed apart from the callers.
+- A long list of callers is now shortened, and Pharaoh says how many it left out. Before, it refused to answer.
 
 ## [0.3.145] - 2026-12-29 (prepared)
 

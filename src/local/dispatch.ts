@@ -50,6 +50,8 @@ interface LocalBlastQuery {
 	readonly depth: number;
 	/** Exact one-hop invocation rows: each one proven, and labelled partial when others may exist. */
 	readonly oneHop?: true;
+	/** Also list one-hop calls inside callbacks. Only an analyzer that reports them is asked. */
+	readonly callbacks?: true;
 }
 
 /** Route selection is immutable for the life of a call, including retries. */

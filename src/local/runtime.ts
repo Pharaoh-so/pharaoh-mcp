@@ -56,7 +56,10 @@ async function answerLocal(
 	let settled = false;
 	try {
 		signal.throwIfAborted();
-		const { checkout, query } = route;
+		const { checkout } = route;
+		const large = analyzer.largeRepoCallersV1 === true;
+		const query =
+			large && route.query.oneHop ? { ...route.query, callbacks: true as const } : route.query;
 		// The file in "src/a.ts", "src/a.ts:run" or "org/repo:src/a.ts:run".
 		const prefix = `${checkout.repoSlug}:`.toLowerCase();
 		const [file] = query.entity
@@ -70,6 +73,7 @@ async function answerLocal(
 				query.oneHop ? "one-hop" : undefined,
 				undefined,
 				[file],
+				large,
 			);
 		authorization = createLocalAuthorization({ server, signIn, expectedSignIn });
 		permit = await authorization.reserve(checkout.repoSlug, signal);
@@ -92,8 +96,9 @@ async function answerLocal(
 			}
 			signal.throwIfAborted();
 			authorization.assertCurrentSignIn();
+			const callers = [...result.callers, ...(result.callbacks ?? [])];
 			const hasAnswer =
-				result.callers.length > 0 || (result.status === "empty" && result.targets.length > 0);
+				callers.length > 0 || (result.status === "empty" && result.targets.length > 0);
 			if (hasAnswer) {
 				await authorization.confirm(permit, signal);
 			} else {
@@ -125,7 +130,7 @@ async function answerLocal(
 			if (hasAnswer) {
 				const currentAuthorization = authorization;
 				const currentPermit = permit;
-				const outcome = result.callers.length > 0 ? "answered" : "valid_empty";
+				const outcome = callers.length > 0 ? "answered" : "valid_empty";
 				onDelivery(async (written) => {
 					try {
 						if (written) {
@@ -139,7 +144,7 @@ async function answerLocal(
 								recordDeliveredLocalWorktreeAnswer(
 									checkout,
 									result.targets[0].name,
-									[...result.targets, ...result.callers].map(({ file }) => file),
+									[...result.targets, ...callers].map(({ file }) => file),
 									snapshot.sources,
 									snapshot.capturedAt,
 								);

@@ -95,6 +95,33 @@ it("formats complete rows, and labels partial and unestablished ones", () => {
 	}
 });
 
+it("lists calls inside callbacks apart from callers, and says what is missing", () => {
+	const caller = { ...directTarget, name: "run", depth: 1, line: 2, callLines: [3] };
+	const base = { status: "incomplete", coverage: "incomplete", depth: 1 } as const;
+	const only = { ...base, targets: [directTarget], callers: [], callbacks: [caller] };
+	const row = { file: "src/saved.ts", name: "run", line: 2, callLines: [3] };
+	const read = (result: Parameters<typeof formatOneHopCallers>[0]) =>
+		formatOneHopCallers(result, snapshot("code")).structuredContent;
+	expect(read(only)).toMatchObject({
+		note: "No direct callers were established, but callbacks call it. Other callers may exist.",
+		target: { name: "target" },
+		callers: [],
+		callbacks: [row],
+		callbacksNote: expect.stringContaining("may run later, or never"),
+	});
+	const cut = { callers: 4, callbacks: 1, callLines: 9, targets: 2 };
+	const both = read({ ...only, callers: [caller], cut, unread: 1 });
+	expect(both).toMatchObject({ callers: [row], callbacks: [row] });
+	expect(both?.note).toBe(
+		"Partial: some files couldn't be traced, so other callers may exist. Time ran out before 1 file was read. Files that mention the target were read first. Left out for length: 4 more callers, 1 more callbacks, 9 more call lines.",
+	);
+	const text = JSON.stringify(
+		formatLocalBlastRadius({ ...only, callers: [caller], cut, unread: 20 }, snapshot("code")),
+	);
+	expect(text).toContain("Time ran out before 20 files were read.");
+	expect(text).toContain("4 more callers omitted.");
+});
+
 type Route = Parameters<NonNullable<ReturnType<typeof createLocalBlastRuntime>>["answer"]>[0];
 const oneHop = {
 	entity: "src/saved.ts:target",
@@ -160,6 +187,31 @@ it("asks the capture for the file a selector names, never its function or repo",
 		vi.mocked(captureLocalSnapshot).mockClear();
 		await answer({ entity, entityType: "function", depth: 1 });
 		expect(vi.mocked(captureLocalSnapshot).mock.lastCall?.[5]).toEqual(["src/saved.ts"]);
+	}
+});
+
+it("asks only a large-repo analyzer for more files and callbacks, and counts those as an answer", async () => {
+	vi.mocked(captureLocalSnapshot).mockResolvedValue(snapshot("code"));
+	const callback = { ...directTarget, depth: 1, line: 1, callLines: [1] };
+	const base = { status: "incomplete", coverage: "incomplete", depth: 1 } as const;
+	for (const large of [undefined, true] as const) {
+		vi.mocked(runLocalAnalyzer).mockResolvedValue({
+			...{ ...base, targets: [directTarget], callers: [] },
+			...(large && { callbacks: [callback] }),
+		});
+		const { onDelivery, permit, commit } = await answer(oneHop, undefined, {
+			...capable,
+			...(large && { largeRepoCallersV1: large }),
+		});
+		expect(vi.mocked(captureLocalSnapshot).mock.lastCall?.[6]).toBe(large ?? false);
+		expect(vi.mocked(runLocalAnalyzer).mock.lastCall?.[3]).toEqual({
+			...oneHop,
+			...(large && { callbacks: true }),
+		});
+		expect(onDelivery).toHaveBeenCalledTimes(large ? 1 : 0);
+		if (!large) continue;
+		await onDelivery.mock.calls[0][0](true);
+		expect(commit).toHaveBeenCalledWith(permit, "answered", expect.any(AbortSignal));
 	}
 });
 

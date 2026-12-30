@@ -34,6 +34,7 @@ import {
 	classifyFeedProfile,
 	DENIED_FEED_VERSIONS,
 	isLaterPatch,
+	LATER_PATCHES_FROM,
 	TESTED_FEED_PROFILES,
 } from "../runtime/feed-profiles.mjs";
 import { liveRecapRevision, summarizeFeedRuns } from "../runtime/feed-recap.mjs";
@@ -639,6 +640,11 @@ describe("observed native payload contracts", () => {
 		// A release that failed qualification is denied by exact version.
 		expect(isLaterPatch("2.1.338", ["2.1.337"], ["2.1.338"])).toBe(false);
 		expect(isLaterPatch("2.1.339", ["2.1.337"], ["2.1.338"])).toBe(true);
+		// Later patches count from a qualified build of the newest line, so once a newer one
+		// qualifies, a patch between the two that nobody tested yet still works.
+		const claude = TESTED_FEED_PROFILES.filter((p) => p.client === "claude-code");
+		expect(claude.map((p) => p.version)).toContain(LATER_PATCHES_FROM);
+		expect(isLaterPatch(release.untested, [LATER_PATCHES_FROM])).toBe(true);
 		// A denied build is never also a qualified one.
 		const qualifiedVersions = TESTED_FEED_PROFILES.map(({ version }) => version);
 		expect(DENIED_FEED_VERSIONS.filter((v) => qualifiedVersions.includes(v))).toEqual([]);

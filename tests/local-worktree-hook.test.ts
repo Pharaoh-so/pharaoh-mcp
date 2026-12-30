@@ -15,6 +15,7 @@ import {
 	renameSync,
 	rmSync,
 	symlinkSync,
+	truncateSync,
 	watch,
 	writeFileSync,
 } from "node:fs";
@@ -432,8 +433,9 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 			mkdirSync(dirname(join(a, path)), { recursive: true });
 			writeFileSync(join(a, path), text);
 		};
-		const capture = (mode?: "design" | "one-hop", first?: string[]) =>
-			captureLocalSnapshot(checkout, reader, new AbortController().signal, mode, undefined, first);
+		const { signal } = new AbortController();
+		const capture = (mode?: "design" | "one-hop", first?: string[], large?: boolean) =>
+			captureLocalSnapshot(checkout, reader, signal, mode, undefined, first, large);
 		// Named to sort last, where a plain cut-off would drop them.
 		const kept = ["zz/caller.ts", "zz/package.json", "zz/theme.css"];
 		for (const path of kept) add(path, "{}");
@@ -463,6 +465,68 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 			expect(near.leftOut?.some((path) => path.startsWith("b/"))).toBe(true);
 		}
 		expect((await capture("design", ["top.ts"])).sources.has("zz.ts")).toBe(true);
+
+		// An analyzer for large repos gets every file, over several runs of the reader.
+		const large = await capture(undefined, [asked], true);
+		expect(large.sources.size).toBeGreaterThan(4_200);
+		expect(large).toMatchObject({ incomplete: false });
+		expect(large.leftOut).toBeUndefined();
+		expect((await capture("one-hop", [asked], true)).omittedSources).toBeUndefined();
+		// More bytes than one run returns. The asked-for file survives a full capture.
+		for (let i = 0; i < 40; i++) add(`c/big${i}.ts`, " ".repeat(900_000));
+		const bytes = async (big: boolean) => {
+			const { sources } = await capture(undefined, ["c/big39.ts"], big);
+			expect(sources.has("c/big39.ts")).toBe(true);
+			return [...sources.values()].reduce((sum, source) => sum + source.byteLength, 0);
+		};
+		expect(await bytes(true)).toBeGreaterThan(36_000_000);
+		expect(await bytes(false)).toBeLessThanOrEqual(32 * 1024 * 1024);
+	});
+	it.each([
+		900_000, 450_000,
+	])("keeps nearer files first when files of %i bytes fill several runs", async (size) => {
+		const { a } = linkedFixture(true);
+		const { reader, checkout } = verifiedLinkedCheckout(a);
+		const add = (path: string, bytes: number) => {
+			mkdirSync(dirname(join(a, path)), { recursive: true });
+			writeFileSync(join(a, path), "");
+			truncateSync(join(a, path), bytes);
+		};
+		// The first run fills up on near files, and the second returns as much from far ones.
+		const near = Array.from({ length: 40_500_000 / size }, (_, i) => `near/b${i}.ts`);
+		for (let i = 0; i < 1_900; i++) add(`near/a${i}.ts`, 0);
+		for (const path of near) add(path, size);
+		add("near/huge.ts", 1_100_000);
+		for (let i = 0; i < 180_000_000 / size; i++) add(`zz/far/deep/f${i}.ts`, size);
+		const run = vi.spyOn(child, "spawn");
+		onTestFinished(() => run.mockRestore());
+		const capture = async (mode?: "design" | "one-hop", large?: boolean) => {
+			run.mockClear();
+			const { signal } = new AbortController();
+			const asked = ["near/a0.ts"];
+			const { sources, incomplete } = await captureLocalSnapshot(
+				...[checkout, reader, signal, mode, undefined, asked, large],
+			);
+			let bytes = 0;
+			for (const source of sources.values()) bytes += source.byteLength;
+			expect(sources.has("near/huge.ts")).toBe(false);
+			expect(incomplete).toBe(true);
+			return { sources, bytes, runs: run.mock.calls.filter(([file]) => file === reader).length };
+		};
+		for (const mode of [undefined, "one-hop"] as const) {
+			const { sources, bytes, runs } = await capture(mode, true);
+			expect(near.filter((path) => !sources.has(path))).toEqual([]);
+			// Two runs, then one more for what they refused. The far files never all fit.
+			expect(runs).toBe(3);
+			expect(bytes).toBeLessThanOrEqual(60 * 1024 * 1024);
+			expect(bytes).toBeGreaterThan(60 * 1024 * 1024 - 1_000_000);
+		}
+		// One run holds all a standard capture may keep, so nothing is read twice.
+		for (const mode of [undefined, "design"] as const) {
+			const { bytes, runs } = await capture(mode);
+			expect(runs).toBe(1);
+			expect(bytes).toBeGreaterThan(32 * 1024 * 1024 - 1_000_000);
+		}
 	});
 	it("preserves one-hop saved paths, callers and omissions across the entry limit", async () => {
 		const { a, parent } = linkedFixture(true);
