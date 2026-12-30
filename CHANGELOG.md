@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.145] - 2026-12-29 (prepared)
+
 ### Added
 - Ask for Pharaoh settings and the switches for Memory and PR Guard open in the chat. A flip saves at once. PR Guard's switch shows for account owners, and an app that can't draw the card gets a link to the settings page.
 - A new user's first setup card starts with the same two switches.
@@ -27,8 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, `pharaoh-mcp design context` now works when you run it as administrator, if you signed in as a normal user. Answers about callers from your saved files still need your AI app to run as a normal user.
 - Pharaoh now keeps reconnecting until its server is back, however long your computer sleeps or the network is out. Before, it quit after about a minute, and the Claude desktop app left it off.
 - Pharaoh now shuts down a minute after the app that started it closes or crashes. Before, it could keep running in the background.
+- Pins the local analyzer 0.1.22.
 
-## [0.3.144] - 2026-12-29 (prepared)
+## [0.3.144] - 2026-12-29
 
 ### Changed
 - The progress bar in Pharaoh's card is now a mesh without gaps. Its color alone shows how far along it is.
