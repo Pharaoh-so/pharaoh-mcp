@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, Pharaoh now shows your agent the components, callers and style tokens to reuse before it starts on a design request. Turn it off with `npx @pharaoh-so/mcp@latest --disable-native-context`.
 
 ### Fixed
+- Handoff now works in chats that have an extra folder open, such as a notes folder outside Git. Before, its tools were missing from those chats. If a chat has two repos or worktrees open, Handoff now says why it can't pick one.
 - On Windows, setting Pharaoh up as administrator no longer turns off answers from your saved files in your normal sessions. If that already happened to you, it now fixes itself.
 - In Claude's desktop app, a Code chat can now ask who calls a function in your saved files. The app runs its own copy of Pharaoh beside the chat's, and that copy can't read your folder, so the question was always refused. It now goes to the chat's own copy. When Pharaoh can't answer from saved files, it says why and what clears it.
 
