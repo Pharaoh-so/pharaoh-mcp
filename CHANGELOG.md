@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Handoff now says when an edit wasn't saved because Pharaoh couldn't be reached, or because it came more than 30 minutes after your message. Your agent sees the reason and what to do. Before, the edit was lost without a word.
+
 ## [0.3.147] - 2026-12-30 (prepared)
 
 ### Added

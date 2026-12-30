@@ -97,6 +97,8 @@ const MAX_MEMORY_ARGUMENT_BYTES = 32_768;
 const STATE_BYTES = 262_144;
 const MAX_HOOK_BYTES = 1_048_576;
 const APPROVAL_MS = 30 * 60_000;
+const LATE_EDIT =
+	"Handoff saves edits for 30 minutes after a message. This edit came later, so it isn't saved. To keep saving, send the request again.";
 const IDLE_MS = 5 * 60_000;
 /** How long both folder lookups of a move may take together: half the hook's 3-second limit. */
 const MOVE_MS = 1_500;
@@ -2264,6 +2266,30 @@ async function handoffTurn(input, options) {
 				() => runtimeCurrent(true) && performance.now() < deadline && retry(),
 			);
 			if (!grantOrigin) return;
+		}
+		// A late edit would go unsaved without a word. Say so once, if this message was to be saved.
+		if (
+			nativeTurn &&
+			epoch?.turn === turn &&
+			automaticEdit &&
+			eligibleCheckpoint &&
+			input.hook_event_name === "PostToolUse" &&
+			input.agent_id == null &&
+			input.agent_type == null &&
+			savePaths(
+				input,
+				{ client, requireReceipt: true, isSourcePath: analysis.isLocalSourcePath },
+				checkout,
+				epoch,
+				new Map(),
+				true,
+			).size &&
+			runtimeCurrent()
+		) {
+			const { claimExpiredHandoffTurn } = await import("./handoff-pending.mjs");
+			const { sessionRef } = conversationMemoryBinding(client, nativeSession) ?? {};
+			if (sessionRef && claimExpiredHandoffTurn(home, sessionRef, epoch.epoch))
+				return JSON.stringify({ status: "unsaved", message: LATE_EDIT });
 		}
 		const grant = readGrants(directory, Date.now()).find(matchesTurn);
 		if (!grant) return;

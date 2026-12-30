@@ -112,6 +112,8 @@ const draftFile = (sessionRef) => `handoff-turn-${sessionRef}.json`;
 const DRAFT_FILE = /^handoff-turn-(?:[a-f0-9]{2}|[a-f0-9]{64}|v2-[a-f0-9]{64})\.json$/;
 const SESSION = /^[a-f0-9]{64}$/;
 const MAX_DRAFTS = 256;
+/** How long an expired turn can still learn that its edits are no longer saved. */
+const EXPIRED_MS = 24 * 60 * 60_000;
 const draftGroup = (installation, checkout) =>
 	createHash("sha256")
 		.update(JSON.stringify([installation, checkout]))
@@ -614,7 +616,14 @@ function pruneDrafts(home, installation, group, replacing) {
 			// No other session can start a replacement under the catalog lock.
 			// Count a busy draft against the cap until a later prune.
 			const removed = draftLock(directory, name, () => {
-				if (readRuntimeJSON(path, MAX_BYTES)) unlinkSync(path);
+				const latest = readRuntimeJSON(path, MAX_BYTES);
+				if (!latest) return true;
+				if (revoked || !(latest.expiresAt > Date.now() - EXPIRED_MS)) unlinkSync(path);
+				else if (latest.sealed) {
+					// Drop the request. What stays tells the turn's next edit that saving has ended.
+					const { binding, group, ref, expiresAt } = latest;
+					writeRuntimeJSON(directory, name, { binding, group, ref, expiresAt }, MAX_BYTES);
+				}
 				return true;
 			});
 			if (removed) continue;
@@ -659,6 +668,11 @@ function conflict(state, call) {
 	};
 }
 
+/** Whether this call was already settled, so its receipt is gone for a reason. */
+export function handoffCallSettled({ completed, archived }, call) {
+	return completed.includes(call) || Boolean(archived?.includes(callFingerprint(call)));
+}
+
 function atRevision(state, { taskId, pin }) {
 	const expected = { taskId, pin, writerRef: state.expected?.writerRef };
 	return { ...state, expected, edits: state.edits.map((edit) => ({ ...edit, expected })) };
@@ -678,6 +692,43 @@ export function pendingHandoffLocator(home, installation, sessionRef, epoch) {
 		if (envelope?.ref === ref) return handoffDraftLocator(installation, envelope, home);
 	} catch {
 		// Unreadable or expired drafts take ordinary admission.
+	}
+}
+
+function draftHeader(home, sessionRef, epoch) {
+	const directory = memoryClientRoot(home);
+	const file = handoffDraftFile(sessionRef, epoch);
+	privatePath(dirname(directory), true);
+	privatePath(directory, true);
+	const path = join(directory, file);
+	const value = readRuntimeJSON(path, MAX_BYTES);
+	if (value?.ref === handoffDraftRef(sessionRef, epoch) && Number.isSafeInteger(value.expiresAt))
+		return { directory, file, path, expiresAt: value.expiresAt };
+}
+
+/** Whether this turn's message was to be saved, and still can be. Opens nothing. */
+export function handoffTurnOpen(home, sessionRef, epoch) {
+	try {
+		return draftHeader(home, sessionRef, epoch)?.expiresAt > Date.now();
+	} catch {
+		return false;
+	}
+}
+
+/** True once, when this turn's message was to be saved and its time has run out. */
+export function claimExpiredHandoffTurn(home, sessionRef, epoch) {
+	try {
+		const draft = draftHeader(home, sessionRef, epoch);
+		if (!draft || draft.expiresAt > Date.now()) return false;
+		return (
+			draftLock(draft.directory, draft.file, () => {
+				if (!(draftHeader(home, sessionRef, epoch)?.expiresAt <= Date.now())) return false;
+				unlinkSync(draft.path);
+				return true;
+			}) === true
+		);
+	} catch {
+		return false;
 	}
 }
 
@@ -858,8 +909,7 @@ export function pendingHandoffTurn({
 				if (
 					!previous ||
 					previous.edits.length >= MAX_IN_FLIGHT ||
-					previous.completed.includes(call) ||
-					previous.archived?.includes(callFingerprint(call))
+					handoffCallSettled(previous, call)
 				)
 					return;
 				const receipt = { call, before, tool, patchDigest, expected: previous.expected };
