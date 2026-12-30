@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { setTimeout as delay, setImmediate } from "node:timers/promises";
+import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import {
 	type HandoffManifest,
 	handoffManifest,
@@ -23,14 +25,23 @@ import {
 	createHandoffMoveAccess,
 	runHandoffMoveCommand,
 } from "../runtime/handoff-move-command.mjs";
+import { NO_BRANCH, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
 import { supervisorInstallation } from "../runtime/handoff-workers.mjs";
 import * as scope from "../runtime/runtime-scope.mjs";
 import * as host from "../src/local-host.js";
-import { installHandoffFixture, temporaryHome } from "./fixtures/handoff-install.js";
+import * as install from "./fixtures/handoff-install.js";
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
+// Overlapped tests share the module spies, so starting a supervisor and restoring them take turns.
+let turn: Promise<unknown> = Promise.resolve();
+function inTurn<T>(work: () => T | Promise<T>) {
+	const result = turn.then(work);
+	turn = result.catch(() => {});
+	return result;
+}
+afterEach(() => inTurn(() => void vi.restoreAllMocks()));
+
+const reader = await import(new URL("./fixtures/handoff-hook-runner.mjs", import.meta.url).href);
+const localHost = () => new URL("../src/local-host.ts", import.meta.url);
 
 const authority = {
 	actor: 42,
@@ -54,8 +65,8 @@ function checkoutAnalysis(root: string, repoSlug = "fixture/project") {
 }
 
 function mirrorFixture() {
-	const home = temporaryHome();
-	const entry = installHandoffFixture(home);
+	const home = install.temporaryHome();
+	const entry = install.installHandoffFixture(home);
 	const sent: HandoffManifest[] = [];
 	const replies: Array<() => Response> = [];
 	const head = "a".repeat(40);
@@ -131,6 +142,26 @@ it("never bumps or publishes changed membership after an older manifest conflict
 	expect(handoffRetirementPending(scope, { home })).toBe(true);
 });
 
+it("names a missing branch, but never in place of a refused sign-in", async () => {
+	const { transport } = mirrorFixture();
+	let branch: string | null = null;
+	const readHandoffCheckout = () => ({ ...transport.analysis.readHandoffCheckout(), branch });
+	const deps = { ...transport, analysis: { ...transport.analysis, readHandoffCheckout } };
+	const list = (options = {}) =>
+		runHandoffTasks(
+			{ action: "list" },
+			{ access: createHandoffCatalogAccess({ ...deps, ...options }) },
+		);
+	expect(await list()).toEqual({ status: "unavailable", message: NO_BRANCH });
+	for (const status of [401, 404]) {
+		const fetcher = async () => Response.json({ error: "no" }, { status });
+		expect((await list({ fetcher })).message).toMatch(/sign-in/);
+	}
+	await expect(createHandoffMoveAccess(deps)()).rejects.toMatchObject({ code: "no-branch" });
+	branch = "main";
+	expect(await list()).toMatchObject({ status: "ok" });
+});
+
 function preflightFixture() {
 	const { transport } = mirrorFixture();
 	const fetcher = vi.fn(async () => Response.json(authority));
@@ -161,7 +192,7 @@ it("refuses another repository or changed credentials during a shared preflight"
 	expect(fetcher).toHaveBeenCalledTimes(1);
 	const original = access();
 	const path = join(deps.home, ".pharaoh", "credentials.json");
-	writeFileSync(path, JSON.stringify(credentialsFor(180_000)));
+	fs.writeFileSync(path, JSON.stringify(credentialsFor(180_000)));
 	const results = await Promise.allSettled([original, access()]);
 	expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
 	expect(fetcher).toHaveBeenCalledTimes(2);
@@ -184,7 +215,7 @@ it("shares a bounded send window across four workers, background posts and foreg
 			? requestHandoffMirror("fixture/project", authority, manifest, credentials, options)
 			: requestHandoffAuthority("fixture/project", credentials, options);
 	};
-	vi.spyOn(scope, "localHostUrl").mockReturnValue(new URL("../src/local-host.ts", import.meta.url));
+	vi.spyOn(scope, "localHostUrl").mockReturnValue(localHost());
 	const release = { ...host.handoffReleaseHost(), ...transport, fetcher };
 	vi.spyOn(host, "handoffReleaseHost").mockReturnValue(release);
 	await Promise.all(
@@ -207,6 +238,328 @@ it("shares a bounded send window across four workers, background posts and foreg
 	expect(calls).toHaveLength(29);
 });
 
+describe("interrupted native resume", () => {
+	const launchId = "fixture-supervisor";
+	function saveEdit(mirror: string | null, test?: TestContext) {
+		const home = install.temporaryHome(test?.onTestFinished ?? install.afterFile);
+		return reader.saveFixtureEdit(home, install.checkoutFixture(home, "caller", 0, test), mirror);
+	}
+	/** One home per mirror mode, put back as it was before each serial test. */
+	const savedEdit: (mirror?: string | null) => Fixture = reader.reuseHome(saveEdit);
+	/** A home for one overlapped test. Saving blocks, so none may start waiting until all have saved. */
+	async function ownEdit(test: TestContext, mirror: string | null = "ready"): Promise<Fixture> {
+		const fixture = saveEdit(mirror, test);
+		await setImmediate();
+		return fixture;
+	}
+	type Checkout = ReturnType<typeof install.checkoutFixture>;
+	const supervisor = (fixture: Checkout & { home: string }) =>
+		inTurn(async () => {
+			const real = host.handoffReleaseHost();
+			const release = reader.releaseFixture(fixture, real, host.worktreeHookAnalysis);
+			vi.spyOn(scope, "localHostUrl").mockReturnValue(localHost());
+			vi.spyOn(host, "handoffReleaseHost").mockReturnValue(release);
+			return (await supervisorInstallation(launchId, "codex")).access();
+		});
+
+	// A dead sender's lock is left alone for 15 s. An expired one goes through the same checks with
+	// no wait. Tests that need the wait give the lock's age, and age 0 keeps the full 15 s.
+	const EXPIRED = 16_000;
+	const serialResumes = [
+		{ mode: "unlocked", age: null },
+		{ mode: "aged" },
+		{ mode: "empty", age: 0 },
+		{ mode: "draft only", age: null, plan: "busy-draft-analysis" },
+		{ mode: "both locks", plan: "busy-draft-analysis" },
+		{ mode: "slow draft claim", plan: "slow-draft-analysis" },
+		{ mode: "grant lock", age: null, plan: "busy-grant-analysis" },
+		{ mode: "grant lock after crash", plan: "busy-grant-analysis" },
+		...["superseded", "withdraw", "held", "switch", "generation", "expiry"].map((cause) => ({
+			mode: `${cause} grant`,
+			age: null,
+			plan: `${cause}-grant-analysis`,
+			checks: 0,
+			refusal: "unavailable",
+		})),
+		{ mode: "revoked", plan: "confirmation-revoked", checks: 2, refusal: "revoked" },
+		{ mode: "offline", plan: "confirmation-unavailable", checks: 2, refusal: "unavailable" },
+		{ mode: "switch", plan: "mirror-switch-analysis", checks: 2, refusal: "unavailable" },
+		{ mode: "withdrawn", plan: "withdraw-draft-analysis", refusal: "unavailable" },
+		{ mode: "held", plan: "held-draft-analysis", refusal: "unavailable" },
+	];
+	const resumeTitle = "opens only the authorized edit on first resume ($mode)";
+	const exitTitle = "recovers when a live sender exits during retry at %i ms";
+	const holdsTitle =
+		"keeps eight holds with $charges charges and $competingSends competing sends (case $n)";
+	const holds = [
+		{ n: 1, charges: 12, competingSends: 0, checks: 3, mirrors: 1, age: 0 },
+		{ n: 2, charges: 13, competingSends: 0, checks: 3, mirrors: 0, age: 12_000 },
+		{ n: 3, charges: 14, competingSends: 0, checks: 2, mirrors: 0, age: 12_000 },
+		{ n: 4, charges: 13, competingSends: 0, checks: 3, mirrors: 0, mode: "aged" },
+		{ n: 5, charges: 14, competingSends: 0, checks: 2, mirrors: 0, mode: "aged" },
+		{ n: 6, charges: 12, competingSends: 1, checks: 3, mirrors: 0, age: 0 },
+		{ n: 7, charges: 12, competingSends: 2, checks: 2, mirrors: 0, age: 12_000 },
+		{ n: 8, charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "mirror-conflict" },
+		{ n: 9, charges: 12, competingSends: 0, checks: 3, mirrors: 1, mode: "legacy" },
+	];
+	const waiting = (wait: number) => holds.filter(({ age }) => age === wait);
+	// Overlap the waits of one length, at most five at a time. A serial test ends each group.
+	it.concurrent.for([{ mode: "fresh", age: 0 }])(resumeTitle, { timeout: 32_000 }, firstResume);
+	it.concurrent.for([0])(exitTitle, { timeout: 30_000 }, liveSenderExit);
+	it.concurrent.for(waiting(0))(holdsTitle, { timeout: 35_000 }, keepsHolds);
+	it.for(serialResumes)(resumeTitle, { timeout: 32_000 }, firstResume);
+	it.concurrent.for([12_000])(exitTitle, { timeout: 30_000 }, liveSenderExit);
+	it.concurrent.for(waiting(12_000))(holdsTitle, { timeout: 35_000 }, keepsHolds);
+	it.for(holds.filter(({ mode }) => mode))(holdsTitle, { timeout: 35_000 }, keepsHolds);
+
+	async function firstResume(row: (typeof serialResumes)[number], test: TestContext) {
+		const { mode, age = EXPIRED, plan = "premium", checks = 3, refusal } = row;
+		const { expect } = test;
+		const fixture = mode === "fresh" ? await ownEdit(test) : savedEdit();
+		const initial = fixture.state().all;
+		const before = fixture.bytes();
+		// The saved edit asked for access once and sent its task list. The prompt before it asked too.
+		expect(initial).toHaveLength(3);
+		if (age !== null) {
+			await reader.abandonLock(fixture.home, age);
+			expect(fs.readdirSync(fixture.lock)).toHaveLength(1);
+			if (mode === "empty") fs.unlinkSync(reader.fieldFile(fixture.lock, "owner-"));
+		}
+		const result = await reader.readOnce(fixture, { plan });
+		const hostedRequests = checks === 3 ? ["mirror"] : [];
+		expect(result.elapsed).toBeLessThan(19_000);
+		expect(result).toMatchObject({ authorityRequests: checks, hostedRequests });
+		if (!checks) expect(fixture.bytes()).toBe(before);
+		if (refusal) {
+			expect(result.reply.status).toBe(refusal);
+			expect(result.reply.pin).toBeUndefined();
+		} else expect(result.reply).toMatchObject(fixture.expected);
+		expect(fixture.state().all.slice(0, initial.length)).toEqual(initial);
+		expect(fixture.state().all).toHaveLength(initial.length + checks + hostedRequests.length);
+		expect(fs.existsSync(fixture.lock)).toBe(false);
+		expect(fs.existsSync(fixture.drafts)).toBe(mode === "held");
+	}
+
+	async function keepsHolds(row: (typeof holds)[number], test: TestContext) {
+		const { charges, competingSends, checks, mirrors, mode = "ready", age = EXPIRED } = row;
+		const { expect } = test;
+		const fixture = age === EXPIRED ? savedEdit(null) : await ownEdit(test, null);
+		const { home, state } = fixture;
+		const session = await supervisor(fixture);
+		const pending = () => handoffManifest(session.taskScope, { home });
+		const manifest = pending();
+		expect(manifest?.taskIds).toHaveLength(1);
+		await reader.fillWindow(fixture, launchId, charges);
+		const initial = state();
+		expect(initial.all).toHaveLength(charges);
+		if (mode === "legacy") reader.useLegacyCatalog(fixture, session.taskScope);
+		await reader.abandonLock(home, age);
+		const result = await reader.readOnce(fixture, { competingSends, hostedMode: mode });
+		expect(result.elapsed).toBeLessThan(19_000);
+		expect(result.authorityRequests).toBe(checks);
+		expect(result.hostedRequests).toEqual(mirrors ? ["mirror"] : []);
+		if (competingSends === 2) {
+			expect(result.reply.status).toBe("unavailable");
+			expect(result.reply.pin).toBeUndefined();
+		} else expect(result.reply).toMatchObject(fixture.expected);
+		expect(state().all.slice(0, charges)).toEqual(initial.all);
+		expect(state().all).toHaveLength(charges + checks + mirrors + competingSends);
+		expect(state().hold).toEqual(initial.hold);
+		if (!mirrors) {
+			expect(pending()).toEqual(manifest);
+			expect(fs.existsSync(join(home, ".pharaoh", "fixture-handoff-hosted.json"))).toBe(false);
+		}
+		if (mode === "mirror-conflict")
+			expect(pending()?.sequence).toBe(Number(manifest?.sequence) + 1);
+		if (mode === "legacy") expect(pending()).toEqual(manifest);
+		for (let i = 0; i < 8; i++) expect(await session.confirm()).toBe(true);
+		expect(state().hold).toBeUndefined();
+		expect(state().all).toHaveLength(24);
+	}
+
+	type Fixture = ReturnType<typeof saveEdit>;
+	type Barrier = { when: string; run: () => unknown };
+	async function refused(fixture: Fixture, options = {}, barrier?: Barrier, age = EXPIRED) {
+		const before = fixture.bytes();
+		const since = Date.now() - age;
+		if (barrier) await reader.abandonLock(fixture.home, age);
+		const result = await reader.readOnce(fixture, options, barrier);
+		// Whatever changed meanwhile, the reader left the dead sender's lock alone for its 15 s.
+		expect(Date.now() - since).toBeGreaterThanOrEqual(15_000);
+		const sent = barrier?.when === "response" ? 1 : 0;
+		expect(result).toMatchObject({
+			authorityRequests: sent,
+			hostedRequests: [],
+			reply: { status: "unavailable" },
+		});
+		expect(result.reply.pin).toBeUndefined();
+		if (sent) expect(fixture.state().all).toHaveLength(JSON.parse(before).all.length + 1);
+		else expect(fixture.bytes()).toBe(before);
+		return result;
+	}
+	// A change made during the wait, or a sign-in that expires in it, needs one.
+	const interrupted = (fixture: Fixture, when: string, run: () => unknown, waits = false) =>
+		refused(fixture, {}, { when, run }, waits || when === "waiting" ? 12_000 : EXPIRED);
+
+	function twoBranches(fixture = savedEdit()) {
+		const other = reader.saveOtherBranch(fixture);
+		expect(other.status).toBe("saved");
+		expect(other.pin).not.toBe(fixture.expected.pin);
+		return fixture;
+	}
+
+	it.each(["switch", "commit"])("refuses an early %s after a busy grant", async (change) => {
+		const fixture = twoBranches();
+		const dir = join(fixture.root, "handoff-v1");
+		const name = fs.readdirSync(dir).find((name) => /^[0-9a-f]{64}\.json$/.test(name));
+		if (!name) throw new Error("Missing fixture catalog");
+		const file = join(dir, name);
+		const catalog = fs.readFileSync(file);
+		await refused(fixture, {
+			plan: `early-${change}-grant-analysis`,
+			...(change === "commit" && { client: "claude-code", input: { prompt_id: "changed" } }),
+		});
+		expect(fixture.git("branch", "--show-current")).toBe(change === "switch" ? "other" : "main");
+		expect(fixture.git("rev-parse", "HEAD") === fixture.headA).toBe(change === "switch");
+		expect(fs.readFileSync(file)).toEqual(catalog);
+	});
+
+	it.each<string>(
+		reader.withdrawals,
+	)("preserves charges and probes after losing %s", async (guard) => {
+		const fixture = savedEdit();
+		expect(reader.prepareWithdrawal(fixture, guard)).toBe(true);
+		const withdraw = () => reader.withdraw(fixture, guard);
+		await interrupted(fixture, "before-debit", withdraw, guard === "captured expiry");
+	});
+
+	it.each(["ledger", "locator"])("rejects worker %s after route refresh", async (kind) => {
+		const fixture = savedEdit();
+		const worker = await reader.workerFixture(fixture, await supervisor(fixture));
+		expect(worker.free()).toBe(true);
+		await interrupted(fixture, "before-debit", async () => {
+			if (kind === "locator") {
+				worker.publish();
+				expect(await worker.lookup()).toMatchObject({ launchId: worker.launchId });
+			} else {
+				worker.assign();
+				expect(await worker.lookup()).toBeUndefined();
+			}
+			expect(worker.free()).toBe(kind === "locator");
+		});
+	});
+
+	it("rejects a released session, an assignment elsewhere and a damaged manager envelope", async () => {
+		const fixture = savedEdit();
+		const worker = await reader.workerFixture(fixture, await supervisor(fixture));
+		worker.assign({ released: true, expectedSession: worker.sessionRef });
+		expect(worker.free()).toBe(false);
+		worker.assign({
+			destination: join(fixture.home, "elsewhere"),
+			expectedSession: worker.sessionRef,
+		});
+		expect(worker.free()).toBe(false);
+		worker.damage();
+		expect(worker.free()).toBe(false);
+	});
+
+	const switches = ["waiting", "response"];
+	it.concurrent.for(switches)("rejects a same-commit branch switch (%s)", async (when, test) => {
+		// As in ownEdit, but with both branches saved before any test starts waiting.
+		const fixture = twoBranches(saveEdit("ready", test));
+		await setImmediate();
+		await interrupted(fixture, when, () => fixture.git("switch", "-q", "other"));
+	});
+
+	it.concurrent.for<string>(
+		reader.replacements,
+	)("retains a changed lock (%s)", async (kind, test) => {
+		const fixture = await ownEdit(test);
+		let expected = "";
+		await interrupted(fixture, "waiting", async () => {
+			expected = await reader.replaceOwner(fixture, kind);
+		});
+		expect(fs.existsSync(expected)).toBe(true);
+	});
+
+	it.each<string>(reader.invalidOwners)("leaves a %s owner alone", async (kind) => {
+		const fixture = savedEdit();
+		const { marker, release } = await reader.prepareOwner(fixture, kind);
+		try {
+			const result = await refused(fixture);
+			expect(result.elapsed).toBeLessThan(5_000);
+			expect(fs.existsSync(marker)).toBe(true);
+		} finally {
+			await release?.();
+		}
+	});
+
+	// In "slow", each reader holds the lock for 600 ms, as on a computer busy with other work.
+	const pairModes = ["same", "different", "together", "slow", "codex", "claude-code"];
+	// Never overlap these. Each pair needs the lock to itself.
+	it.each(pairModes)("serializes two readers with %s tasks", async (mode) => {
+		const fixture = savedEdit();
+		const slow = mode === "slow";
+		const overlap = mode === "same" || mode === "different" ? undefined : mode;
+		const other = mode === "different" ? fixture.siblingEdit() : undefined;
+		if (other) expect(other.expected.pin).not.toBe(fixture.expected.pin);
+		await reader.abandonLock(fixture.home, 12_000);
+		const initial = fixture.state().all.length;
+		const readers = await reader.readPair(fixture, other, overlap, slow ? 600 : 0);
+		let readOnly = 0;
+		for (const [index, result] of readers.entries()) {
+			const reply = index === 1 && other ? other.expected : fixture.expected;
+			expect(result).toMatchObject({ authorityRequests: 3, reply });
+			// The task count is optional and waits at most half a second for the lock.
+			if (!slow) expect(result.hostedRequests).toEqual(["mirror"]);
+			expect(result.elapsed).toBeLessThan(19_000);
+			if (mode !== "together" && !slow)
+				expect(result.reply.readOnly === true).toBe(
+					index === (mode === "claude-code" ? 0 : 1) && !other,
+				);
+			if (result.reply.readOnly === true) {
+				readOnly++;
+				expect(result.reply.handbackCommand).toBeUndefined();
+			} else expect(result.reply.handbackCommand).toContain(reply.pin);
+		}
+		expect(readOnly).toBe(other ? 0 : 1);
+		if (!slow) expect(fixture.state().all).toHaveLength(initial + 8);
+		expect(fs.existsSync(fixture.lock)).toBe(false);
+	});
+
+	async function liveSenderExit(age: number, test: TestContext) {
+		const { expect } = test;
+		const fixture = await ownEdit(test);
+		const stop = await reader.lockOwner(fixture.home, age);
+		const arm = vi.fn(() => true);
+		const fetcher = vi.fn(async () => Response.json(authority));
+		const pending = reader.timedRequest(fixture.home, credentialsFor(60_000), fetcher, arm, "exit");
+		expect(arm).not.toHaveBeenCalled();
+		await stop();
+		await expect(pending).resolves.toMatchObject({ canOpen: true });
+		expect(arm).toHaveBeenCalledOnce();
+		expect(fetcher).toHaveBeenCalledOnce();
+		expect(fixture.state().all).toHaveLength(4);
+		expect(fs.existsSync(fixture.lock)).toBe(false);
+	}
+
+	it.each(["abort", "deadline"])("leaves the request window untouched on %s", async (reason) => {
+		const fixture = savedEdit();
+		const before = fixture.bytes();
+		await reader.abandonLock(fixture.home);
+		const fetcher = vi.fn();
+		const arm = vi.fn(() => true);
+		const pending = reader.timedRequest(fixture.home, credentialsFor(60_000), fetcher, arm, reason);
+		await expect(pending).rejects.toMatchObject(
+			reason === "abort" ? { name: "AbortError" } : { status: 429 },
+		);
+		expect(arm).toHaveBeenCalledOnce();
+		expect(fetcher).not.toHaveBeenCalled();
+		expect(fixture.bytes()).toBe(before);
+		expect(fs.readdirSync(fixture.lock)).toHaveLength(1);
+	});
+});
+
 function windowFixture() {
 	const { home } = mirrorFixture();
 	const clock = { now: Date.now() };
@@ -227,6 +580,30 @@ function windowFixture() {
 	return { pacing, clock, fetcher, request, probe };
 }
 
+it.each([
+	["waits for", 300, 5_000],
+	["stops at its deadline during", 1_000, 200],
+	["stops at a deadline between two tries of", 1_000, 203],
+])("%s another hook's hold on the request window", async (outcome, held, timeoutMs) => {
+	const { pacing, fetcher } = windowFixture();
+	const root = join(pacing.home, ".pharaoh", "project-memory-client");
+	const lock = join(root, "request-window.json.lock");
+	fs.mkdirSync(lock, { recursive: true, mode: 0o700 });
+	const owner = JSON.stringify({ pid: process.pid, createdAt: Date.now() });
+	fs.writeFileSync(join(lock, `owner-${randomUUID()}.json`), owner, { mode: 0o600 });
+	const released = delay(held).then(() => fs.rmSync(lock, { recursive: true }));
+	const options = { home: pacing.home, timeoutMs, fetcher, background: true };
+	const request = requestHandoffAuthority("fixture/project", credentialsFor(60_000), options);
+	try {
+		if (outcome === "waits for") await expect(request).resolves.toMatchObject({ canOpen: true });
+		// A late timer decides which refusal this is. Either way nothing may be sent.
+		else await expect(request).rejects.toThrow();
+		expect(fetcher).toHaveBeenCalledTimes(outcome === "waits for" ? 1 : 0);
+	} finally {
+		await released;
+	}
+});
+
 it("keeps prior sends on upgrade and protects the assigned launch through its edit receipt", async () => {
 	const { pacing, clock, fetcher, request } = windowFixture();
 	const { home } = pacing;
@@ -234,10 +611,10 @@ it("keeps prior sends on upgrade and protects the assigned launch through its ed
 	const path = join(root, "request-window.json");
 	const launchId = "made-up-private-consumer";
 	const initial = JSON.stringify({ all: Array(18).fill(clock.now), automatic: [clock.now] });
-	mkdirSync(root, { recursive: true, mode: 0o700 });
-	writeFileSync(path, initial, { mode: 0o600 });
+	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+	fs.writeFileSync(path, initial, { mode: 0o600 });
 	expect(handoffWindowDelay(pacing, 7)).toBe(60_000);
-	expect(readFileSync(path, "utf8")).toBe(initial);
+	expect(fs.readFileSync(path, "utf8")).toBe(initial);
 	expect(reserveHandoffLaunch(pacing, launchId, 7)).toBe(false);
 	expect(reserveHandoffLaunch(pacing, launchId, 6)).toBe(true);
 	expect(reserveHandoffLaunch(pacing, launchId, 6)).toBe(true);
@@ -260,7 +637,7 @@ it("keeps prior sends on upgrade and protects the assigned launch through its ed
 	expect(execFileSync(process.execPath, args, { encoding: "utf8" })).toBe("deferred");
 	await request(launchId);
 	expect(fetcher).toHaveBeenCalledTimes(6);
-	expect(readFileSync(path, "utf8")).not.toContain(launchId);
+	expect(fs.readFileSync(path, "utf8")).not.toContain(launchId);
 	await expect(request(launchId)).rejects.toMatchObject({ status: 429 });
 	expect(handoffWindowDelay(pacing, 4, false)).toBe(0);
 	expect(handoffWindowDelay(pacing, 5, false)).toBe(60_000);
@@ -411,22 +788,22 @@ it("requires a verified checkout before requesting Handoff authority", async () 
 });
 
 it("resolves the active installed launcher and requires a choice for mixed preferences", async () => {
-	const home = temporaryHome();
+	const home = install.temporaryHome();
 	const root = join(home, ".pharaoh", "runtimes", "mcp");
 	const version = "1.0.0";
 	const pkg = join(root, version, "node_modules", "@pharaoh-so", "mcp");
 	const launcher = join(root, "launcher-v1.mjs");
-	mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-	mkdirSync(join(pkg, "dist"), { recursive: true });
-	mkdirSync(join(pkg, "runtime"));
+	fs.mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
+	fs.mkdirSync(join(pkg, "dist"), { recursive: true });
+	fs.mkdirSync(join(pkg, "runtime"));
 	const name = "@pharaoh-so/mcp";
-	writeFileSync(
+	fs.writeFileSync(
 		join(root, version, ".pharaoh-runtime.json"),
 		JSON.stringify({ package: name, version }),
 	);
-	writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, version }));
-	writeFileSync(join(pkg, "dist", "index.js"), "");
-	writeFileSync(join(pkg, "runtime", "handoff-move-command.mjs"), "");
+	fs.writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, version }));
+	fs.writeFileSync(join(pkg, "dist", "index.js"), "");
+	fs.writeFileSync(join(pkg, "runtime", "handoff-move-command.mjs"), "");
 	writeHookPreferences({ codex: { capture: false }, "claude-code": { capture: true } }, home);
 	const fetcher = vi.fn();
 	const access = createHandoffMoveAccess({
@@ -442,7 +819,7 @@ it("resolves the active installed launcher and requires a choice for mixed prefe
 		},
 	});
 	await expect(access()).rejects.toThrow("Premium");
-	writeFileSync(join(root, "current.json"), JSON.stringify({ version }));
+	fs.writeFileSync(join(root, "current.json"), JSON.stringify({ version }));
 	await expect(access()).rejects.toMatchObject({ code: "choose-client" });
 	expect(fetcher).not.toHaveBeenCalled();
 });

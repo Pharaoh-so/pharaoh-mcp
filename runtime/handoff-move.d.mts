@@ -50,6 +50,7 @@ export type MoveResult =
 				| "recovery-stale"
 				| "cancelled"
 				| "choose-client"
+				| "no-branch"
 				| "terminal-required"
 				| "invalid-brief"
 				| "file-unavailable"

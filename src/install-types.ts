@@ -28,6 +28,8 @@ export interface ClientOutcome {
 	created?: true;
 	path?: string;
 	detail?: string;
+	/** Separate notices for the installer. Other callers still get the complete detail. */
+	notices?: Array<{ kind: "action" | "desktop-review"; text: string }>;
 	recovery?: string;
 	/** Claude Desktop was open when its registration changed: it may save its earlier settings back. */
 	desktopOpen?: true;

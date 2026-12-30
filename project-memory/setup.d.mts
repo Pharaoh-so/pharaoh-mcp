@@ -79,6 +79,28 @@ export function ensureMemoryHooks(
 	options?: MemoryHookSetup & { onlyIfAbsent?: (projectRoot: string) => boolean },
 ): string[];
 
+/** Check an existing portable Claude installation and publish only its selected bundle. */
+export function refreshInstalledClaudeMemory(
+	credentials: MemoryCredentials,
+	options: Pick<CodexMemoryLaunch, "selectVersion" | "stagedReleaseVerified"> & {
+		home: string;
+		env?: NodeJS.ProcessEnv;
+		node: string;
+		packageRoot: URL;
+		recheck: () => void;
+		verifyRelease: (
+			version: string,
+			digest: (packageRoot: URL) => string,
+		) => Promise<{
+			version: string;
+			entry: string;
+			integrity: string;
+			sha256: string;
+			recheck: () => void;
+		}>;
+	},
+): Promise<void>;
+
 /** Returns only verified clients with no existing installation. */
 export function repairInstalledMemoryRuntimes(
 	credentials: MemoryCredentials,
@@ -88,7 +110,15 @@ export function repairInstalledMemoryRuntimes(
 		verifiedClients: (projectRoot: string) => string[];
 		/** Without a feed registration only the identified caller may be maintained. */
 		onlyClient?: "codex" | "claude-code";
+		/** Called when files need a repair, before any request. A Codex prompt can wait from here on. */
+		starting?: (repo: string, deadline: number) => void;
 		feedAccess: (repo: string, deadline: number) => Promise<boolean | "map-only">;
+		/** Called when the repair is done or shown to be unneeded, or when its time ran out first. */
+		ended?: (how: "done" | "late") => void;
+		/** All the time it has, in milliseconds. */
+		limit?: number;
+		/** Ends its requests early. */
+		signal?: AbortSignal;
 	},
 ): Promise<string[]>;
 

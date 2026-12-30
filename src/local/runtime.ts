@@ -16,6 +16,7 @@ import {
 	verifyRuntimeSession,
 } from "../../runtime/local-worktree-hook.mjs";
 import { runtimeClient } from "../../runtime/runtime-native.mjs";
+import { privateStorageRefusalText } from "../../runtime/runtime-storage.mjs";
 import type { Credentials } from "../credentials.js";
 import { createLocalAuthorization, LocalAuthorizationError } from "./authorization.js";
 import {
@@ -27,7 +28,7 @@ import {
 } from "./contracts.js";
 import type { BlastRoute, CheckoutEvidence, VerifiedCheckout } from "./dispatch.js";
 import { formatLocalBlastRadius, formatOneHopCallers } from "./format.js";
-import { resolveLocalCheckout } from "./scope.js";
+import { resolveLocalCheckout, rootCheckouts } from "./scope.js";
 import { captureLocalSnapshot } from "./snapshot.js";
 import { installedLocalAnalyzer, type LocalAnalyzer, runLocalAnalyzer } from "./worker-host.js";
 
@@ -55,9 +56,25 @@ async function answerLocal(
 	let settled = false;
 	try {
 		signal.throwIfAborted();
-		const { checkout, query } = route;
+		const { checkout } = route;
+		const large = analyzer.largeRepoCallersV1 === true;
+		const query =
+			large && route.query.oneHop ? { ...route.query, callbacks: true as const } : route.query;
+		// The file in "src/a.ts", "src/a.ts:run" or "org/repo:src/a.ts:run".
+		const prefix = `${checkout.repoSlug}:`.toLowerCase();
+		const [file] = query.entity
+			.slice(query.entity.toLowerCase().startsWith(prefix) ? prefix.length : 0)
+			.split(":");
 		const capture = () =>
-			captureLocalSnapshot(checkout, analyzer.reader, signal, query.oneHop ? "one-hop" : undefined);
+			captureLocalSnapshot(
+				checkout,
+				analyzer.reader,
+				signal,
+				query.oneHop ? "one-hop" : undefined,
+				undefined,
+				[file],
+				large,
+			);
 		authorization = createLocalAuthorization({ server, signIn, expectedSignIn });
 		permit = await authorization.reserve(checkout.repoSlug, signal);
 		// A stale capture never earns an answer. Try once more if a save races a query.
@@ -70,16 +87,7 @@ async function answerLocal(
 					"No supported saved source files were captured.",
 				);
 			}
-			const result =
-				query.oneHop && snapshot.incomplete
-					? {
-							status: "incomplete" as const,
-							coverage: "incomplete" as const,
-							depth: 1,
-							targets: [],
-							callers: [],
-						}
-					: await runLocalAnalyzer(analyzer, snapshot, checkout.repoSlug, query, signal);
+			const result = await runLocalAnalyzer(analyzer, snapshot, checkout.repoSlug, query, signal);
 			if (expectedSignIn && !localWorktreeClaimCurrent(checkout)) {
 				return localRefusal(
 					"native_scope_changed",
@@ -88,8 +96,9 @@ async function answerLocal(
 			}
 			signal.throwIfAborted();
 			authorization.assertCurrentSignIn();
+			const callers = [...result.callers, ...(result.callbacks ?? [])];
 			const hasAnswer =
-				result.callers.length > 0 || (result.status === "empty" && result.targets.length > 0);
+				callers.length > 0 || (result.status === "empty" && result.targets.length > 0);
 			if (hasAnswer) {
 				await authorization.confirm(permit, signal);
 			} else {
@@ -121,7 +130,7 @@ async function answerLocal(
 			if (hasAnswer) {
 				const currentAuthorization = authorization;
 				const currentPermit = permit;
-				const outcome = result.callers.length > 0 ? "answered" : "valid_empty";
+				const outcome = callers.length > 0 ? "answered" : "valid_empty";
 				onDelivery(async (written) => {
 					try {
 						if (written) {
@@ -135,7 +144,7 @@ async function answerLocal(
 								recordDeliveredLocalWorktreeAnswer(
 									checkout,
 									result.targets[0].name,
-									[...result.targets, ...result.callers].map(({ file }) => file),
+									[...result.targets, ...callers].map(({ file }) => file),
 									snapshot.sources,
 									snapshot.capturedAt,
 								);
@@ -160,12 +169,37 @@ async function answerLocal(
 			signal.aborted ? "local_cancelled" : "local_unavailable",
 			signal.aborted
 				? "Local worktree analysis was cancelled."
-				: "Local worktree analysis could not finish. Make a fresh local call.",
+				: (privateStorageRefusalText(error) ??
+						"Local worktree analysis could not finish. Make a fresh local call."),
 		);
 	} finally {
 		if (authorization && permit && !settled)
 			await authorization.abort(permit, signal.aborted ? "cancelled" : "error").catch(() => {});
 	}
+}
+
+/** The hook's checkout identity: the same root, origin and worktree. */
+function sameIdentity(a: VerifiedCheckout, b: VerifiedCheckout) {
+	return a.root === b.root && a.repoSlug === b.repoSlug && a.worktreeId === b.worktreeId;
+}
+
+/** Wait for `answer`, or stop with the caller's cancellation. */
+function untilAborted<T>(answer: Promise<T>, signal: AbortSignal): Promise<T> {
+	signal.throwIfAborted();
+	return new Promise<T>((resolve, reject) => {
+		const abort = () => reject(signal.reason);
+		signal.addEventListener("abort", abort, { once: true });
+		answer.then(
+			(value) => {
+				signal.removeEventListener("abort", abort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", abort);
+				reject(error);
+			},
+		);
+	});
 }
 
 /**
@@ -185,22 +219,69 @@ export function createLocalBlastRuntime(
 	// What registrations name: the launcher when one started this proxy (binds the hook's grants too).
 	const { entry, signIn } = host;
 	const claimedSignIns = new WeakMap<VerifiedCheckout, Credentials>();
+	// The connection's latest generation. Once one existed it stays set, even released, so memory
+	// never reads as a proven hosted transport (null) after local scope closes.
 	let generation: LocalRuntimeGeneration | undefined;
 	const managed = (client: LocalRuntimeGeneration["client"]) =>
 		host.managedClients().includes(client);
+	const inScope = (checkout: VerifiedCheckout) =>
+		host.scope?.kind !== "local" || checkout.root === host.scope.root;
 	const currentCheckout = (): CheckoutEvidence => {
 		try {
 			const evidence = resolveLocalCheckout(process.cwd());
-			if (
-				host.scope?.kind === "local" &&
-				evidence.kind === "checkout" &&
-				evidence.checkout.root !== host.scope.root
-			)
+			if (evidence.kind === "checkout" && !inScope(evidence.checkout))
 				return { kind: "unverified" };
 			return evidence;
 		} catch {
 			return { kind: "unverified" };
 		}
+	};
+	// A desktop worktree session starts this process in the main checkout, while its hook and its
+	// MCP roots name the worktree. The start folder binds at connect; the roots answer rebinds it
+	// lazily, inside the first readiness, memory or local call, and only while no call used it.
+	let start: { directory: string; checkout: VerifiedCheckout } | undefined;
+	let bound: VerifiedCheckout | undefined;
+	let used = false;
+	let roots: { answer: Promise<readonly string[] | undefined>; version: number } | undefined;
+	let applied = 0;
+	const observe = (client: LocalRuntimeGeneration["client"], checkout: VerifiedCheckout) =>
+		observeRuntimeGeneration(
+			client,
+			localWorktreeBinding(client, entry, signIn.read(), host.scope),
+			checkout,
+			{
+				resolveCheckout: resolveLocalCheckout,
+				memoryRuntime: nativeMemoryRuntimeBinding(client, entry, host.scope),
+			},
+		);
+	/** The one checkout the roots name, the start folder's when they name none, else none. */
+	const rootTarget = (answer: readonly string[] | undefined): VerifiedCheckout | undefined => {
+		if (!start || answer === undefined) return start?.checkout;
+		const { checkouts, complete } = rootCheckouts(answer, analyzer.reader, {
+			directories: [start.directory, start.checkout.root],
+			checkout: start.checkout,
+		});
+		if (!complete || checkouts.length > 1) return undefined;
+		if (checkouts.length === 0) return start.checkout;
+		return inScope(checkouts[0]) ? checkouts[0] : undefined;
+	};
+	const bind = (answer: readonly string[] | undefined) => {
+		const client = generation?.client;
+		if (!client) return;
+		const target = rootTarget(answer);
+		if (target && bound && sameIdentity(target, bound)) return;
+		releaseRuntimeGeneration(generation);
+		bound = undefined;
+		const next = target && observe(client, target);
+		if (next) {
+			generation = next;
+			bound = target;
+		}
+	};
+	/** An explicit call reads this generation: from here on, it never moves to another checkout. */
+	const use = () => {
+		if (generation) used = true;
+		return generation;
 	};
 	return {
 		invocation,
@@ -212,16 +293,35 @@ export function createLocalBlastRuntime(
 			if (!client || !managed(client)) return;
 			const evidence = currentCheckout();
 			if (evidence.kind === "checkout") {
-				const binding = localWorktreeBinding(client, entry, signIn.read(), host.scope);
-				generation = observeRuntimeGeneration(client, binding, evidence.checkout, {
-					resolveCheckout: resolveLocalCheckout,
-					memoryRuntime: nativeMemoryRuntimeBinding(client, entry, host.scope),
-				});
+				generation = observe(client, evidence.checkout);
+				if (generation) {
+					start = { directory: process.cwd(), checkout: evidence.checkout };
+					bound = evidence.checkout;
+				}
+			}
+		},
+		followsRoots: () => start !== undefined,
+		useRoots(answer) {
+			if (!start) return;
+			roots = { answer, version: (roots?.version ?? 0) + 1 };
+			if (!used) return;
+			// Close at once, so no held call reaches the old checkout after the client moved.
+			releaseRuntimeGeneration(generation);
+			bound = undefined;
+		},
+		async settle(signal) {
+			while (roots && !used && applied !== roots.version) {
+				const { answer, version } = roots;
+				const listed = await untilAborted(answer, signal);
+				// A newer answer supersedes this one; a concurrent call may have bound it already.
+				if (used || roots.version !== version || applied === version) continue;
+				applied = version;
+				bind(listed);
 			}
 		},
 		canCheckReadiness: () => generation !== undefined,
 		checkReadiness(args) {
-			const client = generation?.client;
+			const client = use()?.client;
 			const verified =
 				client &&
 				Object.keys(args).length === 1 &&
@@ -244,7 +344,7 @@ export function createLocalBlastRuntime(
 		},
 		memoryBinding: () => (generation ? runtimeConversationBinding(generation) : null),
 		authorizeMemory(name, args) {
-			const client = generation?.client;
+			const client = use()?.client;
 			if (!client || !managed(client)) return undefined;
 			const proof = consumeNativeMemoryCall(generation, name, args);
 			return proof ? () => nativeMemoryCallCurrent(proof) : undefined;
@@ -252,7 +352,7 @@ export function createLocalBlastRuntime(
 		disconnect: () => releaseRuntimeGeneration(generation),
 		consume(name, token, args) {
 			const client = runtimeClient(name);
-			if (!client || client !== generation?.client || !managed(client)) return undefined;
+			if (!client || client !== use()?.client || !managed(client)) return undefined;
 			const credentials = signIn.read();
 			if (!credentials) return undefined;
 			const checkout = consumeLocalWorktreeContext(token, args, {

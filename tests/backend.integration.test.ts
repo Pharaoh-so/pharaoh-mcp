@@ -661,6 +661,59 @@ describe("hosted tool discovery over MCP", () => {
 	});
 });
 
+// The backend reconnects for as long as it runs, so only this ends a proxy whose
+// client crashed. Breaks when a closed stdin goes unnoticed, or cuts off a call
+// that is still running.
+it("stops a minute after its client closes stdin, answering the call still running", async () => {
+	vi.useFakeTimers();
+	const input = new PassThrough();
+	const output = new PassThrough();
+	vi.spyOn(process, "stdin", "get").mockReturnValue(input as unknown as typeof process.stdin);
+	vi.spyOn(process, "stdout", "get").mockReturnValue(output as unknown as typeof process.stdout);
+	let sent = "";
+	output.on("data", (chunk) => {
+		sent += chunk;
+	});
+	const stop = vi.fn(async () => {});
+	const backend: Backend = {
+		name: "sse",
+		listTools: async () => [],
+		callTool: () =>
+			new Promise((resolve) =>
+				setTimeout(() => resolve({ content: [{ type: "text", text: "late answer" }] }), 30_000),
+			),
+		stop,
+	};
+	const proxy = new ProxyServer(backend);
+	try {
+		await proxy.start();
+		const ended = vi.fn();
+		void proxy.waitForLifetime().then(ended);
+		const send = (message: object) =>
+			input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+		const clientInfo = { name: "crashing-client", version: "1" };
+		send({
+			id: 1,
+			method: "initialize",
+			params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo },
+		});
+		send({ method: "notifications/initialized" });
+		send({ id: 2, method: "tools/call", params: { name: "get_codebase_map", arguments: {} } });
+		input.end();
+
+		await vi.advanceTimersByTimeAsync(59_000);
+		expect(sent).toContain("late answer");
+		expect(stop).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(stop).toHaveBeenCalledTimes(1);
+		expect(ended).toHaveBeenCalledTimes(1);
+	} finally {
+		await proxy.stop();
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	}
+});
+
 describe("ProxyServer.setBackend swap", () => {
 	function liveCatalog(names: string[], description = "full") {
 		const tools: Tool[] = names.map((name) => ({

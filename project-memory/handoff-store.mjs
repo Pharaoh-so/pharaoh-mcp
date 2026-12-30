@@ -17,14 +17,23 @@ import {
 	openSync,
 	readdirSync,
 	readSync,
+	rmSync,
+	statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { privateMemoryPath } from "./bundle.mjs";
 import { memoryClientRoot } from "./client-settings.mjs";
 import { safeRecap } from "./execute-turn.mjs";
-import { encodePortableBrief, encodeProjectMove, signProjectMove } from "./handoff-portable.mjs";
+import {
+	encodePortableBrief,
+	encodeProjectMove,
+	portableRequest,
+	safePath,
+	signProjectMove,
+} from "./handoff-portable.mjs";
 import { atomicWrite, REPO, withLocalStateLock } from "./local.mjs";
+import { handoffDeniedAt } from "./memory-api.mjs";
 
 const DIGEST = /^[a-f0-9]{64}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_-]{32}$/;
@@ -282,6 +291,12 @@ function readCatalog(paths) {
 }
 
 function writeCatalog(paths, catalog, protect = true) {
+	return replaceCatalog(paths, catalog, undefined, protect) === "ok";
+}
+
+// Prepare even a preview through the final compaction and byte limit. The
+// candidate lives only inside this lock and is discarded on confirmation.
+function replaceCatalog(paths, catalog, preview, protect = true) {
 	pruneNoChanges(catalog);
 	if (protect && paths.scopeDigest) compactSettled(paths, catalog, Date.now());
 	if (catalog.version === 1) {
@@ -289,9 +304,10 @@ function writeCatalog(paths, catalog, protect = true) {
 		else for (const task of catalog.tasks) delete task.legacyWriter;
 	}
 	const bytes = JSON.stringify(catalog);
-	if (Buffer.byteLength(bytes) > MAX_CATALOG) return false;
+	if (Buffer.byteLength(bytes) > MAX_CATALOG) return "limit";
+	if (preview) return "confirm";
 	atomicWrite(paths.catalog, bytes);
-	return true;
+	return "ok";
 }
 
 function readKey(paths, create) {
@@ -359,6 +375,24 @@ function draftContext(scopeDigest, { binding, group, ref, expiresAt }) {
 			expiresAt,
 		]),
 	);
+}
+
+/** Open only the addressed session envelope. Its locator still needs a live scope match. */
+export function handoffDraftLocator(installation, envelope, home) {
+	if (
+		!token(envelope?.scope, DIGEST) ||
+		!Number.isSafeInteger(envelope.expiresAt) ||
+		envelope.expiresAt <= Date.now()
+	)
+		return;
+	const paths = installationPaths(installation, home);
+	const plaintext = openPayload(
+		readKey(paths),
+		draftContext(envelope.scope, envelope),
+		envelope.sealed,
+	);
+	const { locator } = JSON.parse(plaintext);
+	if (locator) return locator;
 }
 
 /** Drafts use the same installation key with a distinct, expiring scope. */
@@ -708,12 +742,12 @@ export function committedHandoffEdit(
 	id,
 	sessionRef,
 	turnRef,
-	{ home = homedir(), grantRef } = {},
+	{ home = homedir(), grantRef, outstanding } = {},
 ) {
 	if (!token(id, DIGEST)) return;
-	try {
-		const paths = storePaths(scope, home);
-		for (const task of scopedTasks(readCatalog(paths), paths)) {
+	const lookup = (paths, catalog) => {
+		const tasks = scopedTasks(catalog, paths);
+		for (const task of tasks) {
 			const committed = editReceipt(task, id);
 			if (
 				!active(task) ||
@@ -729,6 +763,27 @@ export function committedHandoffEdit(
 			if (writer.ref === committed.writerRef && writer.sessionRef === sessionRef)
 				return { ...receipt("unchanged", task), committedPin: committed.pin };
 		}
+		if (
+			outstanding &&
+			!tasks.some((task) => editReceipt(task, id)) &&
+			catalog.reservations?.some(
+				(row) =>
+					row.scope === paths.scopeDigest &&
+					row.id === id &&
+					row.expiresAt > Date.now() &&
+					row.sessionRef === sessionRef &&
+					row.turnRef === turnRef &&
+					row.grantRef === grantRef &&
+					row.writerRef === outstanding.writerRef &&
+					row.patchDigest === outstanding.patchDigest,
+			)
+		)
+			return { status: outstanding.reverted() ? "reverted" : "outstanding" };
+	};
+	try {
+		if (outstanding) return updateStore(scope, home, lookup);
+		const paths = storePaths(scope, home);
+		return lookup(paths, readCatalog(paths));
 	} catch {
 		// An unavailable receipt cannot acknowledge a save.
 	}
@@ -879,11 +934,30 @@ export function initializeHandoffDraft(scope, authority, install, { home = homed
 	});
 }
 
+// Run the same destination and displaced-session fences as reader recovery, inside
+// the reservation transaction. A managed assignment must re-enter native routing.
+function editGuard(paths, catalog, guard) {
+	if (!guard) return;
+	if (!unmanagedLedger(paths, guard, catalog) || !guard.unrouted()) return { status: "managed" };
+	if (!guard.current()) return { status: "stale" };
+}
+
 /** Serialize native edit admission with both checkpoint updates and writer transfer. */
 export function reserveHandoffEdit(
 	scope,
-	{ id, origin, sessionRef, turnRef, expected, client, grantRef, expiresAt, patchDigest },
-	{ home = homedir() } = {},
+	{
+		id,
+		origin,
+		sessionRef,
+		turnRef,
+		expected,
+		client,
+		grantRef,
+		expiresAt,
+		turnExpiresAt,
+		patchDigest,
+	},
+	{ home = homedir(), guard } = {},
 ) {
 	if (
 		![id, origin, sessionRef, turnRef].every((value) => token(value, DIGEST)) ||
@@ -891,6 +965,16 @@ export function reserveHandoffEdit(
 	)
 		return { status: "invalidated" };
 	return updateStore(scope, home, (paths, catalog) => {
+		const blocked = editGuard(paths, catalog, guard);
+		if (blocked) return blocked;
+		if (
+			guard &&
+			(origin !== guard.origin ||
+				sessionRef !== guard.sessionRef ||
+				client !== guard.client ||
+				expected)
+		)
+			return { status: "stale" };
 		if (expiresAt !== undefined && (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()))
 			return { status: "stale" };
 		if (!prepareAdmission(paths, catalog)) return { status: "limit" };
@@ -930,6 +1014,7 @@ export function reserveHandoffEdit(
 			return { status: same ? "admitted" : "stale" };
 		}
 		if (rows.length >= MAX_PENDING_EDITS) return { status: "limit" };
+		if (guard?.install && !guard.install()) return { status: "limit" };
 		// A no-op settlement can erase all evidence of admission during review.
 		// projected() returns copies. Record activity on the actual task or,
 		// for an ambiguous first edit, the one affected scope.
@@ -947,6 +1032,7 @@ export function reserveHandoffEdit(
 			client,
 			patchDigest,
 			expiresAt,
+			...(turnExpiresAt > expiresAt && { turnExpiresAt }),
 			grantRef,
 			scope: paths.scopeDigest,
 			checkout: checkoutGroup(scope.localInstallation, scope.checkout),
@@ -964,9 +1050,11 @@ export function reserveHandoffEdit(
 export function settleHandoffEdit(
 	scope,
 	{ id, sessionRef, turnRef, grantRef, writerRef, patchDigest },
-	{ home = homedir() } = {},
+	{ home = homedir(), guard } = {},
 ) {
 	return updateStore(scope, home, (paths, catalog) => {
+		const blocked = editGuard(paths, catalog, guard);
+		if (blocked) return blocked;
 		const row = catalog.reservations?.find(
 			(row) => row.scope === paths.scopeDigest && row.id === id,
 		);
@@ -980,11 +1068,21 @@ export function settleHandoffEdit(
 			row.writerRef !== writerRef
 		)
 			return { status: "stale" };
+		if (
+			guard &&
+			(!draftAuthority(projected(catalog, paths), catalog, paths, row) ||
+				row.origin !== guard.origin ||
+				row.client !== guard.client ||
+				row.taskId ||
+				row.writerRef)
+		)
+			return { status: "stale" };
 		catalog.reservations = catalog.reservations.filter((item) => item !== row);
 		catalog.noChange ??= {};
 		catalog.noChange[`${paths.scopeDigest}:${id}`] = {
 			checkout: row.checkout,
-			expiresAt: row.expiresAt ?? Date.now() + LEGACY_APPROVAL_MS,
+			// Outlive the turn's draft, which could otherwise admit the same call again.
+			expiresAt: row.turnExpiresAt ?? row.expiresAt ?? Date.now() + LEGACY_APPROVAL_MS,
 		};
 		return writeCatalog(paths, catalog) ? { status: "settled" } : { status: "limit" };
 	});
@@ -1046,7 +1144,7 @@ export function saveHandoff(scope, input, { home = homedir() } = {}) {
 				reservation.writerRef !== input.writerRef
 			)
 				return { status: "stale" };
-			input = { ...input, draftExpiresAt: reservation.expiresAt };
+			input = { ...input, draftExpiresAt: reservation.turnExpiresAt ?? reservation.expiresAt };
 			catalog.reservations = catalog.reservations.filter((row) => row !== reservation);
 		}
 		const admitted = turnOwner(tasks, input.turnRef);
@@ -1247,6 +1345,73 @@ export function handoffRetirementPending(scope, { home = homedir() } = {}) {
 	}
 }
 
+// Ends early enough that the longest hook still finishes its save within six hours.
+const PASS_MS = 6 * 60 * 60_000 - 30_000;
+const PASS_FILE = /^pass-[a-f0-9]{64}$/;
+
+/**
+ * One passed access check, sealed and reused only for automatic saves on this device. The
+ * binding names the exact sign-in, repo, checkout, client and consent it was made for.
+ */
+export function handoffPass(installation, binding, { home = homedir() } = {}) {
+	const name = `pass-${createHash("sha256").update(JSON.stringify(binding)).digest("hex")}`;
+	const context = Buffer.from(JSON.stringify(["handoff-pass-v1", installation, name]));
+	const open = () => {
+		const paths = installationPaths(installation, home);
+		return { path: join(paths.directory, name), directory: paths.directory, key: readKey(paths) };
+	};
+	const seal = ({ path, key }, pass) =>
+		atomicWrite(path, sealPayload(key, context, JSON.stringify(pass)));
+	const read = () => {
+		try {
+			const { path, key } = open();
+			const pass = JSON.parse(openPayload(key, context, privateBytes(path, 4096).toString("utf8")));
+			const age = Date.now() - pass.checkedAt;
+			if (age >= 0 && age < PASS_MS && pass.checkedAt > handoffDeniedAt(home)) return pass;
+		} catch {
+			// Without a readable pass, the hook asks Pharaoh.
+		}
+	};
+	return {
+		read,
+		/** `checkedAt` is when the check began, so a refusal during it still wins. */
+		save({ actor, tenantId, installationId, githubRepoId, repoAccessEpoch }, checkedAt) {
+			const scope = { actor, tenantId, installationId, githubRepoId, repoAccessEpoch };
+			const pass = { id: opaqueId(), scope, checkedAt };
+			try {
+				const store = open();
+				prunePasses(store.directory);
+				seal(store, pass);
+				return pass;
+			} catch {
+				// The save goes on. The next hook asks Pharaoh again.
+			}
+		},
+		/** Remember which task list Pharaoh last received under this check. */
+		mark(id, mirrored) {
+			try {
+				const pass = read();
+				if (pass?.id === id) seal(open(), { ...pass, mirrored });
+				return pass?.id === id;
+			} catch {
+				return false;
+			}
+		},
+	};
+}
+
+function prunePasses(directory) {
+	const expired = (path) => Date.now() - statSync(path).mtimeMs > PASS_MS;
+	for (const name of readdirSync(directory).filter((name) => PASS_FILE.test(name))) {
+		const path = join(directory, name);
+		try {
+			if (expired(path)) rmSync(path, { force: true });
+		} catch {
+			// Another hook removed it first.
+		}
+	}
+}
+
 /** Open the selected revision after the managed caller verifies recipient authority and plan. */
 export function openHandoff(scope, { pin, home = homedir() } = {}) {
 	try {
@@ -1295,6 +1460,7 @@ export function activeHandoffTask(
 					cursor: task.observedCursor,
 					writerRef: writerFor(task).ref,
 					cardCursor: task.cardTurn?.turnRef === turnRef ? task.cardTurn?.cursor : undefined,
+					child: Boolean(readTaskMeta(readKey(paths), task).links?.parentId),
 				};
 		}
 	} catch {
@@ -1759,13 +1925,31 @@ export function continueHandoff(
 			};
 		}
 		if (admitted && !task.turns?.includes(turnRef)) return { status: "stale" };
-		if ((observed && observed.taskId !== task.id) || observed?.writerRef !== writer.ref)
+		if (observed && observed.taskId !== task.id) return { status: "stale" };
+		if (observed?.writerRef !== writer.ref) {
+			// Two native readers opened this same latest revision. Only the first
+			// may install a draft. The other can inspect it without recording a turn.
+			if (
+				turnRef &&
+				!admitted &&
+				!explicit &&
+				!handbackRef &&
+				!isImport(task) &&
+				!task.legacyWriter &&
+				!pendingForTask(catalog, task) &&
+				token(observed?.writerSession, DIGEST) &&
+				writer.previousSession === observed.writerSession &&
+				writer.sessionRef !== sessionRef &&
+				writer.claimedPin === pin
+			)
+				return { status: "assigned", writerChanged: true };
 			return { status: "stale" };
+		}
 		const upgrading = task.legacyWriter;
 		const pending = pendingForTask(catalog, task);
 		if (
 			pending &&
-			catalog.unresolved?.includes(pending) &&
+			(catalog.unresolved?.includes(pending) || pending.expiresAt <= Date.now()) &&
 			(upgrading || writer.sessionRef !== sessionRef || !writer.ref)
 		)
 			return { status: "unresolved", reason: "compacted" };
@@ -1893,10 +2077,16 @@ export function finishHandoff(scope, taskId, options) {
 	return endHandoff(scope, taskId, options, true);
 }
 
-function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, finish) {
+function endHandoff(
+	scope,
+	taskId,
+	{ home = homedir(), observed, sessionRef, native, upgrade },
+	finish,
+) {
 	if (!token(taskId, OPAQUE_ID)) return { status: "missing" };
 	return updateStore(scope, home, (paths, catalog) => {
 		const tasks = scopedTasks(catalog, paths);
+		if (upgrade && (!native || catalog.version >= 3)) return { status: "stale" };
 		const task = retirementTask(tasks, taskId);
 		if (!task) return { status: "missing" };
 		if (task.retiredAt) return { status: "retired" };
@@ -1918,13 +2108,31 @@ function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, f
 					(task.writer && writerFor(task).sessionRef !== sessionRef)))
 		)
 			return { status: "stale" };
+		let preview;
+		if (native && catalog.version < 3) {
+			const action = finish ? "done" : "withdraw";
+			const continuation = migrationToken(
+				readKey(paths),
+				paths,
+				catalog,
+				native,
+				upgrade,
+				Date.now(),
+				action,
+				taskId,
+				task,
+			);
+			if (!continuation || (upgrade && upgrade !== continuation)) return { status: "stale" };
+			if (!upgrade) preview = { status: "confirm", continuation };
+		}
 		if (finish) {
 			if (task.archivedAt) return { status: "stale" };
 			if (!observed || !token(sessionRef, DIGEST) || writerFor(task).sessionRef !== sessionRef)
 				return { status: "stale" };
 			if (task.finishedAt) return { status: "finished" };
 			markFinished(task);
-			const status = commitChanges(paths, catalog, task.finishedAt, () => true);
+			const status = commitChanges(paths, catalog, task.finishedAt, () => true, preview);
+			if (status === "confirm") return preview;
 			return { status: status === "ok" ? "finished" : status };
 		}
 		const sequence = catalog.sequence + 1;
@@ -1935,7 +2143,9 @@ function endHandoff(scope, taskId, { home = homedir(), observed, sessionRef }, f
 		catalog.reservations = catalog.reservations?.filter((row) => row.taskId !== task.id);
 		erase(paths, catalog, task, sequence);
 		trimRetired(catalog);
-		return writeCatalog(paths, catalog) ? { status: "retired" } : { status: "limit" };
+		const status = replaceCatalog(paths, catalog, preview);
+		if (status === "confirm") return preview;
+		return { status: status === "ok" ? "retired" : status };
 	});
 }
 
@@ -2203,7 +2413,7 @@ function trimRetired(catalog) {
 	catalog.tasks = catalog.tasks.filter((task) => !expired.has(task));
 }
 
-function commitChanges(paths, catalog, now, current) {
+function commitChanges(paths, catalog, now, current, preview) {
 	applyAging(paths, catalog, now);
 	if (
 		!Number.isSafeInteger(catalog.sequence + 1) ||
@@ -2215,7 +2425,7 @@ function commitChanges(paths, catalog, now, current) {
 	catalog.sequence++;
 	trimRetired(catalog);
 	if (!current()) return "unavailable";
-	return writeCatalog(paths, catalog) ? "ok" : "limit";
+	return replaceCatalog(paths, catalog, preview);
 }
 
 function resultContext(task) {
@@ -2388,16 +2598,44 @@ const limit = () => ({
 		"Check available space and the limit of 16 active tasks. Archive or remove older work, then try again.",
 });
 
-function deletionToken(key, version, request, now) {
-	// Prefix a four-byte deadline to a 160-bit tag. Keep the same opaque format as a pin.
-	const supplied = request.confirmation && Buffer.from(request.confirmation, "base64url");
-	const deadline = supplied ? supplied.readUInt32BE() : Math.floor(now / 1000) + 120;
+// Reuse the deletion token's deadline and opaque pin size. For a native
+// upgrade, authenticate the issuing turn too, so it cannot confirm itself.
+// No pending state or user data is written to the installation.
+function expiringToken(key, supplied, now, turnRef, purpose, ...parts) {
+	const prior = supplied && Buffer.from(supplied, "base64url");
+	const deadline = prior ? prior.readUInt32BE() : Math.floor(now / 1000) + 120;
 	if (deadline <= now / 1000) return;
-	const header = Buffer.alloc(4);
+	const header = Buffer.alloc(turnRef ? 8 : 4);
 	header.writeUInt32BE(deadline);
-	const tag = authTag(key, "delete", deadline, version, request.purge ? "purge" : request.pins);
-	return Buffer.concat([header, Buffer.from(tag, "base64url").subarray(0, 20)]).toString(
-		"base64url",
+	if (turnRef) {
+		const turn = Buffer.from(authTag(key, "turn", turnRef), "base64url").readUInt32BE();
+		const issued = prior ? prior.readUInt32BE(4) : turn;
+		if (prior && issued === turn) return;
+		header.writeUInt32BE(issued, 4);
+		parts.push(issued);
+	}
+	const tag = authTag(key, purpose, deadline, ...parts);
+	return Buffer.concat([header, Buffer.from(tag, "base64url")], 24).toString("base64url");
+}
+
+function migrationToken(key, paths, catalog, native, supplied, now, ...selection) {
+	const { client, sessionRef, generation, head, canOpen, turnRef } = native;
+	if (!turnRef) return;
+	return expiringToken(
+		key,
+		supplied,
+		now,
+		turnRef,
+		"native-upgrade",
+		client,
+		sessionRef,
+		paths.scopeDigest,
+		generation,
+		head,
+		canOpen,
+		catalog.version,
+		catalog.sequence,
+		...selection,
 	);
 }
 
@@ -2438,7 +2676,7 @@ function catalogVersion(key, paths, catalog, tasks, head, generation, canOpen) {
 export function catalogHandoff(
 	scope,
 	request,
-	{ home, generation, head, canOpen, current, managerSelection },
+	{ home, generation, head, canOpen, current, managerSelection, native, expectLegacy },
 ) {
 	const response = updateStore(scope, home, (paths, catalog) => {
 		if (!current() || !generation || !head || typeof canOpen !== "boolean")
@@ -2469,8 +2707,35 @@ export function catalogHandoff(
 		const { tasks, summary } = view();
 		const { version } = summary;
 		const { action, pins, state, cursor, branch } = request;
-		if (request.version !== undefined && request.version !== version) return stale();
-		if (!["list", "detail"].includes(action) && request.version !== version) return stale();
+		const migrating = native && catalog.version < 3;
+		// A sibling may have upgraded the installation without changing this
+		// branch's selection version while the deletion preview waited.
+		if (expectLegacy && !migrating) return stale();
+		const organize = ["archive", "restore", "pin", "unpin", "snooze"].includes(action);
+		let preview;
+		if (migrating && organize) {
+			const supplied = request.version === version ? undefined : request.version;
+			const continuation = migrationToken(
+				key,
+				paths,
+				catalog,
+				native,
+				supplied,
+				now,
+				action,
+				version,
+				pins,
+				request.until,
+			);
+			if (!continuation || (supplied && continuation !== supplied)) return stale();
+			// A continuation is not a result version. No result confirmation
+			// or mirror reconciliation is due until the mutation succeeds.
+			if (!supplied) preview = { status: "confirm", continuation };
+		} else if (
+			request.version !== version &&
+			(request.version !== undefined || !["list", "detail"].includes(action))
+		)
+			return stale();
 		if (!canOpen && !["list", "delete"].includes(action))
 			return {
 				status: "denied",
@@ -2538,16 +2803,32 @@ export function catalogHandoff(
 		if (selected.some((task) => task.runningAt || (busy(catalog, task) && !task.finishedAt)))
 			return blocked();
 		if (action === "delete") {
-			const confirmation = deletionToken(key, version, request, now);
-			if (!request.confirmation)
-				return {
+			const selection = request.purge ? "purge" : pins;
+			const confirmation = migrating
+				? migrationToken(
+						key,
+						paths,
+						catalog,
+						native,
+						request.confirmation,
+						now,
+						action,
+						version,
+						selection,
+					)
+				: expiringToken(key, request.confirmation, now, undefined, "delete", version, selection);
+			if (!confirmation) return stale();
+			if (!request.confirmation) {
+				preview = {
 					...summary,
 					status: "confirm",
 					confirmation,
 					message: `Delete ${selected.length} saved task${selected.length === 1 ? "" : "s"} from this checkout and branch? Files and commits stay in place.`,
 					...(canOpen && !request.purge ? { tasks: selected.map(summarize) } : {}),
 				};
-			if (!confirmation || confirmation !== request.confirmation) return stale();
+				if (!migrating) return preview;
+				preview.continuation = confirmation;
+			} else if (confirmation !== request.confirmation) return stale();
 		} else {
 			if (
 				selected.some(
@@ -2590,7 +2871,8 @@ export function catalogHandoff(
 					return { status: "invalid" };
 			}
 		}
-		const status = commitChanges(paths, catalog, now, current);
+		const status = commitChanges(paths, catalog, now, current, preview);
+		if (status === "confirm") return preview;
 		if (status === "limit") return limit();
 		if (status !== "ok") return { status };
 		return {
@@ -2650,11 +2932,42 @@ export function nativeManagerLaunch(installation, { home, destination, client, s
 	}
 }
 
-function readManagerLedger(paths) {
-	const { manager } = readCatalog(paths);
-	return manager
-		? JSON.parse(openPayload(readKey(paths), managerContext(paths), manager))
-		: undefined;
+function readManagerLedger(paths, { manager } = readCatalog(paths)) {
+	if (manager === undefined) return;
+	return JSON.parse(openPayload(readKey(paths), managerContext(paths), manager));
+}
+
+/** Recovery is only for a free destination and a session outside every assignment. */
+export function unmanagedHandoffReader(installation, { home, destination, sessionRef }) {
+	let paths;
+	try {
+		paths = installationPaths(installation, home);
+	} catch (error) {
+		return error.code === "ENOENT";
+	}
+	return unmanagedLedger(paths, { destination, sessionRef });
+}
+
+function unmanagedLedger(paths, { destination, sessionRef }, catalog) {
+	try {
+		const ledger = readManagerLedger(paths, catalog);
+		if (ledger === undefined) return true;
+		return ledger.runs.every((run) =>
+			run.assignments.every(
+				(assignment) =>
+					typeof assignment.released === "boolean" &&
+					["claude", "codex"].includes(assignment.provider) &&
+					typeof assignment.destination === "string" &&
+					isAbsolute(assignment.destination) &&
+					(assignment.expectedSession === undefined || token(assignment.expectedSession, DIGEST)) &&
+					assignment.expectedSession !== sessionRef &&
+					(assignment.released || assignment.destination !== destination),
+			),
+		);
+	} catch {
+		// A missing key, an invalid envelope or an unreadable ledger cannot clear a fence.
+		return false;
+	}
 }
 
 /** Locate the single reservation in a verified destination. A match only locates
@@ -3273,9 +3586,14 @@ function reviewedNode(ctx, task, root) {
 	const result = task.result && JSON.parse(openPayload(ctx.key, resultContext(task), task.result));
 	if ((result?.stage === "live_verified") !== Boolean(task.liveVerifiedAt))
 		throw new Error("Inconsistent completion evidence");
-	const objective = authored?.task ?? source?.objective ?? meta.title ?? null;
+	const request = checkpoint.automatic ? portableRequest(authored?.task) : authored?.task;
+	const objective = request ?? source?.objective ?? meta.title ?? null;
 	const changes = checkpoint.observedChanges?.map(({ path }) => path) ?? [];
-	const refs = Array.from(new Set([...changes, ...(source?.refs ?? [])]));
+	// A task can touch more files than a project file may name. The latest come first.
+	const refs = Array.from(new Set([...changes.filter(safePath), ...(source?.refs ?? [])])).slice(
+		0,
+		8,
+	);
 	return {
 		id: links.logicalId ?? task.id,
 		parentId: task === root ? null : links.parentId,

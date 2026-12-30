@@ -1,16 +1,25 @@
 import { createHash } from "node:crypto";
-import { basename, dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { memoryClientRoot } from "./client-settings.mjs";
 import {
+	memoryClientRoot,
+	PROJECT_MEMORY_ORIGIN,
+	projectMemorySession,
+	readPrivateMemoryCredentials,
+} from "./client-settings.mjs";
+import { memorySwitch, recordMemoryLock } from "./graph-cues.mjs";
+import {
+	atomicWrite,
 	diagnosticEventForEgress,
 	memoryEgressDecision,
 	REPO,
 	updateLocalState,
 } from "./local.mjs";
 
-export const PROJECT_MEMORY_ORIGIN = "https://mcp.pharaoh.so";
+export { PROJECT_MEMORY_ORIGIN, tryCredentialLock } from "./client-settings.mjs";
+
 const READY_TIMEOUT_MS = 1_200;
 const REQUEST_TIMEOUT_MS = 12_000;
 const BUILD = new URL("runtime/refresh.js", import.meta.url);
@@ -32,6 +41,8 @@ const UNCONFIRMED_CAPTURE =
 const UNAVAILABLE = "Pharaoh project memory is temporarily unavailable.";
 const PAYLOAD_REJECTED =
 	"Pharaoh rejected the memory payload. Check its shape, size, and sensitive content.";
+/** Both work with Memory off, so their answers say nothing about the person's switch. */
+const WITHOUT_MEMORY = new Set(["forget", "diagnostics/control"]);
 /** Refusals by HTTP status: the message, and the status a caller can act on. All are rejections. */
 const REFUSALS = new Map([
 	// The shared credential file can now name a different OAuth session. Do
@@ -66,6 +77,9 @@ export class HandoffAuthorityRevoked extends PilotError {
 	}
 }
 
+/** Local capacity alone deferred an optional publication. No request was sent. */
+export class HandoffPublicationDeferred extends Error {}
+
 async function responseJson(response) {
 	if (!response.body) throw new PilotError("Pharaoh returned an incomplete response.");
 	const chunks = [];
@@ -76,6 +90,21 @@ async function responseJson(response) {
 		chunks.push(chunk);
 	}
 	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+/** What a 403 says of the person's switch. It's checked before the plan, so a plan's lock means on. */
+const switchedOff = (body) => (body?.error === "locked" ? body.reason === "memory_off" : undefined);
+
+/** For a caller that shows no refusal: true for Memory off, false for on, undefined for neither. */
+export async function refusedMemoryOff(response) {
+	if (response.status === 403) return switchedOff(await responseJson(response).catch(() => null));
+	await response.body?.cancel();
+}
+
+/** A request's own time limit, ended early when its caller stops. */
+export function requestSignal(timeoutMs, signal) {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([timeout, signal]) : timeout;
 }
 
 /** fetch over Pharaoh's hybrid-only TLS (runtime/pharaoh-tls.mjs). */
@@ -104,13 +133,17 @@ export async function requestMemoryReadiness(
 	deadline = Infinity,
 	clientName,
 	metadata = false,
+	home,
+	limit = READY_TIMEOUT_MS,
+	signal,
 ) {
 	const expiresAt = Date.parse(credentials?.expires_at);
 	if (typeof credentials?.access_token !== "string" || !(expiresAt > Date.now())) return;
-	const timeout = Math.min(READY_TIMEOUT_MS, Math.floor(deadline - performance.now()));
+	const timeout = Math.min(limit, Math.floor(deadline - performance.now()));
 	if (timeout < 1) return;
 	try {
 		if (new URL(credentials.sse_url).origin !== PROJECT_MEMORY_ORIGIN) return;
+		const heard = memorySwitch(credentials, home);
 		const response = await pharaohFetch(`${PROJECT_MEMORY_ORIGIN}/api/project-memory/readiness`, {
 			method: "POST",
 			redirect: "error",
@@ -119,13 +152,14 @@ export async function requestMemoryReadiness(
 				Authorization: `Bearer ${credentials.access_token}`,
 			},
 			body: JSON.stringify({ repo, ...(clientName && { clientName }) }),
-			signal: AbortSignal.timeout(timeout),
+			signal: requestSignal(timeout, signal),
 		});
 		if (!response.ok) {
-			await response.body?.cancel();
+			heard(await refusedMemoryOff(response));
 			return;
 		}
 		const result = await responseJson(response);
+		heard(false);
 		return metadata ? result : result?.revision;
 	} catch {
 		// Pending, denied, unavailable and timed-out lookups leave hooks dormant.
@@ -133,8 +167,14 @@ export async function requestMemoryReadiness(
 }
 
 /** Server policy is independent of local consent; absent policy never enables collection. */
-export async function requestMemoryPolicy(repo, credentials, deadline = Infinity, clientName) {
-	const result = await requestMemoryReadiness(repo, credentials, deadline, clientName, true);
+export async function requestMemoryPolicy(
+	repo,
+	credentials,
+	deadline = Infinity,
+	clientName,
+	home,
+) {
+	const result = await requestMemoryReadiness(repo, credentials, deadline, clientName, true, home);
 	const policy = result?.diagnosticsPolicy;
 	if (!policy || typeof policy !== "object") return;
 	if (!clientName) return policy;
@@ -159,6 +199,10 @@ export async function requestHandoffAuthority(
 		canSend,
 		rateClock,
 		launchId,
+		recovery,
+		// For a caller that sends outside the shared request window.
+		denialHome = home,
+		signal,
 	} = {},
 ) {
 	const origin = authenticatedHandoffOrigin(repo, credentials, server);
@@ -171,9 +215,9 @@ export async function requestHandoffAuthority(
 		timeoutMs,
 		origin,
 		background,
-		{ home, canSend, rateClock, launchId },
+		{ home, canSend, rateClock, launchId, recovery, signal },
 	);
-	if (!response.ok) throw await refusal(response, operation);
+	if (!response.ok) throw await handoffRefusal(response, operation, denialHome);
 	const result = await responseJson(response).catch(() => null);
 	const scope = handoffScope(result);
 	if (!scope || typeof result.canOpen !== "boolean")
@@ -235,8 +279,10 @@ async function requestHandoffMetadata(
 		home,
 		rateClock,
 		launchId,
+		recovery,
 	} = {},
 ) {
+	const operationEnd = recovery && performance.now() + timeoutMs;
 	const scope = handoffScope(authority);
 	if (!scope) throw new PilotError("Invalid Handoff authority.", true, 400);
 	const transport = fetcher ?? (await import(TRANSPORT.href)).pharaohFetch;
@@ -252,9 +298,9 @@ async function requestHandoffMetadata(
 		timeoutMs,
 		origin,
 		background,
-		{ home, canSend, rateClock, launchId },
+		{ home, canSend, rateClock, launchId, recovery, operationEnd },
 	);
-	if (!response.ok) throw await refusal(response, operation);
+	if (!response.ok) throw await handoffRefusal(response, operation, home);
 	return responseJson(response);
 }
 
@@ -400,6 +446,7 @@ export async function requestMemory(
 		credentials,
 		client,
 		binding,
+		guard,
 		home,
 		timeoutMs = REQUEST_TIMEOUT_MS,
 	} = {},
@@ -418,6 +465,8 @@ export async function requestMemory(
 	)
 		throw new PilotError("Unknown memory request.");
 	const privacy = { home };
+	const anchored = operation === "anchored" && guard;
+	const deadline = anchored ? performance.now() + timeoutMs : undefined;
 	requireMemoryEgress(binding, operation, privacy);
 	const session = await signedIn(credentials, helper);
 	payload = await withClientDiagnostics(operation, payload, client, home);
@@ -426,9 +475,51 @@ export async function requestMemory(
 		payload = diagnosticsForEgress(payload, privacy);
 		if (!payload) return { acceptedEventIds: [], rejectedEventIds: [] };
 	}
-	const response = await send(fetcher, operation, payload, session, timeoutMs);
-	if (!response.ok) throw await refusal(response, operation);
+	let dispatched;
+	let heard;
+	const dispatch = (transport, current) => {
+		const remaining = anchored ? Math.floor(deadline - performance.now()) : timeoutMs;
+		if (anchored && remaining < 1) throw new PilotError(UNAVAILABLE);
+		dispatched = projectMemorySession(current);
+		if (!WITHOUT_MEMORY.has(operation)) heard = memorySwitch(current, home);
+		return send(transport, operation, payload, current, remaining);
+	};
+	let response;
+	if (guard) {
+		// Resolve all async dependencies before the final check. send() invokes the
+		// transport synchronously and the locks release before awaiting its result.
+		const { withCaptureLocks } = await import("./preferences.mjs");
+		const transport =
+			fetcher === pharaohFetch ? (await import(TRANSPORT.href)).pharaohFetch : fetcher;
+		response = await withCaptureLocks(
+			home,
+			() => {
+				const current = readPrivateMemoryCredentials(home);
+				if (!current)
+					throw new PilotError("The previous Pharaoh sign-in is unavailable.", true, 401);
+				if (!(Date.parse(current.expires_at) > Date.now())) throw new PilotError(UNAVAILABLE);
+				requireMemoryEgress(binding, operation, privacy);
+				guard(current);
+				return dispatch(transport, current);
+			},
+			anchored ? Math.min(500, Math.max(0, deadline - performance.now())) : undefined,
+		);
+	} else {
+		response = await dispatch(fetcher, session);
+	}
+	if (!response.ok) {
+		const error = await refusal(response, operation);
+		heard?.(error.memoryOff);
+		if (error.status === 403 && ["recall", "expand", "anchored"].includes(operation))
+			recordMemoryLock(error, {
+				repo: payload.repo,
+				session: dispatched,
+				directory: memoryClientRoot(home),
+			});
+		throw error;
+	}
 	const result = await answer(response, operation);
+	heard?.(false);
 	return checkedAnswer(operation, payload, result, () =>
 		memoryEgressDecision(binding, operation, privacy),
 	);
@@ -477,6 +568,8 @@ const WINDOW_MS = 60_000;
 const BACKGROUND = 24;
 const EXPLICIT = 28;
 const BUSY_MS = 15;
+// How long to wait for another hook on this computer to finish its own local update.
+const BUSY_LIMIT_MS = 3_000;
 
 // The scheduling reference is derived locally by the verified supervisor or
 // bound hook. A reservation controls timing only. It never grants access.
@@ -485,23 +578,32 @@ function consumer(launchId) {
 		return createHash("sha256").update(launchId).digest("hex");
 }
 
-function windowState({ home, rateClock }, change, readOnly = false) {
+function windowState({ home, rateClock }, change, { readOnly, observation, canDebit } = {}) {
 	let snapshot;
-	const saved = updateLocalState(memoryClientRoot(home), "request-window.json", (before) => {
-		const now = rateClock?.() ?? Date.now();
-		const recent = (values = []) => values.filter((at) => at > now - WINDOW_MS);
-		// Keep earlier releases' timestamps, including explicit traffic.
-		const state = {
-			all: recent(before?.all),
-			automatic: recent(before?.automatic),
-			hold: before?.hold?.until > now ? before.hold : undefined,
-			cooldown: before?.cooldown,
-		};
-		const context = change(state, now);
-		if (!readOnly) return { state, context };
-		snapshot = context;
-	});
-	return readOnly ? snapshot : saved;
+	const saved = updateLocalState(
+		memoryClientRoot(home),
+		"request-window.json",
+		(before) => {
+			// Refuse without rewriting even an expired hold or leasing a probe.
+			if (canDebit && !canDebit()) throw new PilotError(UNAVAILABLE, true);
+			const now = rateClock?.() ?? Date.now();
+			const recent = (values = []) => values.filter((at) => at > now - WINDOW_MS);
+			// Keep earlier releases' timestamps, including explicit traffic.
+			const state = {
+				all: recent(before?.all),
+				automatic: recent(before?.automatic),
+				hold: before?.hold?.until > now ? before.hold : undefined,
+				cooldown: before?.cooldown,
+			};
+			const context = change(state, now);
+			// Waiting for capacity also leaves the recovered window byte-for-byte intact.
+			if (!readOnly && !(canDebit && context > 0)) return { state, context };
+			snapshot = context;
+		},
+		Date.now(),
+		observation,
+	);
+	return snapshot ?? saved;
 }
 
 function slotDelay(state, now, owner, count, background) {
@@ -525,8 +627,9 @@ function slotDelay(state, now, owner, count, background) {
 export function handoffWindowDelay(pacing, count = 1, background = true) {
 	const owner = consumer(pacing.launchId);
 	return (
-		windowState(pacing, (state, now) => slotDelay(state, now, owner, count, background), true) ??
-		BUSY_MS
+		windowState(pacing, (state, now) => slotDelay(state, now, owner, count, background), {
+			readOnly: true,
+		}) ?? BUSY_MS
 	);
 }
 
@@ -555,22 +658,30 @@ export function releaseHandoffLaunch(pacing, launchId) {
 	});
 }
 
-function handoffDelay(pacing, background) {
+function handoffDelay(pacing, background, observation, canDebit) {
 	const owner = consumer(pacing.launchId);
-	return windowState(pacing, (state, now) => {
-		const wait = slotDelay(state, now, owner, 1, background);
-		if (wait) return wait;
-		// First request after a refusal is the only probe. A dead sender's
-		// lease expires even if no response is ever received.
-		if (state.cooldown) {
-			pacing.probe = { until: state.cooldown.until, lease: now + REQUEST_TIMEOUT_MS };
-			state.cooldown.probeUntil = pacing.probe.lease;
-		}
-		if (owner && state.hold?.owner === owner && --state.hold.remaining === 0) delete state.hold;
-		state.all.push(now);
-		if (background) state.automatic.push(now);
-		return 0;
-	});
+	return windowState(
+		pacing,
+		(state, now) => {
+			const wait = slotDelay(state, now, owner, 1, background);
+			if (wait) return wait;
+			// Never reserve a slot. Check the cost of this call plus the final
+			// evidence check against the same snapshot, then charge only this call.
+			if (pacing.recovery?.optional && slotDelay(state, now, owner, 2, background))
+				throw new HandoffPublicationDeferred();
+			// First request after a refusal is the only probe. A dead sender's
+			// lease expires even if no response is ever received.
+			if (state.cooldown) {
+				pacing.probe = { until: state.cooldown.until, lease: now + REQUEST_TIMEOUT_MS };
+				state.cooldown.probeUntil = pacing.probe.lease;
+			}
+			if (owner && state.hold?.owner === owner && --state.hold.remaining === 0) delete state.hold;
+			state.all.push(now);
+			if (background) state.automatic.push(now);
+			return 0;
+		},
+		{ observation, canDebit },
+	);
 }
 
 function retryDelay(response) {
@@ -611,14 +722,43 @@ async function recordHandoffResponse(pacing, response) {
 	}
 }
 
-async function paceHandoff(pacing, background, deadline, wait) {
-	for (let attempt = 0; wait; attempt++) {
-		if (attempt >= 4 || performance.now() + wait >= deadline)
+async function paceHandoff(
+	pacing,
+	background,
+	wait,
+	{ observation, canDebit, current, deadline, end },
+) {
+	let retries = 0;
+	let polls = 0;
+	let busyUntil;
+	// Zero may send. Undefined means another hook on this computer holds the window.
+	while (wait !== 0) {
+		// Readers of the same dead owner wake together. Its grace period is
+		// separate from the four ordinary retries behind a new live owner.
+		const readyAt = observation?.readyAt;
+		if (readyAt) {
+			// An initially live sender can exit during any ordinary retry. Only a
+			// verified death permits using the remaining native recovery window.
+			if (!canDebit && !pacing.recovery.arm()) throw new PilotError(UNAVAILABLE, true);
+			canDebit = current;
+			deadline = end;
+			wait = Math.max(0, readyAt - Date.now());
+			busyUntil = undefined;
+		} else if (wait === undefined) {
+			// That hook can be slow on a loaded computer. It isn't a limit at Pharaoh, so it
+			// has its own time and never uses up the retries.
+			busyUntil ??= performance.now() + BUSY_LIMIT_MS;
+			wait = canDebit ? BUSY_MS * 2 ** Math.min(++polls, 4) : BUSY_MS;
+		} else retries++;
+		if (retries > 4 || performance.now() + wait >= Math.min(deadline, busyUntil ?? deadline))
 			throw Object.assign(new PilotError(REFUSALS.get(429)[0], true, 429), { retryAfterMs: wait });
-		await delay(wait);
+		if (wait) await delay(wait, undefined, { signal: pacing.recovery?.signal });
 		if (performance.now() >= deadline) throw new PilotError(UNAVAILABLE);
-		wait = handoffDelay(pacing, background) ?? BUSY_MS;
+		if (canDebit && !(await pacing.recovery.refresh())) throw new PilotError(UNAVAILABLE, true);
+		wait = handoffDelay(pacing, background, observation, canDebit);
+		if (wait !== undefined) busyUntil = undefined;
 	}
+	return deadline;
 }
 
 async function send(
@@ -633,14 +773,37 @@ async function send(
 ) {
 	let remaining = Math.min(REQUEST_TIMEOUT_MS, Math.max(1, timeoutMs));
 	if (pacing?.home) {
-		const deadline = performance.now() + remaining;
-		const wait = handoffDelay(pacing, background) ?? BUSY_MS;
-		if (wait) {
-			await paceHandoff(pacing, background, deadline, wait);
+		const { recovery } = pacing;
+		const start = performance.now();
+		const end = Math.min(pacing.operationEnd ?? start + timeoutMs, recovery?.deadline ?? Infinity);
+		const observation = recovery?.arm ? {} : undefined;
+		const current = () =>
+			!recovery.signal.aborted &&
+			pacing.canSend?.() === true &&
+			recovery.canDebit() &&
+			Date.parse(credentials.expires_at) > Date.now() &&
+			performance.now() + 1 <= end;
+		let canDebit;
+		if (recovery && (!observation || recovery.armed)) {
+			if (!(await recovery.refresh())) throw new PilotError(UNAVAILABLE, true);
+			canDebit = current;
+		}
+		const wait = handoffDelay(pacing, background, observation, canDebit);
+		// Recovered calls share the original native deadline. Bound transport
+		// separately so waiting for the dead owner cannot consume its 12s cap.
+		let deadline = canDebit ? end : start + remaining;
+		if (wait !== 0) {
+			deadline = await paceHandoff(pacing, background, wait, {
+				observation,
+				canDebit,
+				current,
+				deadline,
+				end,
+			});
 			if (pacing.canSend && !pacing.canSend())
 				throw new PilotError("Handoff no longer has a current scope.", true);
 		}
-		remaining = Math.floor(deadline - performance.now());
+		remaining = Math.min(REQUEST_TIMEOUT_MS, Math.floor(deadline - performance.now()));
 		if (remaining < 1) throw new PilotError(UNAVAILABLE);
 	}
 	let response;
@@ -654,7 +817,7 @@ async function send(
 				...(background === true && { "X-Pharaoh-Handoff-Priority": "background" }),
 			},
 			body: JSON.stringify(payload),
-			signal: AbortSignal.timeout(remaining),
+			signal: requestSignal(remaining, pacing?.signal),
 		});
 	} catch {
 		throw new PilotError(
@@ -666,6 +829,30 @@ async function send(
 		await recordHandoffResponse(pacing, response);
 	}
 	return response;
+}
+
+const denialPath = (home) => join(memoryClientRoot(home), "handoff-v1", "denied-at");
+
+/** When Pharaoh last refused a Handoff request here. A passed check from before it is void. */
+export function handoffDeniedAt(home) {
+	try {
+		const at = Number(readFileSync(denialPath(home), "utf8"));
+		return Number.isSafeInteger(at) ? at : Infinity;
+	} catch (error) {
+		return error.code === "ENOENT" ? 0 : Infinity;
+	}
+}
+
+async function handoffRefusal(response, operation, home) {
+	if (home && [401, 403, 404].includes(response.status)) {
+		try {
+			// No lock: a busy one must not keep a refused account's earlier check in use.
+			atomicWrite(denialPath(home), String(Date.now()));
+		} catch {
+			// No directory means no saved check. A disk that can't be written can't take a save either.
+		}
+	}
+	return refusal(response, operation);
 }
 
 async function refusal(response, operation) {
@@ -691,9 +878,11 @@ async function refusal(response, operation) {
 		// The repo's plan keeps memories without giving them back: show Pharaoh's one line.
 		const body = await responseJson(response).catch(() => null);
 		const locked = body?.error === "locked" && typeof body.message === "string";
-		return locked
+		const error = locked
 			? new PilotError(body.message.slice(0, 500), true, 403)
 			: new PilotError(UNAVAILABLE, true);
+		error.memoryOff = switchedOff(body);
+		return error;
 	}
 	if (operation === "handoff/authority" && response.status === 404) {
 		const body = await responseJson(response).catch(() => null);

@@ -932,9 +932,9 @@ async function installedWorker(
 				if(${checkRefusal}){
 					const decision=async(fetcher)=> (await open(fetcher))?.hookSpecificOutput?.permissionDecision;
 					const refused=await decision(async()=>new Response(null,{status:404}));
-					// The assigned session is still running when its five-minute turn grant expires.
+					// The assigned session is still running when its 30-minute turn grant expires.
 					const now=Date.now;
-					Date.now=()=>now()+6*60000;
+					Date.now=()=>now()+31*60000;
 					const expired=await decision();
 					const root=input.cwd;
 					input.cwd=require("node:path").join(root,"d/".repeat(36));

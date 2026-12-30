@@ -22,7 +22,7 @@ import {
 	requestDeviceCode,
 	type TokenResponse,
 } from "./auth.js";
-import { type Credentials, readCredentials, saveAuthorizedCredentials } from "./credentials.js";
+import { type Credentials, publishAuthorizedCredentials, readCredentials } from "./credentials.js";
 import { resolveSseUrl, tokenToCredentials } from "./helpers.js";
 import { refreshIfNeeded } from "./refresh.js";
 
@@ -182,8 +182,7 @@ export function createGateway(opts: {
 	async function persistAuthorizedToken(token: TokenResponse): Promise<void> {
 		const sseUrl = resolveSseUrl(token.sse_url, opts.server);
 		const creds = tokenToCredentials(token, sseUrl, opts.server);
-		await saveAuthorizedCredentials(creds, opts.credentialsPath);
-		lastCreds = creds;
+		lastCreds = await publishAuthorizedCredentials(creds, opts.credentialsPath);
 		pending = null;
 	}
 

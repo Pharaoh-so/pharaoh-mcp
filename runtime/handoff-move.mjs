@@ -9,6 +9,7 @@ import {
 	encodePortableBrief,
 	encodeProjectMove,
 	newPortableSalt,
+	portableRequest,
 	savedWorkState,
 } from "../project-memory/handoff-portable.mjs";
 import {
@@ -18,6 +19,7 @@ import {
 	withHandoffMoveOwnership,
 } from "../project-memory/handoff-store.mjs";
 import { selectMoveFile } from "./handoff-move-file.mjs";
+import { NO_BRANCH } from "./handoff-tasks.mjs";
 
 const fields = {
 	objective: "Objective",
@@ -48,6 +50,7 @@ const messages = {
 	"in-flight": "Finish the running work before moving the project.",
 	stale: "The project changed after review. Start the move again.",
 	"choose-client": "Choose the client for this move with --client codex or --client claude-code.",
+	"no-branch": NO_BRANCH,
 	"terminal-required": "Open a terminal to review the Handoff.",
 	"invalid-brief": "The brief failed its content or format checks.",
 	"file-unavailable":
@@ -140,7 +143,7 @@ function authorizedSteps(access) {
 		try {
 			session = await access();
 		} catch (error) {
-			fail(error?.code === "choose-client" ? "choose-client" : "unavailable");
+			fail(["choose-client", "no-branch"].includes(error?.code) ? error.code : "unavailable");
 		}
 		requireCurrent(session?.current());
 		const guarded = session.withConsent(() => {
@@ -205,7 +208,7 @@ function draftFor(checkpoint, identity) {
 	// Older local checkpoints admit a wider vocabulary. Offer an editable gap
 	// for a field that cannot be shown; never render raw rejected checkpoint text.
 	for (const [key, value] of Object.entries({
-		objective: authored?.task,
+		objective: checkpoint.automatic ? portableRequest(authored?.task) : authored?.task,
 		nextAction: authored?.nextAction,
 	})) {
 		if (typeof value === "string") {

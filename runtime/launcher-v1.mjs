@@ -10,6 +10,8 @@
  * update (pending.json) to current.json under .activate-lock, then runs the
  * current version, or the previous one when current is unusable. Nothing from
  * a version directory runs before the launcher has validated that directory.
+ * An update stays on trial until it answers its client; one that can't start
+ * gives way to the previous version by itself (watchStart).
  * Hook mode, `node launcher-v1.mjs hook <family> [args]`: runs that hook of the
  * current version (memory and update-notice: the files Pharaoh keeps in its home),
  * never activates, and stays silent on any failure. `hook probe` prints the
@@ -19,11 +21,13 @@
  * The runtime imports the same helpers from its own copy of this file
  * (src/update.ts, src/install.ts), so one lock and one pointer format serve both.
  */
+import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, verify } from "node:crypto";
 import {
 	appendFileSync,
 	lstatSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	renameSync,
@@ -261,7 +265,7 @@ function processAlive(pid) {
 }
 
 /** Take the lock once, reclaiming it from a dead or long-silent owner; false when held. */
-function tryLock(path, token, now) {
+function tryLock(path, token, now, staleMs = LOCK_STALE_MS) {
 	for (let attempt = 0; attempt < 2; attempt++) {
 		try {
 			mkdirSync(path, { mode: 0o700 });
@@ -282,7 +286,7 @@ function tryLock(path, token, now) {
 		const dead = Number.isInteger(owner?.pid) && !processAlive(owner.pid);
 		let old = false;
 		try {
-			old = now() - lstatSync(path).mtimeMs > LOCK_STALE_MS;
+			old = now() - lstatSync(path).mtimeMs > staleMs;
 		} catch {
 			continue;
 		}
@@ -290,6 +294,12 @@ function tryLock(path, token, now) {
 		try {
 			const stale = `${path}.stale-${randomUUID()}`;
 			renameSync(path, stale);
+			// Another start may have reclaimed it since: that one's lock goes back.
+			const moved = readPointer(stale, "owner.json");
+			if (moved?.token !== owner?.token) {
+				renameSync(stale, path);
+				return false;
+			}
 			rmSync(stale, { recursive: true, force: true });
 		} catch {
 			// Another process reclaimed it first.
@@ -312,14 +322,19 @@ function unlock(path, token) {
  * pending.json and the Claude Code plugin takes, so no two of them interleave.
  * @param {string} root - The runtimes directory
  * @param {() => unknown} work - Runs while the lock is held (sync, or a promise)
- * @param {{ waitMs?: number, now?: () => number }} [options] - How long to wait for a busy lock (default: not at all)
+ * @param {{ waitMs?: number, now?: () => number, name?: string, staleMs?: number }} [options] - How long to
+ *   wait for a busy lock (default: not at all); another lock's name, and when its owner counts as gone
  * @returns {Promise<{ held: true, value: unknown } | { held: false }>}
  */
-export async function withActivateLock(root, work, { waitMs = 0, now = Date.now } = {}) {
-	const path = join(root, LOCK);
+export async function withActivateLock(
+	root,
+	work,
+	{ waitMs = 0, now = Date.now, name = LOCK, staleMs } = {},
+) {
+	const path = join(root, name);
 	const token = randomUUID();
 	const deadline = now() + waitMs;
-	while (!tryLock(path, token, now)) {
+	while (!tryLock(path, token, now, staleMs)) {
 		if (now() >= deadline) return { held: false };
 		await new Promise((resolve) => setTimeout(resolve, 50));
 	}
@@ -369,6 +384,25 @@ export function logUpdate(root, entry) {
 	}
 }
 
+/** Where the automatic updater keeps its choices and schedule (src/auto-update.ts). */
+export const AUTO_STATE = "auto-update.json";
+
+/**
+ * Why Pharaoh doesn't update itself while `version` is current, or null when it does.
+ * @param {string} root
+ * @param {unknown} version
+ * @returns {"off" | "managed" | "pinned" | "unreadable" | null}
+ */
+export function automaticUpdatesHeld(root, version) {
+	const state = readPointer(root, AUTO_STATE);
+	// A choice that can't be read may have been "off".
+	if (!state)
+		return lstatSync(join(root, AUTO_STATE), { throwIfNoEntry: false }) ? "unreadable" : null;
+	if (state.off) return "off";
+	if (state.managed) return "managed";
+	return state.pinned !== undefined && state.pinned === version ? "pinned" : null;
+}
+
 /**
  * Apply a staged update: under .activate-lock (never waiting), a pending version
  * newer than current whose directory checks out and whose receipt is the one the
@@ -397,15 +431,30 @@ export async function activatePending(root, { pins = PINNED_SIGNERS.release } = 
 			reason = "receipt-mismatch";
 		else if (releaseSigningRequired(pins) && !stagedReleaseVerified(root, version, pins))
 			reason = "release-unverified";
+		// Switched off, or held at a version, after the background updater staged it.
+		else if (pending.source === "auto" && automaticUpdatesHeld(root, current?.version))
+			reason = "automatic-updates-off";
+		// It failed here after the background updater had looked. A person may still ask for it.
+		else if (pending.source === "auto" && current?.failed?.includes?.(version))
+			reason = "did-not-start";
 		if (reason) {
 			removePointer(root, "pending.json");
 			logUpdate(root, { event: "discarded", version, reason });
 			return null;
 		}
+		// A release the person asks for again after it failed gets a fresh trial (see startsFailed).
+		for (const run of launcherRuns(root))
+			if (!run.live && run.version === version) removePointer(root, run.file);
 		writePointer(root, "current.json", {
 			version,
-			previous: current?.version,
+			// The last version that answered a client, which one still on trial has not.
+			previous:
+				current?.trial && usableVersion(root, current.previous)
+					? current.previous
+					: current?.version,
 			appliedAt: new Date().toISOString(),
+			trial: true,
+			...(current?.failed && { failed: current.failed }),
 		});
 		removePointer(root, "pending.json");
 		logUpdate(root, { event: "activated", version, from: current?.version });
@@ -420,8 +469,10 @@ export async function activatePending(root, { pins = PINNED_SIGNERS.release } = 
  * @param {{ log?: boolean }} [options] - Record a fallback in update.log (proxy mode)
  * @returns {{ version: string, entry: string } | null}
  */
-export function selectVersion(root, { log = true } = {}) {
-	const current = readPointer(root, "current.json");
+export function selectVersion(
+	root,
+	{ log = true, current = readPointer(root, "current.json") } = {},
+) {
 	const entry = usableVersion(root, current?.version);
 	if (entry) return { version: current.version, entry };
 	const previous = usableVersion(root, current?.previous);
@@ -429,6 +480,257 @@ export function selectVersion(root, { log = true } = {}) {
 	if (log)
 		logUpdate(root, { event: "fallback", version: current.previous, from: current?.version });
 	return { version: current.previous, entry: previous };
+}
+
+const RUNS = "runs";
+/** The version that crashed and what its client had sent it, for the version that takes over. */
+const REPLAY = "PHARAOH_LAUNCHER_REPLAY";
+const REPLAY_LIMIT = 65_536;
+const SLOW_MS = 20_000;
+/** Starts that ended without an answer, or a reason, before a version on trial counts as broken. */
+const SILENT_STARTS = 3;
+/** The first argument of an MCP launch; anything else is a command, which may fail for its own reasons. */
+const SERVES = new Set([
+	undefined,
+	"--server",
+	"--install-scope",
+	"--install-root",
+	"--feed-client",
+	"--feed-registration",
+	"claude-worktree",
+]);
+
+/**
+ * One record per process the launcher started, in runs/: the version it runs and, on trial,
+ * how its start is going. A live one also keeps that version's directory from being removed.
+ * @param {string} root
+ * @returns {{ file: string, version?: string, state?: string, trial?: string, live: boolean }[]}
+ */
+export function launcherRuns(root) {
+	let names = [];
+	try {
+		names = readdirSync(join(root, RUNS)).filter((name) => name.endsWith(".json"));
+	} catch {
+		// Nothing has started yet.
+	}
+	return names.map((name) => {
+		const run = readPointer(join(root, RUNS), name);
+		return {
+			file: join(RUNS, name),
+			version: run?.version,
+			state: run?.state,
+			trial: run?.trial,
+			live: Number.isInteger(run?.pid) && processAlive(run.pid),
+		};
+	});
+}
+
+/** The starts of `current` in the trial it is on now. An earlier trial of the same version, which
+ * a session still open may belong to, has another `appliedAt` and decides nothing here. */
+function trialRuns(root, current) {
+	return launcherRuns(root).filter(
+		(run) => run.version === current.version && run.trial === current.appliedAt,
+	);
+}
+
+/** Whether a version on trial has shown it can't start: it crashed or hung, or kept ending unanswered. */
+function startsFailed(root, current) {
+	const runs = trialRuns(root, current);
+	if (runs.some((run) => run.state === "answered")) return false;
+	const ended = runs.filter((run) => !run.live);
+	return (
+		runs.some((run) => run.state === "failed") ||
+		ended.some((run) => run.state === "slow") ||
+		ended.filter((run) => run.state === "starting").length >= SILENT_STARTS
+	);
+}
+
+/** {@link selectVersion} for an MCP launch: `trial` when current has yet to answer a client, or
+ * the previous version `insteadOf` one that failed its trial or whose directory is unusable.
+ * After `crashed` did in this same session nothing is on trial, so the session never starts over
+ * twice; nor without a previous version to go back to, but its answer still has to be recorded.
+ * All of it goes by one reading of current.json, whose `appliedAt` names the trial; a crash speaks
+ * only for the trial it was in, `crashedTrial`, though one that began since isn't tried here either. */
+function selectServing(root, crashed, crashedTrial) {
+	const current = readPointer(root, "current.json");
+	const appliedAt = crashed ? crashedTrial : current?.appliedAt;
+	const previous = usableVersion(root, current?.previous);
+	if (
+		previous &&
+		(crashed
+			? crashed === current.version || current.trial
+			: current.trial && startsFailed(root, current))
+	)
+		return { version: current.previous, entry: previous, insteadOf: current.version, appliedAt };
+	const selected = selectVersion(root, { current });
+	if (!selected) return null;
+	if (selected.version !== current.version)
+		return { ...selected, insteadOf: current.version, appliedAt };
+	const unsettled = !!current.trial;
+	return { ...selected, appliedAt, unsettled, trial: unsettled && !crashed && !!previous };
+}
+
+/** Whether a client's messages can be sent again: whole requests, none a tool call, which may have run. */
+function repeatable(text) {
+	return text
+		.split("\n")
+		.filter((line) => line.trim())
+		.every((line) => {
+			try {
+				const { method } = JSON.parse(line);
+				return typeof method === "string" && method !== "tools/call";
+			} catch {
+				return false;
+			}
+		});
+}
+
+/** Settle once a version answered: keep it, or go back to `selected` for good. Until then an
+ * unsettled or unusable current stops automatic updates, which only a settled one may start.
+ * `onKept` runs once the version this start runs is the current one for good, and never when another
+ * session went back first. A start of the previous version never calls it, and nothing there waits
+ * for it: that version's memory setup is refused while the other one is current. After a rollback it
+ * is allowed again the next time it is asked for, in that session or the next.
+ * It runs inside a working session, so it never throws. */
+function settleTrial(root, selected, onKept) {
+	let wait = 500;
+	let kept = false;
+	const settle = () => {
+		const current = readPointer(root, "current.json");
+		if (current?.version !== (selected.insteadOf ?? selected.version)) return;
+		const unusable = !usableVersion(root, current.version);
+		if (!current.trial && !unusable) {
+			kept = true;
+			return;
+		}
+		// The same version, on trial anew: this start says nothing about it.
+		if (current.appliedAt !== selected.appliedAt) return;
+		const { trial: _, ...settled } = current;
+		// Another session's word counts too: one that answered keeps the version, and one
+		// still starting is waited for.
+		const others = trialRuns(root, current);
+		if (!unusable && (!selected.insteadOf || others.some((run) => run.state === "answered"))) {
+			writePointer(root, "current.json", settled);
+			kept = true;
+			return;
+		}
+		if (!unusable && others.some((run) => run.live && run.state === "starting")) {
+			wait = 5_000;
+			return;
+		}
+		writePointer(root, "current.json", {
+			version: selected.version,
+			appliedAt: new Date().toISOString(),
+			failed: [...(Array.isArray(current.failed) ? current.failed : []).slice(-9), current.version],
+		});
+		logUpdate(root, { event: "rolled-back", version: selected.version, from: current.version });
+	};
+	try {
+		const { held } = withActivateLockSync(root, settle);
+		// Another start holds the lock for a moment, or is still deciding; this answer stands till then.
+		if (!held || wait > 500) setTimeout(() => settleTrial(root, selected, onKept), wait).unref();
+		else if (kept && !selected.insteadOf) onKept();
+	} catch {
+		// Nothing can be written (a full disk, a read-only home): the next start that answers settles it.
+	}
+}
+
+/**
+ * Record this start, and while a trial is undecided watch for the first JSON-RPC result on
+ * stdout, changing nothing on either stream. A version on trial that exits with an error
+ * before writing anything is replaced within this same session: the launcher starts again
+ * and runs the previous version, which gets what the client had sent. That start is never on
+ * trial, so there is only ever one, whatever is or isn't on disk.
+ * The release is blamed only when that version answers, so a failure both share (no network)
+ * blames nothing. `onAnswer` runs once: at that first result, or when it could be recorded.
+ */
+function watchStart(root, launcher, selected, onAnswer) {
+	const runs = join(root, RUNS);
+	const file = `${process.pid}-${randomUUID()}.json`;
+	const note = (state) => {
+		try {
+			writePointer(runs, file, {
+				pid: process.pid,
+				version: selected.version,
+				state,
+				trial: selected.appliedAt,
+			});
+		} catch {
+			// Unrecorded, this start still runs; it only can't count.
+		}
+	};
+	const forget = () => {
+		try {
+			removePointer(runs, file);
+		} catch {
+			// The updater clears records whose process is gone.
+		}
+	};
+	try {
+		mkdirSync(runs, { recursive: true, mode: 0o700 });
+	} catch {
+		// As above.
+	}
+	const undecided = selected.unsettled || selected.insteadOf;
+	note(selected.trial ? "starting" : undefined);
+	if (!undecided) return void process.on("exit", forget);
+	let answered = false;
+	let wrote = false;
+	let slow = false;
+	let left = false;
+	let sent = [];
+	let size = 0;
+	const { stdin, stdout } = process;
+	// The proxy replaces its own arguments for a Claude worktree; the version that takes over needs these.
+	const args = process.argv.slice(2);
+	const { push } = stdin;
+	const { write } = stdout;
+	const timer = setTimeout(() => {
+		slow = size > 0 && !!selected.trial;
+		if (slow) note("slow");
+	}, SLOW_MS).unref();
+	stdin.push = function (chunk, encoding) {
+		if (chunk === null) left = true;
+		else if (chunk && !answered) {
+			size += chunk.length;
+			if (size <= REPLAY_LIMIT) sent.push(Buffer.from(chunk, encoding));
+		}
+		return push.call(this, chunk, encoding);
+	};
+	stdout.write = function (chunk, ...rest) {
+		wrote = true;
+		const text = answered ? "" : String(chunk);
+		if (text.includes('"jsonrpc"') && text.includes('"result"')) {
+			answered = true;
+			sent = [];
+			clearTimeout(timer);
+			note("answered");
+			settleTrial(root, selected, onAnswer);
+		}
+		return write.call(this, chunk, ...rest);
+	};
+	process.on("exit", (code) => {
+		if (answered || !selected.trial) return forget();
+		// A clean end after the client left early proves nothing. Without that the version
+		// quit, or answered nothing for a while, and its record stays to be counted.
+		if (!code) return left && !slow ? forget() : undefined;
+		note("failed");
+		logUpdate(root, { event: "start-failed", version: selected.version, code });
+		if (wrote || size > REPLAY_LIMIT || !repeatable(Buffer.concat(sent).toString("utf8"))) return;
+		const next = spawnSync(process.execPath, [launcher, ...args], {
+			stdio: "inherit",
+			env: {
+				...process.env,
+				[REPLAY]: [
+					selected.version,
+					Buffer.concat(sent).toString("base64"),
+					selected.appliedAt,
+				].join(" "),
+			},
+		});
+		if (next.status) forget();
+		process.exitCode = next.status ?? 1;
+	});
 }
 
 /**
@@ -755,12 +1057,16 @@ async function main() {
 		}
 		return;
 	}
+	const [crashed, sent, crashedTrial] = process.env[REPLAY]?.split(" ") ?? [];
+	delete process.env[REPLAY];
 	try {
-		await activatePending(root);
+		// Standing in for a version that crashed, this start takes the last one that worked, not a new one.
+		if (!crashed) await activatePending(root);
 	} catch {
 		// An update that can't be applied leaves current running.
 	}
-	const selected = selectVersion(root);
+	const serving = SERVES.has(mode) && !process.stdin.isTTY;
+	const selected = serving ? selectServing(root, crashed, crashedTrial) : selectVersion(root);
 	if (!selected) {
 		process.stderr.write(
 			"Pharaoh: no usable runtime is installed. Run npx @pharaoh-so/mcp@latest install.\n",
@@ -781,8 +1087,19 @@ async function main() {
 		process.exitCode = 1;
 		return;
 	}
+	let onAnswer;
+	const answered = new Promise((resolve) => {
+		onAnswer = resolve;
+	});
 	// The running proxy reads which launcher started it from here (src/version.ts).
-	globalThis[Symbol.for("pharaoh.launcher")] = { path: launcher, root, version: selected.version };
+	globalThis[Symbol.for("pharaoh.launcher")] = {
+		path: launcher,
+		root,
+		version: selected.version,
+		...(selected.trial && { trial: true, answered }),
+	};
+	watchStart(root, launcher, selected, onAnswer);
+	if (serving && sent) process.stdin.unshift(Buffer.from(sent, "base64"));
 	await import(pathToFileURL(selected.entry).href);
 }
 

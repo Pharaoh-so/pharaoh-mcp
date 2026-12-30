@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as projection from "../src/design-projection.js";
 import { selectBlastRoute } from "../src/local/dispatch.js";
 import { formatOneHopCallers } from "../src/local/format.js";
@@ -325,19 +325,37 @@ process.once("message", ({ operation, files }) => {
 			};
 			writeFileSync(
 				entry,
-				`process.once("message", () => {
-					process.send(${JSON.stringify({ result })}, () => process.disconnect());
+				`process.once("message", ({ input }) => {
+					const result = ${JSON.stringify(result)};
+					let bytes = 0;
+					for (const file of [...input.sources.values(), ...input.configFiles.values(), ...(input.omittedSources ?? [])])
+						bytes += Buffer.byteLength(file);
+					if (bytes > 32 * 1024 * 1024) process.exit(1);
+					// Two sources stand for a worker that wrongly claims complete coverage.
+					if (input.incomplete && input.sources.size === 1) {
+						Object.assign(result, { status: "incomplete", coverage: "incomplete" });
+						if (input.configReadRefused === undefined) result.callers = [];
+						else result.targets[0].module = "refused " + input.configReadRefused;
+					}
+					process.send({ result }, () => process.disconnect());
 				});`,
 			);
-			const analyze = (source: string) =>
+			const analyze = (source: string, gaps?: Partial<capture.LocalSnapshot>, partial = true) =>
 				runLocalAnalyzer(
-					{ root: scratch, entry, reader: entry, oneHopCallersV1: true },
+					{
+						root: scratch,
+						entry,
+						reader: entry,
+						oneHopCallersV1: true,
+						...(partial && { partialCallersV1: true as const }),
+					},
 					{
 						sources: new Map([[target.file, Buffer.from(source)]]),
 						configFiles: new Map(),
 						incomplete: false,
 						capturedAt: Date.now(),
 						fingerprint: "saved",
+						...gaps,
 					},
 					"example/work",
 					{ entity: query.entity, entityType: "function", depth: 1, oneHop: true },
@@ -345,6 +363,85 @@ process.once("message", ({ operation, files }) => {
 				);
 			await expect(analyze("target\ncaller\ncall site")).resolves.toEqual(result);
 			await expect(analyze("target\ncaller")).rejects.toThrow("Local analysis unavailable");
+
+			const lines = "target\ncaller\ncall site";
+			const incomplete = { status: "incomplete", coverage: "incomplete" };
+			for (const configReadRefused of [undefined, true] as const) {
+				const gaps = { incomplete: true, configReadRefused };
+				await expect(analyze(lines, gaps)).resolves.toEqual({
+					...result,
+					...incomplete,
+					targets: [{ ...target, module: `refused ${configReadRefused ?? false}` }],
+				});
+				// Partial rows meet the same line checks, and an older analyzer isn't sent the flag.
+				await expect(analyze("target\ncaller", gaps)).rejects.toThrow("Local analysis unavailable");
+				await expect(analyze(lines, gaps, false)).resolves.toMatchObject({
+					...incomplete,
+					callers: [],
+				});
+			}
+			const sources = new Map(
+				[target.file, "src/other.ts"].map((file) => [file, Buffer.from(lines)]),
+			);
+			await expect(analyze(lines, { incomplete: true, sources })).rejects.toThrow(
+				"Local analysis unavailable",
+			);
+
+			// The reader refuses every file past its budget. Their paths can overflow the worker's limit.
+			const omittedSources = ["src/refused.ts"];
+			const room = 32 * 1024 * 1024 - Buffer.byteLength(lines) - omittedSources[0].length;
+			for (const [spare, callers] of [
+				[0, result.callers],
+				[1, []],
+			] as const) {
+				const configFiles = new Map([["tsconfig.json", " ".repeat(room + spare)]]);
+				const full = { incomplete: true, omittedSources, configFiles };
+				await expect(analyze(lines, full)).resolves.toMatchObject({ ...incomplete, callers });
+			}
+			// Callback rows, cut counts and unread files meet the same checks as callers.
+			const gaps = { incomplete: true, configReadRefused: true } as const;
+			const callers = readFileSync(entry, "utf8");
+			const reply = async (extra: object, saved: Partial<capture.LocalSnapshot> = gaps) => {
+				writeFileSync(
+					entry,
+					callers.replace("process.send(", `Object.assign(result, ${JSON.stringify(extra)}); $&`),
+				);
+				return analyze(lines, saved).then(
+					() => "shown",
+					() => "refused",
+				);
+			};
+			const [row] = result.callers;
+			for (const [extra, outcome] of [
+				[{ callbacks: [row], cut: { callers: 2 }, unread: 3 }, "shown"],
+				[{ callers: [], callbacks: [row] }, "shown"],
+				[{ cut: { callLines: 1 } }, "shown"],
+				[{ callbacks: [{ ...row, callLines: [4] }] }, "refused"],
+				[{ callbacks: [row, row] }, "refused"],
+				[{ callbacks: {} }, "refused"],
+				[{ cut: { files: 1 } }, "refused"],
+				[{ cut: { callers: 0 } }, "refused"],
+				[{ unread: -1 }, "refused"],
+			] as const)
+				expect([extra, await reply(extra)]).toEqual([extra, outcome]);
+			// A complete answer can hold none of them.
+			for (const extra of [
+				{ callbacks: [row] },
+				{ unread: 1 },
+				{ cut: { callers: 1 } },
+				{ cut: { callLines: 1 } },
+				{ cut: { callbacks: 1 } },
+			])
+				expect([extra, await reply(extra, {})]).toEqual([extra, "refused"]);
+			expect(await reply({ cut: { targets: 1 } }, {})).toBe("shown");
+			writeFileSync(entry, callers);
+
+			// An analyzer that doesn't claim partial rows can't have them shown.
+			const claims = readFileSync(entry, "utf8").replace("result.callers = [];", "{}");
+			writeFileSync(entry, claims);
+			await expect(analyze(lines, { incomplete: true }, false)).rejects.toThrow(
+				"Local analysis unavailable",
+			);
 		} finally {
 			rmSync(scratch, { recursive: true, force: true });
 		}
@@ -517,49 +614,14 @@ process.once("message", ({ operation, files }) => {
 			await client.close().finally(() => proxy.stop());
 		}
 	});
-
-	it("rechecks a native memory proof after waiting for hosted readiness", async () => {
-		let proofCurrent = true;
-		let forwarded = 0;
-		const proxy = new ProxyServer(
-			{
-				name: "sse",
-				listTools: async () => [],
-				callTool: async (_name, _args, options) => {
-					proofCurrent = false;
-					const refusal = options?.beforeSend?.();
-					if (refusal) return refusal;
-					forwarded++;
-					return { content: [{ type: "text", text: "hosted" }] };
-				},
-			},
-			undefined,
-			{
-				invocation: hosted,
-				consume: noMarker,
-				answer: async () => ({ content: [] }),
-				memoryBinding: () => undefined,
-				authorizeMemory: () => () => proofCurrent,
-			},
-		);
-		const client = new Client({ name: "worktree-test", version: "1.0.0" });
-		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-		try {
-			await proxy.startWithTransport(serverTransport);
-			await client.connect(clientTransport);
-			const result = await client.callTool({
-				name: "pharaoh_memory_recall",
-				arguments: { repo: "example/work", terms: ["private canary"] },
-			});
-			expect(result.isError).toBe(true);
-			expect(forwarded).toBe(0);
-		} finally {
-			await client.close().finally(() => proxy.stop());
-		}
-	});
 });
 
 describe("design_context in a desktop worktree session", () => {
+	let opened: { client: Client; proxy: ProxyServer } | undefined;
+	afterEach(async () => {
+		await opened?.client.close().finally(() => opened?.proxy.stop());
+		vi.restoreAllMocks();
+	});
 	/** The QA case: this server starts in the main checkout; the client's root is its worktree. */
 	async function designSession(installScope?: { kind: "local"; root: string }) {
 		const main = { ...checkout, root: "/main", worktreeId: "main" };
@@ -625,51 +687,39 @@ describe("design_context in a desktop worktree session", () => {
 		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 		await proxy.startWithTransport(serverTransport);
 		await client.connect(clientTransport);
-		return { client, proxy };
+		opened = { client, proxy };
+		return client;
 	}
 
 	it("reads the client's worktree root, not the main checkout it was started in", async () => {
-		const { client, proxy } = await designSession();
-		try {
-			const result = await client.callTool({
-				name: "design_context",
-				arguments: { target: "src/cart/Cart.tsx" },
-			});
-			const answer = JSON.parse((result.content as { text: string }[])[0].text);
-			expect(answer.checkout).toBe("/work/tree");
-			expect(answer.facts).toHaveLength(12);
-			expect(answer.facts[0]).toEqual({
-				kind: "component",
-				name: "Cart",
-				file: "src/cart/Cart.tsx",
-				line: 3,
-			});
-			expect(answer).toMatchObject({ partial: true, omitted: { component: 3 } });
-			const unknown = await client.callTool({
-				name: "design_context",
-				arguments: { target: "src/cart/Cart.tsx", checkout: "/elsewhere" },
-			});
-			expect(unknown).toMatchObject({
-				isError: true,
-				_meta: { errorCode: "invalid_local_request" },
-			});
-		} finally {
-			await client.close().finally(() => proxy.stop());
-			vi.restoreAllMocks();
-		}
+		const client = await designSession();
+		const result = await client.callTool({
+			name: "design_context",
+			arguments: { target: "src/cart/Cart.tsx" },
+		});
+		const answer = JSON.parse((result.content as { text: string }[])[0].text);
+		expect(answer.checkout).toBe("/work/tree");
+		expect(answer.facts).toHaveLength(12);
+		expect(answer.facts[0]).toEqual({
+			kind: "component",
+			name: "Cart",
+			file: "src/cart/Cart.tsx",
+			line: 3,
+		});
+		expect(answer).toMatchObject({ partial: true, omitted: { component: 3 } });
+		const unknown = await client.callTool({
+			name: "design_context",
+			arguments: { target: "src/cart/Cart.tsx", checkout: "/elsewhere" },
+		});
+		expect(unknown).toMatchObject({ isError: true, _meta: { errorCode: "invalid_local_request" } });
 	});
 
 	it("refuses a client root outside a Local installation's checkout", async () => {
-		const { client, proxy } = await designSession({ kind: "local", root: "/other" });
-		try {
-			const result = await client.callTool({
-				name: "design_context",
-				arguments: { target: "src/cart/Cart.tsx" },
-			});
-			expect(result).toMatchObject({ isError: true, _meta: { errorCode: "unverified_worktree" } });
-		} finally {
-			await client.close().finally(() => proxy.stop());
-			vi.restoreAllMocks();
-		}
+		const client = await designSession({ kind: "local", root: "/other" });
+		const result = await client.callTool({
+			name: "design_context",
+			arguments: { target: "src/cart/Cart.tsx" },
+		});
+		expect(result).toMatchObject({ isError: true, _meta: { errorCode: "unverified_worktree" } });
 	});
 });

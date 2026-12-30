@@ -41,6 +41,15 @@ export interface LocalBlastRuntime {
 	canDeferHostedStartup?(): boolean;
 	/** Observe an actual stdio connection and its workspace upper bound. */
 	connect?(client: string | undefined): void;
+	/** Whether this connection's local scope follows the client's MCP roots (it started in a checkout). */
+	followsRoots?(): boolean;
+	/**
+	 * Record the client's latest roots answer: its root URIs, or undefined when it gave none. A
+	 * connection a call already used never moves: a new answer closes its local scope at once.
+	 */
+	useRoots?(answer: Promise<readonly string[] | undefined>): void;
+	/** Bind the latest roots answer before a readiness, memory or local call; ends early on abort. */
+	settle?(signal: AbortSignal): Promise<void>;
 	/** Whether the attached transport can participate in the harmless readiness check. */
 	canCheckReadiness?(): boolean;
 	/** Bind one exact native challenge to the active transport. */

@@ -2,10 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { memoryClientRoot, readActiveMemoryClients, readHookSettings } from "./client-settings.mjs";
+import {
+	lookupMemoryIndex,
+	memoryClientRoot,
+	projectMemoryCaptureSession,
+	projectMemorySession,
+	readActiveMemoryClients,
+	readHookPreferences,
+	readHookSettings,
+} from "./client-settings.mjs";
 import { hasLegacyHooks, hasPinnedLocalReviewHooks } from "./hook-config.mjs";
 import { atomicWrite, checkout, gitBefore } from "./local.mjs";
-import { PROJECT_MEMORY_ORIGIN, requestMemoryReadiness } from "./memory-api.mjs";
+import { PilotError, PROJECT_MEMORY_ORIGIN, requestMemoryReadiness } from "./memory-api.mjs";
 
 const REVISION = /^(?!0{40}$)[a-f0-9]{40}$/;
 const READINESS_RETRY_MS = 15_000;
@@ -28,17 +36,24 @@ export function projectMemoryHint(credentials) {
 	return credentials.project_memory;
 }
 
-export function projectMemorySession(credentials) {
-	const session = credentials?.project_memory_session;
-	if (typeof session === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(session))
-		return session;
-}
+export {
+	projectMemoryCaptureSession,
+	projectMemorySession,
+	readPrivateMemoryCredentials,
+} from "./client-settings.mjs";
 
 export function matchingMemoryHint(target, hints) {
 	return hints.find(
 		(entry) =>
 			typeof entry?.repo === "string" && entry.repo.toLowerCase() === target.repo.toLowerCase(),
 	);
+}
+
+/** The bounded legacy prefix is still the complete list for diagnostic consent. */
+export function checkoutMemoryHint(target, credentials, home = homedir()) {
+	const inline = matchingMemoryHint(target, projectMemoryHint(credentials));
+	if (inline || !credentials?.project_memory_index) return inline;
+	return lookupMemoryIndex(join(home, ".pharaoh", "credentials.json"), credentials, target.repo);
 }
 
 /** Require the exact mapped commit to exist in this checkout before using hosted evidence. */
@@ -67,6 +82,50 @@ function readReadiness(path, binding) {
 	} catch {
 		// A missing or unreadable cache cannot authorize a checkout.
 	}
+}
+
+/** The mapped commit this sign-in already relies on: its saved list's, or its last completed check's. */
+function savedRevision(hint, credentials, repo, home) {
+	if (hint.revision !== null) return hint.revision;
+	const session = projectMemorySession(credentials);
+	if (!session) return;
+	const path = join(memoryClientRoot(home), `ready-${hash(repo.toLowerCase())}.json`);
+	return readReadiness(path, hash(session))?.revision;
+}
+
+/** True when the checkout has the newest mapped commit, or the one its memory hooks already accept. */
+export function hasAcceptedCommit(target, revision, credentials, home, deadline) {
+	if (hasMappedCommit(target, revision, deadline)) return true;
+	if (typeof revision !== "string" || !REVISION.test(revision)) return false;
+	const hint = checkoutMemoryHint(target, credentials, home);
+	return (
+		!!hint && hasMappedCommit(target, savedRevision(hint, credentials, target.repo, home), deadline)
+	);
+}
+
+/** Recheck the actual checkout and choices immediately before dispatch, after any waits. */
+export function captureGuard({ root, repo, client, memorySession, home, automatic }) {
+	return (current) => {
+		const target = checkout(root);
+		const choice = readHookPreferences(home)[client];
+		if (
+			!memorySession ||
+			projectMemoryCaptureSession(current) !== memorySession ||
+			target?.root !== root ||
+			target?.repo.toLowerCase() !== repo.toLowerCase() ||
+			!Object.hasOwn(LEGACY_SETTINGS, client) ||
+			choice?.memory === false ||
+			(automatic && choice?.capture === false)
+		)
+			throw new PilotError("This checkout or sign-in is no longer eligible for capture.", true);
+		const hint = checkoutMemoryHint(target, current, home);
+		if (!hint) throw new PilotError("This repository is no longer mapped for capture.", true);
+		const revision = savedRevision(hint, current, repo, home);
+		if (hint.revision === null && !revision)
+			throw new PilotError("Project memory is still checking this repository.");
+		if (!hasMappedCommit(target, revision))
+			throw new PilotError("The mapped commit is missing from this checkout.", true);
+	};
 }
 
 function tryReadinessLease(path, now) {
@@ -135,10 +194,9 @@ async function resolveMappedCheckout(target, credentials, hint, probe, deadline 
 }
 
 export async function cachedMemoryCheckout(cwd, credentials) {
-	const hints = projectMemoryHint(credentials);
-	if (!hints.length) return;
+	if (!credentials?.project_memory_index && !projectMemoryHint(credentials).length) return;
 	const target = checkout(cwd);
-	const hint = target && matchingMemoryHint(target, hints);
+	const hint = target && checkoutMemoryHint(target, credentials);
 	if (hint) return resolveMappedCheckout(target, credentials, hint, false);
 }
 
@@ -213,12 +271,17 @@ export async function resolveMemoryHookTarget(
 	credentials,
 	probe = false,
 	deadline = Infinity,
+	includeIndex = false,
 ) {
 	if (!Object.hasOwn(LEGACY_SETTINGS, client)) return;
 	const hints = projectMemoryHint(credentials);
-	if (!hints.length) return;
+	if (!hints.length && !(includeIndex && credentials?.project_memory_index)) return;
 	const target = checkout(cwd, deadline);
-	const hint = target && matchingMemoryHint(target, hints);
+	if (!target) return;
+	// The diagnostics sender and diagnostic-only events stay within the consent list.
+	const hint = includeIndex
+		? checkoutMemoryHint(target, credentials)
+		: matchingMemoryHint(target, hints);
 	if (!hint) return;
 	// Leave a checkout enrolled by the original pilot in charge until setup migrates it.
 	if (legacyMemoryHooksMayRun(client, target.root)) return;

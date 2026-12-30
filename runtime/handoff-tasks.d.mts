@@ -1,4 +1,5 @@
-import type { HandoffScope } from "../project-memory/handoff-store.mjs";
+import type { HandoffScope, NativeHandoffPrompt } from "../project-memory/handoff-store.mjs";
+import type { requestHandoffAuthority } from "../project-memory/memory-api.mjs";
 
 export type HandoffTaskState = "ready" | "later" | "archived" | "finished";
 
@@ -66,6 +67,8 @@ export interface HandoffTaskResult {
 	status: "ok" | "confirm" | "denied" | "stale" | "blocked" | "limit" | "invalid" | "unavailable";
 	message?: string;
 	migrationRequired?: true;
+	/** Internal acknowledgment consumed by the native reply renderer. */
+	continuation?: string;
 	counts?: Record<HandoffTaskState, number>;
 	canOpen?: boolean;
 	tasks?: HandoffTaskSummary[];
@@ -86,6 +89,8 @@ export interface HandoffCatalogSession {
 	reconcile(): Promise<boolean>;
 }
 
+/** Shown where someone asks for saved work in a checkout that has no branch. */
+export const NO_BRANCH: string;
 export function validHandoffTaskRequest(request: unknown): request is HandoffTaskRequest;
 export function parseHandoffTaskArgs(args: string[]): HandoffTaskRequest | undefined;
 export function runHandoffTasks(
@@ -94,5 +99,12 @@ export function runHandoffTasks(
 		access: () => Promise<HandoffCatalogSession>;
 		current?: () => boolean;
 		managerSelection?: boolean;
+		native?: NativeHandoffPrompt;
 	},
 ): Promise<HandoffTaskResult>;
+
+/** Runs the live access check and remembers its answer on this device. */
+export function rememberHandoffPlan(
+	check: typeof requestHandoffAuthority,
+	...request: Parameters<typeof requestHandoffAuthority>
+): ReturnType<typeof requestHandoffAuthority>;

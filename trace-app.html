@@ -40,34 +40,91 @@
     .meta { margin-left:auto; display:flex; gap:10px; white-space:nowrap; font-size:var(--type-caption); }
     #verdict[data-state="error"] { color:var(--red); } #verdict[data-state="warning"] { color:var(--amber); } #verdict[data-state="ok"] { color:var(--green); }
     #sha { color:var(--muted); font-family:var(--mono); }
-    /* Bars are text. Each cell is a tick-sized window onto a caption-size glyph, set apart from the next, so █ reads as a tick, not a rule.
-       Whole pixels: a window's edges round the same way, so every tick lands the same width on a 1x screen. */
-    .bar,.sw { --tick-width:5px; --tick-height:8px; }
-    .mini,.meter { --tick-width:4px; --tick-height:6px; }
-    .bar,.mini,.meter,.sw { font:var(--regular) var(--type-caption)/var(--tick-height) var(--mono); letter-spacing:0; font-variant-ligatures:none; -webkit-user-select:none; user-select:none; }
-    .bar,.mini,.meter { display:grid; grid-template-columns:repeat(var(--cols),var(--tick-width)); justify-content:space-between; min-width:0; }
-    .bar span,.mini span,.meter span,.sw { position:relative; width:var(--tick-width); height:var(--tick-height); overflow:hidden; }
-    .bar span,.mini span,.meter span { color:var(--s-muted); }
-    .bar span::after,.mini span::after,.meter span::after { content:attr(data-g); position:absolute; inset:0; color:var(--tone,var(--gold)); }
+    /* Every bar is the mesh the web pages draw. This is their rule (src/landing/mesh-bar.ts) line for line: a test fails when the two differ. */
+    @property --done { syntax: "<number>"; inherits: false; initial-value: 0; }
+    .mesh {
+      --dot: conic-gradient(at 2px 3px, #0000 75%, #000 0);
+      --dots: var(--dot) 0 0/6px 8px, var(--dot) 3px 4px/6px 8px;
+      --lit: calc(var(--done) * 100%);
+      --tail: 20%;
+      --wide: 100%;
+      --mesh-done: currentColor;
+      --mesh-rest: #6b6862;
+      height: 19px;
+      background: linear-gradient(90deg, var(--mesh-done) var(--lit), var(--mesh-rest) 0) 0 0/var(--wide) 100% no-repeat;
+      -webkit-mask: var(--dots);
+      mask: var(--dots);
+      forced-color-adjust: none;
+    }
+    .mesh.low { height: 11px; }
+    @media (prefers-reduced-motion: no-preference) {
+      .mesh[data-waiting] {
+        background-image: linear-gradient(90deg, var(--mesh-rest) max(0px, var(--lit) - var(--tail)), var(--mesh-done) 0 min(100%, var(--lit)), var(--mesh-rest) 0);
+        animation: mesh-walk 1.5s linear infinite;
+      }
+      @keyframes mesh-walk { to { --done: 1.2; } }
+    }
+    @media (forced-colors: active) { .mesh { --mesh-done: CanvasText; } }
+    @supports (width: round(down, 1px, 1px)) {
+      .mesh {
+        --lit: calc(max(round(down, var(--done) * (100% + 4px) + .5px, 6px), min(var(--done) * 1e6px, 6px), .5px) - .5px);
+        --tail: round(down, 20%, 6px);
+        --wide: calc(round(down, 100% - 2px, 6px) + 2px);
+      }
+    }
+    .mesh { --mesh-rest:var(--s-muted); color:var(--gold); }
+    /* Slices stand side by side without a gap. Gray is what hasn't arrived yet. */
+    .cut { background-image:linear-gradient(90deg,var(--slices),var(--mesh-rest) 0); }
     .bar { margin:8px 0 0; }
-    .s0 { --tone:var(--s0); } .s1 { --tone:var(--s1); } .s2 { --tone:var(--s2); } .s3 { --tone:var(--s3); } .s4 { --tone:var(--s4); }
-    .muted { --tone:var(--muted); } .warning { --tone:var(--s-warning); } .error { --tone:var(--s-error); }
     .legend { display:flex; flex-wrap:wrap; gap:2px 14px; margin:6px 0 0; color:var(--muted); font-size:var(--type-caption); min-width:0; }
     .legend:empty { display:none; }
     #trace[data-reveal] .legend { opacity:0; }
     .legend b { color:var(--text); font:var(--strong) var(--type-caption) var(--mono); margin-left:4px; }
-    .sw { display:inline-block; color:var(--tone); margin-right:5px; }
+    .sw { display:inline-block; width:9px; margin-right:4px; }
     .foot { display:flex; justify-content:flex-end; gap:14px; margin-top:6px; }
     .action { display:flex; align-items:center; gap:4px; border:0; background:none; padding:2px 0; color:var(--gold); font:var(--regular) var(--type-caption) var(--sans); cursor:pointer; white-space:nowrap; }
     .action:hover { color:var(--ink); }
+    /* Taller than the text beside it, so it leaves the button's height alone. */
+    .action svg { flex:none; margin:-2px 0; }
     .action:focus-visible,summary:focus-visible { outline:2px solid var(--focus); outline-offset:2px; border-radius:var(--radius-small); }
-    .setup-next { margin:10px 0 0; }
-    .setup-next p { margin:4px 0; overflow-wrap:anywhere; font-size:var(--type-caption); }
-    .setup-choice + .setup-choice { margin-top:8px; }
-    .setup-next .action { padding:6px 10px; border:var(--line); border-radius:var(--radius); white-space:normal; }
-    .setup-next .recommended { border:1px solid var(--gold); }
-    .setup-recommended { color:var(--muted); margin-inline-start:6px; }
-    .setup-next .action:disabled { cursor:default; opacity:.7; }
+    /* Setup is one headline, one bar and one button. Each keeps its room while empty, so the card keeps one height. */
+    .setup { display:flex; align-items:center; gap:8px; margin-top:10px; min-height:33px; }
+    #trace:is([data-setup],[data-settings]):not([data-state="ready"]) > .setup { visibility:hidden; }
+    .setup .action { padding:6px 10px; border:1px solid var(--gold); border-radius:var(--radius); }
+    .setup .action[aria-disabled] { cursor:default; opacity:.7; }
+    #trace[data-setup] .num { color:inherit; font:inherit; }
+    #setup-address { flex:1; min-width:96px; padding:6px 10px; border:var(--line); border-radius:var(--radius); background:none; color:var(--text); font:var(--regular) var(--type-caption) var(--mono); }
+    #setup-status { margin:0; font-size:var(--type-caption); overflow-wrap:anywhere; }
+    #setup-status[data-spoken] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+    /* Settings: a row is a name over its line, with its control at the right. The lines a row can show share one cell and
+       keep room for the longest, so nothing moves while the card loads, saves or fails. */
+    #trace[data-settings] { --row:64px; position:relative; }
+    #trace[data-settings] #summary:not([hidden]) { display:block; margin:4px 0 0; }
+    #saved { position:absolute; top:13px; right:12px; margin:0; font-size:var(--type-caption); }
+    /* Settings someone asked for keep room for three rows: only an account's owner has all three. */
+    .settings { display:grid; list-style:none; margin:10px 0 0; padding:0; }
+    #trace[data-settings="asked"] > .settings { min-height:calc(3 * var(--row)); }
+    /* When they can't be loaded, a line and a button take that room. */
+    #trace[data-settings="lost"] > .setup { align-items:start; min-height:calc(3 * var(--row) - 4px - 1lh); }
+    .setting { display:grid; grid-template-columns:minmax(0,1fr) auto; align-content:center; align-items:center; column-gap:16px; min-height:var(--row); padding:8px 0; border-top:var(--line); }
+    .setting b { justify-self:start; color:var(--ink); font-weight:var(--strong); }
+    .setting > :is(.action,.switch,.state) { grid-area:1/2/3/3; margin-block:-4px; }
+    .say { grid-area:2/1; display:grid; min-height:1lh; margin:0; }
+    .say > span { grid-area:1/1; visibility:hidden; }
+    [data-say="on"] .on,[data-say="off"] .off,[data-say="failed"] .failed { visibility:visible; }
+    .say .failed { color:var(--red); }
+    .switch { -webkit-appearance:none; appearance:none; position:relative; width:42px; height:26px; margin:0; padding:3px; border:0; border-radius:13px; background:light-dark(rgba(31,30,29,.5),rgba(222,220,209,.5)); cursor:pointer; forced-color-adjust:none; }
+    .switch::after { content:""; position:absolute; inset:-9px -1px; }
+    .switch i { display:block; width:20px; height:20px; border-radius:50%; background:var(--color-background-primary,light-dark(#ffffff,#30302e)); }
+    .switch[aria-checked="true"] { background:var(--gold); }
+    .switch[aria-checked="true"] i { transform:translateX(16px); }
+    .switch:disabled { cursor:default; opacity:.5; }
+    .switch:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+    /* While it loads, a gray block stands where each part will be. */
+    .settings[inert] :is(b,.say,.action,.switch) { color:transparent; background:linear-gradient(var(--rule) 0 0) 0 50%/100% .8em no-repeat; }
+    .settings[inert] .say { background-size:60% .8em; }
+    .settings[inert] .switch { background:var(--rule); }
+    .settings[inert] :is(.switch i,svg) { visibility:hidden; }
     .chev { display:inline-block; }
     .action[aria-expanded="true"] .chev { transform:rotate(90deg); }
     .caveat { margin:6px 0 0; color:var(--amber); font-size:var(--type-caption); overflow-wrap:anywhere; }
@@ -103,7 +160,7 @@
     .tree .label .caveat { color:var(--amber); font-family:var(--sans); margin:0 0 0 8px; }
     .badge { color:var(--muted); font-family:var(--mono); text-align:right; white-space:nowrap; }
     .badge[data-state="ok"] { color:var(--green); } .badge[data-state="warning"],.badge[data-state="pending"] { color:var(--amber); } .badge[data-state="error"] { color:var(--red); }
-    .meter { margin-top:4px; max-width:190px; }
+    .meter { display:block; margin-top:4px; max-width:190px; }
     .notes,.provenance { color:var(--muted); font-size:var(--type-caption); margin:6px 0 2px; }
     .notes p { margin:2px 0; overflow-wrap:anywhere; white-space:pre-wrap; }
     #fallback { font:var(--regular) var(--type-caption)/1.5 var(--mono); color:var(--text); margin:6px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext; }
@@ -113,7 +170,7 @@
     #trace[data-activity] > #foot { margin:0 12px 6px; }
     #trace[data-activity] > #drawer { margin:0 12px; }
     #trace[data-activity][data-details] > .head { display:flex; margin:8px 12px 0; }
-    #trace[data-activity][data-details] > #bar:not([hidden]) { display:grid; margin-inline:12px; }
+    #trace[data-activity][data-details] > #bar:not([hidden]) { display:block; margin-inline:12px; }
     #trace[data-activity][data-details] > #legend:not([hidden]):not(:empty) { display:flex; margin-inline:12px; }
     #trace[data-activity][data-details] > #caveat:not([hidden]),#trace[data-activity][data-details] > #rows:not([hidden]) { display:block; margin-inline:12px; }
     #activity { overflow:hidden; padding:0 4px 10px; }
@@ -159,8 +216,13 @@
       @keyframes activity-label-in { from { opacity:0; visibility:hidden; } to { opacity:1; visibility:visible; } }
     }
     @media(max-width:400px) { #trace { padding:8px 10px; } #summary { margin-left:0; } #summary:not([hidden]) { display:block; } .tree summary,.leaf { grid-template-columns:minmax(0,1fr); gap:0; } .badge { text-align:left; } }
+    @media(max-width:520px) { #trace[data-setup] #summary { display:block; margin-left:0; } #trace[data-setup] #summary:empty::before { content:"\a0"; } }
+    /* Room for a line that wraps. */
+    @media(max-width:600px) { #trace[data-settings] { --row:76px; } }
+    /* The longest one still wraps only once. */
+    @media(max-width:330px) { .setting { column-gap:6px; } }
     /* A finger needs 44pt: the MCP Apps minimum for anything tappable. */
-    @media(pointer:coarse) { .action { min-height:44px; min-width:44px; justify-content:center; } .tree summary { min-height:44px; align-items:center; } .foot { gap:8px; } }
+    @media(pointer:coarse) { .action { min-height:44px; min-width:44px; justify-content:center; } .setup,#setup-address { min-height:44px; } .tree summary { min-height:44px; align-items:center; } .foot { gap:8px; } }
     /* Inline cards can't scroll, so full screen is where long Details go: the page scrolls and they stay open. */
     :root[data-display="fullscreen"],:root[data-display="fullscreen"] body { height:100%; }
     :root[data-display="fullscreen"] body { overflow-y:auto; }
@@ -169,14 +231,13 @@
     :root:not([data-display="fullscreen"]) { scrollbar-width:none; }
     /* Motion only for people who have not asked to reduce it. */
     @media(prefers-reduced-motion:no-preference) {
-      #trace:not([data-settled]) .bar span::after,#trace:not([data-settled]) .mini span::after { animation:tick 1ms calc(var(--i) * .7s / var(--cols)) backwards; }
-      @keyframes tick { from { opacity:0; } }
+      #trace:not([data-settled]) :is(.bar:not([data-waiting]),.mini) { animation:fill .7s linear; }
+      @keyframes fill { from { --done:0; } }
       .legend { transition:opacity .4s ease .2s; }
       .chev { transition:transform .3s ease; }
       .drawer { transition:grid-template-rows .3s ease; }
       .tree summary .label::before { transition:transform .2s ease; }
-      #trace[data-state="pending"] .bar span::after,#trace[data-state="waiting"] .bar span::after { content:"█"; color:var(--gold); opacity:0; animation:walk 1.5s linear calc(var(--i) * 1.5s / var(--cols)) infinite; }
-      @keyframes walk { from { opacity:1; } 16%,to { opacity:0; } }
+      .switch,.switch i { transition:background-color .15s ease,transform .15s ease; }
     }
     [hidden] { display:none; }
   </style>
@@ -204,22 +265,20 @@
       <p class="headline"><span id="kind"></span><span id="target"></span><span id="title">Pharaoh</span><span id="summary" role="status" aria-live="polite">Waiting for the tool</span></p>
       <span class="meta"><span id="verdict" hidden></span><span id="sha" hidden></span></span>
     </div>
-    <div id="bar" class="bar" aria-hidden="true"></div>
+    <div id="bar" class="bar mesh" aria-hidden="true"></div>
     <p id="legend" class="legend"></p>
     <p id="caveat" class="caveat" hidden></p>
     <ul id="rows" class="rows" hidden></ul>
-    <div id="setup-next" class="setup-next" hidden>
-      <div class="setup-choice">
-        <button id="setup-explore" class="action recommended" type="button" aria-describedby="setup-recommended setup-explore-note">Find something worth building</button>
-        <span id="setup-recommended" class="setup-recommended">Recommended</span>
-        <p id="setup-explore-note">Get one idea you could ship with the code you already have.</p>
-      </div>
-      <div class="setup-choice">
-        <button id="setup-audit" class="action" type="button" aria-describedby="setup-audit-note">Run a codebase audit</button>
-        <p id="setup-audit-note">See what to fix first and how to track your Codebase Health.</p>
-      </div>
-      <p id="setup-explore-status" role="status" hidden></p>
-      <p id="setup-explore-fallback" hidden>Ask in chat: <q id="setup-fallback-request"></q></p>
+    <ul id="settings" class="settings" hidden>
+      <li class="setting" data-row="repos"><b>Repos</b><p class="say"><span class="on"></span></p><button class="action" type="button">Add or remove</button></li>
+      <li class="setting" data-row="memory"><b id="memory">Memory</b><p id="memory-say" class="say"><span class="on"></span><span class="off"></span><span class="failed" role="alert"></span></p><button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="memory" aria-describedby="memory-say"><i></i></button><span class="state" hidden></span></li>
+      <li class="setting" data-row="pr_guard"><b id="pr-guard">PR Guard</b><p id="pr-guard-say" class="say"><span class="on"></span><span class="off"></span><span class="failed" role="alert"></span></p><button class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="pr-guard" aria-describedby="pr-guard-say"><i></i></button><span class="state" hidden></span></li>
+    </ul>
+    <p id="saved" role="status"></p>
+    <div id="setup" class="setup" hidden>
+      <input id="setup-address" type="text" aria-label="Page to open" readonly hidden>
+      <button id="setup-action" class="action" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/><path d="M11 13l9-9"/><path d="M15 4h5v5"/></svg></button>
+      <p id="setup-status" role="status"></p>
     </div>
     <div id="foot" class="foot" hidden>
       <button id="toggle" class="action" type="button" aria-expanded="false" aria-controls="drawer" hidden><span id="toggle-label">Details</span><span class="chev" aria-hidden="true">▸</span></button>
@@ -239,32 +298,18 @@
       "use strict";
       const META_KEY = "so.pharaoh/trace";
       const SETUP_OPPORTUNITY_KEY = "so.pharaoh/setup-opportunity";
-      const SETUP_LIMITS =
-        "Stay read-only. Make no edits, memory saves, or messages to others. Use at most six Pharaoh graph calls and six focused source reads. Respect freshness, access, and plan limits.";
-      const SETUP_REQUESTS = {
-        "setup-explore": "Use Pharaoh to find one thing worth building in this repo. Start with its codebase map. " +
-          "If you know what I am working on, use it to find a feature that helps. Otherwise, surprise me with one useful idea. " +
-          "Use the graph and focused source reads to verify existing capabilities. Explain who it helps and the smallest useful version. " +
-          "Separate what exists from what you would add and link up to three verified source locations. " +
-          "If evidence is thin, say what you could verify. End by inviting me to build the first version.",
-        "setup-audit": "Use Pharaoh to run a codebase audit. Start with get_codebase_map for this repo with include_health: true. " +
-          "Use the mapped commit's Codebase Health baseline when available. Follow the strongest signals with targeted graph calls and verify them in source. " +
-          "Give up to three findings in priority order, with verified code links, practical impact, and a next step for each. " +
-          "Explain which findings affect measured Health drivers (exact clones, dependency cycles, or complexity). Treat other risks separately. " +
-          "Say what you covered and what to recheck after remapping. If the baseline is unavailable or evidence is thin, say so. Do not predict a score change."
-      };
+      // Word for word what setup's text answer suggests (tools/pharaoh-setup.ts).
+      const setupRequest = (repo) =>
+        `Use Pharaoh to find one thing worth building in ${repo}. Start with its map, check the idea against the code, and link what you found. Say who it helps, and ask before you build it.`;
       const PROTOCOL_VERSION = "2026-01-26";
       // Kept in parity with TRACE_LIMITS in trace-contract.ts by the resource test.
       const LIMITS = { bytes:65536, nodes:120, depth:6, label:512, detail:2048, badge:128, summary:1024, notes:16, note:1024, repo:256, segments:8, valueText:256, valueScope:1024, valueUrl:2048 };
       const MAX_TEXT = 32768;
       const MAX_ROWS = 5;
-      // Px from one tick to the next, its width plus the gap: a wider card gets more ticks, not fatter ones.
-      const TICK_PITCH = {bar:7,mini:6};
-      const TICK_GAP = 2;
-      // Lays bars out while the frame has no width yet; the first resize refits them.
+      // Px from one column of the mesh to the next: a wider card gets more columns, not fatter ones.
+      const COLUMN = 6;
+      // Lays slices out while the frame has no width yet; the first resize refits them.
       const FALLBACK_WIDTH = 340;
-      const METER_CELLS = 32;
-      const BLOCKS = ["","▏","▎","▍","▌","▋","▊","▉","█"];
       const TONES = ["warning","error","muted"];
       const STATES = ["ok","pending","warning","error"];
       const ACTIVITY_TOOLS = ["get_codebase_map","get_module_context","search_functions","get_blast_radius","get_unused_code","pharaoh_recon"];
@@ -289,12 +334,26 @@
       const activityValueScope = document.getElementById("activity-value-scope");
       const activityValueMethod = document.getElementById("activity-value-method");
       const activityValueStatus = document.getElementById("activity-value-status");
-      const fields = Object.fromEntries(["kind","target","title","summary","verdict","sha","bar","caveat","rows","foot","legend","toggle","toggle-label","expand","drawer","tree","fallback","notes","provenance","setup-next","setup-explore","setup-audit","setup-explore-status","setup-explore-fallback","setup-fallback-request"].map(id => [id,document.getElementById(id)]));
+      const fields = Object.fromEntries(["kind","target","title","summary","verdict","sha","bar","caveat","rows","foot","legend","toggle","toggle-label","expand","drawer","tree","fallback","notes","provenance","setup","setup-address","setup-action","setup-status","settings","saved"].map(id => [id,document.getElementById(id)]));
+      // The web pages' icon (src/web/step-page.ts). Every button that opens a page outside the chat has it, and no other.
+      const externalIcon = fields["setup-action"].firstElementChild;
+      activityValueMethod.append(externalIcon.cloneNode(true));
+      fields.settings.querySelector(".action").append(externalIcon.cloneNode(true));
       const compact = new Intl.NumberFormat("en",{notation:"compact",maximumFractionDigits:1});
       const initId = "pharaoh-trace-initialize";
       const displayId = "pharaoh-trace-display-";
       const methodId = "pharaoh-value-method-";
-      const setupExploreId = "pharaoh-setup-explore";
+      const setupAskId = "pharaoh-setup-ask";
+      const setupRefreshId = "pharaoh-setup-refresh-";
+      const REFRESH_MS = 20000;
+      const FOLLOW_MS = 15 * 60000;
+      const OPEN_MS = 5000;
+      const settingsId = "pharaoh-settings-";
+      const ANSWER_MS = 10000;
+      const SAVED_MS = 1800;
+      const LOOK_AGAIN_MS = 5000;
+      const REPO_SLUG = /^[\w.-]+\/[\w.-]+$/;
+      const setupLinkId = "pharaoh-setup-link";
       let tool = "";
       let hostTool = "";
       let ready = false;
@@ -308,10 +367,22 @@
       let displayMode = "inline";
       let hostModes = [];
       let displayRequests = 0;
-      let setupExploreSent = false;
-      let setupExploreAcknowledged = false;
-      let setupExploreTimeout = 0;
-      let setupExploreRepo = "";
+      let setupClick = null;
+      let setupCheck = () => {};
+      let setupOpened = null;
+      let openTimer = 0;
+      let setupAsked = "";
+      let setupAnswered = false;
+      let setupTimeout = 0;
+      let canRefresh = false;
+      let refreshes = 0;
+      let refreshTimer = 0;
+      let followUntil = 0;
+      let panel = null;
+      let settingsRequest = "";
+      let settingsTimer = 0;
+      let savedTimer = 0;
+      let onScreen = true;
       let inputComplete = false;
       let resultReceived = false;
       let activityTarget = "";
@@ -649,7 +720,7 @@
         delete activityVerdict.dataset.state;
         clearActivityValue();
         setOpen(displayMode === "fullscreen");
-        for (const field of ["bar","rows","legend","tree","notes"]) fields[field].replaceChildren();
+        for (const field of ["rows","legend","tree","notes"]) fields[field].replaceChildren();
         for (const field of ["verdict","sha","caveat","provenance","fallback"]) display(field,"");
         delete fields.verdict.dataset.state;
         fields.sha.title = "";
@@ -670,7 +741,7 @@
         fields.caveat.hidden = items.length === 0;
       }
       function fallback(title,text,notice,state="neutral") {
-        fields["setup-next"].hidden = true;
+        setupMode(false);
         activityEntities = [];
         clearResult();
         root.dataset.state = state === "error" ? "error" : "ready";
@@ -718,6 +789,23 @@
         if (glance.verdict !== undefined && (!record(glance.verdict) || !string(glance.verdict.label,LIMITS.badge) || (glance.verdict.status !== undefined && !["ok","warning","error"].includes(glance.verdict.status)))) return false;
         return glance.caveat === undefined || string(glance.caveat,LIMITS.note);
       }
+      const pageUrl = url => valueString(url,LIMITS.valueUrl) && /^https:\/\/(github\.com|mcp\.pharaoh\.so)\//.test(url);
+      function validSetup(setup) {
+        if (setup === undefined) return true;
+        if (!record(setup)) return false;
+        if (setup.repo !== undefined && !string(setup.repo,LIMITS.repo)) return false;
+        const {link,progress,building} = setup;
+        if (building !== undefined && building !== true) return false;
+        if (link !== undefined && !(record(link) && string(link.label,LIMITS.badge) && pageUrl(link.url))) return false;
+        return progress === undefined || (record(progress) && Number.isFinite(progress.done) && Number.isFinite(progress.total) && progress.total > 0 && progress.done >= 0 && progress.done <= progress.total);
+      }
+      function validSettings(settings) {
+        if (settings === undefined) return true;
+        if (!record(settings) || !string(settings.key,LIMITS.badge) || !Number.isFinite(settings.at) || !Array.isArray(settings.rows)) return false;
+        const {repos,rows} = settings;
+        if (repos !== undefined && !(record(repos) && string(repos.line,LIMITS.badge) && pageUrl(repos.url))) return false;
+        return rows.every(row => record(row) && typeof row.on === "boolean" && record(row.lines) && string(row.lines.on,LIMITS.badge) && string(row.lines.off,LIMITS.badge));
+      }
       function validView(view) {
         try {
           if (!record(view) || view.version !== 1 || !string(view.title,LIMITS.label) || !view.title.trim() || !Array.isArray(view.nodes)) return false;
@@ -726,7 +814,7 @@
           if (new TextEncoder().encode(JSON.stringify(facts)).byteLength > LIMITS.bytes) return false;
           if (view.repo !== undefined && !string(view.repo,LIMITS.repo)) return false;
           if (view.summary !== undefined && !string(view.summary,LIMITS.summary)) return false;
-          if (!validGlance(view.glance)) return false;
+          if (!validGlance(view.glance) || !validSetup(view.setup) || !validSettings(view.settings)) return false;
           if (view.notes !== undefined && (!Array.isArray(view.notes) || view.notes.length > LIMITS.notes || !view.notes.every(note => string(note,LIMITS.note)))) return false;
           if (view.freshness !== undefined) {
             const value = view.freshness;
@@ -745,7 +833,7 @@
           return view.nodes.every(node => visit(node,1));
         } catch { return false; }
       }
-      // Largest remainder: cells sum to exactly cols, and every slice keeps at least one.
+      // Largest remainder: the columns sum to exactly cols, and every slice keeps at least one.
       function allocate(values,cols) {
         const total = values.reduce((sum,value) => sum + value,0);
         const exact = values.map(value => value / total * cols);
@@ -756,42 +844,37 @@
         for (let over = -spare; over > 0; over--) cells[cells.indexOf(Math.max(...cells))]--;
         return cells;
       }
-      // Every cell is a ░ with its real glyph laid over it, so a bar fills in over its own track.
-      function cell(target,tone,glyph) {
-        const node = element("span",tone,"░");
-        if (glyph) node.dataset.g = glyph;
-        node.style.setProperty("--i",target.childElementCount);
-        target.append(node);
-      }
-      const blockFor = item => item.tone === "muted" ? "░" : "█";
-      const colsFor = ({target,shown},width) => Math.max(shown.length * 2 - 1,Math.floor(((width || FALLBACK_WIDTH) + TICK_GAP) / TICK_PITCH[target.className]));
-      // One empty cell separates slices: ticks have no edge of their own to tell two golds apart.
-      function drawBar(bar,width) {
-        const {target,shown} = bar;
-        bar.cols = colsFor(bar,width);
-        const counts = allocate(shown.map(item => item.value),bar.cols - shown.length + 1);
-        target.style.setProperty("--cols",bar.cols);
-        target.replaceChildren();
+      // A slice's color is its tone's, or the next of the five.
+      function colorsOf(items) {
         let shade = 0;
-        shown.forEach((item,position) => {
-          if (position) target.append(element("span"));
-          const tone = item.tone || `s${Math.min(shade++,4)}`;
-          for (let count = counts[position]; count > 0; count--) cell(target,tone,blockFor(item));
+        return items.map(({tone}) => tone === "muted" ? "var(--muted)" : tone ? `var(--s-${tone})` : `var(--s${Math.min(shade++,4)})`);
+      }
+      // Slices take whole columns and change color in the gap between two. The last one also takes the dots that close the mesh.
+      function drawSlices({target,shown},width) {
+        const counts = allocate(shown.map(item => item.value),Math.max(shown.length,Math.floor(((width || FALLBACK_WIDTH) - 2) / COLUMN)));
+        counts[counts.length - 1]++;
+        let end = -.5;
+        const stops = colorsOf(shown).map((color,index) => {
+          end += counts[index] * COLUMN;
+          return color + " 0 min(" + end + "px,var(--lit))";
         });
-        while (target.childElementCount < bar.cols) cell(target);
+        target.style.setProperty("--slices",stops.join());
       }
-      function addBar(target,items) {
+      // A bar shows its slices or the share that's done. With neither it waits, and moves.
+      function addBar(target,items,done) {
         const bar = {target,shown:items.filter(item => item.value > 0)};
+        const sliced = bar.shown.length > 0;
+        target.classList.toggle("cut",sliced);
+        target.toggleAttribute("data-waiting",!sliced && done === undefined);
+        target.style.setProperty("--done",sliced ? 1 : done || 0);
+        if (!sliced) return;
         bars.push(bar);
-        drawBar(bar,head.clientWidth);
+        drawSlices(bar,head.clientWidth);
       }
-      // A new column count redraws a bar, without the arrival motion. Smaller changes are the cell spacing's to absorb, so running motion is left alone.
+      // Only slices are laid out here. The style fits everything else to a new width by itself.
       function refit() {
         const width = head.clientWidth;
-        const stale = bars.filter(bar => colsFor(bar,width) !== bar.cols);
-        if (!stale.length) return;
-        root.dataset.settled = "";
-        for (const bar of stale) drawBar(bar,width);
+        for (const bar of bars) drawSlices(bar,width);
       }
       // The empty bar shown until a result arrives.
       function showTrack() {
@@ -803,14 +886,15 @@
         requestAnimationFrame(() => requestAnimationFrame(() => { delete root.dataset.reveal; }));
       }
       function legend(items) {
-        let shade = 0;
-        for (const item of items.filter(item => item.value > 0)) {
+        const shown = items.filter(item => item.value > 0);
+        colorsOf(shown).forEach((color,index) => {
           const entry = element("span");
-          const swatch = element("span",`sw ${item.tone || `s${Math.min(shade++,4)}`}`,blockFor(item));
+          const swatch = element("span","sw mesh low cut");
+          swatch.style.setProperty("--slices",`${color} 0 100%`);
           swatch.setAttribute("aria-hidden","true");
-          entry.append(swatch,item.label,element("b","",compact.format(item.value)));
+          entry.append(swatch,shown[index].label,element("b","",compact.format(shown[index].value)));
           fields.legend.append(entry);
-        }
+        });
       }
       function verdict(target,value) {
         if (!value) return;
@@ -836,9 +920,9 @@
         item.append(end);
         if (node.glance?.caveat) item.append(element("span","detail caveat",node.glance.caveat));
         if (node.glance?.segments?.length) {
-          const mini = element("span","mini");
+          const mini = element("span","mini mesh low");
           mini.setAttribute("aria-hidden","true");
-          addBar(mini,node.glance.segments);
+          addBar(mini,node.glance.segments,0);
           item.append(mini);
         }
         return item;
@@ -850,13 +934,10 @@
         const label = element("span","label",node.label);
         if (node.detail) label.append(element("span","detail",node.detail));
         if (node.meter) {
-          const meter = element("span","meter");
+          const meter = element("span","meter mesh low");
           meter.title = `${node.meter.value} / ${node.meter.total}`;
           meter.setAttribute("aria-hidden","true");
-          meter.style.setProperty("--cols",METER_CELLS);
-          // Eighths of a cell, and never none: a tiny value still shows. The window clips the top three to look full.
-          const eighths = Math.max(1,Math.round(node.meter.value / node.meter.total * METER_CELLS * 8));
-          for (let index = 0; index < METER_CELLS; index++) cell(meter,"",BLOCKS[Math.min(8,Math.max(0,eighths - index * 8))]);
+          meter.style.setProperty("--done",node.meter.value / node.meter.total);
           label.append(meter);
         }
         if (node.glance?.caveat) label.append(element("span","caveat",node.glance.caveat));
@@ -873,6 +954,261 @@
         item.append(details);
         return item;
       }
+      // Only pharaoh_setup draws this card, so a host that doesn't name the tool gets setup's shape too.
+      const isSetup = () => tool === "pharaoh_setup" || tool === "";
+      function setupMode(on) {
+        closeSettings();
+        root.toggleAttribute("data-setup",on);
+        fields.setup.hidden = !on;
+      }
+      function setupLoading() {
+        setupMode(true);
+        fields["setup-address"].hidden = true;
+        setupButton("Check again",null);
+        headline("Checking…","");
+      }
+      // The card's one button, and what its next click does: open a page, or something in the chat.
+      function setupButton(label,click,opensPage = false) {
+        fields["setup-action"].hidden = false;
+        fields["setup-action"].replaceChildren(label,...(opensPage ? [externalIcon] : []));
+        fields["setup-action"].toggleAttribute("aria-disabled",!click);
+        fields["setup-status"].textContent = "";
+        setupClick = click;
+      }
+      // Each step ends with the same button: open a page, look at the map again, or ask the first question.
+      function fillSetup(setup,question,wait) {
+        const {repo = "",link,progress} = setup;
+        const check = () => askAgent(REPO_SLUG.test(repo) ? `Check my Pharaoh map for ${repo}.` : "Check my Pharaoh setup.");
+        setupCheck = () => setupButton("Check again",check);
+        setupOpened = null;
+        clearTimeout(openTimer);
+        fields["setup-address"].hidden = true;
+        if (follow(setup,wait)) {
+          setupButton("",null);
+          fields["setup-action"].hidden = true;
+        }
+        else if (question) setupButton("Find something worth building",() => askAgent(question));
+        else if (!link) setupCheck();
+        else if (!canOpenLinks) setupContinue(link.url,check);
+        else setupButton(link.label,() => {
+          setupClick = null;
+          openPage(link.url,failed => {
+            setupContinue(link.url,check);
+            fields["setup-address"].hidden = !failed;
+          });
+        },true);
+        fields.bar.hidden = false;
+        addBar(fields.bar,[],progress ? progress.done / progress.total : question ? 1 : setup.building ? undefined : 0);
+      }
+      function openPage(url,opened) {
+        setupOpened = opened;
+        clearTimeout(openTimer);
+        // No word from the chat: that counts as a failure, and a late answer still counts.
+        openTimer = setTimeout(() => { setupOpened?.(true); size(); },OPEN_MS);
+        send({id:setupLinkId,method:"ui/open-link",params:{url}});
+      }
+      // The card calls two tools: setup, to look again, and the one that saves a switch the person flips.
+      const callSetup = (id,args) => send({id,method:"tools/call",params:{name:"pharaoh_setup",arguments:args}});
+      const callSave = (id,args) => send({id,method:"tools/call",params:{name:"pharaoh_save_settings",arguments:args}});
+      // While a map builds and the card is on screen, it asks setup how far the map is.
+      // No look counts as the person's own setup check.
+      function follow(setup,wait = REFRESH_MS) {
+        clearTimeout(refreshTimer);
+        if (!canRefresh || setup.building !== true || !REPO_SLUG.test(setup.repo ?? "any/repo")) return false;
+        followUntil ||= Date.now() + FOLLOW_MS;
+        if (Date.now() >= followUntil) return false;
+        refreshTimer = setTimeout(() => {
+          if (closed || cancelled || setupAsked || currentView?.setup !== setup) return;
+          if (!follow(setup)) return setupCheck();
+          if (onScreen && !document.hidden) callSetup(setupRefreshId + ++refreshes,{...(setup.repo ? {repo:setup.repo} : {}),refresh:true});
+        },wait);
+        return true;
+      }
+      // A chat that can't open the page shows its address to copy, beside the same button.
+      function setupContinue(url,check) {
+        setupButton("Continue",check);
+        fields["setup-address"].value = url;
+        fields["setup-address"].hidden = false;
+      }
+      // ── Settings ──
+      // Two switches: once in front of a new person's first card, and whenever someone asks, with their repos above.
+      // `next` draws the card behind the first ones. `flips` are what the person set and the server hasn't confirmed.
+      function openSettings(state,link,next) {
+        if (!next) clearResult();
+        panel = {state,link,next,flips:{},failed:{},sent:null,retried:false,leaving:false,drawn:false,readAt:0};
+        // An old chat hands the card an old answer. It keeps loading until the server has said how things are now.
+        if (!canRefresh || Math.abs(Date.now() - state.at) < ANSWER_MS) drawSettings();
+        if (canRefresh) readSettings();
+      }
+      function closeSettings() {
+        panel = null;
+        settingsRequest = "";
+        clearTimeout(settingsTimer);
+        clearTimeout(savedTimer);
+        fields.saved.textContent = "";
+        fields.settings.hidden = true;
+        delete root.dataset.settings;
+      }
+      function showSettings(kind,loading) {
+        root.dataset.settings = kind;
+        fields.settings.hidden = false;
+        fields.settings.toggleAttribute("inert",loading);
+        fields.bar.hidden = true;
+        fields["setup-address"].hidden = true;
+        if (kind === "first") headline("Set up Pharaoh","Change these any time. Just ask for Pharaoh settings.");
+        else headline("Pharaoh settings","");
+      }
+      function settingsLoading() {
+        showSettings("asked",true);
+        for (const item of fields.settings.children) item.hidden = false;
+        fields.setup.hidden = canRefresh;
+        if (!canRefresh) setupButton("Change settings",null,canOpenLinks);
+      }
+      function drawSettings() {
+        const {state,link,next,flips,failed,leaving,drawn} = panel;
+        if (!drawn) {
+          root.dataset.state = "ready";
+          showSettings(next ? "first" : "asked",false);
+        }
+        panel.drawn = true;
+        for (const item of fields.settings.children) {
+          const id = item.dataset.row;
+          const row = id === "repos" ? !next && state.repos : state.rows.find(row => row.id === id);
+          item.hidden = !row;
+          if (!row) continue;
+          const [on,off,refused] = item.querySelector(".say").children;
+          if (id === "repos") {
+            on.textContent = row.line;
+            item.dataset.say = "on";
+            item.querySelector(".action").hidden = !canRefresh || !canOpenLinks;
+            continue;
+          }
+          const set = flips[id] ?? row.on;
+          on.textContent = row.lines.on;
+          off.textContent = row.lines.off;
+          refused.textContent = failed[id] ? "Couldn't save that. " + (row.locked ? row.lines.off : "Try again.") : "";
+          item.dataset.say = failed[id] ? "failed" : set ? "on" : "off";
+          const [button,word] = [item.querySelector(".switch"),item.querySelector(".state")];
+          button.setAttribute("aria-checked",String(set));
+          button.disabled = row.locked === true;
+          button.hidden = !canRefresh;
+          word.textContent = set ? "On" : "Off";
+          word.hidden = canRefresh;
+        }
+        fields.setup.hidden = !next && (canRefresh || !link);
+        if (next) setupButton("Continue",leaving ? null : leaveSettings);
+        else if (!canRefresh && link) {
+          setupButton(link.label,() => openPage(link.url,failed => { fields["setup-address"].hidden = !failed; }),true);
+          fields["setup-action"].hidden = !canOpenLinks;
+          fields["setup-address"].value = link.url;
+          fields["setup-address"].hidden = canOpenLinks;
+        }
+      }
+      // One request at a time: the answer to an older one no longer counts.
+      function askSettings(call,args) {
+        clearTimeout(settingsTimer);
+        settingsRequest = settingsId + ++refreshes;
+        settingsTimer = setTimeout(() => { settingsAnswer(null); size(); },ANSWER_MS);
+        call(settingsRequest,args);
+      }
+      function readSettings() {
+        if (!panel.drawn && !panel.next) settingsLoading();
+        askSettings(callSetup,{settings:true,refresh:true});
+      }
+      // Without an answer nobody knows how things are now, so no switch shows: the old answer may be wrong.
+      function settingsLost() {
+        root.dataset.state = "ready";
+        root.dataset.settings = "lost";
+        headline("Pharaoh settings","Couldn't load them.");
+        fields.settings.hidden = true;
+        fields.setup.hidden = false;
+        setupButton("Try again",readSettings);
+      }
+      function saveSettings() {
+        panel.sent = {...panel.flips};
+        askSettings(callSave,{key:panel.state.key,...panel.sent});
+      }
+      function flip(id) {
+        const {state,flips,leaving} = panel;
+        if (leaving) return;
+        const saving = Object.keys(flips).length > 0;
+        flips[id] = !(flips[id] ?? state.rows.find(row => row.id === id).on);
+        if (saving) delete panel.failed[id];
+        else panel.failed = {};
+        fields.saved.textContent = "";
+        // A flip made while another is on its way goes out with the answer to that one.
+        if (!saving) {
+          panel.retried = false;
+          saveSettings();
+        }
+        drawSettings();
+      }
+      // `state` is what the server has stored now, or null when no usable answer came.
+      function settingsAnswer(state) {
+        clearTimeout(settingsTimer);
+        settingsRequest = "";
+        const {flips,next,drawn,sent} = panel;
+        panel.sent = null;
+        // Someone who went on before gets the next card back, not the first switches again.
+        if (next && !drawn && (!state || state.seen)) return next(0);
+        if (!state && !drawn) return settingsLost();
+        if (state) {
+          panel.readAt = Date.now();
+          // A look on its own clears an old failure. An answer to a save doesn't: a flip before it may have failed.
+          if (Object.keys(flips).length === 0) panel.failed = {};
+          // The first card keeps the rows it has, so it never grows or shrinks by itself.
+          panel.state = next ? {...state,rows:panel.state.rows.map(row => state.rows.find(({id}) => id === row.id) ?? row)} : state;
+        }
+        let saved = false;
+        for (const [id,on] of Object.entries(flips)) {
+          // A paused switch says off whatever was sent, and saves nothing.
+          if (state?.rows.find(row => row.id === id && !row.locked)?.on === on) saved = true;
+          // The server answered this very flip and kept its own state.
+          else if (state && sent?.[id] === on) panel.failed[id] = true;
+          else continue;
+          delete flips[id];
+        }
+        const waiting = Object.keys(flips);
+        if (waiting.length > 0) {
+          if (state) {
+            // Flipped again meanwhile. Or this was the look after a save without an answer, which gets one more try.
+            panel.retried = !sent;
+            return saveSettings();
+          }
+          // It may have been saved, or the card's key is too old. A look tells, and brings a new key.
+          if (sent && !panel.retried) return readSettings();
+          for (const id of waiting) {
+            panel.failed[id] = true;
+            delete flips[id];
+          }
+        }
+        if (saved) copies?.postMessage("saved");
+        const failed = Object.keys(panel.failed).length > 0;
+        if (panel.leaving && !failed) return leaveSettings();
+        panel.leaving = false;
+        drawSettings();
+        if (!saved || failed) return;
+        fields.saved.textContent = "Saved";
+        clearTimeout(savedTimer);
+        savedTimer = setTimeout(() => { fields.saved.textContent = ""; },SAVED_MS);
+      }
+      // Continue. A flip still on its way is saved first, so a failure shows here and not behind the next card.
+      function leaveSettings() {
+        panel.leaving = Object.keys(panel.flips).length > 0;
+        if (panel.leaving) return drawSettings();
+        callSave(settingsId + "done",{key:panel.state.key});
+        // The next card came with the first answer: if a map was being built then, it looks again right away.
+        panel.next(0);
+      }
+      function lookAgain() {
+        if (panel && !closed && canRefresh && onScreen && !document.hidden && !settingsRequest && Date.now() - panel.readAt > LOOK_AGAIN_MS) readSettings();
+      }
+      // Other copies of the card in this chat hear of a saved switch and look again.
+      let copies = null;
+      try {
+        copies = new BroadcastChannel("pharaoh-settings");
+        copies.onmessage = () => { if (panel && canRefresh && !settingsRequest) readSettings(); };
+      } catch {} // Some chats keep every card to itself. It still looks again when it comes back into view.
       function renderView(view,previousTool = tool) {
         tool = toolForView(view);
         if (currentView && previousTool !== tool) {
@@ -928,7 +1264,6 @@
         const args = record(params.arguments) ? params.arguments : {};
         const target = ["entity","query","module","repo"].map(key => args[key]).find(value => string(value,LIMITS.repo) && value.trim()) || "";
         const preservePath = activityLayout && !resultReceived && activityTarget === target;
-        fields["setup-next"].hidden = true;
         cancelled = false;
         clearResult();
         if (!partial) {
@@ -943,6 +1278,8 @@
         display("kind",target ? `${verb} ` : `${verb}…`);
         display("target",target ? `${target}…` : "");
         showTrack();
+        setupMode(false);
+        if (isSetup()) args.settings === true ? settingsLoading() : setupLoading();
         showActivity("working",undefined,!preservePath);
       }
       function result(params) {
@@ -956,9 +1293,18 @@
         }
         const view = record(params._meta) ? params._meta[META_KEY] : undefined;
         if (validView(view)) {
-          renderView(view);
-          setupExploreRepo = params._meta[SETUP_OPPORTUNITY_KEY] === true && /^[\w.-]+(?:\/[\w.-]+)?$/.test(view.repo || "") ? view.repo : "";
-          fields["setup-next"].hidden = !setupExploreRepo;
+          const offered = params._meta[SETUP_OPPORTUNITY_KEY] === true && /^[\w.-]+(?:\/[\w.-]+)?$/.test(view.repo || "");
+          const onSetup = Boolean(view.setup || offered);
+          const show = wait => {
+            // Setup shows its own words only, whatever else came along: no Details, commit or notes.
+            renderView(onSetup ? {version:view.version,title:view.title,summary:view.summary,setup:view.setup,nodes:[]} : view);
+            setupMode(onSetup);
+            if (onSetup) fillSetup(view.setup || {},offered ? setupRequest(view.repo) : "",wait);
+          };
+          const {settings,setup} = view;
+          // Without a way to save, the first switches would only stand in the way.
+          if (settings && !(settings.first && !canRefresh)) openSettings(settings,setup?.link,settings.first && show);
+          else show();
         }
         else fallback("Tool response",text.text,[view === undefined ? "" : "Trace metadata could not be displayed; showing the tool's text response.",omission].filter(Boolean).join(" "));
       }
@@ -986,6 +1332,7 @@
         } else {
           delete root.dataset.activity;
           activity.hidden = true;
+          if (root.dataset.state === "waiting") isSetup() ? setupLoading() : setupMode(false);
         }
         showActions();
       }
@@ -1013,6 +1360,8 @@
       }
       const observer = typeof ResizeObserver === "function" ? new ResizeObserver(size) : null;
       observer?.observe(root);
+      if (typeof IntersectionObserver === "function") new IntersectionObserver(([seen]) => { onScreen = seen.isIntersecting; lookAgain(); }).observe(root);
+      document.addEventListener("visibilitychange",lookAgain);
       root.addEventListener("toggle",size,true);
       root.addEventListener("transitionend",size);
       window.addEventListener("resize",size);
@@ -1026,28 +1375,38 @@
         send({id:methodRequestId,method:"ui/open-link",params:{url:valueMethodUrl}});
         size();
       });
-      function setupExploreFallback(message) {
-        display("setup-explore-status",message);
-        fields["setup-explore-fallback"].hidden = false;
+      // One request per card. If the chat doesn't take it, the person can send the same words.
+      function askAgent(text) {
+        if (setupAsked) return;
+        setupAsked = text;
+        setupOpened = null;
+        clearTimeout(openTimer);
+        setupButton("Sending…",null);
+        setupTimeout = setTimeout(() => setupSent(true),10000);
+        send({id:setupAskId,method:"ui/message",params:{role:"user",content:[{type:"text",text}]}});
+      }
+      function setupSent(failed) {
+        clearTimeout(setupTimeout);
+        setupButton("Sent",null);
+        fields["setup-action"].hidden = failed;
+        // An address stays until the chat has the message.
+        if (!failed) fields["setup-address"].hidden = true;
+        fields["setup-status"].toggleAttribute("data-spoken",!failed);
+        fields["setup-status"].textContent = failed ? `Ask in chat: “${setupAsked}”` : "Sent";
         size();
       }
-      function sendSetupRequest(request) {
-        if (!ready || closed || cancelled || fields["setup-next"].hidden || setupExploreSent) return;
-        setupExploreSent = true;
-        fields["setup-explore"].disabled = true;
-        fields["setup-audit"].disabled = true;
-        const text = `${request} ${SETUP_LIMITS} The repo is ${setupExploreRepo}.`;
-        fields["setup-fallback-request"].textContent = text;
-        display("setup-explore-status","Sending request to your agent…");
-        setupExploreTimeout = setTimeout(() => {
-          setupExploreFallback("Check whether your agent started before asking again.");
-        },10000);
-        send({id:setupExploreId,method:"ui/message",params:{role:"user",content:[{type:"text",text}]}});
+      fields["setup-action"].addEventListener("click",() => {
+        if (ready && !closed && !cancelled && setupClick) setupClick();
         size();
-      }
-      for (const [id,request] of Object.entries(SETUP_REQUESTS)) {
-        fields[id].addEventListener("click",() => sendSetupRequest(request));
-      }
+      });
+      fields["setup-address"].addEventListener("focus",() => fields["setup-address"].select());
+      fields.settings.addEventListener("click",event => {
+        const button = event.target.closest("button");
+        if (!button || !ready || closed || cancelled || !panel?.drawn) return;
+        if (button.matches(".switch")) flip(button.closest("li").dataset.row);
+        else openPage(panel.state.repos.url,() => {});
+        size();
+      });
       function receive(event) {
         if (closed || event.source !== window.parent || !record(event.data) || event.data.jsonrpc !== "2.0") return;
         const message = event.data;
@@ -1061,7 +1420,8 @@
           ready = true;
           clearTimeout(initTimeout);
           canOpenLinks = record(message.result.hostCapabilities) && record(message.result.hostCapabilities.openLinks);
-          if (record(message.result.hostContext)) context(message.result.hostContext);
+          canRefresh = record(message.result.hostCapabilities) && record(message.result.hostCapabilities.serverTools);
+          context(record(message.result.hostContext) ? message.result.hostContext : {});
           send({method:"ui/notifications/initialized",params:{}});
           size();
           return;
@@ -1081,17 +1441,34 @@
           size();
           return;
         }
-        if (message.id === setupExploreId && message.method === undefined) {
-          if (!setupExploreSent || setupExploreAcknowledged) return;
-          setupExploreAcknowledged = true;
-          clearTimeout(setupExploreTimeout);
-          if (message.error || !record(message.result) || message.result.isError === true) {
-            setupExploreFallback("This chat couldn't send the request.");
-          } else {
-            display("setup-explore-status","Request sent to your agent.");
-            fields["setup-explore-fallback"].hidden = true;
-            size();
-          }
+        if (message.id === setupLinkId && message.method === undefined) {
+          clearTimeout(openTimer);
+          setupOpened?.(Boolean(message.error) || !record(message.result) || message.result.isError === true);
+          setupOpened = null;
+          size();
+          return;
+        }
+        if (typeof message.id === "string" && message.id.startsWith(setupRefreshId) && message.method === undefined) {
+          if (setupAsked || currentView?.setup?.building !== true) return;
+          const view = !message.error && message.result?.isError !== true && message.result?._meta?.[META_KEY];
+          // Until a look works again, the person can check for themselves.
+          if (!validView(view) || !view.setup) return setupCheck();
+          result(message.result);
+          root.dataset.settled = "";
+          size();
+          return;
+        }
+        if (typeof message.id === "string" && message.id.startsWith(settingsId) && message.method === undefined) {
+          if (message.id !== settingsRequest) return;
+          const view = !message.error && message.result?.isError !== true && message.result?._meta?.[META_KEY];
+          settingsAnswer(validView(view) && view.settings ? view.settings : null);
+          size();
+          return;
+        }
+        if (message.id === setupAskId && message.method === undefined) {
+          if (!setupAsked || setupAnswered) return;
+          setupAnswered = true;
+          setupSent(Boolean(message.error) || !record(message.result) || message.result.isError === true);
           return;
         }
         const request = typeof message.id === "string" || typeof message.id === "number";
@@ -1101,10 +1478,16 @@
             send({id:message.id,result:{}});
             closed = true;
             clearTimeout(initTimeout);
-            clearTimeout(setupExploreTimeout);
+            clearTimeout(setupTimeout);
+            clearTimeout(refreshTimer);
+            clearTimeout(openTimer);
+            clearTimeout(settingsTimer);
+            clearTimeout(savedTimer);
+            copies?.close();
             cancelAnimationFrame(resizeFrame);
             observer?.disconnect();
             root.dataset.state = "ready";
+            fields.bar.removeAttribute("data-waiting");
             showActivity("cancelled");
             window.removeEventListener("message",receive);
           } else send({id:message.id,error:{code:-32601,message:"Unsupported request"}});
@@ -1126,7 +1509,7 @@
       const initTimeout = setTimeout(() => {
         if (!ready && !closed) fallback("Text response available","Read the tool response in chat.","Trace has not received a host connection.");
       },10000);
-      send({id:initId,method:"ui/initialize",params:{appInfo:{name:"Pharaoh Trace",version:"1.7.1"},appCapabilities:{availableDisplayModes:DISPLAY_MODES},protocolVersion:PROTOCOL_VERSION}});
+      send({id:initId,method:"ui/initialize",params:{appInfo:{name:"Pharaoh Trace",version:"1.11.0"},appCapabilities:{availableDisplayModes:DISPLAY_MODES},protocolVersion:PROTOCOL_VERSION}});
     })();
   </script>
 </body>

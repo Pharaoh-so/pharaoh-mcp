@@ -102,7 +102,11 @@ async function readPermitBody(response: Response): Promise<unknown> {
 			if (bytes > MAX_RESPONSE_BYTES) throw new LocalAuthorizationError("unavailable");
 			chunks.push(value);
 		}
-		return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as unknown;
+		try {
+			return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as unknown;
+		} catch {
+			throw new LocalAuthorizationError("unavailable");
+		}
 	} finally {
 		void reader.cancel().catch(() => {});
 		reader.releaseLock();
@@ -197,8 +201,14 @@ export function createLocalAuthorization(options: LocalAuthorizationOptions) {
 		}
 	}
 
-	async function request(operation: Operation, body: string, signal?: AbortSignal) {
-		let retryCommit = operation === "commit";
+	async function request(
+		operation: Operation,
+		body: string,
+		signal?: AbortSignal,
+		/** Send once more if the reply is lost. The same IDs can't authorize or count twice. */
+		retry = operation === "commit",
+	) {
+		let retryLost = retry;
 		for (;;) {
 			requireActive(signal);
 			if (operation === "commit" && permit && now() >= permit.expiresAt) {
@@ -208,10 +218,11 @@ export function createLocalAuthorization(options: LocalAuthorizationOptions) {
 			let reply: Awaited<ReturnType<typeof post>>;
 			try {
 				reply = await post(operation, body, before.access_token, signal);
-			} catch {
+			} catch (error) {
 				requireActive(signal);
-				if (retryCommit) {
-					retryCommit = false;
+				// A reply that arrived and was refused is an answer, not a lost one.
+				if (retryLost && !(error instanceof LocalAuthorizationError)) {
+					retryLost = false;
 					continue;
 				}
 				throw new LocalAuthorizationError("unavailable");
@@ -233,6 +244,7 @@ export function createLocalAuthorization(options: LocalAuthorizationOptions) {
 					throw new LocalAuthorizationError(code);
 				}
 				credentials = renewed.creds;
+				if (operation === "reserve") retryLost = false;
 				continue;
 			}
 			return reply;
@@ -243,8 +255,12 @@ export function createLocalAuthorization(options: LocalAuthorizationOptions) {
 		if (!permit || permit !== candidate) throw new LocalAuthorizationError("permit_invalid");
 	}
 
-	async function requestReservation(body: string, signal?: AbortSignal): Promise<LocalPermit> {
-		const reply = await request("reserve", body, signal);
+	async function requestReservation(
+		body: string,
+		signal?: AbortSignal,
+		first = false,
+	): Promise<LocalPermit> {
+		const reply = await request("reserve", body, signal, first);
 		if (reply.status !== 200 && reply.status !== 201) rejectStatus(reply.status);
 		return parsePermit(reply.permitBody, requestId, now());
 	}
@@ -269,7 +285,7 @@ export function createLocalAuthorization(options: LocalAuthorizationOptions) {
 				repoSlug,
 				tool: "get_blast_radius",
 			});
-			permit = await requestReservation(reservationBody, signal);
+			permit = await requestReservation(reservationBody, signal, true);
 			return permit;
 		},
 		/** Recheck server-side access without committing or extending the original reservation. */

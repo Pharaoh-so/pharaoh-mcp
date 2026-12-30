@@ -34,6 +34,7 @@ import {
 	classifyFeedProfile,
 	DENIED_FEED_VERSIONS,
 	isLaterPatch,
+	LATER_PATCHES_FROM,
 	TESTED_FEED_PROFILES,
 } from "../runtime/feed-profiles.mjs";
 import { liveRecapRevision, summarizeFeedRuns } from "../runtime/feed-recap.mjs";
@@ -67,6 +68,16 @@ interface Fixture {
 const profiles = [
 	{ client: "codex" as Client, file: "codex-0.166.0.json" },
 	{ client: "codex" as Client, file: "codex-0.174.0.json" },
+	{ client: "codex" as Client, file: "codex-0.175.0.json" },
+	{ client: "codex" as Client, file: "codex-0.176.0.json" },
+	{ client: "codex" as Client, file: "codex-0.176.1.json" },
+	{ client: "codex" as Client, file: "codex-0.177.0.json" },
+	{ client: "codex" as Client, file: "codex-0.177.1.json" },
+	{ client: "codex" as Client, file: "codex-0.177.3.json" },
+	{ client: "codex" as Client, file: "codex-0.177.4.json" },
+	{ client: "codex" as Client, file: "codex-0.178.0.json" },
+	{ client: "codex" as Client, file: "codex-0.179.0.json" },
+	{ client: "codex" as Client, file: "codex-0.180.0.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.328.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.327.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.330.json" },
@@ -75,6 +86,16 @@ const profiles = [
 	{ client: "claude-code" as Client, file: "claude-code-2.1.335.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.336.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.337.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.339.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.340.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.341.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.345.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.346.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.347.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.348.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.349.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.350.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.351.json" },
 ];
 const homes: string[] = [];
 
@@ -541,6 +562,16 @@ describe("observed native payload contracts", () => {
 		expect(TESTED_FEED_PROFILES.map(({ name, version }) => `${name}@${version}`)).toEqual([
 			"codex-mcp-client@0.166.0",
 			"codex-mcp-client@0.174.0",
+			"codex-mcp-client@0.175.0",
+			"codex-mcp-client@0.176.0",
+			"codex-mcp-client@0.176.1",
+			"codex-mcp-client@0.177.0",
+			"codex-mcp-client@0.177.1",
+			"codex-mcp-client@0.177.3",
+			"codex-mcp-client@0.177.4",
+			"codex-mcp-client@0.178.0",
+			"codex-mcp-client@0.179.0",
+			"codex-mcp-client@0.180.0",
 			"claude-code@2.1.327",
 			"claude-code@2.1.328",
 			"claude-code@2.1.330",
@@ -549,6 +580,16 @@ describe("observed native payload contracts", () => {
 			"claude-code@2.1.335",
 			"claude-code@2.1.336",
 			"claude-code@2.1.337",
+			"claude-code@2.1.339",
+			"claude-code@2.1.340",
+			"claude-code@2.1.341",
+			"claude-code@2.1.345",
+			"claude-code@2.1.346",
+			"claude-code@2.1.347",
+			"claude-code@2.1.348",
+			"claude-code@2.1.349",
+			"claude-code@2.1.350",
+			"claude-code@2.1.351",
 		]);
 		expect(profiles.map(({ file }) => file).sort()).toEqual(
 			TESTED_FEED_PROFILES.map(({ client, version }) =>
@@ -599,6 +640,11 @@ describe("observed native payload contracts", () => {
 		// A release that failed qualification is denied by exact version.
 		expect(isLaterPatch("2.1.338", ["2.1.337"], ["2.1.338"])).toBe(false);
 		expect(isLaterPatch("2.1.339", ["2.1.337"], ["2.1.338"])).toBe(true);
+		// Later patches count from a qualified build of the newest line, so once a newer one
+		// qualifies, a patch between the two that nobody tested yet still works.
+		const claude = TESTED_FEED_PROFILES.filter((p) => p.client === "claude-code");
+		expect(claude.map((p) => p.version)).toContain(LATER_PATCHES_FROM);
+		expect(isLaterPatch(release.untested, [LATER_PATCHES_FROM])).toBe(true);
 		// A denied build is never also a qualified one.
 		const qualifiedVersions = TESTED_FEED_PROFILES.map(({ version }) => version);
 		expect(DENIED_FEED_VERSIONS.filter((v) => qualifiedVersions.includes(v))).toEqual([]);

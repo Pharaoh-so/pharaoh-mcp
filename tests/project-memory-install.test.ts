@@ -11,8 +11,10 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
+	truncateSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -35,6 +37,7 @@ import { syncChangeReviewPlugin } from "../project-memory/change-review-plugin.m
 import {
 	memoryActivePath,
 	memoryClientRoot,
+	projectMemorySession,
 	readActiveMemoryClients,
 } from "../project-memory/client-settings.mjs";
 import {
@@ -44,12 +47,15 @@ import {
 import { executeTurn } from "../project-memory/execute-turn.mjs";
 import {
 	memoryCue,
+	memoryOff,
+	memorySwitch,
 	primeAnchoredMemory,
 	refreshAnchoredMemory,
 	retrievalLocked,
 	worktreeCue,
 } from "../project-memory/graph-cues.mjs";
 import { portableHookHome, portableHookReady } from "../project-memory/hook-config.mjs";
+import { handleEvent } from "../project-memory/hook-events.mjs";
 import { setMemoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
@@ -59,7 +65,7 @@ import {
 	turnStore,
 	withLocalStateLock,
 } from "../project-memory/local.mjs";
-import { PilotError, requestMemory } from "../project-memory/memory-api.mjs";
+import { handoffDeniedAt, PilotError, requestMemory } from "../project-memory/memory-api.mjs";
 import {
 	changeReviewEnabled,
 	memoryDiagnosticsForClient,
@@ -75,6 +81,7 @@ import {
 	chooseMemoryHooks,
 	configureChangeReview,
 	ensureMemoryHooks,
+	refreshInstalledClaudeMemory,
 	repairInstalledMemoryRuntimes,
 	syncMemoryHooks,
 } from "../project-memory/setup.mjs";
@@ -108,16 +115,23 @@ import { type Backend, type DownstreamClient, SseProxyBackend } from "../src/bac
 import { configureClients, verifiedCodingClients } from "../src/client-install.js";
 import {
 	type Credentials,
+	publishAuthorizedCredentials,
 	readCredentials,
 	saveAuthorizedCredentials,
 	writeCredentials,
 } from "../src/credentials.js";
-import { askYesNoInTerminal, tokenToCredentials } from "../src/helpers.js";
+import { askYesNoInTerminal, memoryDigest, tokenToCredentials } from "../src/helpers.js";
 import * as hints from "../src/memory-hint.js";
 import { NativeFeedRuntime } from "../src/native-feed.js";
 import * as servers from "../src/proxy-server.js";
 import * as refresh from "../src/refresh.js";
-import { activate, memoryRuntime, PACKAGE_MEMORY } from "./fixtures/memory-runtime.js";
+import { bindRuntimeSignIn } from "../src/runtime-command.js";
+import {
+	activate,
+	indexedSignIn,
+	memoryRuntime,
+	PACKAGE_MEMORY,
+} from "./fixtures/memory-runtime.js";
 import { mlDsaKeys, releaseSigner } from "./fixtures/release-signer.js";
 import {
 	server as feedServer,
@@ -164,16 +178,8 @@ function git(...args: string[]): string {
 }
 
 function commitFixture() {
-	git(
-		"-c",
-		"user.name=Fixture",
-		"-c",
-		"user.email=test@example.invalid",
-		"commit",
-		"--allow-empty",
-		"-qm",
-		"seed",
-	);
+	const author = ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"];
+	git(...author, "commit", "--allow-empty", "-qm", "seed");
 }
 
 beforeEach(() => {
@@ -187,18 +193,14 @@ beforeEach(() => {
 	const pkg = join(home, "package");
 	packageRoot = pathToFileURL(`${pkg}/`);
 	mkdirSync(join(pkg, "dist"), { recursive: true });
-	cpSync(new URL("../project-memory/", import.meta.url), join(pkg, "project-memory"), {
-		recursive: true,
-	});
-	mkdirSync(join(pkg, "runtime"));
-	for (const name of ["feed-signin.mjs", "pharaoh-tls.mjs"])
-		cpSync(new URL(`../runtime/${name}`, import.meta.url), join(pkg, `runtime/${name}`));
-	mkdirSync(join(pkg, "hooks"));
-	cpSync(new URL("../hooks/route-grep.mjs", import.meta.url), join(pkg, "hooks/route-grep.mjs"));
-	cpSync(
-		new URL("../hooks/change-review-completion.js", import.meta.url),
-		join(pkg, "hooks/change-review-completion.js"),
-	);
+	for (const file of [
+		"project-memory",
+		"runtime/feed-signin.mjs",
+		"runtime/pharaoh-tls.mjs",
+		"hooks/route-grep.mjs",
+		"hooks/change-review-completion.js",
+	])
+		cpSync(new URL(`../${file}`, import.meta.url), join(pkg, file), { recursive: true });
 	writeFileSync(join(pkg, "dist/refresh.js"), "export function originBoundRefresh() {}\n");
 	writeFileSync(
 		join(pkg, "dist/credentials.js"),
@@ -253,6 +255,10 @@ function writeJson(path: string | URL, value: unknown) {
 	writeFileSync(path, JSON.stringify(value));
 }
 
+function localMarker(ref?: string) {
+	return join(home, ".pharaoh/local-worktree/conversation-v1", `${ref}.local`);
+}
+
 function memoryWriter() {
 	return vi.importActual<{
 		atomicWrite(path: string, value: string, before?: (path: string) => void): void;
@@ -272,22 +278,38 @@ async function retrieval(binding: string, locked = false) {
 		},
 	});
 }
+const SWITCHED_OFF = { error: "locked", reason: "memory_off", message: "Fixture" };
 const SESSION = "5a0f3d1e-6c2b-4e8a-9f71-0b3c2d4e5f60";
+function signIn(session: string = randomUUID(), capture?: string) {
+	return writeCredentials(
+		{ ...credentials, project_memory_session: session, project_memory_capture_session: capture },
+		join(home, ".pharaoh/credentials.json"),
+	);
+}
 
 it.each([
-	["codex", "global"],
-	["claude-code", "global"],
-	["codex", "local"],
-	["claude-code", "local"],
-] as const)("keeps %s visual recall repository-only and bound to its %s installation", async (client, kind) => {
+	["codex", "global", false],
+	["claude-code", "global", false],
+	["codex", "local", false],
+	["claude-code", "local", false],
+	["codex", "global", true],
+	["claude-code", "local", true],
+] as const)("keeps %s visual recall repository-only and bound to its %s installation, indexed=%s", async (client, kind, indexed) => {
 	const scope = kind === "local" ? { kind, root: checkout } : { kind };
 	proofBudgets.length = 0;
 	vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, ".claude"));
 	vi.stubEnv("CODEX_HOME", join(home, ".codex"));
 	const path = join(home, ".pharaoh/credentials.json");
 	credentials.project_memory_session = SESSION;
+	if (indexed) credentials = indexedSignIn(home, credentials, repo, git("rev-parse", "HEAD"));
 	writeCredentials(credentials, path);
-	configure({ enable: true, clients: [client], scope });
+	const install = { enable: true, clients: [client], scope };
+	if (indexed) {
+		installPrevious(install);
+		expect(localWorktreeDiagnosticsReady(home, scope)).toBe(false);
+	}
+	configure(install);
+	expect(localWorktreeDiagnosticsReady(home, scope)).toBe(true);
 	const target = "ui/Checkout.tsx";
 	const reference = { file: "ui/Button.tsx", name: "Button", direct: true };
 	const design = { target, representative: false, text: "local", references: [reference] };
@@ -428,11 +450,11 @@ it.each([
 		learnedTarget?.indexOf("Keyboard focus remains visible.") ?? -1,
 	);
 	// A pending decision auto-cues without a UI-path match, the same as an approved one.
+	const dashboard = "web/pages/Dashboard.tsx";
 	const unrelated = render?.({
-		target: "web/pages/Dashboard.tsx",
-		representative: false,
-		text: "local",
-		references: [{ file: "web/pages/Dashboard.tsx", name: "Dashboard", direct: true }],
+		...design,
+		target: dashboard,
+		references: [{ file: dashboard, name: "Dashboard", direct: true }],
 	});
 	expect(unrelated).toContain("Keyboard focus remains visible.");
 	expect(unrelated).toContain("Stacked footers clipped");
@@ -440,56 +462,33 @@ it.each([
 	expect(unrelated).toContain(saved);
 	expect(unrelated).not.toContain("unverified");
 	// A pending note on its own still asks before departing from it.
-	send.mockResolvedValueOnce(
-		Response.json({
-			...packet,
-			records: packet.records.filter((r) => r.status === "candidate"),
-		}),
-	);
-	const learnedOnly = (await read())?.({
-		...design,
-		target: "ui/Footer.tsx",
-		references: [],
-	});
+	const serve = (records: typeof packet.records) =>
+		send.mockResolvedValueOnce(Response.json({ ...packet, records }));
+	serve(packet.records.filter((r) => r.status === "candidate"));
+	const learnedOnly = (await read())?.({ ...design, target: "ui/Footer.tsx", references: [] });
 	expect(learnedOnly).toContain(saved);
 	expect(learnedOnly).not.toContain("Keyboard focus remains visible.");
 	expect(learnedOnly).toContain(note);
 	// A symbol match outranks notes that do not cite this UI, so it keeps a slot.
-	send.mockResolvedValueOnce(
-		Response.json({
-			...packet,
-			records: [
-				{
-					...stale,
-					id: randomUUID(),
-					status: "candidate",
-					summary: "Leave the dashboard alone",
-					detail: "This surface is unrelated.",
-					paths: ["web/pages/Other.tsx"],
-				},
-				{
-					...stale,
-					id: randomUUID(),
-					status: "candidate",
-					summary: "Leave the list alone",
-					detail: "This surface is also unrelated.",
-					paths: ["web/pages/List.tsx"],
-				},
-				{
-					...learned,
-					id: randomUUID(),
-					summary: "Keep the Button ring",
-					detail: "The Button focus ring stays visible.",
-					paths: ["ui/Button.tsx"],
-				},
-			],
-		}),
+	const candidates = [
+		[stale, "Leave the dashboard alone", "This surface is unrelated.", "web/pages/Other.tsx"],
+		[stale, "Leave the list alone", "This surface is also unrelated.", "web/pages/List.tsx"],
+		[learned, "Keep the Button ring", "The Button focus ring stays visible.", reference.file],
+	] as const;
+	serve(
+		candidates.map(([base, summary, detail, path]) => ({
+			...base,
+			id: randomUUID(),
+			status: "candidate",
+			summary,
+			detail,
+			paths: [path],
+		})),
 	);
 	const symbol = (await read())?.({
-		target: "web/pages/Dashboard.tsx",
-		representative: false,
-		text: "local",
-		references: [{ file: "ui/Button.tsx", name: "Button", direct: false }],
+		...design,
+		target: dashboard,
+		references: [{ ...reference, direct: false }],
 	});
 	expect(symbol).toContain("The Button focus ring stays visible.");
 	expect(symbol?.indexOf("The Button focus ring stays visible.")).toBeLessThan(
@@ -513,6 +512,15 @@ it.each([
 	expect(await read()).toBeUndefined();
 	send.mockResolvedValueOnce(Response.json({ ...packet, repo: "wrong/repo" }));
 	expect(await read()).toBeUndefined();
+	// With Memory off the request itself is refused. What it says holds until the next good answer.
+	const off = () => memoryOff(readJson(path), home);
+	const offered = () => firstPromptHistory(client, home, scope, readJson(path)).offerRecord;
+	send.mockResolvedValueOnce(Response.json(SWITCHED_OFF, { status: 403 }));
+	expect([await read(), off(), offered()]).toEqual([undefined, true, false]);
+	expect(render?.(design)).toContain("Contrast on dark surfaces.");
+	expect(render?.(design)).not.toContain("Keyboard focus remains visible.");
+	expect((await read())?.(design)).toContain("Keyboard focus remains visible.");
+	expect(off()).toBe(false);
 	send.mockImplementationOnce(async () => new Promise<Response>(() => {}));
 	expect(await read(50)).toBeUndefined();
 	expect(send.mock.calls.at(-1)?.[1].signal?.aborted).toBe(true);
@@ -533,22 +541,66 @@ it.each([
 					tool_response: "Success. Updated the following files:",
 				}
 			: { tool_name: "Edit", tool_input: { file_path: reference.file } };
-	expect(
+	const nextEdit = (session_id: string = randomUUID()) =>
 		memoryCue(
-			{ ...edit, hook_event_name: "PostToolUse", session_id: "turn-one", cwd: checkout },
+			{ ...edit, hook_event_name: "PostToolUse", session_id, cwd: checkout },
 			{ client, binding: SESSION, stateDirectory, launch, target: { root: checkout, repo } },
-		)?.hookSpecificOutput.additionalContext,
-	).toContain("From the ordinary prime.");
+		)?.hookSpecificOutput.additionalContext;
+	expect(nextEdit("turn-one")).toContain("From the ordinary prime.");
 	expect(launch).toHaveBeenCalledTimes(1);
+	const prepared = await read();
+	const pin = readActiveMemoryClients(home, scope)[client];
+	const api = await import(pathToFileURL(join(stateDirectory, pin, "memory-api.mjs")).href);
+	const binding = conversationMemoryBinding(client, "locked");
+	const fetcher = vi.fn(async () =>
+		Response.json({ error: "locked", message: "Fixture" }, { status: 403 }),
+	);
+	const optionsForLock = { home, credentials: readJson(path), binding, fetcher };
+	const refusal = (op: string) =>
+		expect(api.requestMemory(op, { repo }, optionsForLock)).rejects.toMatchObject({ status: 403 });
+	await refusal("recall");
+	const overtaken = prepared?.(design);
+	expect(overtaken).toContain("Contrast on dark surfaces.");
+	expect(overtaken).not.toContain("Keyboard focus remains visible.");
+	expect(nextEdit()).toBeUndefined();
+	expect(retrievalLocked(repo, { binding: SESSION, stateDirectory })).toBe(true);
+	expect((await read())?.(design)).toContain("Keyboard focus remains visible.");
+	expect(nextEdit()).toBeUndefined();
+	await refreshAnchoredMemory(repo, {
+		directory: stateDirectory,
+		binding: SESSION,
+		request: async () => ({ records: [learned] }),
+	});
+	expect(nextEdit()).toContain(learned.summary);
+	await refusal("expand");
+	expect(fetcher).toHaveBeenCalledTimes(2);
+	expect(nextEdit()).toBeUndefined();
+	expect(launch).toHaveBeenCalledTimes(1);
+	if (indexed) {
+		if (kind === "local") {
+			send.mockClear();
+			expect(await firstPromptMemory({ ...verified, root: home }, options())).toBeUndefined();
+			expect(send).not.toHaveBeenCalled();
+		}
+		const index = readJson(path).project_memory_index;
+		const page = join(`${path}.memory-index`, index.generation, index.root);
+		const saved = readFileSync(page);
+		rmSync(page);
+		expect(render?.(design)).toBe("");
+		send.mockClear();
+		expect(await read()).toBeUndefined();
+		expect(send).not.toHaveBeenCalled();
+		writeFileSync(page, saved, { mode: 0o600 });
+	}
 	writeCredentials({ ...credentials, project_memory_session: randomUUID() }, path);
 	expect(render?.(design)).toBe("");
 	// Recorded history offers to write an answer into a commit only while capture runs.
-	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(true);
+	expect(offered()).toBe(true);
 	setMemoryCapture(false, home);
-	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(false);
+	expect(offered()).toBe(false);
 	send.mockClear();
 	writeHookPreferences({ [client]: { memory: false } }, home);
-	expect(firstPromptHistory(client, home, scope).offerRecord).toBe(false);
+	expect(offered()).toBe(false);
 	expect(await read()).toBeUndefined();
 	expect(send).not.toHaveBeenCalled();
 	// Every Git proof started inside its own 100 ms budget.
@@ -638,6 +690,244 @@ it.each([
 	expect(send).toHaveBeenCalledTimes(1);
 });
 
+// Breaks when: an update while Memory is off keeps the old hook files. Answers from saved files, the
+// first prompt's design guidance and moving a hand-off all need every file to match this version.
+it.each([
+	["the list", { project_memory: [], project_memory_off: true }, 0],
+	["a refusal", {}, 1],
+	["an empty list", { project_memory: [], project_memory_off: false }, 0],
+] as const)("updates the hooks with Memory off, known from %s", async (known, fields, requests) => {
+	const scope = { kind: "global" } as const;
+	installPrevious({ clients: ["codex"] });
+	Object.assign(credentials, fields);
+	const send = vi.fn(async () => Response.json(SWITCHED_OFF, { status: 403 }));
+	vi.stubGlobal("fetch", send);
+	const { feedAccess, ...options } = repairOptions();
+	const [access, starting] = [vi.fn(feedAccess), vi.fn()];
+	vi.spyOn(performance, "now").mockReturnValue(0);
+	const limit = vi.spyOn(AbortSignal, "timeout");
+	await repairInstalledMemoryRuntimes(credentials, { ...options, starting, feedAccess: access });
+	const repaired = known !== "an empty list";
+	expect(localWorktreeDiagnosticsReady(home, scope)).toBe(repaired);
+	// A Codex prompt waits for the repair whether or not it sends anything.
+	expect(starting).toHaveBeenCalledTimes(repaired ? 1 : 0);
+	// Neither request may name a repo that the saved list doesn't.
+	expect([access, send].map(({ mock }) => mock.calls.length)).toEqual([requests, requests]);
+	// The check for a mapped commit may take all the time the repair has.
+	expect(limit.mock.calls).toEqual(requests ? [[3000]] : []);
+});
+
+it("says once that a repair ran out of time, and nothing when Pharaoh just refuses", async () => {
+	configure({ enable: true });
+	const { launch, proxy, client, start } = managedLaunch("claude-code");
+	upgrade();
+	const LATE = "ran out of time to update its hooks";
+	const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+	const said = () => stderr.mock.calls.filter(([line]) => String(line).includes(LATE)).length;
+	const call = async () =>
+		JSON.stringify(await client.callTool({ name: "get_codebase_map", arguments: {} }));
+	const now = performance.now.bind(performance);
+	let [elapsed, slow] = [0, 0];
+	vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+	const limit = vi.spyOn(AbortSignal, "timeout");
+	const tries: number[] = [];
+	vi.stubGlobal("fetch", async () => {
+		tries.push(limit.mock.lastCall?.[0] ?? 0);
+		elapsed += slow;
+		return new Response(null, { status: 503 });
+	});
+	try {
+		await start(credentials);
+		expect([said(), (await call()).includes(LATE)]).toEqual([0, false]);
+		// The first try gets 3 s and says nothing. The one after it gets 20 s.
+		slow = 3000;
+		await proxy.setMemoryCredentials(credentials);
+		await vi.waitFor(() => expect(tries.at(-1)).toBeGreaterThan(19_000));
+		expect(said()).toBe(0);
+		slow = 20_000;
+		for (let i = 0; i < 2; i++) {
+			const before = tries.length;
+			await proxy.setMemoryCredentials(credentials);
+			await vi.waitFor(() => expect(tries).toHaveLength(before + 2));
+			await vi.waitFor(() => expect(said()).toBe(1));
+		}
+		// The hooks are still old after a refusal, so the line stays until someone has seen it.
+		const later = managedMemoryRepair(launch);
+		await later.run(credentials);
+		expect(later.notices).toEqual([]);
+		await later.tryAgain();
+		expect(later.tryAgain()).toBeUndefined();
+		slow = 0;
+		await proxy.setMemoryCredentials(credentials);
+		await later.run(credentials);
+		expect(await call()).toContain(LATE);
+		expect(await call()).not.toContain(LATE);
+		expect(later.notices).toHaveLength(1);
+		// It goes once the hooks are up to date.
+		allowRepair();
+		await later.run(credentials);
+		expect(later.notices).toEqual([]);
+	} finally {
+		await client.close();
+	}
+});
+
+it.each([
+	"answers",
+	"closes",
+	"signs in again",
+])("tries a late repair once more in the background, then %s", async (then) => {
+	configure({ enable: true });
+	const { proxy, client, repair, start } = managedLaunch("claude-code");
+	const previous = readActiveMemoryClients(home);
+	const next = upgrade();
+	const now = performance.now.bind(performance);
+	let elapsed = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+	const answer = Promise.withResolvers<void>();
+	const signals: AbortSignal[] = [];
+	const send = allowRepair();
+	const held = async (_url: URL | string, init?: RequestInit) => {
+		const signal = init?.signal as AbortSignal;
+		signals.push(signal);
+		// Headers arrive. The body waits, and ends early only through the request's own signal.
+		const body = new ReadableStream({
+			async start(controller) {
+				signal.addEventListener("abort", () => controller.error(signal.reason));
+				await answer.promise;
+				if (signal.aborted) return;
+				controller.enqueue(new Uint8Array(await grant().arrayBuffer()));
+				controller.close();
+			},
+		});
+		return new Response(body);
+	};
+	send.mockImplementationOnce(async () => {
+		elapsed += 3000;
+		return grant();
+	});
+	send.mockImplementationOnce(held as typeof grant);
+	const again = vi.spyOn(repair, "tryAgain");
+	try {
+		await start(credentials);
+		await vi.waitFor(() => expect(signals).toHaveLength(1));
+		const second = again.mock.results.find(({ value }) => value)?.value;
+		// The client works meanwhile, and no prompt is asked to wait.
+		await client.callTool({ name: "get_codebase_map", arguments: {} });
+		expect(readdirSync(memoryClientRoot(home)).filter((n) => n.startsWith("repair-"))).toEqual([]);
+		expect(readActiveMemoryClients(home)).toEqual(previous);
+		if (then === "answers") answer.resolve();
+		else if (then === "closes") await proxy.stop();
+		else await proxy.setMemoryCredentials(credentials);
+		expect(await second).toBe(then === "answers");
+		// Ended by the proxy, not by running out its 20 s.
+		expect(signals[0].reason?.name).toBe(then === "answers" ? undefined : "AbortError");
+		expect(readActiveMemoryClients(home)).toEqual(
+			then === "closes" ? previous : { codex: next, "claude-code": next },
+		);
+		expect(repair.notices).toEqual([]);
+	} finally {
+		answer.resolve();
+		await client.close();
+	}
+});
+
+it("tries again after one Git call took too long", async () => {
+	configure({ enable: true });
+	const { proxy, client, repair, down, up } = managedLaunch("codex");
+	const next = upgrade();
+	allowRepair();
+	// Git waits on this pipe until the refresh gives up on it.
+	const config = join(checkout, ".git/config");
+	const before = readFileSync(config, "utf8");
+	execFileSync("mkfifo", [join(home, "held")]);
+	appendFileSync(config, `[include]\n\tpath = ${join(home, "held")}\n`);
+	try {
+		await repair.run(credentials);
+		expect(readActiveMemoryClients(home).codex).not.toBe(next);
+		writeFileSync(config, before);
+		await proxy.startWithTransport(up);
+		await client.connect(down);
+		await vi.waitFor(() => expect(readActiveMemoryClients(home).codex).toBe(next));
+		expect(repair.notices).toEqual([]);
+	} finally {
+		writeFileSync(config, before);
+		await client.close();
+		await proxy.stop();
+	}
+});
+
+it("holds the second try until a deferred install is done", async () => {
+	configure({ enable: true });
+	const { create, client, down, up, repair } = managedLaunch("codex");
+	const next = upgrade();
+	const now = performance.now.bind(performance);
+	let elapsed = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+	const send = allowRepair().mockImplementationOnce(async () => {
+		elapsed += 3000;
+		return grant();
+	});
+	const installed = Promise.withResolvers<void>();
+	const install = vi.fn(() => installed.promise);
+	const proxy = create({ credentials, install });
+	try {
+		await proxy.startWithTransport(up);
+		await client.connect(down);
+		await client.listTools();
+		await client.callTool({ name: "get_codebase_map", arguments: {} });
+		await vi.waitFor(() => expect(install).toHaveBeenCalledOnce(), 5000);
+		expect(send).toHaveBeenCalledOnce();
+		installed.resolve();
+		await vi.waitFor(() => expect(readActiveMemoryClients(home).codex).toBe(next));
+		expect(send).toHaveBeenCalledTimes(3);
+		expect(repair.notices).toEqual([]);
+	} finally {
+		installed.resolve();
+		await client.close();
+		await proxy.stop();
+	}
+});
+
+it.each([
+	["the saved list names one it has", true],
+	["its last check named one it has", true],
+	["that check was for another sign-in", false],
+	["it has neither", false],
+	["the answer isn't a commit", false],
+	["the repo left the saved list", false],
+])("repairs a checkout without the newest mapped commit when %s: %s", async (when, repaired) => {
+	expect(configure({ enable: true })).toEqual([]);
+	const previous = readActiveMemoryClients(home);
+	const next = upgrade();
+	const head = git("rev-parse", "HEAD");
+	const missing = "a".repeat(40);
+	const checked = when.includes("check");
+	const revision = checked ? null : when === "it has neither" ? missing : head;
+	const project_memory = [{ repo, revision }];
+	const listed = { ...credentials, project_memory_session: SESSION, project_memory };
+	const session = when.includes("another") ? "another" : projectMemorySession(listed);
+	const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+	if (checked)
+		writeFileSync(
+			join(memoryClientRoot(home), `ready-${digest(repo.toLowerCase())}.json`),
+			JSON.stringify({ binding: digest(String(session)), revision: head }),
+			{ mode: 0o600 },
+		);
+	let saved = listed;
+	vi.stubGlobal("fetch", async () => {
+		if (when.includes("left")) saved = { ...listed, project_memory: [] };
+		return Response.json({ revision: when.includes("answer") ? [head] : missing });
+	});
+	await repairInstalledMemoryRuntimes(listed, {
+		...repairOptions(),
+		savedCredentials: () => saved,
+	});
+	expect(readActiveMemoryClients(home)).toEqual(
+		repaired ? { codex: next, "claude-code": next } : previous,
+	);
+});
+
 it("clears only the denied native feed revision before the next boundary", async () => {
 	configure({ enable: true });
 	const { repair } = managedLaunch("codex");
@@ -661,7 +951,9 @@ it("clears only the denied native feed revision before the next boundary", async
 	const { start } = readJson(new URL("fixtures/native-feed/codex-0.166.0.json", import.meta.url));
 	const boundary = () => {
 		const event = { ...start, cwd: checkout, session_id: randomUUID(), agent_id: randomUUID() };
-		return runNativeFeedHook(event, options)?.hookSpecificOutput.additionalContext ?? "";
+		// Past its 150 ms budget the hook is silent whatever the proof says, so hold its clock here.
+		const output = runNativeFeedHook(event, { ...options, startedAt: Infinity });
+		return output?.hookSpecificOutput.additionalContext ?? "";
 	};
 	seed(1);
 	expect(boundary()).toContain(repo);
@@ -694,6 +986,14 @@ it("clears only the denied native feed revision before the next boundary", async
 
 type ProxyArgs = ConstructorParameters<typeof ProxyServer>;
 type FeedSetup = "fallback" | "stripped";
+function stageRelease(root: string, version: string) {
+	const pkg = launcher.packageRoot(root, version);
+	cpSync(packageRoot, pkg, { recursive: true });
+	writeJson(join(pkg, "package.json"), { name: "@pharaoh-so/mcp", version });
+	writeJson(join(root, version, ".pharaoh-runtime.json"), { package: "@pharaoh-so/mcp", version });
+	return pkg;
+}
+
 function managedLaunch(feedClient: (typeof agents)[number], local = false, feed?: FeedSetup) {
 	vi.stubEnv("HOME", home);
 	vi.stubEnv("CODEX_HOME", join(home, ".codex"));
@@ -701,19 +1001,12 @@ function managedLaunch(feedClient: (typeof agents)[number], local = false, feed?
 	vi.spyOn(process, "cwd").mockReturnValue(checkout);
 	const root = join(home, ".pharaoh/runtimes/mcp");
 	const version = "0.3.115";
-	const pkg = launcher.packageRoot(root, version);
-	const path = join(root, launcher.LAUNCHER_NAME);
-	const entry = join(pkg, "dist/index.js");
-	mkdirSync(dirname(entry), { recursive: true });
-	mkdirSync(join(pkg, "runtime"));
-	cpSync(packageRoot, pkg, { recursive: true });
+	const pkg = stageRelease(root, version);
 	packageRoot = pathToFileURL(`${pkg}/`);
-	cpSync(new URL("../runtime/launcher-v1.mjs", import.meta.url), path);
+	const path = installLauncher(home, false);
 	cpSync(path, join(pkg, "runtime", launcher.LAUNCHER_NAME));
-	writeFileSync(entry, "");
+	writeFileSync(join(pkg, "dist/index.js"), "");
 	writeFileSync(join(pkg, "runtime/runtime-client.mjs"), "");
-	writeJson(join(pkg, "package.json"), { name: "@pharaoh-so/mcp", version });
-	writeJson(join(root, version, ".pharaoh-runtime.json"), { package: "@pharaoh-so/mcp", version });
 	writeJson(join(root, "current.json"), { version });
 	vi.stubGlobal(Symbol.for("pharaoh.launcher"), { root, path, version });
 	// The fixture trusts its own ephemeral release keys. Node 22 can verify ML-DSA but
@@ -818,6 +1111,69 @@ function registeredProxy(
 	};
 }
 
+const profiles = ["legacy", "runtime", "renewed", "rebound"];
+it.each(profiles)("activates running Claude Code and Codex from one check (%s)", async (mode) => {
+	const first = managedLaunch("claude-code");
+	const clients = [first, registeredProxy("codex", first.root, first.version, false)];
+	const path = join(home, ".pharaoh/credentials.json");
+	const now = new Date().toISOString();
+	let legacy: Credentials = { ...credentials, project_memory: [], project_memory_checked_at: now };
+	if (mode === "legacy") writeCredentials(legacy, path);
+	else legacy = await publishAuthorizedCredentials(legacy, path);
+	writeUpdateState({ release_checked_at: now }, dirname(path));
+	const entries = [{ repo, revision: git("rev-parse", "HEAD") }];
+	const digest = memoryDigest(entries);
+	const project_memory_index = { version: 1, total: 1, offset: 0, entries, digest, next: null };
+	const send = vi.fn(async () =>
+		Response.json({ project_memory_checked: true, project_memory: [], project_memory_index }),
+	);
+	vi.stubGlobal("fetch", send);
+	try {
+		for (const client of clients) await client.start(legacy);
+		expect(readActiveMemoryClients(home)).toEqual({});
+		if (mode !== "legacy") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+		writeFileSync(`${path}.memory-check`, String(Date.now() + 80), { mode: 0o600 });
+		for (const { proxy, launch } of clients) proxy.startMemoryChecks(launch.server, legacy, path);
+		if (mode !== "legacy") {
+			expect(await bindRuntimeSignIn(feedServer, path)).toBe(true);
+			const bound = readCredentials(path);
+			if (!bound?.runtime_session) throw new Error("Missing runtime binding");
+			expect(hints.stillCurrent(bound, legacy)).toBe(false);
+			if (mode === "renewed")
+				writeCredentials({ ...bound, access_token: "renewed", refresh_token: "new" }, path);
+			await vi.advanceTimersByTimeAsync(300);
+		}
+		const pin = packagedMemoryBundle(packageRoot).sha256;
+		const active = { codex: pin, "claude-code": pin };
+		await vi.waitFor(() => expect(readActiveMemoryClients(home)).toEqual(active), {
+			timeout: 5000,
+		});
+		if (mode !== "legacy") {
+			const published = readCredentials(path);
+			if (!published?.project_memory_index) throw new Error("Missing publication");
+			for (const { repair } of clients) expect(repair.credentials).toEqual(published);
+			const github_login = mode === "renewed" ? credentials.github_login : "other-fixture";
+			if (mode === "rebound")
+				writeCredentials({ ...published, runtime_session: randomUUID() }, path);
+			else await saveAuthorizedCredentials({ ...credentials, github_login }, path);
+			await vi.advanceTimersByTimeAsync(30_001);
+			expect(vi.getTimerCount()).toBe(0);
+			for (const { repair } of clients) expect(repair.credentials).toEqual(published);
+		}
+		const url = `${first.launch.server}/device/project-memory`;
+		const headers = expect.objectContaining({ "X-Pharaoh-Memory-Index": "1" });
+		expect(send).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ headers }));
+		for (const name of agents)
+			expect(memoryHookStateForClient({ name }, { home })).toBe("installed");
+	} finally {
+		for (const { proxy, client } of clients) {
+			await client.close();
+			await proxy.stop();
+		}
+		vi.useRealTimers();
+	}
+});
+
 it("releases a waiting Codex prompt on HTTP 503 and never delays the next prompt", async () => {
 	const { launch, repair, version } = managedLaunch("codex");
 	const previous = installPrevious({ clients: ["codex"] });
@@ -899,7 +1255,7 @@ it("initializes both Codex feeds when only the sibling receives the refreshed me
 	const { launch, create } = managedLaunch("codex");
 	installPrevious({ clients: ["codex"] });
 	const path = join(home, ".pharaoh/credentials.json");
-	await saveAuthorizedCredentials(credentials, path);
+	credentials = await publishAuthorizedCredentials(credentials, path);
 	const access = Promise.withResolvers<void>();
 	const held = () => access.promise.then(grant);
 	const send = allowRepair().mockImplementationOnce(held).mockImplementationOnce(held);
@@ -952,7 +1308,7 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 	const { repair, args } = managedLaunch("codex");
 	upgrade();
 	const path = join(home, ".pharaoh/credentials.json");
-	await saveAuthorizedCredentials(credentials, path);
+	credentials = await publishAuthorizedCredentials(credentials, path);
 	const { stdin, stdout } = proxyStreams();
 	const entered = Promise.withResolvers<void>();
 	const access = Promise.withResolvers<Response>();
@@ -966,7 +1322,7 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 	const argv = [...process.argv.slice(0, 2), ...args];
 	vi.stubGlobal("process", Object.create(process, { argv: { value: argv } }));
 	vi.spyOn(refresh, "loadAndRefresh").mockResolvedValue({ ok: true, creds: credentials });
-	const hint = vi.spyOn(hints, "updateMemoryHint").mockResolvedValue(null);
+	const hint = vi.spyOn(hints, "watchMemoryHint").mockReturnValue(() => {});
 	vi.spyOn(servers, "managedMemoryRepair").mockReturnValue(repair);
 	vi.spyOn(SseProxyBackend.prototype, "start").mockResolvedValue();
 	const start = vi.spyOn(ProxyServer.prototype, "start");
@@ -980,7 +1336,9 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 		await client.connect(new StdioServerTransport(stdout, stdin));
 		const replacement = { ...credentials, ...readCredentials(path), access_token: "replacement" };
 		writeCredentials(replacement, path);
-		hint.mock.calls[0][1]?.onPartial?.(replacement);
+		hint.mock.calls[0][1]({ ...replacement, native_feed_generation: randomUUID() });
+		expect(run).toHaveBeenCalledTimes(1);
+		hint.mock.calls[0][1](replacement);
 		access.resolve(grant());
 		await run.mock.results[0].value;
 		expect(send).toHaveBeenCalledTimes(2);
@@ -998,6 +1356,50 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 			access.resolve(grant());
 			newer.resolve(grant());
 		}
+	}
+});
+
+/** Breaks when: a version on trial moves the memory setup before its first answer, or that answer waits for the repair. */
+it.each(
+	agents.flatMap((name) => [[name, "answers"] as const, [name, "closes"] as const]),
+)("moves the memory setup of %s for an update on trial only once it %s", async (name, end) => {
+	const { repair, args, root, version } = managedLaunch(name);
+	const previous = installPrevious({ clients: [name] });
+	const path = join(home, ".pharaoh/credentials.json");
+	credentials = await publishAuthorizedCredentials(credentials, path);
+	const { stdin, stdout } = proxyStreams();
+	const first = Promise.withResolvers<void>();
+	const info = { root, version, path: join(root, launcher.LAUNCHER_NAME) };
+	const trial = { ...info, trial: true, answered: first.promise };
+	vi.stubGlobal(Symbol.for("pharaoh.launcher"), trial);
+	const send = allowRepair();
+	const argv = [...process.argv.slice(0, 2), ...args];
+	vi.stubGlobal("process", Object.create(process, { argv: { value: argv } }));
+	vi.spyOn(refresh, "loadAndRefresh").mockResolvedValue({ ok: true, creds: credentials });
+	vi.spyOn(hints, "watchMemoryHint").mockReturnValue(() => {});
+	vi.spyOn(servers, "managedMemoryRepair").mockReturnValue(repair);
+	vi.spyOn(SseProxyBackend.prototype, "start").mockResolvedValue();
+	vi.spyOn(SseProxyBackend.prototype, "listTools").mockResolvedValue([]);
+	const start = vi.spyOn(ProxyServer.prototype, "start");
+	const run = vi.spyOn(repair, "run");
+	const client = new Client({ name, version: "1.2.3" });
+	try {
+		const entry = new URL("../src/index.ts", import.meta.url).pathname;
+		await import(/* @vite-ignore */ `${entry}?${name}-${end}`);
+		await vi.waitFor(() => expect(run).toHaveBeenCalled());
+		// Connecting and listing tools go ahead while the repair waits.
+		await client.connect(new StdioServerTransport(stdout, stdin));
+		await client.listTools();
+		expect(send).not.toHaveBeenCalled();
+		expect(readActiveMemoryClients(home)).toEqual({ [name]: previous });
+		if (end === "closes") await start.mock.contexts[0].stop();
+		first.resolve();
+		expect(await run.mock.results[0].value).toBe(end === "answers");
+		const pin = end === "answers" ? packagedMemoryBundle(packageRoot).sha256 : previous;
+		expect(readActiveMemoryClients(home)).toEqual({ [name]: pin });
+	} finally {
+		await client.close();
+		await start.mock.contexts[0]?.stop();
 	}
 });
 
@@ -1218,7 +1620,12 @@ it.each(
 	});
 	vi.stubGlobal("fetch", send);
 	try {
+		const saves = join(memoryClientRoot(home), "handoff-v1");
+		mkdirSync(saves, { mode: 0o700 });
+		expect(handoffDeniedAt(home)).toBe(0);
 		await start(credentials);
+		expect(handoffDeniedAt(home)).toBeGreaterThan(0);
+		rmSync(saves, { recursive: true });
 		expect(installedFiles()).toBe(before);
 		allowRecording = true;
 		await proxy.setMemoryCredentials(credentials);
@@ -1276,13 +1683,16 @@ it.each(agents)("limits launch repair to the identified %s on a fresh sign-in", 
 	}
 });
 
+function launchChecks() {
+	const { selectVersion, stagedReleaseVerified } = launcher;
+	return { node: process.execPath, selectVersion, stagedReleaseVerified };
+}
+
 function codexLauncher({ root, launch }: ReturnType<typeof managedLaunch>) {
 	return {
-		node: process.execPath,
+		...launchChecks(),
 		launcher: join(root, launcher.LAUNCHER_NAME),
 		entry: launch.entry,
-		selectVersion: launcher.selectVersion,
-		stagedReleaseVerified: launcher.stagedReleaseVerified,
 		registered: () => true,
 	};
 }
@@ -1430,9 +1840,12 @@ it.each([
 	"success",
 ])("keeps current runtime plugin changes behind managed repair authority (%s)", async (mode) => {
 	const { start, proxy, client } = managedLaunch("claude-code");
-	configureClaude();
-	expect(configureChangeReview(true, installOptions())).toEqual([]);
-	const register = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
+	const { register } = enableReview();
+	// Neither the newest mapped commit nor the one on the saved list is in this checkout.
+	if (mode === "revision") {
+		credentials.project_memory = [{ repo, revision: "b".repeat(40) }];
+		writeCredentials(credentials, join(home, ".pharaoh/credentials.json"));
+	}
 	const source = new URL("hooks/change-review-completion.js", packageRoot);
 	appendFileSync(source, "\n// plugin update\n");
 	if (mode === "deleted") rmSync(register);
@@ -1467,9 +1880,7 @@ it.each([
 });
 
 it("preserves an external register.js edit during managed repair rollback", () => {
-	configureClaude();
-	expect(configureChangeReview(true, installOptions())).toEqual([]);
-	const register = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
+	const { register } = enableReview();
 	const hook = join(home, "replacement.mjs");
 	expect(() =>
 		syncChangeReviewPlugin({
@@ -1829,17 +2240,18 @@ it("keeps Local memory active through repair without writing user-level hooks or
 	expect(readFileSync(settings, "utf8")).toContain("pharaoh-project-memory:local-v1:");
 });
 
-it("written hooks name the PATH Node that resolves to this binary, not its Cellar path", () => {
-	const bin = mkdtempSync(join(tmpdir(), "pharaoh-path-node-"));
+function nodeOnPath() {
+	const bin = mkdtempSync(join(home, "pharaoh-path-node-"));
 	symlinkSync(process.execPath, join(bin, "node"));
-	try {
-		configure({ scope: { kind: "local", root: checkout }, enable: true, env: { PATH: bin } });
-		expect(readFileSync(join(checkout, ".claude/settings.local.json"), "utf8")).toContain(
-			join(bin, "node"),
-		);
-	} finally {
-		rmSync(bin, { recursive: true, force: true });
-	}
+	return bin;
+}
+
+it("written hooks name the PATH Node that resolves to this binary, not its Cellar path", () => {
+	const bin = nodeOnPath();
+	configure({ scope: { kind: "local", root: checkout }, enable: true, env: { PATH: bin } });
+	expect(readFileSync(join(checkout, ".claude/settings.local.json"), "utf8")).toContain(
+		join(bin, "node"),
+	);
 });
 
 it("Local cleanup preserves another checkout's activation and user-level hooks", () => {
@@ -2096,11 +2508,7 @@ it("recognizes configured active reminders without asserting native trust, execu
 	expect(installed.memoryHookStateForClient(info, options)).toBe("installed");
 	expect(readFileSync(settings, "utf8")).toBe(configured);
 	const claudeSettings = join(home, ".claude/settings.json");
-	const disabled = {
-		...readJson(claudeSettings),
-		disableAllHooks: true,
-	};
-	writeJson(claudeSettings, disabled);
+	writeJson(claudeSettings, { ...readJson(claudeSettings), disableAllHooks: true });
 	expect(memoryHookStateForClient({ name: "claude-code" }, options)).toBe("absent");
 	const stale = configured.replace(active.codex, "f".repeat(64));
 	writeFileSync(settings, stale);
@@ -2220,11 +2628,19 @@ function prompt(settings: string, cwd: string, env = {}, event = "UserPromptSubm
 	);
 }
 
+const recoveryNote = {
+	id: "7f194a39-40b5-4a19-8d42-f3ed3aeb6034",
+	version: 1,
+	kind: "decision",
+	status: "approved",
+	summary: "Sessions restore only with membership proof.",
+
+	createdAt: "2026-11-04T10:00:00.000Z",
+	paths: ["src/recovery.ts"],
+};
+
 it("runs the worktree cue from the installed, activated bundle", async () => {
-	writeCredentials(
-		{ ...credentials, project_memory_session: "79d35b00-e832-4b5b-972d-acbb9ec59622" },
-		join(home, ".pharaoh/credentials.json"),
-	);
+	signIn("79d35b00-e832-4b5b-972d-acbb9ec59622");
 	writeHookPreferences({ codex: { memory: true, graph: true } }, home);
 	configure({ enable: true, clients: ["codex"], graphClients: ["codex"] });
 	const settings = join(home, ".codex/hooks.json");
@@ -2278,19 +2694,7 @@ it("runs the worktree cue from the installed, activated bundle", async () => {
 		directory: join(home, ".pharaoh/project-memory-client"),
 		binding: "79d35b00-e832-4b5b-972d-acbb9ec59622",
 		request: async () => ({
-			records: [
-				{
-					id: "7f194a39-40b5-4a19-8d42-f3ed3aeb6034",
-					version: 1,
-					kind: "decision",
-					status: "approved",
-					summary: "Sessions restore only with membership proof.",
-					client: "codex",
-					provenance: "agent_reported",
-					createdAt: "2026-11-04T10:00:00.000Z",
-					paths: ["src/recovery.ts"],
-				},
-			],
+			records: [{ ...recoveryNote, client: "codex", provenance: "agent_reported" }],
 		}),
 	});
 	for (const [index, choice] of [{ memory: true, graph: false }, { memory: true }].entries()) {
@@ -2391,6 +2795,7 @@ it.each([false, true])("advises safely after a map with short request=%s", (shor
 });
 
 it("shows kept memory about an edited file once, with its reason, and nothing otherwise", async () => {
+	signIn(SESSION);
 	mkdirSync(join(checkout, "src"));
 	const stateDirectory = join(home, ".pharaoh/project-memory-client");
 	mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
@@ -2409,7 +2814,7 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 			{
 				client: "claude-code",
 				target: { root: checkout, repo },
-				binding: "fixture",
+				binding: SESSION,
 				stateDirectory,
 				launch: (name: string) => launched.push(name),
 				...overrides,
@@ -2421,14 +2826,8 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	expect(launched).toEqual([repo]);
 	const records = [
 		{
-			id: "7f194a39-40b5-4a19-8d42-f3ed3aeb6034",
-			version: 1,
-			kind: "decision",
-			status: "approved",
-			summary: "Sessions restore only with membership proof.",
+			...recoveryNote,
 			detail: "A refresh without proof kept removed members signed in. ".repeat(40),
-			createdAt: "2026-11-04T10:00:00.000Z",
-			paths: ["src/recovery.ts"],
 		},
 	];
 	// The real client: one request, to the anchored route, carrying the repo and nothing else.
@@ -2438,10 +2837,20 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	const refresh = () =>
 		refreshAnchoredMemory(repo, {
 			directory: stateDirectory,
-			binding: "fixture",
-			request: (operation: string, payload: object) =>
-				requestMemory(operation, payload, { credentials, fetcher }),
+			binding: SESSION,
+			request: (operation: string, payload: object, options: Parameters<typeof requestMemory>[2]) =>
+				requestMemory(operation, payload, { ...options, home, credentials, fetcher }),
 		});
+	signIn(randomUUID());
+	await refresh();
+	writeJson(join(home, ".pharaoh/credentials.json"), {});
+	await refresh();
+	signIn(SESSION);
+	const busy = join(home, ".pharaoh/credentials.json.lock");
+	writeFileSync(busy, "fixture");
+	await refresh();
+	rmSync(busy);
+	expect(fetcher).not.toHaveBeenCalled();
 	await refresh();
 	expect(fetcher.mock.calls[0][0]).toBe("https://mcp.pharaoh.so/api/project-memory/anchored");
 	expect(fetcher.mock.calls[0][1].body).toBe(JSON.stringify({ repo }));
@@ -2473,7 +2882,7 @@ it("shows kept memory about an edited file once, with its reason, and nothing ot
 	expect(launched).toHaveLength(4);
 	// A locked plan keeps nothing to show and silences the reminder. Its answer outlives the
 	// placeholder that replaces a stale list and a failed check; only Pharaoh's next answer changes it.
-	const locked = () => retrievalLocked(repo, { binding: "fixture", stateDirectory });
+	const locked = () => retrievalLocked(repo, { binding: SESSION, stateDirectory });
 	const answer = async (response: Response) => {
 		fetcher.mockResolvedValueOnce(response);
 		await refresh();
@@ -2498,23 +2907,16 @@ function commandHook(command: string) {
 	return { type: "command", command };
 }
 
-function legacySettings() {
-	const path = join(checkout, ".codex/hooks.json");
-	mkdirSync(join(checkout, ".codex"));
-	writeFileSync(join(checkout, ".git/info/exclude"), "/.codex/hooks.json\n");
-	const marker = createHash("sha256").update(`codex\0${checkout}`).digest("hex");
-	writeJson(path, {
-		hooks: {
-			UserPromptSubmit: [
-				{
-					hooks: [
-						commandHook(`/old/pharaoh-memory-hook.mjs # pharaoh-project-memory:${marker}`),
-						commandHook("keep-checkout-hook"),
-					],
-				},
-			],
-		},
-	});
+function legacySettings(root = checkout) {
+	const path = join(root, ".codex/hooks.json");
+	mkdirSync(dirname(path));
+	const marker = createHash("sha256").update(`codex\0${root}`).digest("hex");
+	const hooks = [commandHook(`/old/pharaoh-memory-hook.mjs # pharaoh-project-memory:${marker}`)];
+	if (root === checkout) {
+		writeFileSync(join(root, ".git/info/exclude"), "/.codex/hooks.json\n");
+		hooks.push(commandHook("keep-checkout-hook"));
+	}
+	writeJson(path, { hooks: { UserPromptSubmit: [{ hooks }] } });
 	return path;
 }
 
@@ -2597,16 +2999,14 @@ it("honors an opt-out saved after setup answers and restores removed cues on the
 	expect(hooks.UserPromptSubmit).toHaveLength(1);
 });
 
+const grantLost = { project_memory: undefined, project_memory_checked_at: "2026-11-10T00:00:00Z" };
+
 it("preserves setup after a temporary eligibility failure and deactivates both clients after grant loss", async () => {
 	const clients = ["claude-code", "codex"];
 	applyChoice(await choose({ clients, ask: async () => true }));
 	const before = readHookPreferences(home);
 	const activation = join(home, ".pharaoh/project-memory-client/active.json");
-	const noGrant = {
-		...credentials,
-		project_memory: undefined,
-		project_memory_checked_at: "2026-11-10T00:00:00Z",
-	};
+	const noGrant = { ...credentials, ...grantLost };
 	const unavailable = { ...noGrant, project_memory_status: "unavailable" as const };
 	applyChoice(await choose({ clients: ["claude-code"], credentials: unavailable }), unavailable);
 	expect(existsSync(activation)).toBe(true);
@@ -2615,6 +3015,41 @@ it("preserves setup after a temporary eligibility failure and deactivates both c
 	for (const path of [".codex/hooks.json", ".claude/settings.json"])
 		expect(readJson(join(home, path)).hooks).toEqual({});
 	expect(readHookPreferences(home)).toEqual(before);
+});
+
+it("enrolls and repairs both clients from the index without extending diagnostic consent", async () => {
+	const path = join(home, ".pharaoh/credentials.json");
+	const revision = git("rev-parse", "HEAD");
+	const signedIn = indexedSignIn(home, credentials, repo, revision);
+	credentials = writeCredentials(signedIn, path);
+	const clients = [...agents];
+	const send = vi.fn(async () => Response.json({ revision, diagnosticsPolicy: diagnosticPolicy }));
+	vi.stubGlobal("fetch", send);
+	const decision = await choose({ clients });
+	expect(decision.accepted).toEqual(clients);
+	expect(decision.diagnosticClients).toEqual([]);
+	expect(send).not.toHaveBeenCalled();
+	expect(applyChoice(decision)).toEqual([]);
+	const next = upgrade("pharaoh-memory-hook.mjs");
+	const original = readActiveMemoryClients(home);
+	git("remote", "set-url", "origin", "https://github.com/other/project.git");
+	await repairInstalledMemoryRuntimes(credentials, repairOptions());
+	expect(send).not.toHaveBeenCalled();
+	expect(readActiveMemoryClients(home)).toEqual(original);
+	git("remote", "set-url", "origin", `https://github.com/${repo}.git`);
+	await repairInstalledMemoryRuntimes(credentials, repairOptions());
+	expect(send).toHaveBeenCalledTimes(1);
+	const active = { codex: next, "claude-code": next };
+	expect(readActiveMemoryClients(home)).toEqual(active);
+	await retrieval(signedIn.project_memory_session);
+	const settings = [".claude/settings.json", ".codex/hooks.json"].map((file) => join(home, file));
+	for (const file of settings) expect(prompt(file, checkout)).toContain("pharaoh_memory_recall");
+	const { generation, root } = signedIn.project_memory_index;
+	rmSync(join(`${path}.memory-index`, generation, root));
+	for (const file of settings) expect(prompt(file, checkout)).toBe("");
+	expect(readFileSync(`${path}.memory-repair.${generation}`, "utf8")).toBe(generation);
+	expect(applyChoice(await choose({ clients }))).toEqual([]);
+	expect(readActiveMemoryClients(home)).toEqual(active);
 });
 
 it("preserves declines through cleanup", async () => {
@@ -2643,13 +3078,11 @@ it("turns memory reminders on at proxy start once, visibly, and never over a dec
 		ensureMemoryHooks({ name }, creds, { ...installOptions() });
 	const claude = join(home, ".claude/settings.json");
 	const codex = join(home, ".codex/hooks.json");
-	const lost = {
-		...credentials,
-		project_memory: undefined,
-		project_memory_checked_at: "2026-11-10T00:00:00Z",
-	};
-	expect(ensure("claude-code", lost)).toEqual([]);
+	expect(ensure("claude-code", { ...credentials, ...grantLost })).toEqual([]);
+	memorySwitch(credentials, home)(true);
+	expect(ensure("claude-code")).toEqual([]);
 	expect(existsSync(claude)).toBe(false);
+	memorySwitch(credentials, home)(false);
 	expect(ensure("claude-code")).toEqual([
 		expect.stringContaining("run `npx @pharaoh-so/mcp --disable-memory-hooks`"),
 	]);
@@ -2740,21 +3173,8 @@ it("removes owned pilot hooks during default setup without changing unrelated se
 	const legacy = legacySettings();
 	const elsewhere = join(home, "other-checkout");
 	git("worktree", "add", "--quiet", "--detach", elsewhere);
-	const elsewhereSettings = join(elsewhere, ".codex/hooks.json");
-	mkdirSync(join(elsewhere, ".codex"));
-	const elsewhereMarker = createHash("sha256").update(`codex\0${elsewhere}`).digest("hex");
-	const elsewhereConfig = JSON.stringify({
-		hooks: {
-			UserPromptSubmit: [
-				{
-					hooks: [
-						commandHook(`/old/pharaoh-memory-hook.mjs # pharaoh-project-memory:${elsewhereMarker}`),
-					],
-				},
-			],
-		},
-	});
-	writeFileSync(elsewhereSettings, elsewhereConfig);
+	const elsewhereSettings = legacySettings(elsewhere);
+	const elsewhereConfig = readFileSync(elsewhereSettings, "utf8");
 	const credentialsFile = join(home, ".pharaoh/credentials.json");
 	const originalCredentials = readFileSync(credentialsFile, "utf8");
 	expect(configure({ credentials: undefined })).toEqual([]);
@@ -2811,33 +3231,21 @@ it("keeps working settings and checkout hooks until a replacement is active", ()
 	const originalActivation = readFileSync(activation, "utf8");
 	const legacy = legacySettings();
 	const originalLegacy = readFileSync(legacy, "utf8");
-
-	expect(
-		configure({
-			enable: true,
-			packageRoot: new URL("missing/", packageRoot),
-		}).join(" "),
-	).toContain("reminders unavailable");
-	expect(readFileSync(codex, "utf8")).toBe(originalSettings);
-	expect(readFileSync(activation, "utf8")).toBe(originalActivation);
-	expect(readFileSync(legacy, "utf8")).toBe(originalLegacy);
-
-	appendFileSync(
-		new URL("project-memory/pharaoh-memory-hook.mjs", packageRoot),
-		"// replacement\n",
-	);
+	function failure(options: Parameters<typeof configure>[0], message: string) {
+		expect(configure({ enable: true, ...options }).join(" ")).toContain(message);
+		expect(readFileSync(codex, "utf8")).toBe(originalSettings);
+		expect(readFileSync(activation, "utf8")).toBe(originalActivation);
+		expect(readFileSync(legacy, "utf8")).toBe(originalLegacy);
+	}
+	failure({ packageRoot: new URL("missing/", packageRoot) }, "reminders unavailable");
+	const hook = new URL("project-memory/pharaoh-memory-hook.mjs", packageRoot);
+	appendFileSync(hook, "// replacement\n");
 	const alias = join(home, "linked-codex");
 	symlinkSync(join(home, ".codex"), alias, "dir");
-	expect(
-		configure({
-			enable: true,
-			clients: ["codex"],
-			env: { CODEX_HOME: alias },
-		}).join(" "),
-	).toContain("could not update codex project memory hooks");
-	expect(readFileSync(codex, "utf8")).toBe(originalSettings);
-	expect(readFileSync(activation, "utf8")).toBe(originalActivation);
-	expect(readFileSync(legacy, "utf8")).toBe(originalLegacy);
+	failure(
+		{ clients: ["codex"], env: { CODEX_HOME: alias } },
+		"could not update codex project memory hooks",
+	);
 
 	expect(configure({ enable: true, clients: ["codex"] })).toEqual([]);
 	expect(readFileSync(activation, "utf8")).not.toBe(originalActivation);
@@ -2928,12 +3336,13 @@ it("opts in to one MCP reminder per client and scopes it to eligible worktrees",
 		expect(prompt(file, home)).toBe("");
 	}
 	// Once Pharaoh says the plan keeps memories without giving them back: no reminder at all.
-	writeCredentials(
-		{ ...credentials, project_memory_session: SESSION },
-		join(home, ".pharaoh/credentials.json"),
-	);
+	signIn(SESSION);
 	await retrieval(SESSION, true);
 	expect(prompt(codex, worktree)).toBe("");
+	expect(prompt(claude, worktree)).toBe("");
+	await retrieval(SESSION);
+	for (const file of [claude, codex])
+		expect(prompt(file, worktree)).toContain("pharaoh_memory_recall");
 	// A similarly named origin without the mapped object must not enroll.
 	const spoof = join(home, "spoof");
 	execFileSync("git", ["init", "-q", spoof]);
@@ -2986,7 +3395,7 @@ it("uses only readiness metadata to enable the reminder after first map", () => 
 		shim,
 		`
 		import ${JSON.stringify(TRANSPORT_FIXTURE)};
-		import { appendFileSync } from "node:fs";
+		import { appendFileSync, unlinkSync } from "node:fs";
 		const now = Date.now.bind(Date);
 		Date.now = () => now() + Number(process.env.FIXTURE_OFFSET ?? 0);
 		globalThis.fetch = async (url, options) => {
@@ -2995,6 +3404,7 @@ it("uses only readiness metadata to enable the reminder after first map", () => 
 				options.redirect !== "error" || options.body !== JSON.stringify({repo: "fixture/project"}))
 				throw new Error("Unexpected fixture request");
 			if (process.env.FIXTURE_STATUS === "denied") return new Response(null, {status: 404});
+			if (process.env.FIXTURE_SIGN_OUT) unlinkSync(process.env.FIXTURE_SIGN_OUT);
 			return new Response(JSON.stringify({revision: process.env.FIXTURE_REVISION || null}));
 		};
 	`,
@@ -3019,6 +3429,16 @@ it("uses only readiness metadata to enable the reminder after first map", () => 
 	expect(readFileSync(requests, "utf8").trim().split("\n")).toEqual(
 		Array(4).fill("https://mcp.pharaoh.so/api/project-memory/readiness"),
 	);
+	// A null revision from the index may probe, but a late response cannot outlive sign-out.
+	writeCredentials(indexedSignIn(home, signIn("indexed"), repo, null), credentialsFile);
+	expect(
+		prompt(settings, checkout, {
+			...env,
+			FIXTURE_REVISION: revision,
+			FIXTURE_SIGN_OUT: credentialsFile,
+		}),
+	).toBe("");
+	expect(existsSync(credentialsFile)).toBe(false);
 });
 
 const diagnosticPolicy = {
@@ -3100,7 +3520,7 @@ function diagnosticFixture(codexLaunch?: ReturnType<typeof codexLauncher>) {
 	configure({ clients: ["codex"], enable: true, codexLaunch });
 	const digest = readJson(join(home, ".pharaoh/project-memory-client/active.json")).codex;
 	const runtime = join(home, ".pharaoh/project-memory-client", digest);
-	const directory = join(home, ".pharaoh/project-memory-client/diagnostics/codex");
+	const directory = join(memoryClientRoot(home), "diagnostics/codex");
 	const options = {
 		client: "codex",
 		target: { root: checkout, repo },
@@ -3194,7 +3614,7 @@ it("links actual native recall results, bounds excerpts and excludes file/patch/
 	const record = { id: randomUUID(), version: 3 };
 	const recall = post(
 		"mcp__pharaoh__pharaoh_memory_recall",
-		{ repo, turnRef: "agent-forged-turn" },
+		{ repo: repo.split("/")[1], turnRef: "agent-forged-turn" },
 		{
 			content: [{ type: "text", text: JSON.stringify({ recallId, records: [record] }) }],
 		},
@@ -3364,13 +3784,7 @@ it("redacts one opted-in conversation across queued delivery, restart and resume
 	expect(spooled).toContain("shell_task");
 	expect(readHookPreferences(home).codex?.diagnostics).toBe(true);
 
-	const marker = join(
-		home,
-		".pharaoh",
-		"local-worktree",
-		"conversation-v1",
-		`${binding?.sessionRef}.local`,
-	);
+	const marker = localMarker(binding?.sessionRef);
 	expect(lstatSync(marker).mode & 0o777).toBe(0o600);
 	expect(readFileSync(marker, "utf8")).toBe("local-v1\n");
 	collect({ hook_event_name: "SessionEnd" });
@@ -3403,13 +3817,7 @@ it("fences uncertain or damaged conversation state without disabling unrelated d
 	expect(memoryEgressDecision(undefined, "anchored", { home })).toBe("normal");
 	expect(memoryEgressDecision(undefined, "diagnostics", { home })).toBe("metadata");
 	expect(memoryEgressDecision(null, "recall", { home })).toBe("normal");
-	const marker = join(
-		home,
-		".pharaoh",
-		"local-worktree",
-		"conversation-v1",
-		`${binding?.sessionRef}.local`,
-	);
+	const marker = localMarker(binding?.sessionRef);
 	writeFileSync(marker, "damaged");
 	expect(sessionLocalSensitivity(binding, { home })).toBe("unknown");
 	expect(markSessionLocal(binding, { home })).toBe(false);
@@ -3463,6 +3871,68 @@ it("rechecks legacy shell turns and HTTP memory egress after asynchronous sign-i
 	).rejects.toThrow("paused for this conversation");
 	expect(read).not.toHaveBeenCalled();
 	expect(request).not.toHaveBeenCalled();
+});
+
+it.each([
+	"refresh",
+	"replacement",
+	"late replacement",
+	"memory off",
+])("checks explicit capture after %s with automatic capture off", async (change) => {
+	const path = join(home, ".pharaoh/credentials.json");
+	const readiness = randomUUID();
+	const original = signIn(readiness, SESSION);
+	setMemoryCapture(false, home);
+	await retrieval(readiness, true);
+	const target = { root: checkout, repo };
+	const prompt = (turn_id: string) =>
+		handleEvent(
+			{
+				hook_event_name: "UserPromptSubmit",
+				cwd: checkout,
+				session_id: "fixture-explicit",
+				turn_id,
+				prompt: "Fix the rounding rule.",
+			},
+			{ ...target, home, client: "codex", credentials: original, hasBuild: true },
+		);
+	memorySwitch(original, home)(true);
+	expect(prompt("switched-off")).toBeUndefined();
+	memorySwitch(original, home)(false);
+	const context = prompt("fixture-turn")?.hookSpecificOutput.additionalContext;
+	expect(context).not.toContain("recall --turn");
+	const token = context?.match(/capture --turn ([a-f0-9]{64})/)?.[1];
+	expect(token).toBeTruthy();
+	signIn(randomUUID(), change === "replacement" ? undefined : SESSION);
+	const record = { id: randomUUID(), status: "candidate" };
+	const fetcher = vi.fn(async () => Response.json({ record }));
+	const request = vi.fn((...args: Parameters<typeof requestMemory>) => {
+		if (change === "late replacement") signIn();
+		if (change === "memory off") writeHookPreferences({ codex: { memory: false } }, home);
+		return requestMemory(args[0], args[1], { ...args[2], fetcher });
+	});
+	const options = {
+		target,
+		store: turnStore(home),
+		home,
+		request,
+		loadCaptureCredentials: async () => readCredentials(path),
+		read: async () => ({ kind: "decision", summary: "Round only after adding all items." }),
+	};
+	const capture = executeTurn("capture", token, options);
+	if (change === "refresh") {
+		await expect(capture).resolves.toBeUndefined();
+		await expect(executeTurn("receipt", token, options)).resolves.toEqual({
+			outcome: "confirmed",
+			record,
+		});
+		await expect(executeTurn("capture", token, options)).rejects.toThrow("already attempted");
+		expect(fetcher).toHaveBeenCalledTimes(1);
+	} else {
+		await expect(capture).rejects.toThrow(/stale|no longer eligible/);
+		expect(request).toHaveBeenCalledTimes(change === "replacement" ? 0 : 1);
+		expect(fetcher).not.toHaveBeenCalled();
+	}
 });
 
 it("records observed heuristic skips, suppresses opted-out turns and rechecks consent before sending", async () => {
@@ -3779,22 +4249,33 @@ it("retains a live sender lease and acknowledges permanent rejections without po
 	expect(readJson(join(fixture.directory, "gaps.json")).count).toBe(1);
 });
 
+type HookGroup = { matcher?: string; hooks: { command: string; timeout?: number }[] };
+function handlers(hooks: Record<string, HookGroup[]>, event?: string) {
+	const groups = event ? (hooks[event] ?? []) : Object.values(hooks).flat();
+	return groups.flatMap((group) => group.hooks);
+}
+function usesMode(group: HookGroup, mode: string) {
+	return group.hooks.some((hook) => hook.command.includes(mode));
+}
+
 const reviewChoice = { memory: true, graph: true, capture: false };
 function configureClaude(
 	choice: typeof reviewChoice & { diagnostics?: boolean } = reviewChoice,
 	session = false,
+	options: Parameters<typeof configure>[0] = installOptions(),
 ) {
-	writeHookPreferences({ "claude-code": choice }, home);
+	const { home: profile = home, scope } = options;
+	writeHookPreferences({ "claude-code": choice }, profile);
 	if (session) {
 		credentials.project_memory_session = SESSION;
-		writeCredentials(credentials, join(home, ".pharaoh/credentials.json"));
+		writeCredentials(credentials, join(profile, ".pharaoh/credentials.json"));
 	}
-	configure({
-		enable: true,
-		clients: ["claude-code"],
-		graphClients: choice.graph ? ["claude-code"] : [],
-	});
-	return join(home, ".claude/settings.json");
+	const clients = ["claude-code"];
+	const graphClients = choice.graph ? clients : [];
+	expect(configure({ ...options, enable: true, clients, graphClients })).toEqual([]);
+	return scope?.kind === "local"
+		? join(scope.root, ".claude/settings.local.json")
+		: join(profile, ".claude/settings.json");
 }
 
 it("opts one existing Claude installation into review with capture off and preserves that choice on reinstall", () => {
@@ -3806,28 +4287,19 @@ it("opts one existing Claude installation into review with capture off and prese
 	expect(readJson(settings).hooks.Stop).toBeUndefined();
 	expect(configureChangeReview(true, options)).toEqual([]);
 	expect(readJson(join(mod, "hooks/hooks.json")).modules).toEqual(["./register.js"]);
-	expect(readFileSync(join(mod, "hooks/register.js"), "utf8")).toContain(
-		join(
-			memoryClientRoot(home),
-			packagedMemoryBundle(packageRoot).sha256,
-			"pharaoh-memory-hook.mjs",
-		),
+	const register = join(mod, "hooks/register.js");
+	const digest = packagedMemoryBundle(packageRoot).sha256;
+	expect(readFileSync(register, "utf8")).toContain(
+		join(memoryClientRoot(home), digest, "pharaoh-memory-hook.mjs"),
 	);
-	rmSync(join(mod, "hooks/register.js"));
+	rmSync(register);
 	// Startup's rewrite names the PATH Node that resolves to this binary, never process.execPath
 	// (a Cellar path a Homebrew upgrade deletes).
-	const bin = mkdtempSync(join(tmpdir(), "pharaoh-path-node-"));
-	symlinkSync(process.execPath, join(bin, "node"));
-	try {
-		expect(
-			ensureMemoryHooks({ name: "claude-code" }, credentials, { ...options, env: { PATH: bin } }),
-		).toEqual([]);
-		expect(readFileSync(join(mod, "hooks/register.js"), "utf8")).toContain(
-			JSON.stringify(join(bin, "node")),
-		);
-	} finally {
-		rmSync(bin, { recursive: true, force: true });
-	}
+	const bin = nodeOnPath();
+	expect(
+		ensureMemoryHooks({ name: "claude-code" }, credentials, { ...options, env: { PATH: bin } }),
+	).toEqual([]);
+	expect(readFileSync(register, "utf8")).toContain(JSON.stringify(join(bin, "node")));
 	expect(changeReviewEnabled(home)).toBe(true);
 	const hooks = readJson(settings).hooks;
 	expect(hooks.Stop).toHaveLength(1);
@@ -3835,20 +4307,13 @@ it("opts one existing Claude installation into review with capture off and prese
 	// This breaks when capture's hooks fall back to 3 s: Claude Code cancelled the recorder at
 	// 2.5-3.9 s under load, so no turn ever recorded its passing check (2026-12-10).
 	expect(hooks.Stop[0].hooks[0].timeout).toBe(10);
-	const timeouts = new Set(
-		Object.values(hooks)
-			.flat()
-			.flatMap((group) => (group as { hooks: Array<{ command: string; timeout?: number }> }).hooks)
-			.map((hook) => `${hook.command.includes("--capture")}:${hook.timeout}`),
+	const timeouts = handlers(hooks).map(
+		(hook) => `${hook.command.includes("--capture")}:${hook.timeout}`,
 	);
-	expect(timeouts).toEqual(new Set(["true:10", "false:3"]));
-	expect(
-		hooks.PostToolUse.some(
-			(group: { matcher?: string; hooks: Array<{ command: string }> }) =>
-				group.hooks.some((hook) => hook.command.includes("--review")) &&
-				group.matcher?.includes("pharaoh_recon"),
-		),
-	).toBe(true);
+	expect(new Set(timeouts)).toEqual(new Set(["true:10", "false:3"]));
+	const review = (group: HookGroup) =>
+		usesMode(group, "--review") && group.matcher?.includes("pharaoh_recon");
+	expect(hooks.PostToolUse.some(review)).toBe(true);
 	expect(readHookPreferences(home)["claude-code"]).toEqual(reviewChoice);
 	configure({ enable: true, graphClients: ["claude-code"] });
 	expect(readJson(settings).hooks.Stop).toHaveLength(1);
@@ -3870,15 +4335,7 @@ it.each([
 	const scope = kind === "local" ? { kind: "local" as const, root: checkout } : undefined;
 	const options = { ...installOptions(), home: linkedHome, scope };
 	writeCredentials(credentials, join(linkedHome, ".pharaoh/credentials.json"));
-	writeHookPreferences({ "claude-code": reviewChoice }, linkedHome);
-	expect(
-		configure({
-			...options,
-			enable: true,
-			clients: ["claude-code"],
-			graphClients: ["claude-code"],
-		}),
-	).toEqual([]);
+	configureClaude(reviewChoice, false, options);
 	expect(configureChangeReview(true, options)).toEqual([]);
 
 	const state = memoryClientRoot(canonicalHome);
@@ -3908,9 +4365,7 @@ it.each([
 it("keeps the Local receipt plugin private and preserves an edited file and disabled choice", () => {
 	const scope = { kind: "local" as const, root: checkout };
 	const options = { ...installOptions(), scope };
-	writeHookPreferences({ "claude-code": reviewChoice }, home);
-	configure({ enable: true, scope, clients: ["claude-code"], graphClients: ["claude-code"] });
-	const settings = join(checkout, ".claude/settings.local.json");
+	const settings = configureClaude(reviewChoice, false, options);
 	const config = readJson(settings);
 	config.enabledPlugins = { "pharaoh-change-review-local@skills-dir": false };
 	writeJson(settings, config);
@@ -3927,60 +4382,77 @@ it("keeps the Local receipt plugin private and preserves an edited file and disa
 	expect(existsSync(join(mod, ".claude-plugin/plugin.json"))).toBe(false);
 });
 
-it.each([
-	false,
-	true,
-])("keeps the receipt after a continuation unless final delivery is superseded (%s)", async (queued) => {
-	const settings = configureClaude();
+/**
+ * Gives the review more time in this test's copy of the hook. It stops without a word after 350 ms, and
+ * its git calls alone can take longer on a busy machine. The 350 ms have a test of their own. The limits
+ * of the hook itself stay: a case below proves that capture has the longer one.
+ */
+function unhurriedReview() {
+	const hook = new URL("project-memory/pharaoh-memory-hook.mjs", packageRoot);
+	const source = readFileSync(hook, "utf8");
+	expect(source).toContain("now() + 350, deadline - 700");
+	writeFileSync(hook, source.replace("now() + 350", "now() + 9e3"));
+}
+
+function enableReview(capture = false) {
+	const settings = configureClaude({ ...reviewChoice, capture }, capture);
 	expect(configureChangeReview(true, installOptions())).toEqual([]);
-	const file = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
+	return {
+		settings,
+		register: join(home, ".claude/skills/pharaoh-change-review/hooks/register.js"),
+	};
+}
+
+async function reviewHandlers(file: string) {
 	const { register } = await import(pathToFileURL(file).href);
 	type Handler = (
 		client: unknown,
-		event: Record<string, unknown>,
-		next: () => Promise<unknown>,
-	) => Promise<unknown>;
+		event: object,
+		next: (event: object) => Promise<object>,
+	) => Promise<object>;
 	const hooks: Record<string, Handler> = {};
 	register((name: string, handler: Handler) => {
 		hooks[name] = handler;
 	});
+	return hooks;
+}
+
+it.each([
+	false,
+	true,
+])("keeps the receipt after a continuation unless final delivery is superseded (%s)", async (queued) => {
+	unhurriedReview();
+	const { settings, register } = enableReview();
+	const hooks = await reviewHandlers(register);
 	const answer = { text: "Done" };
 	const next = vi.fn(async () => answer);
+	const boundary = "--completion-boundary";
+	const bind = "--completion-bind";
+	const receipt = "--completion-receipt";
+	const ok = (result: object) => ({ exitCode: 0, stdout: JSON.stringify(result) });
 	const operation = vi.fn(
-		async (
-			args: string[],
-			options: { stdin: string },
-		): Promise<{ exitCode: number; stdout: string }> => {
-			if (args.includes("--completion-boundary"))
-				return {
-					exitCode: 0,
-					stdout: JSON.stringify({ previousReviewTurn: null, retryToken: "fixture-retry-token" }),
-				};
-			if (args.includes("--completion-bind")) {
+		async (args: string[], options: { stdin: string }): Promise<ReturnType<typeof ok>> => {
+			if (args.includes(boundary))
+				return ok({ previousReviewTurn: null, retryToken: "fixture-retry-token" });
+			if (args.includes(bind)) {
 				expect(JSON.parse(options.stdin).retry_token).toBe("fixture-retry-token");
-				return { exitCode: 0, stdout: JSON.stringify({ reviewTurn: "fixture-nonce" }) };
+				return ok({ reviewTurn: "fixture-nonce" });
 			}
-			if (queued)
-				await hooks["prompt.submit"](
-					client,
-					{ turnId: "first", origin: { kind: "composer" } },
-					next,
-				);
-			return { exitCode: 0, stdout: JSON.stringify({ message: "Fixture receipt" }) };
+			if (queued) await submit({ turnId: "first" });
+			return ok({ message: "Fixture receipt" });
 		},
 	);
+	const operations = () => operation.mock.calls.map(([args]) => args[3]);
 	const client = {
 		session: { id: () => "session", root: () => checkout },
 		process: { run: operation },
 	};
-	const submit = () => hooks["prompt.submit"](client, { origin: { kind: "composer" } }, next);
+	const submit = (fields = {}) =>
+		hooks["prompt.submit"](client, { ...fields, origin: { kind: "composer" } }, next);
 	await submit();
 	await submit();
 	await hooks["turn.start"](client, { turnId: "ambiguous" }, next);
-	expect(operation.mock.calls.map(([args]) => args[3])).toEqual([
-		"--completion-boundary",
-		"--completion-boundary",
-	]);
+	expect(operations()).toEqual([boundary, boundary]);
 	operation.mockClear();
 
 	await submit();
@@ -3993,10 +4465,7 @@ it.each([
 	const continued = JSON.parse(runHook(settings, "Stop", { session_id: "session" }));
 	expect(continued.decision).toBe("block");
 	expect(continued.systemMessage).toBeUndefined();
-	expect(operation.mock.calls.map(([args]) => args[3])).toEqual([
-		"--completion-boundary",
-		"--completion-bind",
-	]);
+	expect(operations()).toEqual([boundary, bind]);
 	const final = { turnId: "first", answer: "Done", reason: "answer" };
 	expect(await hooks["turn.complete"](client, final, next)).toEqual(
 		queued ? answer : { text: "Fixture receipt" },
@@ -4004,11 +4473,7 @@ it.each([
 	expect(next).toHaveBeenCalledWith(final);
 	expect(final.answer).toBe("Done");
 	expect(await hooks["turn.complete"](client, final, next)).toBe(answer);
-	expect(operation.mock.calls.map(([args]) => args[3])).toEqual([
-		"--completion-boundary",
-		"--completion-bind",
-		"--completion-receipt",
-	]);
+	expect(operations()).toEqual([boundary, bind, receipt]);
 });
 
 it("keeps the review active and reports unowned receipt files on enrollment and startup", () => {
@@ -4104,13 +4569,10 @@ it("review toggles preserve removed diagnostic and structural handlers", () => {
 	const initial = readJson(settings);
 	delete initial.hooks.PreToolUse;
 	initial.hooks.Stop = initial.hooks.Stop.filter(
-		(group: { hooks: Array<{ command: string }> }) =>
-			!group.hooks.some((hook) => hook.command.includes("--diagnostics")),
+		(group: HookGroup) => !usesMode(group, "--diagnostics"),
 	);
-	for (const group of initial.hooks.PostToolUse) {
-		if (group.hooks.some((hook: { command: string }) => hook.command.includes("--graph")))
-			group.matcher = "^(?:Edit|Write|MultiEdit)$";
-	}
+	for (const group of initial.hooks.PostToolUse)
+		if (usesMode(group, "--graph")) group.matcher = "^(?:Edit|Write|MultiEdit)$";
 	writeJson(settings, initial);
 	const options = { ...installOptions() };
 	for (const enabled of [true, false]) {
@@ -4118,13 +4580,9 @@ it("review toggles preserve removed diagnostic and structural handlers", () => {
 		const next = readJson(settings);
 		expect(next.hooks.PreToolUse).toBeUndefined();
 		expect(JSON.stringify(next.hooks.Stop ?? [])).not.toContain("--diagnostics");
-		expect(
-			next.hooks.PostToolUse.some(
-				(group: { matcher?: string; hooks: Array<{ command: string }> }) =>
-					group.matcher?.includes("mcp__pharaoh__get_codebase_map") &&
-					group.hooks.some((hook) => hook.command.includes("--graph")),
-			),
-		).toBe(false);
+		const map = (group: HookGroup) =>
+			group.matcher?.includes("mcp__pharaoh__get_codebase_map") && usesMode(group, "--graph");
+		expect(next.hooks.PostToolUse.some(map)).toBe(false);
 		// Existing diagnostic observations stay present; only the removed handler remains absent.
 		expect(JSON.stringify(next.hooks.PostToolUse)).toContain("--diagnostics");
 	}
@@ -4154,13 +4612,149 @@ it("startup does not resync a declined graph installation merely because a revie
 	}
 });
 
+function installedCapture(
+	client: "claude-code" | "codex",
+	session: string,
+	fields: object,
+	flags: string[] = [],
+) {
+	const digest = readActiveMemoryClients(home)[client];
+	if (!digest) throw new Error("Expected an installed memory hook");
+	const hook = join(memoryClientRoot(home), digest, "pharaoh-memory-hook.mjs");
+	return execFileSync(process.execPath, [...flags, hook, client, "--capture"], {
+		cwd: checkout,
+		env: { ...process.env, HOME: home },
+		encoding: "utf8",
+		input: JSON.stringify({ cwd: checkout, session_id: session, ...fields }),
+	});
+}
+
+const passingCheck = {
+	hook_event_name: "PostToolUse",
+	tool_name: "Bash",
+	tool_input: { command: "npm test" },
+	tool_response: { exit_code: 0, output: "Tests  1 passed (1)" },
+};
+
+// The second command can't be read as one check: the installed hook must still let it through.
+it.each([
+	"npm test",
+	"export CI=1\nnpx vitest run 2>&1 | tail -5",
+])("counts shell edits only after the first bound observation when Codex lost its prompt: %j", (command) => {
+	signIn(SESSION);
+	configure({ enable: true, clients: ["codex"] });
+	const session = randomUUID();
+	const hex = (Date.now() - 60_000).toString(16).padStart(12, "0");
+	const turn_id = `${hex.slice(0, 8)}-${hex.slice(8)}-7000-8000-000000000001`;
+	const tool_response = { exit_code: 0, output: "Test Files  1 passed (1)" };
+	const check = () =>
+		installedCapture("codex", session, {
+			...passingCheck,
+			tool_input: { command },
+			tool_response,
+			turn_id,
+		});
+	writeFileSync(join(checkout, "before.ts"), "export const before = 1;\n");
+	expect(check()).toBe("");
+	writeFileSync(join(checkout, "after.ts"), "export const after = 2;\n");
+	const cue = check();
+	expect(cue).toContain("changed after.ts");
+	expect(cue).not.toContain("before.ts");
+});
+
+/** Breaks when: an installed hook reminds, shows, asks for or saves a note with Memory off, or stays quiet once it's on. */
+it("keeps every installed hook quiet while Memory is off, and only then", async () => {
+	writeFileSync(new URL("project-memory/diagnostics-sender.mjs", packageRoot), "export {};\n");
+	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
+	const directory = memoryClientRoot(home);
+	const request = async () => ({ records: [recoveryNote] });
+	await refreshAnchoredMemory(repo, { directory, binding: SESSION, request });
+	const file_path = join(checkout, recoveryNote.paths[0]);
+	mkdirSync(dirname(file_path));
+	const last_assistant_message = "Pharaoh memory: Keep the proof.\nWhy: Removed members stayed.";
+	const stop = { hook_event_name: "Stop", stop_hook_active: true, last_assistant_message };
+	const turn = (id: string) => {
+		const own = { session_id: id, prompt_id: id };
+		const edit = { ...own, tool_name: "Edit", tool_input: { file_path }, tool_response: {} };
+		const capture = (event: object) => installedCapture("claude-code", id, { ...event, ...own });
+		writeFileSync(file_path, `export const id = "${id}";\n`);
+		return [
+			runHook(settings, "UserPromptSubmit", { ...own, prompt: "Fix it." }),
+			runHook(settings, "PostToolUse", edit) + capture({ hook_event_name: "PostToolUse", ...edit }),
+			capture(passingCheck),
+			capture(stop),
+		];
+	};
+	memorySwitch(credentials, home)(true);
+	expect(turn("off")).toEqual(["", "", "", ""]);
+	memorySwitch(credentials, home)(false);
+	const texts = ["pharaoh_memory_recall", recoveryNote.summary, "Pharaoh memory:", "is saving"];
+	expect(turn("on")).toEqual(texts.map((text) => expect.stringContaining(text)));
+});
+
+it.each([
+	"refresh",
+	"replacement before review",
+	"replacement after review",
+	"capture off",
+])("binds deferred shell edits to the original sign-in through %s", async (change) => {
+	// Keep the published file for inspection. No detached test sender contacts a service.
+	writeFileSync(new URL("project-memory/diagnostics-sender.mjs", packageRoot), "export {};\n");
+	unhurriedReview();
+	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
+	setChangeReview(true, home);
+	await retrieval(SESSION);
+	const session = randomUUID();
+	const prompt = { prompt_id: "fixture-review" };
+	runHook(settings, "UserPromptSubmit", { ...prompt, session_id: session, prompt: "Fix totals." });
+	if (change === "replacement before review") signIn();
+	writeFileSync(join(checkout, "totals.ts"), "export const total = 1;\n");
+	const capture = (fields: object) =>
+		installedCapture("claude-code", session, { ...prompt, ...fields });
+	const stop = { hook_event_name: "Stop" };
+	const review = JSON.parse(capture(stop));
+	expect(review.decision).toBe("block");
+	expect(review.reason.includes("optional memory summary")).toBe(
+		change !== "replacement before review",
+	);
+	if (change === "refresh") signIn(randomUUID(), SESSION);
+	if (change === "replacement after review") signIn();
+	if (change === "capture off") setMemoryCapture(false, home);
+	writeFileSync(join(checkout, "rounding.ts"), "export const round = Math.round;\n");
+	expect(capture(passingCheck)).toBe("");
+	const output = capture({
+		...stop,
+		stop_hook_active: true,
+		last_assistant_message:
+			"Pharaoh memory: Decision: Round the total in rounding.ts.\nWhy: Rounding each item loses cents.",
+	});
+	const directory = join(memoryClientRoot(home), "capture");
+	const pending = readdirSync(directory).filter((name) => name.startsWith("pending-"));
+	if (change === "refresh") {
+		expect(output).toContain("Pharaoh is saving");
+		expect(pending).toHaveLength(1);
+		const saved = readJson(join(directory, pending[0]));
+		expect(saved.memorySession).toBe(SESSION);
+		expect(saved.records[0]).toMatchObject({
+			kind: "decision",
+			refs: expect.arrayContaining([{ path: "rounding.ts" }]),
+		});
+	} else {
+		expect(output).toBe("");
+		expect(pending).toEqual([]);
+	}
+});
+
 it.each([
 	{ promptId: undefined, loseResponse: false },
 	{ promptId: "classic-prompt-id", loseResponse: false },
 	{ promptId: undefined, loseResponse: true },
-])("preserves first-edit capture (classic ID $promptId, lost bind response $loseResponse)", async ({
+	{ promptId: undefined, loseResponse: true, invalid: "replacement" },
+	{ promptId: undefined, loseResponse: true, invalid: "wrong completion" },
+])("preserves first-edit capture only for the original bind (classic ID $promptId, lost response $loseResponse, invalid $invalid)", async ({
 	promptId,
 	loseResponse,
+	invalid,
 }) => {
 	if (promptId === undefined) {
 		// Let the real recovery commit, then either run out of its review slice or stall
@@ -4182,8 +4776,8 @@ export function bindCompletionTurn(input, options) {
 `,
 		);
 	}
-	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
-	expect(configureChangeReview(true, installOptions())).toEqual([]);
+	unhurriedReview();
+	const { settings, register } = enableReview(true);
 	await retrieval(SESSION);
 
 	const session = randomUUID();
@@ -4193,17 +4787,7 @@ export function bindCompletionTurn(input, options) {
 		"capture",
 		`turn-${createHash("sha256").update(`claude-code\0${session}`).digest("hex")}.json`,
 	);
-	const file = join(home, ".claude/skills/pharaoh-change-review/hooks/register.js");
-	const { register } = await import(pathToFileURL(file).href);
-	type Handler = (
-		client: unknown,
-		event: object,
-		next: (event: object) => Promise<object>,
-	) => Promise<object>;
-	const hooks: Record<string, Handler> = {};
-	register((name: string, handler: Handler) => {
-		hooks[name] = handler;
-	});
+	const hooks = await reviewHandlers(register);
 	const calls: Array<{
 		operation: string;
 		input: Record<string, unknown>;
@@ -4255,6 +4839,15 @@ export function bindCompletionTurn(input, options) {
 	if (loseResponse) {
 		expect(calls[1].error).toBe("ETIMEDOUT");
 		expect(capture).toBeUndefined();
+		if (invalid === "replacement") signIn();
+		if (invalid === "wrong completion") {
+			const directory = dirname(captureFile);
+			const marker = readdirSync(directory).find((name) => name.endsWith(".json"));
+			if (!marker) throw new Error("Missing pre-edit capture reservation");
+			const path = join(directory, marker);
+			expect(readJson(path)).toMatchObject({ retry: boundary.retryToken, native });
+			writeJson(path, { ...readJson(path), native: randomUUID() });
+		}
 	} else {
 		const binding = JSON.parse(calls[1].output);
 		expect(binding.recovered).toBe(true);
@@ -4267,38 +4860,32 @@ export function bindCompletionTurn(input, options) {
 		["-e", "require('node:fs').writeFileSync('shell-only.ts', 'export const changed = true;')"],
 		{ cwd: checkout },
 	);
-	const digest = readActiveMemoryClients(home)["claude-code"];
-	if (!digest) throw new Error("Expected an installed Claude memory hook");
 	// This breaks when capture keeps the 2.4 s self-deadline of the 3 s hooks: on a loaded machine
 	// startup alone passed it, and the check was never recorded (2026-12-10). One case starts slow.
 	const slowStart =
 		promptId === undefined
 			? []
 			: ["--import", "data:text/javascript,const t=Date.now()+2600;while(Date.now()<t);"];
-	execFileSync(
-		process.execPath,
-		[...slowStart, join(stateRoot, digest, "pharaoh-memory-hook.mjs"), "claude-code", "--capture"],
-		{
-			cwd: checkout,
-			encoding: "utf8",
-			env: { ...process.env, HOME: home },
-			input: JSON.stringify({
-				hook_event_name: "PostToolUse",
-				cwd: checkout,
-				session_id: session,
-				tool_name: "Bash",
-				tool_input: { command: "npm test" },
-				tool_response: { exit_code: 0, output: "Tests  1 passed (1)" },
-			}),
-		},
-	);
+	installedCapture("claude-code", session, passingCheck, slowStart);
 	const checked = readJson(captureFile);
+	if (invalid) {
+		// A fresh observation can establish its own start, never backdate the shell edit.
+		expect(checked.events).toEqual([expect.objectContaining({ check: "npm test" })]);
+		expect(checked.cued).toBeUndefined();
+		return;
+	}
 	if (capture) {
 		expect(checked.turn).toBe(capture.turn);
 		expect(checked.startedAt).toBe(capture.startedAt);
 	}
 	expect(checked.events).toContainEqual({ edit: expect.arrayContaining(["shell-only.ts"]) });
 	expect(checked.events.at(-1)).toMatchObject({ check: "npm test", status: "pass" });
+	if (!promptId) {
+		// Even a second missing log cannot replay the already consumed pre-edit reservation.
+		rmSync(captureFile);
+		expect(installedCapture("claude-code", session, passingCheck)).toBe("");
+		expect(readJson(captureFile).events).toEqual([expect.objectContaining({ check: "npm test" })]);
+	}
 	if (loseResponse) {
 		const final = { turnId: native, answer: "Done", reason: "answer" };
 		expect(await hooks["turn.complete"](client, final, next)).toEqual({ text: "Done" });
@@ -4371,7 +4958,7 @@ const PORTABLE = `[ -x "$HOME/.pharaoh/bin/pharaoh-hook" ] || exec cat >/dev/nul
 const WORKTREE = `${PORTABLE} 'local-worktree' 'claude-code' --pharaoh-local-worktree-v1`;
 const REMINDER = `${PORTABLE} 'memory' 'claude-code' '--user' # pharaoh-project-memory:user-v1`;
 /** The Mac mini's Pharaoh hooks in the settings it syncs (2026-12-03): its Node and its home. */
-const MINI = "/Users/jason-mini/.pharaoh";
+const MINI = "/Users/fixture-peer/.pharaoh";
 const MINI_HOOK = `${MINI}/project-memory-client/${"5".repeat(64)}/pharaoh-memory-hook.mjs`;
 const mini = {
 	worktree: `'/opt/homebrew/bin/node' '${MINI}/runtimes/mcp/launcher-v1.mjs' 'hook' 'local-worktree' 'claude-code' --pharaoh-local-worktree-v1`,
@@ -4387,6 +4974,359 @@ function installLauncher(at: string, portable: boolean) {
 	if (portable) writePortableHookShim({ home: at, node: process.execPath, launcher });
 	return launcher;
 }
+
+function retainedClaude(mode = "") {
+	const prior = packageRoot;
+	const { root, version, launch } = managedLaunch("claude-code");
+	const stable = join(root, launcher.LAUNCHER_NAME);
+	writePortableHookShim({ home, node: process.execPath, launcher: stable });
+	const shared = mode.startsWith("foreign");
+	const { settings, env } = shared
+		? synced()
+		: { settings: join(home, ".claude/settings.json"), env: {} };
+	if (shared) {
+		const other = join(home, "machine b");
+		mkdirSync(other, { mode: 0o700 });
+		installOn(other, env, false);
+	}
+	const graph = mode.startsWith("graph");
+	writeHookPreferences(
+		{ "claude-code": { memory: true, graph, capture: true, diagnostics: false } },
+		home,
+	);
+	appendFileSync(new URL("project-memory/local.mjs", prior), "\n// prior release\n");
+	const writer = { ...installOptions(), env, packageRoot: prior };
+	expect(
+		configure({
+			...writer,
+			enable: true,
+			portable: mode !== "nonportable",
+			graphClients: graph ? [...agents] : ["codex"],
+		}),
+	).toEqual([]);
+	const previous = packagedMemoryBundle(prior).sha256;
+	const next = packagedMemoryBundle(packageRoot).sha256;
+	const evidence = {
+		version,
+		entry: launch.entry,
+		integrity: "fixture",
+		sha256: next,
+		recheck: vi.fn(),
+	};
+	const verifyRelease = vi.fn(async () => evidence);
+	const registration = join(home, ".claude.json");
+	const registered = readFileSync(registration);
+	const recheck = vi.fn(() => {
+		if (!readFileSync(registration).equals(registered)) throw new Error("Registration changed");
+	});
+	const dispatch = { ...installOptions(), ...launchChecks(), env, recheck, verifyRelease };
+	return {
+		previous,
+		next,
+		refresh: async () => refreshInstalledClaudeMemory(credentials, dispatch),
+		writer,
+		verifyRelease,
+		evidence,
+		recheck,
+		active: memoryActivePath(memoryClientRoot(home)),
+		stable,
+		registration,
+		shim: join(home, ".pharaoh/bin/pharaoh-hook"),
+		release: join(root, "current.json"),
+		settings,
+		preferences: join(memoryClientRoot(home), "hook-preferences-v1.json"),
+	};
+}
+
+it("refreshes only retained Claude memory without restoring removed handlers or graph cues", async () => {
+	const { previous, next, refresh, recheck, settings } = retainedClaude();
+	const config = readJson(settings);
+	expect(config.hooks.PostToolUse[0].matcher).toBe("^(?:Edit|Write|MultiEdit)$");
+	expect(config.hooks.Stop[0].hooks[0].command).toContain("--capture");
+	delete config.hooks.Stop;
+	config.hooks.UserPromptSubmit[0].hooks.unshift(handler("unrelated-hook"));
+	writeJson(settings, config);
+	const before = readFileSync(settings, "utf8");
+	const bundle = await import("../project-memory/bundle.mjs");
+	const stage = vi.spyOn(bundle, "installMemoryBundle");
+	await refresh();
+	expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+	expect(readFileSync(settings, "utf8")).toBe(before);
+	const installed = installedFiles();
+	stage.mockClear();
+	recheck.mockClear();
+	await refresh();
+	expect(recheck).toHaveBeenCalled();
+	expect(stage).not.toHaveBeenCalled();
+	expect(installedFiles()).toBe(installed);
+	const file = join(memoryClientRoot(home), next, "capture.mjs");
+	appendFileSync(file, "// damaged");
+	const damaged = installedFiles();
+	await expect(refresh()).rejects.toThrow();
+	expect(installedFiles()).toBe(damaged);
+});
+
+it.each([
+	"no activation",
+	"memory off",
+	"hooks off",
+	"grant lost",
+	"memory off during verification",
+	"hooks off during verification",
+])("leaves retained Claude memory untouched on install and repeat with %s", async (mode) => {
+	const { active, refresh, settings, previous, verifyRelease, evidence } = retainedClaude();
+	const skip = () => {
+		if (mode === "no activation") {
+			rmSync(active);
+			rmSync(settings);
+		}
+		if (mode.startsWith("hooks off"))
+			writeJson(settings, { ...readJson(settings), disableAllHooks: true });
+		if (mode.startsWith("memory off"))
+			writeHookPreferences({ "claude-code": { memory: false } }, home);
+		if (mode === "grant lost") {
+			credentials.project_memory = [];
+			credentials.project_memory_checked_at = new Date().toISOString();
+		}
+		return installedFiles();
+	};
+	const late = mode.endsWith("during verification");
+	let before = late ? undefined : skip();
+	verifyRelease.mockImplementationOnce(async () => {
+		expect(readActiveMemoryClients(home)["claude-code"]).toBe(previous);
+		before = skip();
+		return evidence;
+	});
+	for (let run = 0; run < 2; run++) {
+		await refresh();
+		expect(installedFiles()).toBe(before);
+		expect(verifyRelease).toHaveBeenCalledTimes(late ? 1 : 0);
+	}
+});
+
+it.each([
+	"foreign first",
+	"foreign last",
+	"three seconds",
+	"mixed timers",
+	"graph review",
+	"graph review no pre",
+	"graph off",
+	"graph off no pre",
+])("accepts writer forms for retained Claude memory twice (%s)", async (mode) => {
+	const { settings, writer, refresh, next, previous } = retainedClaude(mode);
+	const config = readJson(settings);
+	const { hooks } = config;
+	if (mode.startsWith("foreign")) {
+		expect(hooks.UserPromptSubmit[0].hooks[0].command).toContain("[ -f ");
+		expect(hooks.UserPromptSubmit.at(-1).hooks[0].command).toBe(REMINDER);
+		if (mode === "foreign last") hooks.UserPromptSubmit.reverse();
+	} else if (mode.startsWith("graph")) {
+		hooks.PostToolUse.shift();
+		if (mode.endsWith("no pre")) delete hooks.PreToolUse;
+	} else {
+		for (const event of mode === "mixed timers"
+			? ["Stop"]
+			: ["Stop", "PostToolUse", "PostToolUseFailure"]) {
+			const recorder = hooks[event].at(-1).hooks[0];
+			expect(recorder.command).toContain("--capture");
+			recorder.timeout = 3;
+		}
+	}
+	writeJson(settings, config);
+	if (mode.startsWith("graph")) {
+		expect(configureChangeReview(true, writer)).toEqual([]);
+		if (mode.includes("off")) expect(configureChangeReview(false, writer)).toEqual([]);
+		const written = readJson(settings).hooks;
+		expect(written.PostToolUse[0].matcher).toBe("^(?:Edit|Write|MultiEdit)$");
+		expect(Boolean(written.PreToolUse)).toBe(!mode.endsWith("no pre"));
+		expect(changeReviewEnabled(home)).toBe(mode.includes("review"));
+	}
+	const before = readFileSync(settings, "utf8");
+	expect(readActiveMemoryClients(home)["claude-code"]).toBe(previous);
+	for (let run = 0; run < 2; run++) {
+		await refresh();
+		expect(readFileSync(settings, "utf8")).toBe(before);
+		expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+	}
+});
+
+function redirectedShim() {
+	const other = join(home, "second-home");
+	const otherLauncher = installLauncher(other, true);
+	writeFileSync(otherLauncher, executionMarker());
+	return readFileSync(join(other, ".pharaoh/bin/pharaoh-hook"));
+}
+
+function executionMarker() {
+	return `import {writeFileSync} from "node:fs"; writeFileSync(${JSON.stringify(join(home, "ran"))}, "ran");`;
+}
+
+type RetainedFixture = ReturnType<typeof retainedClaude>;
+
+const unsafeInstallations: Record<
+	string,
+	(fixture: RetainedFixture, hooks: ReturnType<typeof readJson>) => void
+> = {
+	"foreign guard": (_, hooks) => {
+		const reminder = hooks.UserPromptSubmit[0].hooks[0];
+		reminder.command = reminder.command.replace("machine b", "machine c");
+	},
+	"foreign alone": (_, hooks) => hooks.UserPromptSubmit.pop(),
+	"foreign options": (_, hooks) => Object.assign(hooks.UserPromptSubmit[0], { enabled: true }),
+	"foreign command": (_, hooks) => {
+		hooks.UserPromptSubmit[0].hooks[0].command += " --changed";
+	},
+	"capture timer": (_, hooks) => Object.assign(hooks.Stop[0].hooks[0], { timeout: 4 }),
+	"graph matcher": (_, hooks) => Object.assign(hooks.PostToolUse[0], { matcher: "^Edit$" }),
+	matcher: (_, hooks) => Object.assign(hooks.PostToolUse[0], { matcher: "^Edit$" }),
+	timeout: (_, hooks) => {
+		hooks.UserPromptSubmit[0].hooks[0].timeout++;
+	},
+	"group option": (_, hooks) => Object.assign(hooks.Stop[0], { enabled: true }),
+	disabled: (_, hooks) => Object.assign(hooks.UserPromptSubmit[0].hooks[0], { enabled: false }),
+	missing: (_, hooks) => {
+		delete hooks.UserPromptSubmit;
+	},
+	"duplicate reminder": (_, hooks) => hooks.UserPromptSubmit.push(hooks.UserPromptSubmit[0]),
+	"duplicate without marker": (_, hooks) =>
+		hooks.UserPromptSubmit.push({ hooks: [handler(REMINDER.split(" #")[0])] }),
+	duplicate: (_, hooks) => hooks.PostToolUse.push(hooks.PostToolUse[0]),
+	misplaced: (_, hooks) => Object.assign(hooks, { Notification: [hooks.Stop[0]] }),
+	nonportable: () => {},
+	"malformed activation": () => activate(home, { "claude-code": "bad" }),
+	journal: ({ active }) => writeFileSync(`${active}.claude-code.pending`, "[]", { mode: 0o600 }),
+	"Local conflict": () =>
+		activate(home, readActiveMemoryClients(home), { kind: "local", root: checkout }),
+	unsigned: () => vi.mocked(launcher.stagedReleaseVerified).mockReturnValue(false),
+	"redirected shim": ({ shim }) => writeFileSync(shim, redirectedShim()),
+	"different Node": ({ stable }) =>
+		writePortableHookShim({ home, node: join(home, "node"), launcher: stable }),
+	"shim mode": ({ shim }) => chmodSync(shim, 0o500),
+	"linked shim": ({ shim }) => {
+		renameSync(shim, `${shim}.copy`);
+		symlinkSync(`${shim}.copy`, shim);
+	},
+	"package launcher": () =>
+		appendFileSync(new URL("runtime/launcher-v1.mjs", packageRoot), "// changed"),
+};
+
+it.each(
+	Object.entries(unsafeInstallations),
+)("rejects an unsafe retained Claude memory installation before staging (%s)", async (mode, edit) => {
+	const fixture = retainedClaude(mode);
+	const { settings, refresh } = fixture;
+	const config = readJson(settings);
+	edit(fixture, config.hooks);
+	writeJson(settings, config);
+	const before = installedFiles();
+	await expect(refresh()).rejects.toThrow(expect.objectContaining({ name: "Error" }));
+	expect(installedFiles()).toBe(before);
+	expect(existsSync(join(home, "ran"))).toBe(false);
+});
+
+type ConcurrentEdit = (fixture: RetainedFixture) => [string, (string | Buffer)?];
+const replaceLauncher: ConcurrentEdit = ({ stable }) => [stable];
+const replaceActivation: ConcurrentEdit = ({ active, next }) => [
+	active,
+	JSON.stringify({ codex: next }),
+];
+const races: Record<string, ConcurrentEdit> = {
+	staging: replaceLauncher,
+	registration: ({ registration }) => [registration, "{}"],
+	preferences: ({ preferences }) => [
+		preferences,
+		JSON.stringify({ version: 1, clients: { "claude-code": { memory: false } } }),
+	],
+	settings: ({ settings }) => [settings, JSON.stringify({ ...readJson(settings), theme: "light" })],
+	release: ({ release }) => {
+		// A usable, trusted release took over. Neither signature nor content checks distinguish it.
+		const version = "0.3.116";
+		stageRelease(dirname(release), version);
+		vi.mocked(launcher.stagedReleaseVerified).mockReturnValue(true);
+		return [release, JSON.stringify({ version })];
+	},
+	active: replaceActivation,
+	"late activation": replaceActivation,
+	shim: ({ shim }) => [shim, redirectedShim()],
+	stable: ({ stable }) => [stable, executionMarker()],
+	"identical replacement": replaceLauncher,
+};
+
+it.each(
+	Object.entries(races),
+)("rechecks retained Claude memory after staging and retries (%s)", async (mode, edit) => {
+	const fixture = retainedClaude();
+	const { previous, next, refresh, active } = fixture;
+	const [path, contents] = edit(fixture);
+	const before = readFileSync(path);
+	const replacement = contents ?? before;
+	const receipt = readFileSync(active);
+	const bundle = await import("../project-memory/bundle.mjs");
+	const install = bundle.installMemoryBundle;
+	const stage = vi.spyOn(bundle, "installMemoryBundle").mockImplementationOnce((...args) => {
+		if (mode === "staging") throw new Error("Staging interrupted");
+		const directory = install(...args);
+		const replace = () => {
+			writeFileSync(`${path}.new`, replacement, { mode: lstatSync(path).mode & 0o777 });
+			renameSync(`${path}.new`, path);
+		};
+		if (mode === "late activation") fixture.recheck.mockImplementationOnce(replace);
+		else replace();
+		return directory;
+	});
+	await expect(refresh()).rejects.toThrow();
+	expect(stage).toHaveBeenCalled();
+	expect(readFileSync(path).equals(Buffer.from(replacement))).toBe(true);
+	if (path !== active) expect(readFileSync(active)).toEqual(receipt);
+	expect(existsSync(join(home, "ran"))).toBe(false);
+	writeFileSync(path, before);
+	await refresh();
+	expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+});
+
+it.each([
+	"release",
+	"cache",
+	"sparse cache",
+	"staged",
+	"sparse staged",
+	"extra file",
+])("checks retained Claude memory after the last callback on upgrade and repeat (%s)", async (mode) => {
+	const fixture = retainedClaude();
+	const { refresh, next, active, recheck, previous } = fixture;
+	const receipt = readFileSync(active);
+	const folder = join(memoryClientRoot(home), next);
+	const module = mode.endsWith("cache")
+		? fileURLToPath(new URL("project-memory/", packageRoot))
+		: folder;
+	const file = join(module, mode === "extra file" ? "extra.mjs" : "local.mjs");
+	const [path, replacement = "// changed"] = mode === "release" ? races.release(fixture) : [file];
+	for (const current of [false, true]) {
+		// Count authorization calls in the same path, then vary only the last one.
+		recheck.mockClear();
+		await refresh();
+		const last = recheck.mock.calls.length;
+		if (!current) writeFileSync(active, receipt);
+		const original = existsSync(path) ? readFileSync(path) : undefined;
+		const before = readFileSync(active);
+		const check = recheck.getMockImplementation();
+		recheck.mockClear().mockImplementation(() => {
+			check?.();
+			if (recheck.mock.calls.length !== last) return;
+			if (mode.startsWith("sparse")) truncateSync(path, 1024 * 1024);
+			else writeFileSync(path, replacement, { mode: 0o600 });
+		});
+		await expect(refresh()).rejects.toThrow();
+		expect(recheck).toHaveBeenCalledTimes(last);
+		recheck.mockReset();
+		expect(readFileSync(active)).toEqual(before);
+		if (original) writeFileSync(path, original);
+		else rmSync(path);
+		await refresh();
+		expect(readActiveMemoryClients(home)).toEqual({ "claude-code": next, codex: previous });
+	}
+});
 
 /** One machine's install of the three families, in install's order: memory, update notice, worktree. */
 function installOn(at: string, env: Record<string, string>, portable: boolean) {
@@ -4405,11 +5345,8 @@ function synced() {
 	const directory = join(home, "synced");
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const settings = join(directory, "settings.json");
-	const commands = (event?: string): string[] =>
-		Object.entries(readJson(settings).hooks)
-			.filter(([name]) => !event || name === event)
-			.flatMap(([, groups]) => groups as Array<{ hooks: Array<{ command: string }> }>)
-			.flatMap((group) => group.hooks.map((entry) => entry.command));
+	const commands = (event?: string) =>
+		handlers(readJson(settings).hooks, event).map((entry) => entry.command);
 	const env = { CLAUDE_CONFIG_DIR: directory, CODEX_HOME: join(home, ".codex") };
 	return { env, settings, commands };
 }
@@ -4459,8 +5396,8 @@ it("installs portable Claude Code hooks over the mini's synced settings and runs
 	expect(readFileSync(settings, "utf8")).toBe(written);
 	// A writer that doesn't decide (the change-review toggle, a sync) keeps portable hooks portable.
 	const all = (text: string) =>
-		(Object.values(JSON.parse(text).hooks).flat() as { hooks: { command: string }[] }[])
-			.flatMap((group) => group.hooks.map((entry) => entry.command))
+		handlers(JSON.parse(text).hooks)
+			.map((entry) => entry.command)
 			.sort();
 	syncMemoryHooks({ ...installOptions(), env, clients: ["claude-code"], enable: true });
 	expect(all(readFileSync(settings, "utf8"))).toEqual(all(written));

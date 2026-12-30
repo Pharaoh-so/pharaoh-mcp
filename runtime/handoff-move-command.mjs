@@ -8,6 +8,7 @@ import * as api from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
 import * as handoff from "./handoff.mjs";
+import { NO_BRANCH } from "./handoff-tasks.mjs";
 import { LAUNCHER_NAME, readPointer, usableVersion } from "./launcher-v1.mjs";
 import { localWorktreeBinding, localWorktreeDiagnosticsReady } from "./local-worktree-hook.mjs";
 import { handoffHooksRegistered } from "./runtime-hooks.mjs";
@@ -208,6 +209,16 @@ function verifiedAccess(
 		);
 		const live = () => analysis.readHandoffCheckout(checkout, analyzer, AbortSignal.timeout(4000));
 		const first = live();
+		// Access is settled first, so a refused sign-in is never reported as a missing branch.
+		if (
+			authority &&
+			(catalog || authority.canOpen) &&
+			!managedDestination &&
+			first?.branch === null &&
+			first.head &&
+			localCurrent(true)
+		)
+			throw Object.assign(new MoveError(NO_BRANCH), { code: "no-branch" });
 		if (
 			!authority ||
 			(!catalog && !authority.canOpen) ||
@@ -292,7 +303,10 @@ function verifiedAccess(
 				taskScope,
 				generation,
 				head: first.head,
-				pendingSignIn: () => credentials.runtime_session ?? credentials.project_memory_session,
+				pendingSignIn: () =>
+					credentials.runtime_session ??
+					credentials.project_memory_session ??
+					credentials.native_feed_generation,
 				canOpen: authority.canOpen,
 				current: valid,
 				confirm,

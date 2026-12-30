@@ -9,6 +9,27 @@ import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
 import type { Credentials } from "./credentials.js";
 
+/** Limit decoded bytes even for compressed/chunked responses without Content-Length. */
+export async function boundedJson(response: Response, limit: number): Promise<unknown> {
+	const reader = response.body?.getReader();
+	if (!reader) throw new Error("Missing response body.");
+	const chunks: Uint8Array[] = [];
+	let bytes = 0;
+	try {
+		if (Number(response.headers.get("content-length")) > limit)
+			throw new Error("Response too large.");
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+			bytes += value.byteLength;
+			if (bytes > limit) throw new Error("Response too large.");
+			chunks.push(value);
+		}
+	} finally {
+		void reader.cancel().catch(() => undefined);
+	}
+}
+
 /** Response from POST /device. */
 export interface DeviceCodeResponse {
 	device_code: string;
@@ -39,10 +60,12 @@ export interface TokenResponse {
 	github_login?: string;
 	tenant_name?: string;
 	repos?: string[];
+	/** Total before display-only shortening on negotiated device grants. */
+	repo_count?: number;
 	project_memory?: Array<{ repo: string; revision: string | null }>;
+	project_memory_index?: unknown;
 	project_memory_status?: "unavailable";
-	provisional?: boolean;
-	install_url?: string;
+	project_memory_off?: boolean;
 	/** One-use, installation-scoped tickets returned only on an eligible device grant. */
 	runtime_approvals?: RuntimeDeviceApproval[];
 }
@@ -119,7 +142,7 @@ export async function pollOnce(baseUrl: string, deviceCode: string): Promise<Pol
 	try {
 		res = await pharaohFetch(`${baseUrl}/device/token`, {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { "Content-Type": "application/json", "X-Pharaoh-Memory-Index": "1" },
 			body: JSON.stringify({ device_code: deviceCode, grant_type: grantType }),
 			redirect: "error",
 		});
@@ -131,8 +154,15 @@ export async function pollOnce(baseUrl: string, deviceCode: string): Promise<Pol
 	}
 
 	if (res.ok) {
-		const token = (await res.json()) as TokenResponse;
-		return { status: "authorized", token };
+		// Negotiating servers bound the display list independently of the
+		// single-use grant. Leave room for older servers sending the full list.
+		// Additional eligibility pages only travel on the repeatable GET.
+		try {
+			const token = (await boundedJson(res, 8 * 1024 * 1024)) as TokenResponse;
+			return { status: "authorized", token };
+		} catch {
+			return { status: "network_error", error: "Couldn't read the device sign-in response." };
+		}
 	}
 
 	// 5xx is an upstream/transport issue (CDN 503, Render cold-start 502,
@@ -294,8 +324,13 @@ export function activationBox(device: ActivationDevice): string[] {
  * activation link in the default browser.
  * @param device - The server's device-code response.
  */
-export function printActivationPrompt(device: ActivationDevice): void {
-	process.stderr.write(`${activationBox(device).join("\n")}\n`);
+export function printActivationPrompt(
+	device: ActivationDevice,
+	show = (lines: string[]) => {
+		process.stderr.write(lines.join("\n") + "\n");
+	},
+): void {
+	show(activationBox(device));
 	openBrowser(activationLink(device));
 }
 
@@ -330,12 +365,22 @@ export function printAuthSuccess(
 	tenant: string | null,
 	repoCount: number,
 ): void {
+	process.stderr.write(`${authIdentity(login, tenant, repoCount)}\n${privacyLine()}\n`);
+}
+
+/** Format the signed-in account and any mapped repo count for both CLI presentations. */
+export function authIdentity(
+	login: string | null,
+	tenant: string | null,
+	repoCount: number,
+): string {
 	const parts: string[] = ["✓ Signed in"];
 	if (login) parts.push(`as ${login}`);
 	// A personal account is named after its login; say it once.
 	if (tenant && tenant.toLowerCase() !== login?.toLowerCase()) parts.push(`(${tenant})`);
-	parts.push(`· ${repoCount} mapped repo${repoCount === 1 ? "" : "s"}`);
-	process.stderr.write(`${parts.join(" ")}\n${privacyLine()}\n`);
+	// None yet: the browser is still on GitHub's page for picking them.
+	if (repoCount > 0) parts.push(`· ${repoCount} mapped repo${repoCount === 1 ? "" : "s"}`);
+	return parts.join(" ");
 }
 
 function sleep(ms: number): Promise<void> {

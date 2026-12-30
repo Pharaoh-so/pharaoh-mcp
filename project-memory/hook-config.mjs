@@ -368,6 +368,71 @@ export function hasCodexLauncherHooks(config) {
 	);
 }
 
+// The recorder and completion used the ordinary 3s ceiling through 0.3.105.
+// Accept that timeout only when the rest of the handler still matches exactly.
+function matchesDefinition(factory, options, entry) {
+	const expected = factory.hooks[0];
+	return (
+		isDeepStrictEqual(options, factory.matcher ? { matcher: factory.matcher } : {}) &&
+		(isDeepStrictEqual(entry, expected) ||
+			(expected.timeout === CAPTURE_HOOK_TIMEOUT &&
+				isDeepStrictEqual(entry, { ...expected, timeout: HOOK_TIMEOUT })))
+	);
+}
+
+// Only the executable and script prefix differ between a guarded foreign
+// command and a local portable one. Check the guard without opening either file.
+function foreignClaudeHandler(entry, home) {
+	const command = hookCommand(entry);
+	if (!guardedHook(command) || foreignHookCommand(command, home) !== command) return;
+	const bare = command.replace(FOREIGN_GUARD, "");
+	const [prefix, node, quoted] = NODE_AND_SCRIPT.exec(bare);
+	const script = quoted.replaceAll("'\\''", "'");
+	if (
+		!isAbsolute(node) ||
+		join(script) !== script ||
+		!/\/\.pharaoh\/project-memory-client\/[a-f0-9]{64}\/pharaoh-memory-hook\.mjs$/.test(script)
+	)
+		return;
+	return { ...entry, command: `${PORTABLE_PREFIX}'memory'${bare.slice(prefix.length)}` };
+}
+
+/** repairUserHooks already requires one active local reminder. Match all
+ * remaining marked handlers to their writer, including synced foreign copies. */
+export function verifyPortableClaudeHooks(config, { home, node, scope, hook }, choice) {
+	const profile = (graph) =>
+		updateUserHooks({}, "claude-code", hook, node, graph, true, true, scope, true, undefined, {
+			portable: true,
+			home,
+		}).hooks;
+	const full = profile(true);
+	// The review writer preserves a removed map observer even with graph cues enabled.
+	const editOnly = profile(false);
+	const marked = (word) =>
+		typeof word === "string" &&
+		/pharaoh-project-memory:|pharaoh-memory-hook\.mjs|pharaoh-hook["']?\s+["']?memory\b/.test(word);
+	for (const [event, groups] of Object.entries(config.hooks)) {
+		const seen = new Set();
+		for (const { hooks, ...options } of groups) {
+			for (const entry of hooks) {
+				if (!marked(entry?.command) && !(Array.isArray(entry?.args) && entry.args.some(marked)))
+					continue;
+				const foreign = foreignClaudeHandler(entry, home);
+				const matches = (factory) => matchesDefinition(factory, options, foreign ?? entry);
+				if (
+					seen.has(entry.command) ||
+					!(
+						editOnly[event]?.some(matches) ||
+						((foreign || choice?.graph !== false) && full[event]?.some(matches))
+					)
+				)
+					throw new Error("The retained Claude memory hook was customized.");
+				seen.add(entry.command);
+			}
+		}
+	}
+}
+
 function codexDefinitions(config, expected, defaults) {
 	const owned = [];
 	// Keep the factory event order used by existing journal fingerprints.
@@ -380,19 +445,7 @@ function codexDefinitions(config, expected, defaults) {
 				const factory = [...(expected[event] ?? []), ...(defaults[event] ?? [])].find(
 					(group) => group.matcher === options.matcher && group.hooks[0].command === command,
 				);
-				// The recorder and completion used the ordinary 3s ceiling through
-				// 0.3.105. They keep it even after moving to a newer script.
-				const timeout = factory?.hooks[0].timeout;
-				if (
-					!factory ||
-					seen.has(command) ||
-					!isDeepStrictEqual(options, factory.matcher ? { matcher: factory.matcher } : {}) ||
-					!(
-						isDeepStrictEqual(entry, factory.hooks[0]) ||
-						(timeout === CAPTURE_HOOK_TIMEOUT &&
-							isDeepStrictEqual(entry, { ...factory.hooks[0], timeout: HOOK_TIMEOUT }))
-					)
-				)
+				if (!factory || seen.has(command) || !matchesDefinition(factory, options, entry))
 					throw new Error("The Codex memory hook was customized.");
 				seen.add(command);
 				owned.push([event, options, entry]);

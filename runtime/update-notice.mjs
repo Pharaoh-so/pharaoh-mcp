@@ -16,9 +16,14 @@
  * changes it without an install; a release already staged for the next session
  * start (pending.json) counts as accepted; and the agent is told to use
  * pharaoh_update, which verifies the release before staging it.
+ *
+ * An install that updates itself (its package.json says so, and runtimes/mcp/auto-update.json
+ * doesn't hold it) needs no such line. It speaks up only when updating has stopped working, or
+ * the newest release didn't start.
  */
-import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	closeSync,
 	lstatSync,
@@ -32,7 +37,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The marker that ends the hook command, so cleanup removes only this handler. */
@@ -41,6 +46,37 @@ export const UPDATE_NOTICE_MARKER = "--pharaoh-update-notice-v1";
 export const UPDATE_NOTICE_HOOK = "update-notice-hook.mjs";
 const STATE = "update-notice.json";
 const SHOWN = "update-notice-shown";
+
+// The copied hook runs standalone. Keep this shared guard independent of proxy imports.
+const protectedDirectory = new AsyncLocalStorage();
+
+/** Preserve both spellings even if the directory disappears during an asynchronous check. */
+export function withProtectedDirectory(directory, work) {
+	if (!directory) return work();
+	const observed = resolve(directory);
+	const paths = new Set([observed]);
+	try {
+		paths.add(join(realpathSync(dirname(observed)), basename(observed)));
+	} catch {
+		// A missing home must still be protected at its original path.
+	}
+	return protectedDirectory.run(paths, work);
+}
+
+/** Only startup work for this particular profile must skip directory preparation. */
+export function isProtectedDirectory(directory) {
+	return protectedDirectory.getStore()?.has(resolve(directory)) ?? false;
+}
+
+/** The normal POSIX writer uses an owner-only directory. Never loosen a stricter mode. */
+export function writableProfileDirectory(directory) {
+	try {
+		const stat = lstatSync(directory);
+		return stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o700;
+	} catch {
+		return false;
+	}
+}
 /** The command that installs the newest release, and repairs a damaged one. */
 export const UPDATE_COMMAND = "npx @pharaoh-so/mcp@latest install";
 const LABELS = { "claude-code": "Claude Code", codex: "Codex" };
@@ -105,12 +141,17 @@ export function readUpdateState(directory) {
  * race (the installer, the daily check) hold the credentials lock.
  * @param {{ version?: string, latest?: string, release_checked_at?: string }} fields
  * @param {string} directory - ~/.pharaoh, or a test directory
+ * @param {{existingOnly?: boolean}} options - Leave a removed or restricted directory untouched.
  * @returns {boolean} true when written; never throws
  */
-export function writeUpdateState(fields, directory) {
+export function writeUpdateState(fields, directory, { existingOnly = false } = {}) {
 	const temporary = join(directory, `${STATE}.${randomUUID()}.tmp`);
 	try {
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		if (existingOnly || isProtectedDirectory(directory)) {
+			if (!writableProfileDirectory(directory)) return false;
+		} else {
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+		}
 		const next = { ...readUpdateState(directory), ...fields };
 		writeFileSync(temporary, `${JSON.stringify(next)}\n`, { flag: "wx", mode: 0o600 });
 		renameSync(temporary, join(directory, STATE));
@@ -124,9 +165,11 @@ export function writeUpdateState(fields, directory) {
 /**
  * Copy this file to its stable hook path, replacing an older copy atomically.
  * @param {string} directory - ~/.pharaoh, or a test directory
+ * @param {{existingOnly?: boolean}} options - Only write into an existing private profile.
  * @returns {string | null} The hook's path, or null when it couldn't be written
  */
-export function copyUpdateNoticeHook(directory) {
+export function copyUpdateNoticeHook(directory, { existingOnly = false } = {}) {
+	if (existingOnly && !writableProfileDirectory(directory)) return null;
 	const target = join(directory, UPDATE_NOTICE_HOOK);
 	const temporary = `${target}.${randomUUID()}.tmp`;
 	try {
@@ -136,7 +179,7 @@ export function copyUpdateNoticeHook(directory) {
 		} catch {
 			// No copy yet.
 		}
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		if (!existingOnly) mkdirSync(directory, { recursive: true, mode: 0o700 });
 		writeFileSync(temporary, source, { flag: "wx", mode: 0o600 });
 		renameSync(temporary, target);
 		return target;
@@ -185,15 +228,58 @@ function howToUpdate(client, launcher, installNeeded) {
  * @returns {string | undefined} undefined without a launcher or a readable version
  */
 function launcherVersion(directory, name) {
+	const version = launcherFile(directory, name)?.version;
+	return parts(version) ? version : undefined;
+}
+
+/** A JSON file in the launcher's folder, or null when it is missing, too long or can't be read. */
+function launcherFile(directory, name, limit = 4_096) {
 	try {
 		const path = join(directory, "runtimes", "mcp", name);
 		const stat = lstatSync(path);
-		if (!stat.isFile() || stat.size > 4_096) return undefined;
-		const version = JSON.parse(readFileSync(path, "utf8"))?.version;
-		return parts(version) ? version : undefined;
+		if (!stat.isFile() || stat.size > limit) return null;
+		const value = JSON.parse(readFileSync(path, "utf8"));
+		return value && typeof value === "object" ? value : null;
 	} catch {
-		return undefined;
+		return null;
 	}
+}
+
+/**
+ * Whether an installed version updates itself: its own package.json says so. The updater's
+ * state file can't tell, since a newer version that fell back, or the switch, may have left it.
+ * @param {string} directory - ~/.pharaoh
+ * @param {unknown} version
+ * @returns {boolean}
+ */
+export function updatesItself(directory, version) {
+	const file = join(String(version), "node_modules", "@pharaoh-so", "mcp", "package.json");
+	return launcherFile(directory, file, 65_536)?.pharaohUpdatesItself === true;
+}
+
+/** Failed checks in a row, and days without one that worked, before the person hears of it. */
+const STUCK_CHECKS = 3;
+const STUCK_MS = 3 * 86_400_000;
+
+/**
+ * What an install that updates itself has to say about `latest`: undefined when it doesn't
+ * update itself (switched off, held at a version, an administrator's, or too old to), null
+ * when there is nothing to do, else one line for the person and one for the agent.
+ */
+function selfUpdating(directory, client, installed, latest, now) {
+	const state = updatesItself(directory, installed) && launcherFile(directory, "auto-update.json");
+	if (!state || state.off || state.managed || state.pinned === installed) return undefined;
+	const failed = launcherFile(directory, "current.json")?.failed;
+	if (Array.isArray(failed) && failed.includes(latest)) {
+		const line = `Pharaoh ${latest} didn't start on this machine, so ${installed} keeps running. The next release installs itself.`;
+		return { person: line, agent: line };
+	}
+	const worked = Date.parse(state.okAt ?? state.since);
+	if (!(state.failures >= STUCK_CHECKS && now - worked > STUCK_MS)) return null;
+	return {
+		person: `Pharaoh couldn't update itself to ${latest}. Run: ${UPDATE_COMMAND}, then restart ${LABELS[client]}.`,
+		agent: `Pharaoh couldn't update itself from ${installed} to ${latest}. If the person asks to update Pharaoh, run \`${UPDATE_COMMAND}\`, then tell them to restart ${LABELS[client]}.`,
+	};
 }
 
 /** The local calendar day of `now`, as YYYY-MM-DD. */
@@ -250,12 +336,19 @@ export function updateNotice(
 	// except install-needed, where pending/`pharaoh_update` does not repair hooks.
 	const staged = launched ? launcherVersion(directory, "pending.json") : undefined;
 	if (!installNeeded && staged && !newerVersion(state.latest, staged)) return null;
-	const context = `Pharaoh ${state.latest} is available; this machine has ${installed}. ${howToUpdate(client, Boolean(launched), installNeeded)}`;
-	const personLine = installNeeded
-		? `Pharaoh ${state.latest} is available — you're on ${installed}. Run: ${UPDATE_COMMAND}, then restart ${LABELS[client]}.`
-		: launched
-			? `Pharaoh ${state.latest} is available — you're on ${installed}. Ask your agent to update Pharaoh, then restart ${LABELS[client]}.`
-			: `Pharaoh ${state.latest} is available — you're on ${installed}. Run: ${UPDATE_COMMAND}, then restart ${LABELS[client]}.`;
+	const own =
+		launched && !installNeeded && selfUpdating(directory, client, installed, state.latest, now);
+	if (own === null) return null;
+	const context =
+		own?.agent ??
+		`Pharaoh ${state.latest} is available; this machine has ${installed}. ${howToUpdate(client, Boolean(launched), installNeeded)}`;
+	const personLine =
+		own?.person ??
+		(installNeeded
+			? `Pharaoh ${state.latest} is available — you're on ${installed}. Run: ${UPDATE_COMMAND}, then restart ${LABELS[client]}.`
+			: launched
+				? `Pharaoh ${state.latest} is available — you're on ${installed}. Ask your agent to update Pharaoh, then restart ${LABELS[client]}.`
+				: `Pharaoh ${state.latest} is available — you're on ${installed}. Run: ${UPDATE_COMMAND}, then restart ${LABELS[client]}.`);
 	return {
 		...(claimDay(directory, now) && { systemMessage: personLine }),
 		hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context },

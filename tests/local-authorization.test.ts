@@ -98,6 +98,71 @@ it("sends only versioned receipt metadata and repeats an ambiguous commit with t
 	}
 });
 
+const lost = () => Promise.reject(new Error("PRIVATE_RESPONSE_SENTINEL"));
+const cutOff = async () =>
+	new Response(new ReadableStream({ pull: (stream) => stream.error(new Error("reset")) }));
+const timedOut: typeof fetch = (_url, options) =>
+	new Promise((_resolve, reject) => {
+		options?.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+		vi.advanceTimersByTime(2_000);
+	});
+const refuse = (status: number) => async () => new Response(null, { status });
+
+it.each<[string, (typeof fetch)[], string | undefined, number]>([
+	["a lost reply", [lost], undefined, 2],
+	["a reply cut off partway", [cutOff], undefined, 2],
+	["a timeout", [timedOut], undefined, 2],
+	["two lost replies", [lost, lost], "unavailable", 2],
+	["a plan denial", [refuse(402)], "plan_wall:map_only", 1],
+	["an expired permit", [refuse(410)], "permit_expired", 1],
+	["a server error", [refuse(500)], "unavailable", 1],
+	["a malformed reply", [async () => new Response("{")], "unavailable", 1],
+	["a denial after a lost reply", [lost, refuse(402)], "plan_wall:map_only", 2],
+])("sends the first reservation again only after no answer came: %s", async (_case, replies, code, calls) => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const fetchReceipt = vi.fn<typeof fetch>(async () => reservation());
+		for (const reply of replies) fetchReceipt.mockImplementationOnce(reply);
+		const outcome = authorize(fetchReceipt).reserve("team/project");
+		if (code) await expect(outcome).rejects.toMatchObject({ code });
+		else await expect(outcome).resolves.toMatchObject({ permitId: PERMIT });
+		expect(fetchReceipt).toHaveBeenCalledTimes(calls);
+		// The same request ID is one permit, however often it is sent.
+		expect(new Set(fetchReceipt.mock.calls.map(([, options]) => options?.body)).size).toBe(1);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("never repeats a cancelled, renewed or confirming reservation", async () => {
+	const cancelled = new AbortController();
+	const cancelling = vi.fn<typeof fetch>(async () => {
+		cancelled.abort();
+		return lost();
+	});
+	await expect(
+		authorize(cancelling).reserve("team/project", cancelled.signal),
+	).rejects.toMatchObject({ code: "cancelled" });
+	expect(cancelling).toHaveBeenCalledTimes(1);
+
+	const confirming = vi.fn<typeof fetch>(lost).mockResolvedValueOnce(reservation());
+	const client = authorize(confirming);
+	const permit = await client.reserve("team/project");
+	await expect(client.confirm(permit)).rejects.toMatchObject({ code: "unavailable" });
+	expect(confirming).toHaveBeenCalledTimes(2);
+
+	const renewing = vi.fn<typeof fetch>(lost).mockImplementationOnce(refuse(401));
+	const signIn = savedSignIn(credentialsPath);
+	const renewed = createLocalAuthorization({
+		server: SERVER,
+		signIn: { ...signIn, renew: async (creds) => ({ ok: true, creds }) },
+		fetch: renewing,
+		now: () => NOW,
+	});
+	await expect(renewed.reserve("team/project")).rejects.toMatchObject({ code: "unavailable" });
+	expect(renewing).toHaveBeenCalledTimes(2);
+});
+
 it("refuses cross-origin credentials and a changed sign-in without replaying a receipt", async () => {
 	const fetchReceipt = vi.fn<typeof fetch>().mockResolvedValueOnce(reservation());
 	await expect(
@@ -153,21 +218,6 @@ it("sends neither an invalid slug nor a permit minted for a different invocation
 	expect(fetchReceipt).toHaveBeenCalledTimes(1);
 });
 
-it("reconfirms the exact reservation without committing usage", async () => {
-	const fetchReceipt = vi
-		.fn<typeof fetch>()
-		.mockResolvedValueOnce(reservation())
-		.mockResolvedValueOnce(reservation());
-	const client = authorize(fetchReceipt);
-	const permit = await client.reserve("team/project");
-	await client.confirm(permit);
-	expect(fetchReceipt).toHaveBeenCalledTimes(2);
-	const [[reserveUrl, reserve], [confirmUrl, confirm]] = fetchReceipt.mock.calls;
-	expect(String(reserveUrl)).toBe(`${SERVER}/api/local/v1/reserve`);
-	expect(String(confirmUrl)).toBe(String(reserveUrl));
-	expect(confirm?.body).toBe(reserve?.body);
-});
-
 it.each([
 	[
 		"a replaced permit",
@@ -203,7 +253,7 @@ it("refuses a confirmation after permit expiry before sending", async () => {
 	expect(fetchReceipt).toHaveBeenCalledTimes(1);
 });
 
-it("refuses delivery when sign-in changed after a successful confirmation", async () => {
+it("reconfirms the exact reservation without committing usage, then refuses delivery after a sign-in change", async () => {
 	const fetchReceipt = vi
 		.fn<typeof fetch>()
 		.mockResolvedValueOnce(reservation())
@@ -211,6 +261,10 @@ it("refuses delivery when sign-in changed after a successful confirmation", asyn
 	const client = authorize(fetchReceipt);
 	const permit = await client.reserve("team/project");
 	await client.confirm(permit);
+	const [[reserveUrl, reserve], [confirmUrl, confirm]] = fetchReceipt.mock.calls;
+	expect(String(reserveUrl)).toBe(`${SERVER}/api/local/v1/reserve`);
+	expect(String(confirmUrl)).toBe(String(reserveUrl));
+	expect(confirm?.body).toBe(reserve?.body);
 	expect(() => client.assertCurrentSignIn()).not.toThrow();
 
 	writeCredentials(

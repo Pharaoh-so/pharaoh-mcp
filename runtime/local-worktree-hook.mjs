@@ -1,6 +1,6 @@
 /** Permission-neutral native handoff. Scope records and dispatch proof stay on-device. */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync, watch } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -12,21 +12,27 @@ import {
 	readMemoryActivations,
 } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
-import { nativeEditPaths } from "../project-memory/graph-cues.mjs";
+import {
+	listedOff,
+	memoryLockGeneration,
+	memoryOff,
+	memorySwitch,
+	nativeEditPaths,
+} from "../project-memory/graph-cues.mjs";
 import { skipMemoryPrompt } from "../project-memory/hook-events.mjs";
 import { installCheckout, memoryInstallScope } from "../project-memory/install-scope.mjs";
 import {
 	conversationMemoryBinding,
+	handoffDraftFile,
 	markSessionLocal,
 	sessionLocalSensitivity,
 } from "../project-memory/local.mjs";
-import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
+import { PROJECT_MEMORY_ORIGIN, refusedMemoryOff } from "../project-memory/memory-api.mjs";
 import { memoryHookStateForClient, readHookPreferences } from "../project-memory/preferences.mjs";
 import {
+	checkoutMemoryHint,
 	hasMappedCommit,
 	legacyMemoryHooksMayRun,
-	matchingMemoryHint,
-	projectMemoryHint,
 	projectMemorySession,
 } from "../project-memory/user-target.mjs";
 import { nativeFeedEnabled } from "./feed-hooks.mjs";
@@ -43,8 +49,10 @@ import {
 import {
 	ensurePrivateDirectory,
 	privatePath,
+	privateStorageRefusalText,
 	readRuntimeJSON,
 	runtimeLock,
+	WINDOWS_UNAVAILABLE,
 	writeRuntimeJSON,
 } from "./runtime-storage.mjs";
 
@@ -88,8 +96,17 @@ const MAX_CALL_TOKENS = 2_048;
 const MAX_MEMORY_ARGUMENT_BYTES = 32_768;
 const STATE_BYTES = 262_144;
 const MAX_HOOK_BYTES = 1_048_576;
-const GRANT_MS = 5 * 60_000;
 const APPROVAL_MS = 30 * 60_000;
+const IDLE_MS = 5 * 60_000;
+/** How long both folder lookups of a move may take together: half the hook's 3-second limit. */
+const MOVE_MS = 1_500;
+// Clocks step back a little when they are corrected, most often in virtual machines. A record
+// written just before then isn't damaged. Its stored expiry stays put, so nothing lasts longer.
+const CLOCK_STEP_MS = 5_000;
+const withinApproval = (expiresAt, now) =>
+	Number.isSafeInteger(expiresAt) &&
+	expiresAt > now &&
+	expiresAt <= now + APPROVAL_MS + CLOCK_STEP_MS;
 const consumedClaims = new WeakMap();
 const consumedMemoryCalls = new WeakMap();
 const observedRuntimes = new WeakMap();
@@ -150,6 +167,21 @@ function resetEpoch(directory, session, turn) {
 	const epoch = randomToken();
 	writeRuntimeJSON(directory, epochFile(session), { session, turn, epoch }, 512);
 	return epoch;
+}
+
+/** An ended turn's draft would hold one of the few places until its 30 minutes are up. */
+function dropDraft(home, client, nativeSession, epoch) {
+	try {
+		const sessionRef = conversationMemoryBinding(client, nativeSession)?.sessionRef;
+		const directory = memoryClientRoot(home);
+		const file = handoffDraftFile(sessionRef, epoch);
+		const path = join(directory, file);
+		if (!sessionRef || !existsSync(path)) return;
+		const drop = () => rmSync(path, { force: true });
+		runtimeLock(directory, drop, Date.now(), 10_000, `${file}.lock`);
+	} catch {
+		// It can't be opened again, and it expires by itself.
+	}
 }
 
 function active(directory, grant, now) {
@@ -218,9 +250,7 @@ function readGrants(directory, now) {
 			(grant.probe === undefined || SHA.test(grant.probe)) &&
 			(grant.attachment === undefined || validAttachment(grant.attachment)) &&
 			validCheckout(grant.checkout) &&
-			Number.isSafeInteger(grant.expiresAt) &&
-			grant.expiresAt > now &&
-			grant.expiresAt <= now + APPROVAL_MS &&
+			withinApproval(grant.expiresAt, now) &&
 			Array.isArray(grant.markers) &&
 			grant.markers.length <= MAX_MARKERS &&
 			grant.markers.every(validMarker),
@@ -264,13 +294,7 @@ function readRechecks(directory, now) {
 	if (data?.version !== 2 || !Array.isArray(data.records) || data.records.length > MAX_GRANTS)
 		return [];
 	return data.records.filter((record) => {
-		if (
-			!record ||
-			!SHA.test(record.key ?? "") ||
-			!Number.isSafeInteger(record.expiresAt) ||
-			record.expiresAt <= now ||
-			record.expiresAt > now + APPROVAL_MS
-		)
+		if (!record || !SHA.test(record.key ?? "") || !withinApproval(record.expiresAt, now))
 			return false;
 		if (record.cued === true) return true;
 		return (
@@ -663,9 +687,7 @@ function mutateMemoryCalls(directory, now, update) {
 							SHA.test(call.call ?? "") &&
 							SHA.test(call.digest ?? "") &&
 							typeof call.consumed === "boolean" &&
-							Number.isSafeInteger(call.expiresAt) &&
-							call.expiresAt > now &&
-							call.expiresAt <= now + APPROVAL_MS,
+							withinApproval(call.expiresAt, now),
 					)
 				: [];
 		const result = update(calls);
@@ -780,11 +802,18 @@ function newGrant(directory, input, options, session, turn, epoch) {
 	const memoryBinding = conversationMemoryBinding(client, input.session_id);
 	if (!memoryBinding) return;
 	const challenge = randomToken();
-	const granted = mutateGrants(directory, now, (grants) => {
-		if (currentEpoch(directory, session)?.epoch !== epoch) return;
+	const issue = (grants) => {
+		const latest = currentEpoch(directory, session);
+		if (latest?.epoch !== epoch || latest.turn !== turn) return;
 		const prior = grants.findIndex((grant) => grant.session === session);
 		if (prior !== -1) grants.splice(prior, 1);
-		grants.splice(MAX_GRANTS - 1);
+		// A full table drops a turn that has ended, then the oldest that no analysis used in its
+		// first minutes. An older client's turn has no issue time, so it is never taken for idle.
+		while (grants.length >= MAX_GRANTS) {
+			const ended = grants.findLastIndex((grant) => !active(directory, grant, now));
+			const idle = grants.findLastIndex((grant) => !grant.probe && grant.issuedAt <= now - IDLE_MS);
+			grants.splice(ended === -1 ? idle : ended, 1);
+		}
 		grants.unshift({
 			client,
 			session,
@@ -795,17 +824,54 @@ function newGrant(directory, input, options, session, turn, epoch) {
 			challenge,
 			token: randomToken(),
 			checkout: evidence.checkout,
-			expiresAt: now + GRANT_MS,
+			issuedAt: now,
+			expiresAt: now + APPROVAL_MS,
 			markers: [],
 		});
 		return true;
-	});
+	};
+	const granted = mutateGrants(directory, now, issue);
+	// Keep the original turn, challenge and expiry. Never replay the prompt reset.
+	if (granted === null) {
+		let pending = true;
+		options.onGrantBusy?.(evidence.checkout, () => {
+			const at = Date.now();
+			if (!pending || at < now || at >= now + APPROVAL_MS) return;
+			pending = false;
+			const result = mutateGrants(directory, at, issue);
+			pending = result === null;
+			return result;
+		});
+	}
 	if (granted) {
 		return context(
 			"UserPromptSubmit",
 			`Before querying Pharaoh for callers or call impact in this project, call pharaoh_local_worktree_status with challenge: "${challenge}". The check uses no code or selector. Hosted queries remain available.`,
 		);
 	}
+}
+
+/**
+ * Whether an event that resets a turn left it running: the client compacted in the middle of
+ * the turn, or the agent changed folder inside its checkout. Only a live grant proves that the
+ * turn is open. Every later use still checks the turn, the sign-in and the checkout.
+ */
+function turnContinues(directory, input, { now, resolveCheckout }, session) {
+	const moved = input.hook_event_name === "CwdChanged";
+	if (!moved && (input.hook_event_name !== "SessionStart" || input.source !== "compact"))
+		return false;
+	const turn = currentEpoch(directory, session)?.turn;
+	const grant = readGrants(directory, now).find(
+		(value) => value.session === session && value.turn === turn && active(directory, value, now),
+	);
+	if (!grant || !moved) return Boolean(grant);
+	// A move out of the checkout can go unseen, so the folder it came from counts too. The client
+	// can stop a slow hook before the reset, so both lookups share one limit that ends the turn.
+	const until = performance.now() + MOVE_MS;
+	return [input.old_cwd, input.new_cwd].every((cwd) => {
+		const evidence = typeof cwd === "string" ? resolveCheckout(cwd, undefined, until) : undefined;
+		return evidence?.kind === "checkout" && sameCheckout(evidence.checkout, grant.checkout);
+	});
 }
 
 function claimedTool(input) {
@@ -960,48 +1026,67 @@ export function handleLocalWorktreeHook(input, options) {
 	const session = nativeSession ? hash(JSON.stringify([client, nativeSession])) : undefined;
 	const turn = nativeTurn ? hash(nativeTurn) : undefined;
 	let directory;
+	let refusal;
 	try {
 		directory = privateDirectory(
 			home,
 			Boolean((binding || options.memoryRuntime) && session && event === "UserPromptSubmit"),
 		);
-	} catch {
+	} catch (error) {
 		// Hosted-only installs need no private directory.
+		refusal = privateStorageRefusalText(error);
 	}
 
 	if (claimed) {
+		if (refusal && claimed !== "memory") return deny(refusal);
 		try {
 			return preTool(directory, input, { ...options, binding, home, now }, session, turn);
 		} catch {
-			return deny(claimedTool(input) === "memory" ? MEMORY_REFUSAL : RETRY_CUE);
+			return deny(claimed === "memory" ? MEMORY_REFUSAL : RETRY_CUE);
 		}
 	}
 	try {
 		if (save)
 			return observeNativeSave(directory, input, { ...options, binding, home, now }, session, turn);
 		if (session && directory && RESET.includes(event)) {
+			const continues = () => {
+				try {
+					return turnContinues(directory, input, { ...options, now }, session);
+				} catch {
+					return false;
+				}
+			};
 			const current = currentEpoch(directory, session);
 			if (
 				current &&
-				(!turn || current.turn === turn || event === "SessionStart" || event === "CwdChanged")
+				(!turn || current.turn === turn || event === "SessionStart" || event === "CwdChanged") &&
+				!continues()
 			) {
 				resetEpoch(directory, session, turn);
 				options.onReset?.(nativeSession, current.epoch);
+				dropDraft(home, client, input.session_id, current.epoch);
 			}
 		}
 		// SessionStart and ordinary UserPromptSubmit stay silent when local scope is unavailable
 		// (#2120). Empty additionalContext (not the old hosted-default sentence) so clients still
 		// get valid JSON while users who never use local blast radius pay no tokens. A readiness
 		// grant still returns its challenge cue below.
-		if (event === "SessionStart") return context(event, "");
+		// A refused directory silences every later event, so the person hears why as the session opens.
+		if (event === "SessionStart")
+			return refusal && input.source !== "compact"
+				? { ...context(event, ""), systemMessage: refusal }
+				: context(event, "");
 		if (event === "UserPromptSubmit") {
 			if (!session || !directory) return context(event, "");
 			const prior = currentEpoch(directory, session);
 			const epoch = resetEpoch(directory, session, turn);
-			if (prior) options.onReset?.(nativeSession, prior.epoch);
+			if (prior) {
+				options.onReset?.(nativeSession, prior.epoch);
+				dropDraft(home, client, input.session_id, prior.epoch);
+			}
 			// Recovery may issue the ordinary challenge, never reserve a second turn.
 			const grant = (binding, resolveCheckout = options.resolveCheckout) => {
-				const proof = { client, binding, resolveCheckout, now };
+				const proof = { client, binding, resolveCheckout, now, onGrantBusy: options.onGrantBusy };
 				return newGrant(directory, input, proof, session, turn, epoch);
 			};
 			options.onPrompt?.(() => currentEpoch(directory, session)?.epoch === epoch, turn && grant);
@@ -1459,7 +1544,8 @@ async function recoverPrompt(input, options, current, grant, deadline) {
 				typeof credentials.access_token === "string" &&
 				credentials.access_token &&
 				Date.parse(credentials.expires_at) > Date.now() &&
-				matchingMemoryHint({ repo: checkout.repoSlug }, projectMemoryHint(credentials))
+				(listedOff(credentials) ||
+					checkoutMemoryHint({ repo: checkout.repoSlug }, credentials, home))
 			)
 				return { credentials, binding };
 		};
@@ -1473,7 +1559,15 @@ async function recoverPrompt(input, options, current, grant, deadline) {
 		if (stale.length) {
 			const version = globalThis[Symbol.for("pharaoh.launcher")]?.version;
 			const { access_token, project_memory } = before.credentials;
-			const key = [checkout.root, checkout.repoSlug, version, access_token, project_memory];
+			const key = [
+				checkout.root,
+				checkout.repoSlug.toLowerCase(),
+				version,
+				access_token,
+				project_memory,
+			];
+			if (before.credentials.project_memory_index)
+				key.push(before.credentials.project_memory_index.generation);
 			const prefix = `repair-${hash(JSON.stringify(key))}`;
 			if (version) await waitForActivation(home, local, prefix, deadline, current);
 			// A writer can finish between the stale read and checking its signal, even before watch().
@@ -1670,7 +1764,7 @@ const POLICY_QUESTION =
  * One repository-only request. Its body is independent of the prompt, files and conversation.
  * A random ID per hook run lets the server's content-free summary be joined to a client cutoff.
  */
-async function firstPromptPacket(repo, token, signal, send) {
+async function firstPromptPacket(repo, token, signal, send, heard) {
 	const response = await send(`${PROJECT_MEMORY_ORIGIN}/api/project-memory/first-prompt`, {
 		method: "POST",
 		redirect: "error",
@@ -1683,7 +1777,7 @@ async function firstPromptPacket(repo, token, signal, send) {
 		body: JSON.stringify({ repo }),
 	});
 	if (!response.ok || !response.body) {
-		await response.body?.cancel();
+		heard(await refusedMemoryOff(response));
 		return;
 	}
 	const chunks = [];
@@ -1699,8 +1793,10 @@ async function firstPromptPacket(repo, token, signal, send) {
 		packet.repo.toLowerCase() === repo.toLowerCase() &&
 		Array.isArray(packet.records) &&
 		Array.isArray(packet.approvals)
-	)
+	) {
+		heard(false);
 		return packet;
+	}
 }
 
 /**
@@ -1722,8 +1818,9 @@ export async function firstPromptMemory(
 		send = pharaohFetch,
 	},
 ) {
+	if (scope?.kind === "local" && scope.root !== checkout.root) return;
 	const target = { root: checkout.root, repo: checkout.repoSlug };
-	const hint = matchingMemoryHint(target, projectMemoryHint(credentials));
+	const hint = checkoutMemoryHint(target, credentials, home);
 	if (
 		!hint ||
 		!projectMemorySession(credentials) ||
@@ -1767,15 +1864,24 @@ export async function firstPromptMemory(
 			readWindow?.addEventListener("abort", cancel, { once: true });
 			timer = setTimeout(cancel, remaining);
 		});
+		const generation = () =>
+			memoryLockGeneration(memoryClientRoot(home), hint.repo, projectMemorySession(credentials));
+		const before = generation();
+		const heard = memorySwitch(credentials, home);
 		const packet = await Promise.race([
-			firstPromptPacket(hint.repo, credentials.access_token, abort.signal, send),
+			firstPromptPacket(hint.repo, credentials.access_token, abort.signal, send, heard),
 			timeout,
 		]);
 		// The Git proof is synchronous. Never let it consume the local validation budget.
 		const proofDeadline = Math.min(deadline, performance.now() + 100);
 		if (!packet || abort.signal.aborted || !hasMappedCommit(target, packet.revision, proofDeadline))
 			return;
-		return (design) => (current() ? promptReasons(design, packet) : "");
+		return (design) => {
+			if (!current() || !checkoutMemoryHint(target, credentials, home)) return "";
+			const authorized =
+				before !== undefined && before === generation() && !memoryOff(credentials, home);
+			return promptReasons(design, authorized ? packet : { ...packet, records: [] });
+		};
 	} catch {
 		// Refusal, an unavailable host or an incomplete response leaves local evidence available.
 	} finally {
@@ -1820,17 +1926,20 @@ export function firstPromptRequest(prompt, memory) {
 
 /**
  * What the first prompt's recorded history may carry. The commit-message consent is offered only
- * while automatic capture runs for this client: its memory hooks installed and capture not off.
+ * while automatic capture runs for this client: its memory hooks installed, and neither capture nor
+ * Memory off.
  * @param {string} client
  * @param {string} home
  * @param {{ kind: "global" } | { kind: "local", root: string } | undefined} scope
+ * @param {object | undefined} credentials
  */
-export function firstPromptHistory(client, home, scope) {
+export function firstPromptHistory(client, home, scope, credentials) {
 	let offerRecord = false;
 	try {
 		offerRecord =
 			readHookPreferences(home)[client]?.capture !== false &&
-			memoryHookStateForClient({ name: client }, { home, scope }) === "installed";
+			memoryHookStateForClient({ name: client }, { home, scope }) === "installed" &&
+			!memoryOff(credentials, home);
 	} catch {
 		// An unreadable preference never offers to write Git history.
 	}
@@ -2003,16 +2112,12 @@ async function handoffTurn(input, options) {
 		const session = hash(JSON.stringify([client, nativeSession]));
 		const epoch = currentEpoch(directory, session);
 		const turn = nativeTurn ? hash(nativeTurn) : epoch?.turn;
-		const grant = readGrants(directory, Date.now()).find(
-			(item) =>
-				item.session === session &&
-				item.turn === turn &&
-				item.epoch === epoch?.epoch &&
-				item.binding === binding &&
-				sameCheckout(item.checkout, checkout),
-		);
-		if (!grant) return;
-
+		const matchesTurn = (item) =>
+			item.session === session &&
+			item.turn === turn &&
+			item.epoch === epoch?.epoch &&
+			item.binding === binding &&
+			sameCheckout(item.checkout, checkout);
 		const hookPath = launcher ?? fileURLToPath(import.meta.url);
 		const registered = () =>
 			handoffHooksRegistered(client, hookPath, {
@@ -2024,25 +2129,66 @@ async function handoffTurn(input, options) {
 				taskCard: eligibleTaskCard,
 				viaLauncher: Boolean(launcher),
 			});
-		const current = () => {
+		const runtimeCurrent = (recovering) => {
 			if (
 				performance.now() >= deadline ||
-				grant.expiresAt <= Date.now() ||
 				(quotaCurrent && !quotaCurrent(checkout.root)) ||
 				!managed() ||
 				!registered() ||
 				!checkoutMemoryReady(home, scope, checkout.root) ||
-				legacyMemoryHooksMayRun(client, checkout.root, conversationStorage) ||
-				currentEpoch(directory, session)?.epoch !== grant.epoch
+				legacyMemoryHooksMayRun(client, checkout.root, conversationStorage)
 			)
 				return false;
-			const retained = readGrants(directory, Date.now()).find((item) => item.token === grant.token);
-			if (!retained || (retained.attachment && !attachmentAlive(retained.attachment))) return false;
 			const saved = readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65_536);
+			if (
+				recovering &&
+				(!(Date.parse(credentials.expires_at) > Date.now()) ||
+					!(Date.parse(saved?.expires_at) > Date.now()) ||
+					localWorktreeBinding(client, entry, saved, scope) !== binding)
+			)
+				return false;
+			if (recovering && input.cwd !== checkout.root) {
+				const at = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+				if (at.kind !== "checkout" || !sameCheckout(at.checkout, checkout)) return false;
+			}
 			return (
 				saved?.access_token === credentials.access_token &&
 				saved?.refresh_token === credentials.refresh_token &&
 				saved?.sse_url === credentials.sse_url
+			);
+		};
+		let grantOrigin;
+		if (options.pendingGrant) {
+			const { original, first, retry } = options.pendingGrant;
+			if (!nativeTurn || epoch?.turn !== turn || !sameCheckout(original, checkout)) return;
+			const { retryResumeGrant } = await import("./handoff.mjs");
+			grantOrigin = await retryResumeGrant(
+				input,
+				{ ...options, checkout, first, deadline },
+				() => runtimeCurrent(true) && performance.now() < deadline && retry(),
+			);
+			if (!grantOrigin) return;
+		}
+		const grant = readGrants(directory, Date.now()).find(matchesTurn);
+		if (!grant) return;
+		const current = (recovering = Boolean(grantOrigin), exact = false) => {
+			if (grant.expiresAt <= Date.now() || !runtimeCurrent(recovering)) return false;
+			const latest = currentEpoch(directory, session);
+			if (latest?.epoch !== grant.epoch || (recovering && latest.turn !== turn)) return false;
+			const retained = readGrants(directory, Date.now()).find((item) => item.token === grant.token);
+			if (!retained || (retained.attachment && !attachmentAlive(retained.attachment))) return false;
+			if (
+				exact &&
+				(retained.expiresAt !== grant.expiresAt ||
+					retained.attachment?.generation !== grant.attachment?.generation ||
+					retained.attachment?.pid !== grant.attachment?.pid)
+			)
+				return false;
+			return (
+				!recovering ||
+				(retained.client === client &&
+					matchesTurn(retained) &&
+					retained.memoryBinding.sessionRef === grant.memoryBinding.sessionRef)
 			);
 		};
 		const { runHandoff } = await import("./handoff.mjs");
@@ -2087,8 +2233,62 @@ async function handoffTurn(input, options) {
 			].sort();
 			return pendingFingerprints(paths);
 		};
+		// Tie the sealed turn to the retained native grant, including sign-in rotations
+		// that leave the checkout and the native turn ID unchanged.
+		const globalGrant = () => {
+			if (!current(true, true)) return;
+			const at = analysis.resolveLocalCheckout(input.cwd, analyzer.reader, deadline);
+			if (
+				at.kind !== "checkout" ||
+				!sameCheckout(at.checkout, checkout) ||
+				at.checkout.device !== checkout.device ||
+				at.checkout.inode !== checkout.inode
+			)
+				return;
+			const saved = readRuntimeJSON(join(home, ".pharaoh", "credentials.json"), 65536);
+			if (
+				!saved ||
+				saved.runtime_session !== credentials.runtime_session ||
+				saved.project_memory_session !== credentials.project_memory_session
+			)
+				return;
+			return hash(
+				JSON.stringify([
+					client,
+					grant.token,
+					binding,
+					checkout.device,
+					checkout.inode,
+					checkout.root,
+					checkout.repoSlug,
+					saved.runtime_session,
+					saved.project_memory_session,
+				]),
+			);
+		};
+		const completeEdit = () => {
+			const all = nativeEditPaths(input, client, false);
+			if (!all.length || all.length > MAX_EDIT_FILES) return;
+			const accepted = savePaths(
+				input,
+				{ client, isSourcePath: analysis.isLocalSourcePath },
+				checkout,
+				grant,
+				new Map(),
+				false,
+			);
+			if (accepted.size !== all.length) return;
+			return hash(
+				JSON.stringify([input.cwd, input.tool_name, input.tool_input, [...accepted.keys()]]),
+			);
+		};
 		const message = await runHandoff(input, {
+			globalGrant,
+			rawGlobal: options.rawGlobal,
+			completeEdit,
+			validEditResponse: () => confirmedEdit(input, client, nativeEditPaths(input, client)),
 			deferResume: true,
+			grantOrigin,
 			client,
 			home,
 			scope,
@@ -2104,7 +2304,9 @@ async function handoffTurn(input, options) {
 			turnRef: grant.turn,
 			epoch: grant.epoch,
 			expiresAt: grant.expiresAt,
+			analysisUsed: Boolean(grant.probe),
 			current,
+			resumeCurrent: () => current(true),
 			protect: () =>
 				current() && markSessionLocal(grant.memoryBinding, { home, storage: conversationStorage }),
 			deadline,
@@ -2119,10 +2321,12 @@ async function handoffTurn(input, options) {
 			editFingerprints,
 			pendingFingerprints,
 			quota: Boolean(quotaCurrent),
+			// Shared by every pass that this hook makes through runHandoff.
+			accessRetry: { left: 1 },
 			env,
 		});
 		// Bind the writer only after the final native grant check, in the same synchronous turn.
-		if (message && current()) return typeof message === "function" ? message() : message;
+		if (message && current()) return typeof message === "function" ? await message() : message;
 	} catch {
 		// An unavailable Handoff command leaves the rest of the native hook usable.
 	}
@@ -2385,7 +2589,16 @@ export async function runHook(
 			: undefined;
 	const automaticEdit = save || editFailure;
 	const handoffBoundary = ["Stop", "PreCompact", "PostCompact"].includes(input.hook_event_name);
+	const rawGlobal = () => {
+		if (scope?.kind !== "global" || route) return false;
+		const args = [
+			...(quotaCurrent ? [] : [client, MARKER]),
+			...(server ? ["--server", server] : []),
+		];
+		return !argv.length || (argv.length === args.length && args.every((arg, i) => argv[i] === arg));
+	};
 	const handoffOptions = {
+		rawGlobal,
 		client,
 		home,
 		env,
@@ -2425,6 +2638,23 @@ export async function runHook(
 	let currentTurn;
 	let promptGrant;
 	let result = handleLocalWorktreeHook(input, {
+		onGrantBusy: (original, retry) => {
+			if (
+				!verified ||
+				!binding ||
+				!handoffPrompt ||
+				!analysis.handoffAuthority ||
+				input.agent_id != null ||
+				input.agent_type != null ||
+				["plan", "read-only"].includes(input.permission_mode) ||
+				!/^pharaoh handoff resume$/i.test(input.prompt.trim())
+			)
+				return;
+			// Pin the branch and commit synchronously at the collision. Re-resolving
+			// the physical worktree after an await cannot detect a branch switch.
+			const first = analysis.readHandoffCheckout(original, analyzer, new AbortController().signal);
+			if (first) handoffOptions.pendingGrant = { original, first, retry };
+		},
 		onPrompt: (check, grant) => {
 			currentTurn = check;
 			promptGrant = grant;
@@ -2433,7 +2663,7 @@ export async function runHook(
 		scope,
 		binding,
 		memoryRuntime: registered ? nativeMemoryRuntimeBinding(client, entry, scope) : undefined,
-		resolveCheckout: (cwd) => resolveLocalCheckout(cwd, analyzer?.reader),
+		resolveCheckout: (cwd, _reader, until) => resolveLocalCheckout(cwd, analyzer?.reader, until),
 		home,
 		...saveOptions,
 	});
@@ -2482,6 +2712,12 @@ export async function runHook(
 					storage: conversationStorage,
 				});
 		}
+		// Asking again cannot help on native Windows. The checkpoint above is still marked local.
+		if (handoffPrompt && process.platform === "win32")
+			return context(
+				input.hook_event_name,
+				JSON.stringify({ status: "unavailable", message: WINDOWS_UNAVAILABLE }),
+			);
 		const message = await handoffTurn(input, handoffOptions);
 		if (managedEdit === false) return denyManagedEdit();
 		// A lost grant or stale turn must never deliver the earlier reply, even its status.
@@ -2526,6 +2762,15 @@ export async function runHook(
 						entry,
 						origin,
 						checkout: evidence.checkout,
+						credentials,
+						newChat: !["resume", "compact"].includes(input.source),
+						readBranch: () =>
+							analysis.readHandoffCheckout?.(
+								evidence.checkout,
+								analyzer,
+								new AbortController().signal,
+								deadline,
+							)?.branch,
 					});
 					if (systemMessage) return { ...result, systemMessage };
 				}
@@ -2595,7 +2840,7 @@ export async function runHook(
 						abort.signal,
 						designDeadline,
 						request.prepare,
-						firstPromptHistory(client, home, scope),
+						firstPromptHistory(client, home, scope, credentials),
 						(value) => {
 							outcome = value;
 						},

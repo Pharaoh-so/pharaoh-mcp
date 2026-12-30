@@ -2,11 +2,14 @@
  * Pure helper functions for the mcp-proxy CLI — no side effects on import.
  * Separated from index.ts so tests can import without triggering main().
  */
-import { randomUUID } from "node:crypto";
+
+import { createHash, randomUUID } from "node:crypto";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
+import { stripVTControlCharacters } from "node:util";
+import { WINDOWS_UNAVAILABLE } from "../runtime/runtime-storage.mjs";
 import type { TokenResponse } from "./auth.js";
-import type { Credentials } from "./credentials.js";
+import type { Credentials, MemoryCatalog, MemoryRow } from "./credentials.js";
 import { isExpired } from "./credentials.js";
 
 export const DEFAULT_SERVER = "https://mcp.pharaoh.so";
@@ -20,7 +23,7 @@ export function remoteMcpUrl(server = DEFAULT_SERVER): string {
 	return base.endsWith("/mcp") ? base : `${base}/mcp`;
 }
 
-/** Hosted Streamable HTTP MCP URL Cursor and other remote clients use (VISION.md § Two screens). */
+/** Hosted Streamable HTTP MCP URL Cursor and other remote clients use (VISION.md § Setup ends). */
 export const DEFAULT_MCP_URL = remoteMcpUrl();
 
 /** The npx command users run to set up Pharaoh. Single source of truth for all output. */
@@ -30,17 +33,27 @@ export const NPX_COMMAND = "npx @pharaoh-so/mcp";
 export const INSTALL_COMMAND = "npx @pharaoh-so/mcp@latest install";
 
 /** Explain Handoff without inspecting a checkout or claiming its hooks are running. */
-export function handoffGuidance(): string[] {
+export function handoffGuidance(surface: "installer" | "doctor" = "installer"): string[] {
+	// Install prints the Windows line itself, with the hooks it covers.
+	if (process.platform === "win32") return surface === "doctor" ? [WINDOWS_UNAVAILABLE] : [];
 	const command = `${NPX_COMMAND}@latest handoff`;
+	const doctor = surface === "doctor";
 	return [
 		"Handoff can save eligible tasks locally after a verified edit.",
 		"It's on by default starting in 0.3.115. Use a mapped repo on a supported",
 		"version of macOS or Linux.",
-		"Finish setup and sign in. Your client needs trusted project memory hooks",
+		doctor
+			? "Handoff needs a signed-in client with trusted project memory hooks"
+			: "Your client needs trusted project memory hooks",
 		'and automatic capture. Handoff stays off after "Pharaoh handoff off",',
 		"--disable-memory-hooks or --disable-memory-capture.",
-		"In 0.3.112 to 0.3.114, send this once per checkout in Claude Code or Codex.",
-		"Pharaoh handoff setup",
+		...(doctor
+			? [
+					"If your client still uses 0.3.112 to 0.3.114, send this once per checkout",
+					"in Claude Code or Codex.",
+					"Pharaoh handoff setup",
+				]
+			: []),
 		"Free saves tasks and shows the count. You need the free trial or Pro to",
 		"resume or move a task.",
 		"In the same checkout and branch, open a fresh Claude Code or Codex chat and send",
@@ -100,7 +113,7 @@ function pauseProgress(): () => void {
  * @param now - Clock in milliseconds, for fixtures.
  */
 export function showProgress(
-	stream: Pick<NodeJS.WriteStream, "isTTY" | "write"> = process.stderr,
+	stream: Pick<NodeJS.WriteStream, "isTTY" | "write"> & { columns?: number } = process.stderr,
 	now: () => number = Date.now,
 ): Progress {
 	if (!stream.isTTY || process.env.TERM === "dumb") return { visible: false, step() {}, stop() {} };
@@ -111,7 +124,7 @@ export function showProgress(
 	const draw = () => {
 		const seconds = Math.floor((now() - started) / 1000);
 		stream.write(
-			`${ERASE_LINE}${PROGRESS_FRAMES[frame++ % PROGRESS_FRAMES.length]} ${label} · ${seconds}s`,
+			`${ERASE_LINE}${PROGRESS_FRAMES[frame++ % PROGRESS_FRAMES.length]} ${label?.slice(0, Math.max(0, (stream.columns || 80) - 12))} · ${seconds}s`,
 		);
 	};
 	const pause = () => {
@@ -193,14 +206,79 @@ export async function pickOption(
 	options: readonly string[],
 	input: NodeJS.ReadableStream & { isTTY?: boolean } = process.stdin,
 	output: NodeJS.WritableStream = process.stderr,
+	details?: readonly string[],
+	plain = false,
 ): Promise<number | null> {
 	const resumeProgress = pauseProgress();
 	try {
+		if (plain) {
+			const menu = [title, ...options.map((label, index) => `${index + 1}. ${label}`), ""].join(
+				"\n",
+			);
+			output.write(menu);
+			return await askOnce(
+				"Choice: ",
+				input,
+				output,
+				(answer) => {
+					if (answer === "d" && details) {
+						output.write(details.join("\n") + "\n" + menu);
+						return undefined;
+					}
+					if (["q", "n", "\x1b"].includes(answer)) return -1;
+					if (!answer) return 0;
+					if (/^[1-9]$/.test(answer) && Number(answer) <= options.length) return Number(answer) - 1;
+					return undefined;
+				},
+				true,
+			);
+		}
 		if (input.isTTY) await dropTypedAhead(input);
-		return await readPick(title, options, input, output);
+		return await readPick(title, options, input, output, details);
 	} finally {
 		resumeProgress();
 	}
+}
+
+/**
+ * Keep a line together whenever it fits on an empty page. Longer entries can break
+ * at a page boundary, preferably between words so a URL starts on the next page
+ * instead of being cut in two. Only an unbroken token bigger than a page needs
+ * a hard break. Keep the original whitespace and never split a surrogate pair.
+ */
+function* pageFragments(line: string, capacity: number): Generator<string> {
+	const chars = Array.from(line);
+	let start = 0;
+	while (chars.length - start > capacity) {
+		const limit = start + capacity;
+		let end = limit;
+		while (end > start && !/\s/.test(chars[end - 1])) end--;
+		if (end === start) end = limit;
+		yield chars.slice(start, end).join("");
+		start = end;
+	}
+	yield chars.slice(start).join("");
+}
+
+/** Count soft-wrapped terminal rows without inserting newlines inside links. */
+function detailPages(details: readonly string[], columns: number, height: number): string[][] {
+	const pages: string[][] = [[]];
+	let page = pages[0];
+	let used = 0;
+	for (const line of details.flatMap((entry) => entry.split("\n"))) {
+		for (const part of pageFragments(line, columns * height)) {
+			const cells = Array.from(stripVTControlCharacters(part)).length;
+			const rows = Math.max(1, Math.ceil(cells / columns));
+			if (used + rows > height) {
+				page = [];
+				pages.push(page);
+				used = 0;
+			}
+			page.push(part);
+			used += rows;
+		}
+	}
+	return pages;
 }
 
 /** Draw the menu, redraw it in place on each move, and erase it when a key settles it. */
@@ -209,32 +287,78 @@ function readPick(
 	options: readonly string[],
 	input: NodeJS.ReadableStream,
 	output: NodeJS.WritableStream,
+	details?: readonly string[],
 ): Promise<number | null> {
 	const raw = input as Partial<NodeJS.ReadStream>;
 	let selected = 0;
 	const menu = () =>
 		[title, ...options.map((label, i) => `${i === selected ? "❯" : " "} ${label}`)].join("\n");
 	// From the last option back to the title's first column, then clear everything below.
-	const erase = `\x1b[${options.length}A\r\x1b[0J`;
+	const terminal = output as Partial<NodeJS.WriteStream>;
+	const width = () => terminal.columns || 80;
+	const erase = () => {
+		const rows = stripVTControlCharacters(menu())
+			.split("\n")
+			.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / width())), 0);
+		return `\x1b[${rows - 1}A\r\x1b[0J`;
+	};
+	// The alternate screen keeps long details from scrolling away the install or the shell.
+	let page = -1;
+	const back = () => {
+		if (page >= 0) {
+			output.write("\x1b[?1049l");
+			page = -1;
+		}
+	};
+	const draw = () => {
+		if (page < 0) {
+			output.write(erase() + menu());
+			return;
+		}
+		const height = Math.max(1, (terminal.rows || 24) - 2);
+		const pages = detailPages(details ?? [], width(), height);
+		const last = pages.length - 1;
+		page = Math.min(last, page);
+		const hint = last ? `↑↓ ${page + 1}/${last + 1} · d back` : "d back";
+		output.write("\x1b[H\x1b[0J" + [...pages[page], "", hint].join("\n"));
+	};
+	output.on("resize", draw);
 	output.write(`${HIDE_CURSOR}${menu()}`);
 	return new Promise((resolve) => {
 		const finish = (choice: number | null) => {
+			output.off("resize", draw);
+			back();
 			input.off("keypress", onKey);
 			input.off("end", onEnd);
 			raw.setRawMode?.(false);
 			input.pause();
-			output.write(`${erase}${SHOW_CURSOR}`);
+			output.write(`${erase()}${SHOW_CURSOR}`);
 			resolve(choice);
 		};
 		const onKey = (text: string | undefined, key: { name?: string; ctrl?: boolean } = {}) => {
 			if (key.ctrl && key.name === "c") {
-				output.write(`${erase}${SHOW_CURSOR}`);
+				finish(null);
 				process.exit(130);
+			}
+			if (page >= 0) {
+				if (text === "d" || key.name === "escape" || key.name === "return" || text === "q") back();
+				else {
+					if (key.name === "down" || text === "j") page++;
+					if (key.name === "up" || text === "k") page = Math.max(0, page - 1);
+					draw();
+				}
+				return;
+			}
+			if (text === "d" && details?.length) {
+				page = 0;
+				output.write("\x1b[?1049h");
+				draw();
+				return;
 			}
 			if (key.name === "up" || text === "k" || key.name === "down" || text === "j") {
 				const step = key.name === "up" || text === "k" ? -1 : 1;
 				selected = (selected + step + options.length) % options.length;
-				output.write(`${erase}${menu()}`);
+				draw();
 			} else if (key.name === "return" || key.name === "enter") finish(selected);
 			else if (key.name === "escape" || text === "n" || text === "q") finish(-1);
 			else if (text && /^[1-9]$/.test(text) && Number(text) <= options.length)
@@ -258,7 +382,13 @@ async function askLine<T>(
 ): Promise<T | null> {
 	const resumeProgress = pauseProgress();
 	try {
-		return await askOnce(question, input, output, parse);
+		return await askOnce(
+			question,
+			input,
+			output,
+			parse,
+			Boolean(process.env.CI || process.env.NO_COLOR || process.env.TERM === "dumb"),
+		);
 	} finally {
 		resumeProgress();
 	}
@@ -269,9 +399,13 @@ async function askOnce<T>(
 	input: NodeJS.ReadableStream & { isTTY?: boolean },
 	output: NodeJS.WritableStream,
 	parse: (answer: string) => T | undefined,
+	plain = false,
 ): Promise<T | null> {
-	if (input.isTTY) await dropTypedAhead(input);
-	const rl = createInterface({ input, output });
+	if (input.isTTY) {
+		await dropTypedAhead(input);
+		if (plain) (input as Partial<NodeJS.ReadStream>).setRawMode?.(false);
+	}
+	const rl = createInterface({ input, output, ...(plain && { terminal: false }) });
 	rl.on("SIGINT", () => {
 		output.write("\n");
 		process.exit(130);
@@ -486,6 +620,7 @@ export function printUsage(): void {
 		"       pharaoh-mcp install [--scope global|local] [--path <repository>] [options]",
 		"       pharaoh-mcp cleanup --client <name> --scope global|local [--path <repository>]",
 		"       pharaoh-mcp update   Verify the newest release and stage it for your next session",
+		"       pharaoh-mcp update --off | --on   Turn automatic updates off or on",
 		"       pharaoh-mcp <tool> --repo <name> [flags] [--json] (use <tool> --help)",
 		"",
 		"Options:",
@@ -569,6 +704,8 @@ export function tokenToCredentials(
 	const now = Date.now();
 	const production = server === DEFAULT_SERVER && new URL(sseUrl).origin === DEFAULT_SERVER;
 	const memory = production ? validMemoryHint(token.project_memory) : [];
+	const catalog =
+		production && !token.project_memory_status && memoryCatalog(token.project_memory_index);
 	return {
 		version: 2,
 		access_token: token.access_token,
@@ -580,11 +717,47 @@ export function tokenToCredentials(
 		github_login: token.github_login ?? null,
 		tenant_name: token.tenant_name ?? null,
 		repos: token.repos ?? [],
+		...(typeof token.repo_count === "number" &&
+		Number.isSafeInteger(token.repo_count) &&
+		token.repo_count > (token.repos?.length ?? 0)
+			? { repo_count: token.repo_count }
+			: {}),
 		...(memory.length ? { project_memory: memory, project_memory_session: randomUUID() } : {}),
+		...(catalog &&
+		memory.length === (token.project_memory?.length ?? 0) &&
+		memory.length <= 200 &&
+		new Set(memory.map((row) => row.repo.toLowerCase())).size === memory.length &&
+		catalog.total >= memory.length &&
+		(catalog.total > memory.length || memoryDigest(memory) === catalog.digest)
+			? { project_memory_catalog: catalog }
+			: {}),
 		...(production && token.project_memory_status === "unavailable"
 			? { project_memory_status: "unavailable" }
 			: {}),
+		...(production && token.project_memory_off === true ? { project_memory_off: true } : {}),
 	};
+}
+
+/** Match the server's ordered repo and revision pairs, independent of JSON field order. */
+export function memoryDigest(rows: MemoryRow[]): string {
+	return createHash("sha256")
+		.update(JSON.stringify(rows.map(({ repo, revision }) => [repo, revision])))
+		.digest("hex");
+}
+
+/** Copy only the negotiated fields. Never accept a local file reference over the wire. */
+export function memoryCatalog(raw: unknown): MemoryCatalog | undefined {
+	const item = raw as Partial<MemoryCatalog> | undefined;
+	if (
+		item?.version !== 1 ||
+		typeof item.total !== "number" ||
+		!Number.isSafeInteger(item.total) ||
+		item.total < 0 ||
+		typeof item.digest !== "string" ||
+		!/^[0-9a-f]{64}$/.test(item.digest)
+	)
+		return;
+	return { version: 1, total: item.total, digest: item.digest };
 }
 
 /** The well-formed entries of a server memory hint: `owner/repo` and a 40-hex revision or null. */

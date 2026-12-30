@@ -264,7 +264,10 @@ export const worktreeHookAnalysis: LocalWorktreeAnalysis = {
 	isLocalSourcePath,
 	installedLocalAnalyzer,
 	verifiedCodingClients,
-	handoffAuthority: requestHandoffAuthority,
+	async handoffAuthority(...request) {
+		const { rememberHandoffPlan } = await import("../runtime/handoff-tasks.mjs");
+		return rememberHandoffPlan(requestHandoffAuthority, ...request);
+	},
 	handoffCount: requestHandoffCount,
 	handoffMirror: requestHandoffMirror,
 	readHandoffCheckout,
