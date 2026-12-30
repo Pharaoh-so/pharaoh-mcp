@@ -1,7 +1,7 @@
 {
 	"name": "@pharaoh-so/mcp",
 	"mcpName": "so.pharaoh/pharaoh",
-	"version": "0.3.144",
+	"version": "0.3.145",
 	"description": "Pharaoh developer install for Claude Code, Codex, Claude Desktop and Cursor: architecture tools and shell queries.",
 	"type": "module",
 	"main": "dist/index.js",
@@ -71,10 +71,10 @@
 		"smol-toml": "1.9.0"
 	},
 	"optionalDependencies": {
-		"@pharaoh-so/local-analyzer": "0.1.21"
+		"@pharaoh-so/local-analyzer": "0.1.22"
 	},
 	"pharaohLocalAnalyzer": {
-		"version": "0.1.21",
+		"version": "0.1.22",
 		"files": [
 			{
 				"path": "LICENSE",
@@ -86,7 +86,7 @@
 			},
 			{
 				"path": "dist/analyzer.mjs",
-				"sha256": "1480efa98e61dee4a56ffcd0b051dde62ebceb18fb32f57613793261afe8d350"
+				"sha256": "e8a75ef441706c156a82479e85b7120530bf1d261932fabe83fd4a5d146e7c39"
 			},
 			{
 				"path": "dist/bin/darwin-arm64/capture",
@@ -98,7 +98,7 @@
 			},
 			{
 				"path": "dist/bin/linux-arm64/capture",
-				"sha256": "33f172f0eeedf6bfea9ba9b1b64cb022cb88eda657753a15ac12b2869bd2d0c7"
+				"sha256": "e74dc269ee4d3c7d2e337455a5584bdecb532d692070b4256c8670113e8acaf0"
 			},
 			{
 				"path": "dist/bin/linux-x64/capture",
@@ -106,11 +106,11 @@
 			},
 			{
 				"path": "dist/bin/win32-arm64/capture.exe",
-				"sha256": "e432371b59d520fb593a3fb9a0472347dd475f953c63a977ade67a12d7ad171f"
+				"sha256": "7a4b6c754da8e467beec9025fdd2ba3c207607bc59f3fbaff681dde6cb7e5107"
 			},
 			{
 				"path": "dist/bin/win32-x64/capture.exe",
-				"sha256": "92f0e7044a8357a5a929ec178557541c86c326f4e658073a032be4d10fb6d465"
+				"sha256": "5acab123884ce4dbd453ae94ab8ddfa1df21a7da6daf4f4669495eba7235088c"
 			},
 			{
 				"path": "dist/wasm/tree-sitter-python.wasm",
@@ -130,7 +130,7 @@
 			},
 			{
 				"path": "package.json",
-				"sha256": "9a5b16ac8497f05a2248278c56be068bb85d96e9ee8cbb4c7379824c4a4c0fd6"
+				"sha256": "0a97921df7e6790baa52d407c4230d6d448e3415e2993efd560f9616e873a207"
 			}
 		]
 	},
