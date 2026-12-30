@@ -241,13 +241,15 @@ export function isLaterPatch(version, qualified, denied = DENIED_FEED_VERSIONS) 
 	);
 }
 
-const QUALIFIED_CLAUDE = TESTED_FEED_PROFILES.filter((p) => p.client === "claude-code").map(
-	(p) => p.version,
-);
+/**
+ * Later patches of this qualified Claude Code build are admitted untested. It stays put when newer
+ * patches qualify, so qualifying one never refuses another. It moves only with a new release line.
+ */
+export const LATER_PATCHES_FROM = "2.1.351";
 
 /**
  * Select a recorded exact native version that supports this event/output contract or, for
- * Claude Code only, a later patch of its newest qualified line, labelled untested-version. Its
+ * Claude Code only, a later patch of LATER_PATCHES_FROM, labelled untested-version. Its
  * payloads go through the same field checks, so one whose shape changed stays quiet.
  */
 export function classifyFeedProfile(name, version, event, contract = "additional-context-v1") {
@@ -266,7 +268,7 @@ export function classifyFeedProfile(name, version, event, contract = "additional
 		name !== "claude-code" ||
 		contract !== "additional-context-v1" ||
 		!EVENTS.includes(event) ||
-		!isLaterPatch(version, QUALIFIED_CLAUDE)
+		!isLaterPatch(version, [LATER_PATCHES_FROM])
 	)
 		return null;
 	return Object.freeze({

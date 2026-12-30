@@ -4,6 +4,7 @@ import { readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
+import { REQUEST_CAUTION, REQUEST_LIMIT } from "../project-memory/handoff-portable.mjs";
 import {
 	handoffDraftCipher,
 	handoffDraftLocator,
@@ -102,6 +103,11 @@ const GIT_LIMIT =
 // "Fix the git push documentation" names a topic. "Run git push" gives an order.
 const GIT_REQUEST =
 	/(?:^|[:,]\s*|\b(?:then|now|actually|and|please|may|can|must|should|run|execute|to)\s+)(?:git\s+|force[- ]|(?:create|make) (?:a )?)?(commit|push)\b/gi;
+// "Continue" changes a task that may already carry a limit, so any other mention of the action
+// contradicts it, however it is phrased. "Don't push yet" and "the push button" don't.
+const NOT_GIT_ACTION =
+	/\b(?:not|never|without|no|avoid|don['’]t)\s+(?:(?:git|ever|force)[- ]+)?(?:push|commit)\w*(?:\s+(?:or|and)\s+(?:push|commit)\w*)?|\b(?:the|an?|this|that|each|every|last|latest|first|previous|git)\s+(?:push|commit)\b|\b(?:push|commit)\s+(?:notification|button|message|hash|event|hook|handler)s?\b/gi;
+const GIT_ACTION = /\b(push|commit)(?:t?ing)?\b/gi;
 const draftFile = (sessionRef) => `handoff-turn-${sessionRef}.json`;
 const DRAFT_FILE = /^handoff-turn-(?:[a-f0-9]{2}|[a-f0-9]{64}|v2-[a-f0-9]{64})\.json$/;
 const SESSION = /^[a-f0-9]{64}$/;
@@ -111,6 +117,11 @@ const draftGroup = (installation, checkout) =>
 		.update(JSON.stringify([installation, checkout]))
 		.digest("hex");
 
+const CODE = /[<>{}\x60;]|=>|^\s*[#[]|\b(?:exec_command|apply_patch)\b/i;
+const TASK_LABEL = /^(?:task|goal|objective|request):\s+/i;
+const BARE_CONTINUE =
+	/^(?:please\s+)?(?:continue|resume)(?:\s+(?:with\s+)?(?:it|this|that|(?:(?:the|this|that|my)\s+)?(?:saved\s+)?(?:task|work|handoff)))?[.!]*$/i;
+
 function taskLine(line) {
 	const text = line?.replace(/\s+/g, " ").trim();
 	if (
@@ -118,7 +129,7 @@ function taskLine(line) {
 		text.length <= 360 &&
 		safeRecap(text) &&
 		!SECRET.test(text) &&
-		!/[<>{}\x60;]|=>|^\s*[#[]|\b(?:exec_command|apply_patch)\b/i.test(text)
+		!CODE.test(text)
 	)
 		return text;
 }
@@ -159,12 +170,16 @@ function taskSentences(line) {
 	return parts;
 }
 
-function* instructions(lines) {
+// `skip` hears about every nonblank line or sentence left out of the instructions.
+function* instructions(lines, skip = () => {}) {
 	let exampleDepth = 0;
 	let exampleParagraph = false;
 	let condition = false;
 	for (const [index, raw] of lines.entries()) {
-		if (/^(?:\s*>| {4}|\t)/.test(raw)) continue;
+		if (/^(?:\s*>| {4}|\t)/.test(raw)) {
+			if (raw.trim()) skip();
+			continue;
+		}
 		const line = raw.trim().replace(/^[-*]\s+/, "");
 		const depth = /^#+/.exec(line)?.[0].length;
 		if (depth || !line) {
@@ -173,11 +188,16 @@ function* instructions(lines) {
 				exampleDepth = /^#+\s*(?:examples?|samples?|quoted text)\b/i.test(line) ? depth : 0;
 			exampleParagraph = false;
 			condition = false;
+			// A one-word heading, like "Task", only labels what follows.
+			if (line && !/^#+\s+\w+:?$/.test(line)) skip();
 			continue;
 		}
 		if (/^(?:for example|examples?|sample|quoted text)(?:[.:,]|$)/i.test(line))
 			exampleParagraph = true;
-		if (exampleDepth || exampleParagraph) continue;
+		if (exampleDepth || exampleParagraph) {
+			skip();
+			continue;
+		}
 		if (!condition && NEXT_ACTION.test(line)) {
 			yield { index, line, clauses: [{ text: line, start: 0 }] };
 			continue;
@@ -190,6 +210,7 @@ function* instructions(lines) {
 			// A soft line break after "If the tests fail," doesn't end the condition.
 			if (condition || /^(?:if|when|unless)\b/i.test(sentence)) {
 				condition = !/[.!?]$/.test(sentence);
+				skip();
 				continue;
 			}
 			clauses.push({ text: sentence, start });
@@ -198,11 +219,8 @@ function* instructions(lines) {
 	}
 }
 
-// A later paragraph can restrict the task, but only a complete, standalone
-// prohibition may travel with it. Decline conflicting requests and overflow.
-function withGitLimits(objective, statements, nextAction) {
-	const task = taskLine(objective);
-	if (!task) return;
+// Collect the standalone Git limits, or decline a request that contradicts one.
+function gitLimits(statements, nextAction) {
 	const limits = new Set();
 	const requested = new Set();
 	function collectRequests(text) {
@@ -212,13 +230,249 @@ function withGitLimits(objective, statements, nextAction) {
 		if (GIT_LIMIT.test(sentence)) limits.add(sentence);
 		else collectRequests(sentence);
 	}
-	if (!limits.size) return task;
-	if (nextAction) {
+	if (limits.size && nextAction) {
 		for (const step of nextAction.split(/(?<=[.!?])\s+/)) collectRequests(step);
 	}
 	const suffix = [...limits].join(" ");
 	for (const action of requested) if (suffix.toLowerCase().includes(action)) return;
-	return taskLine(`${task} ${suffix}`);
+	return suffix;
+}
+
+// A later paragraph can restrict the task, but only a complete, standalone
+// prohibition may travel with it. Decline conflicting requests and overflow.
+function withGitLimits(objective, statements, nextAction) {
+	const task = taskLine(objective);
+	const limits = task && gitLimits(statements, nextAction);
+	return limits ? taskLine(`${task} ${limits}`) : limits === "" ? task : undefined;
+}
+
+// Quoted words, code and pasted blocks can be somebody else's. Hide them before splitting,
+// so a sentence inside one never reads as an instruction. The mark becomes an ellipsis.
+const QUOTED = "\uE000";
+const QUOTED_STOP = "\uE001";
+// A mark followed by a letter opens another quotation, except a plural like `test`s.
+const SPANS =
+	/"(?:[^"\n]|\n(?!\s*\n))+"(?!\w)|(?<!\w)"(?=\S)[^"]+"(?!\w)|“[^”]+”|`(?:[^`\n]|\n(?!\s*\n))+`(?!\w(?<!s\b))|(?<!\w)`(?=\S)[^`]+`(?!\w(?<!s\b))|(?<!\w)'(?:[^'\n]|(?<=\w)'(?=\w)|\n(?!\s*\n))+'(?!\w)|(?<!\w)‘(?:[^’]|(?<=\w)’(?=\w))+’(?!\w)/g;
+
+// Pasted text can hold tags that nest, overlap or never close, so don't pair them. Hide
+// everything from the first opening tag through the last closing one. Then hide everything after
+// a tag that starts or ends its line, or has attributes. Any other tag is a mention, like
+// "The <Header> looks off", and spoils only that sentence. A quotation that never closes hides
+// the rest of its paragraph. A Git limit in hidden text stays, because it may be the person's
+// own. A message with a fenced code block never gets here.
+function hidePasted(text) {
+	const quotes = [...text.matchAll(SPANS)].map(({ 0: quote, index }) => [
+		index,
+		index + quote.length,
+	]);
+	const unquoted = text.replace(SPANS, (quote) => " ".repeat(quote.length));
+	const ranges = [...unquoted.matchAll(/(?<!\w)["“‘`](?=\S)/g)].map(({ index }) => {
+		const end = text.slice(index).search(/\n\s*\n/);
+		return [index, end < 0 ? text.length : index + end];
+	});
+	let rest = text;
+	const first = text.search(/<[a-z]/i);
+	const last = [...text.matchAll(/<\/[a-z][^>]*>?/gi)].at(-1);
+	if (last) {
+		// With nothing opening it, the paste lost its top, so its start is unknown.
+		const start = first >= 0 && first < last.index ? first : 0;
+		const end = last.index + last[0].length;
+		ranges.push([start, end]);
+		rest = text.slice(0, start) + "x".repeat(end - start) + text.slice(end);
+	}
+	const paste = rest.search(/^[ \t]*<[a-z][^>]*>|<[a-z][^>]*>[ \t]*$|<[a-z][\w-]*\s[^>]*>/im);
+	if (paste >= 0) ranges.push([paste, text.length]);
+
+	// Hiding part of a quotation would leave the rest looking like the person's words.
+	const merged = [];
+	for (const [from, to] of [
+		...ranges,
+		...quotes.filter(([from, to]) => ranges.some(([start, end]) => from < end && to > start)),
+	].sort((left, right) => left[0] - right[0])) {
+		const before = merged.at(-1);
+		if (before && from <= before[1]) before[1] = Math.max(before[1], to);
+		else merged.push([from, to]);
+	}
+	const limits = new Set();
+	let shown = "";
+	let at = 0;
+	for (const [start, end] of merged) {
+		const block = text.slice(start, end);
+		for (const part of block.split(/(?<=[.!?>])\s+|\n|(?=<)/))
+			if (GIT_LIMIT.test(part.trim())) limits.add(part.trim());
+		shown += text.slice(at, start) + (block.includes("\n") ? `<${QUOTED}\n> \n` : `<${QUOTED}`);
+		at = end;
+	}
+	return [shown + text.slice(at), ...limits].join("\n");
+}
+
+const hideQuotes = (text) =>
+	hidePasted(text).replace(
+		SPANS,
+		(quote) =>
+			quote[0] +
+			quote
+				.slice(1, -1)
+				.replace(/[.!?]$/, QUOTED_STOP)
+				.replace(/[^\n\uE001]/g, QUOTED) +
+			quote.at(-1),
+	);
+const showGaps = (text) => text.replace(/[\uE000\uE001](?:[\s\uE000]*[\uE000\uE001])?/g, "…");
+
+const ENDED = /[.!?:,]["”)]?$/;
+const SENTENCE_END = /(?<!\b(?:e\.g|i\.e|etc|vs))[.!?]["'”’)]?$/i;
+const endSentence = (text) => (ENDED.test(text) ? text : `${text}.`);
+
+// The person's sentences in order, without the labelled next step. A soft wrap stays in
+// its sentence. A bullet, a blank line, a capital or a full stop starts a new one, so two
+// points never run together and a Git limit always stands alone.
+function requestSentences(raw, lines, label) {
+	const sentences = [];
+	let previous;
+	for (const { index, line, clauses } of lines) {
+		const apart = index !== previous + 1 || /^\s*[-*]\s/.test(raw[index]);
+		for (const [position, clause] of clauses.entries()) {
+			const text = (clause === label?.clause ? label.prefix : clause.text)
+				.replace(/\s+/g, " ")
+				.trim();
+			if (!text) continue;
+			const last = sentences.at(-1);
+			const starts =
+				(apart && !position) ||
+				/^\p{Lu}/u.test(text) ||
+				GIT_LIMIT.test(text) ||
+				GIT_LIMIT.test(last?.text) ||
+				SENTENCE_END.test(last?.text) ||
+				(!position && last?.text.at(-2) === QUOTED_STOP);
+			if (last && !starts) last.text += ` ${text}`;
+			else {
+				if (last) last.text = endSentence(last.text);
+				sentences.push({ text, first: line.startsWith(clause.text) && !position });
+			}
+		}
+		previous = index;
+	}
+	return sentences;
+}
+
+// Try the whole request first. If something must go, the sentence that asks for the
+// change, every Git limit and the caution stay. Later sentences fill the space before
+// earlier background does.
+function fitRequest(sentences, omitted, opening = 0) {
+	const whole = sentences.join(" ");
+	if (!omitted && whole.length <= REQUEST_LIMIT) return whole;
+	const order = [...sentences.keys()];
+	const kept = new Set(
+		order.filter((index) => index === opening || GIT_LIMIT.test(sentences[index])),
+	);
+	// Leave room for the caution, the space before it and a closing full stop.
+	let left = REQUEST_LIMIT - REQUEST_CAUTION.length - 1;
+	for (const index of kept) left -= sentences[index].length + 1;
+	if (left < 0) return;
+	for (const index of [...order.slice(opening), ...order.slice(0, opening)]) {
+		if (kept.has(index) || sentences[index].length + 1 > left) continue;
+		kept.add(index);
+		left -= sentences[index].length + 1;
+	}
+	const text = sentences.filter((_, index) => kept.has(index)).join(" ");
+	return `${endSentence(text)} ${REQUEST_CAUTION}`;
+}
+
+const storable = (text) => safeRecap(text) && !SECRET.test(text) && !CODE.test(text);
+
+// Read a message's own sentences once, and note whether anything was left out.
+function readSentences(prompt) {
+	let omitted = false;
+	const raw = hideQuotes(prompt).split(/\r?\n/);
+	const lines = [
+		...instructions(raw, () => {
+			omitted = true;
+		}),
+	];
+	const label = nextStep(lines);
+	return { sentences: requestSentences(raw, lines, label ?? undefined), label, omitted };
+}
+
+// Everything the person said about the task, in their words and order. The caller admitted
+// the request. A soft wrap can hide its first line inside a longer sentence. The first line
+// stands in when that sentence can't be kept whole.
+function wholeRequest(prompt, nextAction, firstLine) {
+	const { sentences, label, omitted } = readSentences(prompt);
+	const texts = sentences.map(({ text, first }) => (first ? text.replace(TASK_LABEL, "") : text));
+	// The admitted line can end inside a quotation. Its words before that are the person's.
+	const line = hideQuotes(firstLine);
+	const [own] = line.split(/(?<=[.!?])\s+|\s*["“`‘\uE000]|\s+'/);
+	const found = own ? texts.findIndex((text) => text.includes(own)) : -1;
+	let opening = texts.findIndex(requestsEdit);
+	if (opening < 0) opening = found;
+	if (opening < 0) return;
+	const step = nextAction && hideQuotes(nextAction);
+	if (!label && step && endSentence(step) === endSentence(texts[opening + 1] ?? ""))
+		texts.splice(opening + 1, 1);
+	const kept = texts.filter(storable);
+	const partial =
+		omitted || kept.length < texts.length || /[\uE000\uE001]/.test([...kept, step].join(""));
+	const at = kept.indexOf(texts[opening]);
+	let task = at < 0 ? undefined : fitRequest(kept.map(showGaps), partial, at);
+	// A first line that isn't among the sentences was all quoted, so it isn't this person's.
+	if (!task && found >= 0)
+		task = fitRequest(
+			[
+				endSentence(showGaps(texts[found].includes(line) ? line : own)),
+				...kept.filter((text) => GIT_LIMIT.test(text)),
+			],
+			true,
+		);
+	return task && { task, ...(step && { nextAction: showGaps(step) }) };
+}
+
+const splitSaved = (task) => task.split(/(?<=[.!?]["”)]?)\s+/);
+
+/**
+ * Add a message's words to a saved task without losing a limit it already carries.
+ * The whole message is checked against those limits, including words too long to keep.
+ */
+export function extendRequest(saved, added, nextAction, prompt) {
+	const all = [saved, added].map((text) => ({
+		cut: text.endsWith(REQUEST_CAUTION),
+		sentences: splitSaved(text.replace(REQUEST_CAUTION, "").trim()).filter(Boolean),
+	}));
+	const [before, after] = all;
+	const known = new Set(before.sentences.map(endSentence));
+	const sentences = [
+		...before.sentences.map((text, index, { length }) =>
+			index === length - 1 && after.sentences.length ? endSentence(text) : text,
+		),
+		...after.sentences.filter((text) => !known.has(endSentence(text))),
+	];
+	const lines = [...instructions(prompt.split(/\r?\n/))];
+	const later = [...requirements(lines, nextStep(lines))];
+	const limits = gitLimits([...before.sentences, ...later], nextAction)?.toLowerCase();
+	if (limits === undefined) return;
+	if (isHandoffContinuation(prompt))
+		for (const text of later)
+			if (!GIT_LIMIT.test(text))
+				for (const [, action] of text.replace(NOT_GIT_ACTION, "").matchAll(GIT_ACTION))
+					if (limits.includes(action.toLowerCase())) return;
+	return fitRequest(
+		sentences,
+		before.cut || after.cut,
+		Math.max(0, sentences.findIndex(requestsEdit)),
+	);
+}
+
+/** What a "Continue" message adds to its task, or nothing when it only says to go on. */
+export function continuationRequest(prompt) {
+	const { sentences, label, omitted } = readSentences(prompt);
+	const added = sentences.map(({ text }) => text).filter((text) => !BARE_CONTINUE.test(text));
+	const kept = added.filter(storable);
+	const partial =
+		omitted ||
+		label !== undefined ||
+		kept.length < added.length ||
+		/[\uE000\uE001]/.test(kept.join(""));
+	const text = [...kept.map(showGaps).map(endSentence), ...(partial ? [REQUEST_CAUTION] : [])];
+	return text.join(" ") || undefined;
 }
 
 // Match the 0.3.114 digest, including background that distinguishes two requests.
@@ -268,7 +522,7 @@ function findObjective(lines, label) {
 		if (NEXT_ACTION.test(line)) continue;
 		const inline = label?.index === index;
 		const text = inline ? label.before : line;
-		const sentences = taskSentences(text.replace(/^(?:task|goal|objective|request):\s+/i, ""));
+		const sentences = taskSentences(text.replace(TASK_LABEL, ""));
 		const start = sentences.findIndex(requestsEdit);
 		if (start < 0) continue;
 		// Don't take the next step from an unrelated paragraph.
@@ -285,8 +539,11 @@ function requirements(lines, label) {
 	);
 }
 
-/** An objective, a reason alone for blocked edits, or silence for unrelated turns. */
-export function screenHandoffPrompt(prompt, original = prompt) {
+/**
+ * An objective, a reason alone for blocked edits, or silence for unrelated turns.
+ * A child task keeps the one-sentence objective its command was given.
+ */
+export function screenHandoffPrompt(prompt, original = prompt, { child = false } = {}) {
 	if (!candidatePrompt(prompt) || !candidatePrompt(original)) return;
 	const safe = safePrompt(original) && safePrompt(prompt);
 	const raw = prompt.split(/\r?\n/);
@@ -309,7 +566,12 @@ export function screenHandoffPrompt(prompt, original = prompt) {
 
 	const limited = withGitLimits(task, requirements(lines, label), nextAction);
 	if (!limited) return;
-	return { task: limited, ...(nextAction && { nextAction }), goalRef: goalReference(raw, label) };
+	const saved = child
+		? { task: limited, ...(nextAction && { nextAction }) }
+		: wholeRequest(prompt, nextAction, task);
+	// The request sat inside quoted or pasted text. Ask for it again instead of staying silent.
+	if (!saved) return { reason: "unsafe_prompt" };
+	return { ...saved, goalRef: goalReference(raw, label) };
 }
 
 // Only creation and bulk pruning need the home-wide cap lock. A different

@@ -2400,7 +2400,10 @@ nativeTest(
 				status: "opened",
 				task: objective,
 				pin: saved.pin,
-				observedChanges: [{ path: "caller.ts", change: "modified" }],
+				observedChanges: [
+					{ path: "caller.ts", change: "modified" },
+					{ path: "target.ts", change: "modified" },
+				],
 				...(boundary === "TaskCreate"
 					? { cards: [{ label: subject, state: "suggested" }] }
 					: { transcript: { compacted: true } }),

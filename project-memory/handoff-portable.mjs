@@ -25,6 +25,10 @@ const patchOrCall = /(?:\+\+\+|---)\s+\S+|(?:^|\s)[\w$.]+\([^)]*\)|=>/u;
 const embedded =
 	/\b(?:assistant|user|system|developer|tool)\s*:|\bdiff --git\b|@@ .+ @@|\b(?:const|let|var)\s+\w+\s*=|\b(?:function|def)\s+\w+\s*\(|\bimport\s+.+\s+from\b|\b(?:gh[pousr]_|github_pat_|phat_|phrt_|sk-|AKIA|ASIA)\S{8,}|[<>{}\x60\\;]|\b[a-f0-9]{32,}\b/i;
 
+/** The longest task Handoff writes for a person, and what follows one it had to shorten. */
+export const REQUEST_LIMIT = 480;
+export const REQUEST_CAUTION = "Part of this request was not saved. Ask before editing.";
+
 function invalid() {
 	throw new Error("Invalid portable Handoff brief.");
 }
@@ -34,7 +38,7 @@ function reviewedText(value) {
 		value === null ||
 		(typeof value === "string" &&
 			value.length > 0 &&
-			value.length <= 480 &&
+			value.length <= REQUEST_LIMIT &&
 			value === value.trim() &&
 			!privateText.test(value) &&
 			!patchOrCall.test(value) &&
@@ -43,7 +47,21 @@ function reviewedText(value) {
 	);
 }
 
-function safePath(value) {
+/** The part of an automatic task that may travel. It says so when a sentence had to stay behind. */
+export function portableRequest(task) {
+	if (typeof task !== "string" || reviewedText(task)) return task;
+	let kept = "";
+	for (const sentence of task
+		.replace(REQUEST_CAUTION, "")
+		.trim()
+		.split(/(?<=[.!?]["”)]?)\s+/)) {
+		const wider = kept ? `${kept} ${sentence}` : sentence;
+		if (reviewedText(`${wider} ${REQUEST_CAUTION}`)) kept = wider;
+	}
+	return kept ? `${kept} ${REQUEST_CAUTION}` : REQUEST_CAUTION;
+}
+
+export function safePath(value) {
 	return (
 		typeof value === "string" &&
 		value.length > 0 &&

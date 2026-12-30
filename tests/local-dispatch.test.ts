@@ -398,6 +398,44 @@ process.once("message", ({ operation, files }) => {
 				const full = { incomplete: true, omittedSources, configFiles };
 				await expect(analyze(lines, full)).resolves.toMatchObject({ ...incomplete, callers });
 			}
+			// Callback rows, cut counts and unread files meet the same checks as callers.
+			const gaps = { incomplete: true, configReadRefused: true } as const;
+			const callers = readFileSync(entry, "utf8");
+			const reply = async (extra: object, saved: Partial<capture.LocalSnapshot> = gaps) => {
+				writeFileSync(
+					entry,
+					callers.replace("process.send(", `Object.assign(result, ${JSON.stringify(extra)}); $&`),
+				);
+				return analyze(lines, saved).then(
+					() => "shown",
+					() => "refused",
+				);
+			};
+			const [row] = result.callers;
+			for (const [extra, outcome] of [
+				[{ callbacks: [row], cut: { callers: 2 }, unread: 3 }, "shown"],
+				[{ callers: [], callbacks: [row] }, "shown"],
+				[{ cut: { callLines: 1 } }, "shown"],
+				[{ callbacks: [{ ...row, callLines: [4] }] }, "refused"],
+				[{ callbacks: [row, row] }, "refused"],
+				[{ callbacks: {} }, "refused"],
+				[{ cut: { files: 1 } }, "refused"],
+				[{ cut: { callers: 0 } }, "refused"],
+				[{ unread: -1 }, "refused"],
+			] as const)
+				expect([extra, await reply(extra)]).toEqual([extra, outcome]);
+			// A complete answer can hold none of them.
+			for (const extra of [
+				{ callbacks: [row] },
+				{ unread: 1 },
+				{ cut: { callers: 1 } },
+				{ cut: { callLines: 1 } },
+				{ cut: { callbacks: 1 } },
+			])
+				expect([extra, await reply(extra, {})]).toEqual([extra, "refused"]);
+			expect(await reply({ cut: { targets: 1 } }, {})).toBe("shown");
+			writeFileSync(entry, callers);
+
 			// An analyzer that doesn't claim partial rows can't have them shown.
 			const claims = readFileSync(entry, "utf8").replace("result.callers = [];", "{}");
 			writeFileSync(entry, claims);

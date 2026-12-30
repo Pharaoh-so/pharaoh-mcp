@@ -253,7 +253,7 @@ if (process.platform === "win32") {
 				branch,
 				head: sourceHead,
 				localEdits: "none-observed-in-inspected-files",
-				objective: `${a.task} ${limit}`,
+				objective: `${a.task} Made-up release context. ${limit}`,
 				nextAction: a.nextAction,
 				...edits,
 			};

@@ -25,7 +25,13 @@ import { dirname, isAbsolute, join } from "node:path";
 import { privateMemoryPath } from "./bundle.mjs";
 import { memoryClientRoot } from "./client-settings.mjs";
 import { safeRecap } from "./execute-turn.mjs";
-import { encodePortableBrief, encodeProjectMove, signProjectMove } from "./handoff-portable.mjs";
+import {
+	encodePortableBrief,
+	encodeProjectMove,
+	portableRequest,
+	safePath,
+	signProjectMove,
+} from "./handoff-portable.mjs";
 import { atomicWrite, REPO, withLocalStateLock } from "./local.mjs";
 import { handoffDeniedAt } from "./memory-api.mjs";
 
@@ -1454,6 +1460,7 @@ export function activeHandoffTask(
 					cursor: task.observedCursor,
 					writerRef: writerFor(task).ref,
 					cardCursor: task.cardTurn?.turnRef === turnRef ? task.cardTurn?.cursor : undefined,
+					child: Boolean(readTaskMeta(readKey(paths), task).links?.parentId),
 				};
 		}
 	} catch {
@@ -3579,9 +3586,14 @@ function reviewedNode(ctx, task, root) {
 	const result = task.result && JSON.parse(openPayload(ctx.key, resultContext(task), task.result));
 	if ((result?.stage === "live_verified") !== Boolean(task.liveVerifiedAt))
 		throw new Error("Inconsistent completion evidence");
-	const objective = authored?.task ?? source?.objective ?? meta.title ?? null;
+	const request = checkpoint.automatic ? portableRequest(authored?.task) : authored?.task;
+	const objective = request ?? source?.objective ?? meta.title ?? null;
 	const changes = checkpoint.observedChanges?.map(({ path }) => path) ?? [];
-	const refs = Array.from(new Set([...changes, ...(source?.refs ?? [])]));
+	// A task can touch more files than a project file may name. The latest come first.
+	const refs = Array.from(new Set([...changes.filter(safePath), ...(source?.refs ?? [])])).slice(
+		0,
+		8,
+	);
 	return {
 		id: links.logicalId ?? task.id,
 		parentId: task === root ? null : links.parentId,
