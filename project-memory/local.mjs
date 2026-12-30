@@ -56,17 +56,26 @@ export function git(cwd, ...command) {
 	return gitBefore(cwd, Infinity, ...command);
 }
 
+let slowGitCalls = 0;
+/** How many Git calls this process has ended for taking too long. Callers read those as a plain failure. */
+export const gitTimeouts = () => slowGitCalls;
+
 export function gitBefore(cwd, deadline, ...command) {
 	const { args, ...options } = gitProcess(cwd, command);
 	const timeout = Math.min(GIT_TIMEOUT_MS, Math.floor(deadline - performance.now()));
 	if (timeout < 1) throw new Error("Project memory Git deadline expired.");
-	return execFileSync(GIT, args, {
-		...options,
-		encoding: "utf8",
-		maxBuffer: 8192,
-		timeout,
-		killSignal: "SIGKILL",
-	}).trim();
+	try {
+		return execFileSync(GIT, args, {
+			...options,
+			encoding: "utf8",
+			maxBuffer: 8192,
+			timeout,
+			killSignal: "SIGKILL",
+		}).trim();
+	} catch (error) {
+		if (error.code === "ETIMEDOUT") slowGitCalls++;
+		throw error;
+	}
 }
 
 /** Git output as printed: `status --porcelain` entries can start with a space. */

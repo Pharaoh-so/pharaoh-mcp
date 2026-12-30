@@ -84,6 +84,25 @@ function readReadiness(path, binding) {
 	}
 }
 
+/** The mapped commit this sign-in already relies on: its saved list's, or its last completed check's. */
+function savedRevision(hint, credentials, repo, home) {
+	if (hint.revision !== null) return hint.revision;
+	const session = projectMemorySession(credentials);
+	if (!session) return;
+	const path = join(memoryClientRoot(home), `ready-${hash(repo.toLowerCase())}.json`);
+	return readReadiness(path, hash(session))?.revision;
+}
+
+/** True when the checkout has the newest mapped commit, or the one its memory hooks already accept. */
+export function hasAcceptedCommit(target, revision, credentials, home, deadline) {
+	if (hasMappedCommit(target, revision, deadline)) return true;
+	if (typeof revision !== "string" || !REVISION.test(revision)) return false;
+	const hint = checkoutMemoryHint(target, credentials, home);
+	return (
+		!!hint && hasMappedCommit(target, savedRevision(hint, credentials, target.repo, home), deadline)
+	);
+}
+
 /** Recheck the actual checkout and choices immediately before dispatch, after any waits. */
 export function captureGuard({ root, repo, client, memorySession, home, automatic }) {
 	return (current) => {
@@ -101,12 +120,9 @@ export function captureGuard({ root, repo, client, memorySession, home, automati
 			throw new PilotError("This checkout or sign-in is no longer eligible for capture.", true);
 		const hint = checkoutMemoryHint(target, current, home);
 		if (!hint) throw new PilotError("This repository is no longer mapped for capture.", true);
-		let revision = hint.revision;
-		if (revision === null) {
-			const path = join(memoryClientRoot(home), `ready-${hash(repo.toLowerCase())}.json`);
-			revision = readReadiness(path, hash(projectMemorySession(current)))?.revision;
-			if (!revision) throw new PilotError("Project memory is still checking this repository.");
-		}
+		const revision = savedRevision(hint, current, repo, home);
+		if (hint.revision === null && !revision)
+			throw new PilotError("Project memory is still checking this repository.");
 		if (!hasMappedCommit(target, revision))
 			throw new PilotError("The mapped commit is missing from this checkout.", true);
 	};

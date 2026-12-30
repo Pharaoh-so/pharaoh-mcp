@@ -9,6 +9,7 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import {
+	chmodSync,
 	cpSync,
 	existsSync,
 	mkdirSync,
@@ -21,16 +22,32 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	activatePending,
 	selectVersion,
 	verifyMlDsa65,
 	verifyRelease,
+	withActivateLock,
 } from "../runtime/launcher-v1.mjs";
 import { registryLock, releaseAssets } from "../runtime/release-evidence.mjs";
-import { refreshLauncher } from "../src/runtime.js";
-import { PUBLISHER, runUpdate, type UpdateOptions, verifySigstoreBundle } from "../src/update.js";
+import {
+	armAutomaticUpdates,
+	describeAutomaticUpdates,
+	heldVersionNote,
+	mayUpdateItself,
+	observeInstall,
+	pruneVersions,
+	setAutomaticUpdates,
+} from "../src/auto-update.js";
+import { adoptLauncher, refreshLauncher } from "../src/runtime.js";
+import {
+	PUBLISHER,
+	runBackgroundUpdate,
+	runUpdate,
+	type UpdateOptions,
+	verifySigstoreBundle,
+} from "../src/update.js";
 import { getPackageVersion } from "../src/version.js";
 import { activate, memoryRuntime, PACKAGE_MEMORY } from "./fixtures/memory-runtime.js";
 import {
@@ -152,11 +169,16 @@ function manifest(name: string, version: string) {
  * synchronously (execFileSync), so the registry runs in its own process and reads this file
  * on every request.
  */
-function setRoutes(): void {
-	const mcp = manifest("@pharaoh-so/mcp", NEXT);
+function setRoutes(
+	published: unknown = "2026-01-01T00:00:00Z",
+	deprecated?: unknown,
+	latest = NEXT,
+): void {
+	const mcp = { ...manifest("@pharaoh-so/mcp", NEXT), deprecated };
 	const sdk = manifest("@modelcontextprotocol/sdk", "1.26.0");
-	const packument = (m: typeof mcp) => ({
+	const packument = (m: typeof mcp, time?: object) => ({
 		name: m.name,
+		time,
 		"dist-tags": { latest: m.version },
 		versions: { [m.version]: m },
 	});
@@ -170,8 +192,11 @@ function setRoutes(): void {
 	writeFileSync(
 		join(work, "routes.json"),
 		JSON.stringify({
-			"/@pharaoh-so%2fmcp": { json: packument(mcp) },
-			"/@pharaoh-so%2fmcp/latest": { json: mcp },
+			"/@pharaoh-so%2fmcp": { json: packument(mcp, { [latest]: published }) },
+			"/@pharaoh-so%2fmcp/latest": {
+				json: latest === NEXT ? mcp : manifest("@pharaoh-so/mcp", latest),
+			},
+			...(deprecated !== "removed" && { [`/@pharaoh-so%2fmcp/${NEXT}`]: { json: mcp } }),
 			"/@modelcontextprotocol%2fsdk": { json: packument(sdk) },
 			[`/@pharaoh-so/mcp/-/mcp-${NEXT}.tgz`]: file(
 				fault === "tampered" ? "tampered.tgz" : "mcp.tgz",
@@ -529,10 +554,10 @@ it("refuses on Windows and on an install without the launcher", async () => {
 
 describe("the launcher", () => {
 	/** A version directory as the updater publishes it, with its receipt. */
-	function publish(version: string): string {
+	function publish(version: string, code = `console.log("RUNNING ${version}");\n`): string {
 		const pkg = join(root, version, "node_modules", "@pharaoh-so", "mcp");
 		write(join(pkg, "package.json"), JSON.stringify({ name: "@pharaoh-so/mcp", version }));
-		write(join(pkg, "dist", "index.js"), `console.log("RUNNING ${version}");\n`);
+		write(join(pkg, "dist", "index.js"), code);
 		write(
 			join(root, version, ".pharaoh-runtime.json"),
 			JSON.stringify({ package: "@pharaoh-so/mcp", version }),
@@ -553,7 +578,7 @@ describe("the launcher", () => {
 		expect(runs.every((out) => out === `RUNNING ${NEXT}` || out === `RUNNING ${CURRENT}`)).toBe(
 			true,
 		);
-		expect(await launch()).toBe(`RUNNING ${NEXT}`);
+		expect(pointer()).toMatchObject({ version: NEXT, previous: CURRENT });
 		expect(log().filter((entry) => entry.event === "activated")).toHaveLength(1);
 	});
 
@@ -621,6 +646,664 @@ describe("the launcher", () => {
 		expect(log()).toEqual([
 			expect.objectContaining({ event: "fallback", version: CURRENT, from: NEXT }),
 		]);
+	});
+
+	/** Breaks when: a damaged install stays on a version that can never update itself again, and says nothing. */
+	it.each([
+		["the one before it is gone", { trial: true }, CURRENT, NEXT],
+		["the one before it is gone and another waits", { trial: true }, CURRENT, "0.3.91"],
+		["its own folder is gone during its trial", { trial: true }, NEXT, CURRENT],
+		["its own folder is gone after its trial", {}, NEXT, CURRENT],
+	])("settles on a version that can update itself when %s", async (_name, trial, gone, runs) => {
+		publish(CURRENT, serves(CURRENT));
+		publish(NEXT, serves(NEXT));
+		rmSync(join(root, gone), { recursive: true });
+		write(
+			join(root, "current.json"),
+			JSON.stringify({ version: NEXT, previous: CURRENT, ...trial }),
+		);
+		if (runs === "0.3.91")
+			write(
+				join(root, "pending.json"),
+				JSON.stringify({ version: runs, receiptDigest: publish(runs, serves(runs)) }),
+			);
+		expect(mayUpdateItself(root, runs)).toBe(false);
+		expect(await session(500)).toEqual([runs, runs]);
+		expect(mayUpdateItself(root, runs)).toBe(true);
+		expect(pointer().failed).toEqual(gone === NEXT ? [NEXT] : undefined);
+		if (runs === "0.3.91") expect(pointer().previous).toBe(NEXT);
+	});
+
+	/** An MCP server that answers each request with its version, once `before` has run. */
+	const serves = (version: string, before = "") =>
+		`${before}
+process.stdin.on("data", (data) => {
+	for (const line of String(data).trim().split("\\n"))
+		console.log(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(line).id, result: "${version}" }));
+});
+process.stdin.on("end", () => process.exit(0));\n`;
+
+	/** One client session: a request at once, another once settled; the answers it got. */
+	async function session(
+		waitMs = 1_000,
+		signal?: NodeJS.Signals,
+		method = "ping",
+		args: string[] = [],
+	): Promise<string[]> {
+		const launcher = join(root, "launcher-v1.mjs");
+		const child = spawn(process.execPath, [launcher, ...args], { env: { HOME: home } });
+		let out = "";
+		child.stdout.on("data", (chunk) => {
+			out += chunk;
+		});
+		child.stdin.on("error", () => {});
+		const closed = new Promise((resolve) => child.on("close", resolve));
+		for (const id of [1, 2]) {
+			child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method })}\n`);
+			await new Promise((resolve) => setTimeout(resolve, waitMs));
+		}
+		if (signal) child.kill(signal);
+		child.stdin.end();
+		await closed;
+		return out.split("\n").flatMap((line) => (line ? [JSON.parse(line).result] : []));
+	}
+	const pointer = (name = "current.json") => JSON.parse(readFileSync(join(root, name), "utf8"));
+	const stage = (code: string) =>
+		write(
+			join(root, "pending.json"),
+			JSON.stringify({ version: NEXT, receiptDigest: publish(NEXT, code) }),
+		);
+
+	/** Breaks when: a release that can't start keeps a person without Pharaoh, is started again
+	 * afterwards, or a release is blamed for a failure the older version has too. */
+	it.each([
+		["a missing file", 'import "./missing.mjs";', [CURRENT, CURRENT]],
+		["an early exit", "setTimeout(() => process.exit(1), 200);", [CURRENT, CURRENT]],
+		[
+			"a crash on the first request",
+			'process.stdin.once("data", () => { throw new Error("broken"); });',
+			[CURRENT, CURRENT],
+		],
+		// The client already saw output, so only its next start can fall back.
+		["output, then a crash", 'console.log("{}"); process.exit(1);', []],
+		["a healthy release", serves(NEXT), [NEXT, NEXT]],
+	] as const)("starts the last working version after %s", async (name, code, first) => {
+		publish(CURRENT, serves(CURRENT));
+		// What the memory repair waits for: it must not settle in a release that gives way.
+		const answered = join(home, "answered");
+		stage(`import { writeFileSync } from "node:fs";
+globalThis[Symbol.for("pharaoh.launcher")].answered?.then(() => writeFileSync(${JSON.stringify(answered)}, ""));
+${code}`);
+		const answers = await session();
+		expect(answers.filter(Boolean)).toEqual(first);
+		expect(existsSync(answered)).toBe(name === "a healthy release");
+		const runs = name === "a healthy release" ? NEXT : CURRENT;
+		expect(await session()).toEqual([runs, runs]);
+		expect(pointer()).toMatchObject({ version: runs });
+		expect(pointer().trial).toBeUndefined();
+		expect(pointer().failed).toEqual(runs === CURRENT ? [NEXT] : undefined);
+		expect(log().filter((entry) => entry.event === "rolled-back")).toHaveLength(
+			runs === CURRENT ? 1 : 0,
+		);
+	});
+
+	/** Breaks when: update state that can't be written costs a working session a reply. */
+	it.each([
+		["its first answer", ""],
+		[
+			"a retry",
+			`mkdirSync(lock); writeFileSync(lock + "/owner.json", '{"pid":' + process.pid + "}");`,
+		],
+	])("answers when its folder can't be written at %s", async (_when, held) => {
+		publish(CURRENT, serves(CURRENT));
+		const [seen, lock] = [join(home, "seen"), join(root, ".activate-lock")].map((path) =>
+			JSON.stringify(path),
+		);
+		stage(
+			serves(
+				NEXT,
+				`import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+const lock = ${lock};
+const close = () => { rmSync(lock, { recursive: true, force: true }); chmodSync(${JSON.stringify(root)}, 0o500); };
+if (!existsSync(${seen})) { writeFileSync(${seen}, ""); ${held || "close();"} ${held && "setTimeout(close, 300);"} }`,
+			),
+		);
+		const answers = await session();
+		chmodSync(root, 0o700);
+		expect(answers).toEqual([NEXT, NEXT]);
+		expect(pointer()).toMatchObject({ version: NEXT, trial: true });
+		expect(await session()).toEqual([NEXT, NEXT]);
+		expect(pointer().trial).toBeUndefined();
+	});
+
+	/** Breaks when: a version that is no longer the current one updates the memory setup, or a kept one never does. */
+	it.each([
+		["another session went back before its late answer", "back(0);", [CURRENT, false]],
+		["another session goes back while its answer waits", "busy(); back(700);", [CURRENT, false]],
+		["it was put on trial again before its late answer", "again();", [NEXT, false]],
+		["another session kept it first", "keep();", [NEXT, true]],
+		["its answer waited for another start", "busy(); setTimeout(free, 700);", [NEXT, true]],
+	] as const)("lets the memory setup follow only a version that stays: %s", async (_when, does, ends) => {
+		publish(CURRENT, serves(CURRENT));
+		const followed = join(home, "followed");
+		const paths = [root, followed].map((path) => JSON.stringify(path));
+		stage(
+			serves(
+				NEXT,
+				`import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+const root = ${paths[0]}, lock = root + "/.activate-lock";
+const point = (current) => writeFileSync(root + "/current.json", JSON.stringify(current));
+const busy = () => { mkdirSync(lock); writeFileSync(lock + "/owner.json", '{"pid":' + process.pid + "}"); };
+const free = () => rmSync(lock, { recursive: true, force: true });
+const keep = () => point({ version: "${NEXT}", previous: "${CURRENT}" });
+const again = () => point({ version: "${NEXT}", previous: "${CURRENT}", trial: true, appliedAt: "later" });
+const back = (ms) => { const go = () => { point({ version: "${CURRENT}", failed: ["${NEXT}"] }); free(); }; ms ? setTimeout(go, ms) : go(); };
+globalThis[Symbol.for("pharaoh.launcher")].answered.then(() => writeFileSync(${paths[1]}, ""));
+process.stdin.once("data", () => { ${does} });`,
+			),
+		);
+		expect(await session()).toEqual([NEXT, NEXT]);
+		expect([pointer().version, existsSync(followed)]).toEqual(ends);
+		expect(pointer().trial).toBe(does === "again();" ? true : undefined);
+	});
+
+	/** Breaks when: what an earlier trial of the same release left behind decides a new one. */
+	it.each([
+		["failed", serves(NEXT), NEXT],
+		["slow", serves(NEXT), NEXT],
+		["answered", "process.exit(1);", CURRENT],
+	])("gives a release asked for again a fresh trial after a start that %s", async (state, code, runs) => {
+		publish(CURRENT, serves(CURRENT));
+		stage(code);
+		// Still alive, as a session is whose fallback is serving.
+		const old = { pid: process.pid, version: NEXT, state, trial: "earlier" };
+		write(join(root, "runs", "old.json"), JSON.stringify(old));
+		expect(await session(500)).toEqual([runs, runs]);
+		expect(pointer()).toMatchObject({ version: runs });
+		expect(pointer().trial).toBeUndefined();
+	});
+
+	/** Breaks when: the version that takes over ends a later trial, or starts yet another release. */
+	it.each([
+		["a later trial began", { version: NEXT }, true],
+		["a later trial began before it took over", { version: NEXT }, false],
+		["another release went on trial before it took over", { version: "0.3.91" }, false],
+		["another update waits", undefined, false],
+	])("only stands in for the crashed release when %s", async (_when, trial, serving) => {
+		const digest = publish("0.3.91", serves("0.3.91"));
+		const later = trial && { ...trial, previous: CURRENT, trial: true, appliedAt: "later" };
+		const change = later
+			? ["current.json", later]
+			: ["pending.json", { version: "0.3.91", receiptDigest: digest }];
+		const does = `(await import("node:fs")).writeFileSync(${JSON.stringify(join(root, String(change[0])))}, ${JSON.stringify(JSON.stringify(change[1]))});`;
+		publish(CURRENT, serves(CURRENT, serving ? does : undefined));
+		stage(`${serving ? "" : does} process.exit(1);`);
+		expect(await session(500)).toEqual([CURRENT, CURRENT]);
+		expect(pointer(String(change[0]))).toEqual(change[1]);
+	});
+
+	/** Breaks when: a lock another start has just taken over from a dead one is taken from it too. */
+	it("never takes a lock that changed hands meanwhile", async () => {
+		const owner = join(root, ".activate-lock", "owner.json");
+		write(owner, JSON.stringify({ pid: 2 ** 30, token: "dead" }));
+		let reads = 0;
+		const work = vi.fn();
+		const now = () => {
+			// Read once for the deadline; the second time is between judging the lock and moving it.
+			if (++reads === 2) write(owner, JSON.stringify({ pid: process.pid, token: "live" }));
+			return Date.now();
+		};
+		expect(await withActivateLock(root, work, { now })).toEqual({ held: false });
+		expect(work).not.toHaveBeenCalled();
+		expect(JSON.parse(readFileSync(owner, "utf8")).token).toBe("live");
+	});
+
+	/** Breaks when: the version that takes over runs with what the broken one made of its arguments. */
+	it.each([
+		[["claude-worktree", "generation-1"]],
+		[["--server", "https://two.test/a b"]],
+	])("falls back with the arguments the client gave: %j", async (args) => {
+		publish(CURRENT, serves('" + process.argv.slice(2) + "'));
+		stage('process.argv.splice(2, 9, "--scope", "changed"); process.exit(1);');
+		expect(await session(500, undefined, "ping", args)).toEqual([args.join(), args.join()]);
+	});
+
+	/** Breaks when: a client start runs more than two versions, or a tool call the broken one got is run again. */
+	it("falls back once per start, and never repeats a tool call", async () => {
+		const seen = join(home, "seen");
+		const crashes = (version: string) => `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(seen)}, "${version} started\\n");
+process.stdin.once("data", (data) => {
+	appendFileSync(${JSON.stringify(seen)}, "${version} got " + JSON.parse(String(data)).method + "\\n");
+	process.exit(1);
+});\n`;
+		const taken = () => readFileSync(seen, "utf8").trim().split("\n");
+		publish(CURRENT, crashes(CURRENT));
+		stage(crashes(NEXT));
+		expect(await session(300)).toEqual([]);
+		expect(taken()).toEqual([NEXT, CURRENT].flatMap((v) => [`${v} started`, `${v} got ping`]));
+		rmSync(seen);
+		rmSync(join(root, "runs"), { recursive: true });
+		expect(await session(300, undefined, "tools/call")).toEqual([]);
+		expect(taken()).toEqual([`${NEXT} started`, `${NEXT} got tools/call`]);
+	});
+
+	/** Breaks when: one session's crash takes away a version another session is using, before or after it answered. */
+	it.each([
+		["had already answered", 0, 800],
+		["answers after the crash", 1_500, 100],
+	])("keeps a version whose other session %s", async (_when, answerMs, crashMs) => {
+		const followed = join(home, "followed");
+		publish(
+			CURRENT,
+			serves(
+				CURRENT,
+				`import { writeFileSync } from "node:fs";
+globalThis[Symbol.for("pharaoh.launcher")].answered?.then(() => writeFileSync(${JSON.stringify(followed)}, ""));`,
+			),
+		);
+		// Already active, so both starts run it: one answers, the other crashes, any later one is healthy.
+		write(
+			join(root, "current.json"),
+			JSON.stringify({ version: NEXT, previous: CURRENT, trial: true }),
+		);
+		publish(
+			NEXT,
+			serves(
+				NEXT,
+				`import { existsSync, mkdirSync } from "node:fs";
+const first = (name) => { try { mkdirSync(${JSON.stringify(home)} + name); return true; } catch { return false; } };
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+if (first("/answers")) {
+	while (!existsSync(${JSON.stringify(join(home, "crashes"))})) await wait(20);
+	await wait(${answerMs});
+}
+else if (first("/crashes")) { await wait(${crashMs}); process.exit(1); }`,
+			),
+		);
+		expect((await Promise.all([session(2_000), session(2_000)])).sort()).toEqual([
+			[CURRENT, CURRENT],
+			[NEXT, NEXT],
+		]);
+		expect(pointer()).toMatchObject({ version: NEXT, previous: CURRENT });
+		expect([pointer().trial, pointer().failed]).toEqual([undefined, undefined]);
+		// The version standing in answered too, but it isn't the one that was kept.
+		expect(existsSync(followed)).toBe(false);
+		expect(await session()).toEqual([NEXT, NEXT]);
+	});
+
+	it("falls back after a release that never answers, and never blames one for a shared failure", async () => {
+		publish(CURRENT, "process.exit(1);");
+		stage("process.exit(1);");
+		expect(await session(300)).toEqual([]);
+		expect(pointer()).toMatchObject({ version: NEXT, trial: true });
+		publish(CURRENT, serves(CURRENT));
+		// Someone opening and closing sessions says nothing about the release.
+		publish(NEXT, 'process.stdin.on("end", () => process.exit(0)).resume();');
+		for (let start = 0; start < 4; start++) expect(await session(100)).toEqual([]);
+		expect(pointer()).toMatchObject({ version: NEXT, trial: true });
+		publish(NEXT, "setInterval(() => {}, 1_000);");
+		for (let start = 0; start < 3; start++) expect(await session(500, "SIGKILL")).toEqual([]);
+		expect(await session()).toEqual([CURRENT, CURRENT]);
+		expect(pointer()).toMatchObject({ version: CURRENT, failed: [NEXT] });
+	});
+});
+
+describe("automatic updates", () => {
+	const DAY = 86_400_000;
+	const now = Date.parse("2030-01-02T12:00:00Z");
+	const state = () => JSON.parse(readFileSync(join(root, "auto-update.json"), "utf8"));
+	const background = (at = now, overrides: Partial<UpdateOptions> = {}) =>
+		runBackgroundUpdate({ ...options(overrides), running: CURRENT, now: () => at, adminDirs: [] });
+	const pending = () => existsSync(join(root, "pending.json"));
+
+	const admin = (file: string) => write(join(home, "admin", file), "mcp_servers.pharaoh");
+	/** Install CURRENT as npx would when asked for `spec`. */
+	const adopt = (spec: string, version = CURRENT) => {
+		write(join(home, "npx.json"), JSON.stringify({ _npx: { packages: [spec] } }));
+		const entry = join(root, version, "node_modules", "@pharaoh-so", "mcp", "dist", "index.js");
+		const launch = { command: process.execPath, args: [entry] };
+		return adoptLauncher(launch, process.platform, join(home, "npx.json"));
+	};
+
+	/** Breaks when: a release needs a person, runs before the next start, or is checked more than once a day. */
+	it("stages a release by itself once a day, and never moves a person's registrations", async () => {
+		const legacy = join(root, CURRENT, "node_modules", "@pharaoh-so", "mcp", "dist", "index.js");
+		const config = JSON.stringify({
+			mcpServers: { pharaoh: { type: "stdio", command: process.execPath, args: [legacy] } },
+		});
+		writeFileSync(join(home, ".claude.json"), config);
+		const runs = await Promise.all([background(), background(), background()]);
+		expect(runs.filter((run) => run?.status === "staged")).toHaveLength(1);
+		expect(readFileSync(join(home, ".claude.json"), "utf8")).toBe(config);
+		expect(await background(now + DAY / 2)).toBeNull();
+		expect(await launch()).toBe(`RUNNING ${NEXT}`);
+	});
+
+	/** Breaks when: Pharaoh can't stop a bad release, or one reaches everyone before it was checked live. */
+	it.each([
+		["withdrawn", "2026-01-01T00:00:00Z", "broken", "deprecated", "refused"],
+		[
+			"withdrawn without a reason that can be read",
+			"2026-01-01T00:00:00Z",
+			true,
+			"deprecated",
+			"refused",
+		],
+		["under two hours old", "2030-01-02T10:00:01Z", undefined, "too-new", "staged"],
+		["of unknown age", undefined, undefined, "unknown-age", "staged"],
+	])("waits with a release that is %s", async (_name, published, deprecated, reason, asked) => {
+		setRoutes(published ?? null, deprecated);
+		expect(await background()).toMatchObject({ status: "refused", reason });
+		expect(state().failures ?? 0).toBe(0);
+		// Withdrawn is settled for the day; the others are looked at again in an hour.
+		const hours = reason === "deprecated" ? 24 : 1;
+		expect(Date.parse(state().nextAt)).toBe(now + hours * 3_600_000);
+		expect(pending()).toBe(false);
+		expect(existsSync(join(root, NEXT))).toBe(false);
+		// Someone who asks doesn't wait, except for a release Pharaoh withdrew.
+		expect(await runUpdate("tool", options())).toMatchObject({ status: asked });
+	});
+
+	/** Breaks when: a waiting release still starts after Pharaoh withdrew it, whatever npm calls newest by then. */
+	it.each([
+		["still the newest", NEXT],
+		["followed by one too new to take", "0.3.91"],
+		["no longer the newest", CURRENT],
+		["gone from npm", "0.3.91", "removed"],
+		["still the newest, without room for another", NEXT, "broken", true],
+		["gone from npm, without room for another", "0.3.91", "removed", true],
+	])("takes back a waiting release that was withdrawn and is %s", async (_name, latest, mark = "broken", full = false) => {
+		// Exactly two hours old, and an empty mark, are both fine.
+		setRoutes("2030-01-02T10:00:00Z", "");
+		expect(await background()).toMatchObject({ status: "staged" });
+		if (full) fill();
+		setRoutes("2030-01-03T11:00:00Z", mark, latest);
+		expect((await background(now + DAY))?.status).not.toBe("staged");
+		expect(pending()).toBe(false);
+		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
+	});
+
+	/** Six versions Pharaoh installed by itself, all in use: no room for a seventh. */
+	const fill = () => {
+		for (const version of [1, 2, 3, 4, 5, 6].map((patch) => `0.2.${patch}`)) {
+			write(join(root, version, ".pharaoh-verified.json"), JSON.stringify({ source: "auto" }));
+			write(join(root, "runs", `${version}.json`), JSON.stringify({ pid: process.pid, version }));
+		}
+	};
+
+	/** Breaks when: a full disk fills further, or makes Pharaoh give up on a release for good. */
+	it("waits for room as long as it takes", async () => {
+		setRoutes();
+		fill();
+		let at = now;
+		for (let attempt = 0; attempt < 6; attempt++) {
+			expect(await background(at)).toMatchObject({ status: "rejected", reason: "no-room" });
+			at = Date.parse(state().nextAt);
+		}
+		expect([pending(), existsSync(join(root, NEXT))]).toEqual([false, false]);
+		rmSync(join(root, "runs"), { recursive: true });
+		expect(await background(at)).toMatchObject({ status: "staged", version: NEXT });
+	});
+
+	/** Breaks when: a failed check stages anything, or is retried without pause or without end. */
+	it.each([
+		["fails", undefined, "gave-up"],
+		["is cut short while it verifies", "verifyBundle", "gave-up"],
+		["is cut short before npm answers", "fetchImpl", undefined],
+	] as const)("backs off when a check %s, and gives up on that release", async (_name, cutAt, end) => {
+		if (!cutAt) fault = "tampered";
+		setRoutes();
+		// The time limit or a shutdown ends the process there: what it had written is all that stays.
+		let left = "";
+		const cut = async () => {
+			left = readFileSync(join(root, "auto-update.json"), "utf8");
+			throw new Error("cut short");
+		};
+		let at = now;
+		const waits: number[] = [];
+		for (let attempt = 0; attempt < 5; attempt++) {
+			expect(await background(at, cutAt && { [cutAt]: cut })).toMatchObject({ status: "rejected" });
+			if (cutAt) writeFileSync(join(root, "auto-update.json"), left);
+			expect(await background(at + 60_000)).toBeNull();
+			waits.push((Date.parse(state().nextAt) - at) / 3_600_000);
+			at = Date.parse(state().nextAt);
+		}
+		expect(waits).toEqual([1, 2, 4, 8, 16]);
+		expect(await background(at)).toMatchObject(
+			end ? { status: "refused", reason: end } : { status: "staged", version: NEXT },
+		);
+		expect(state().failures).toBe(end ? 5 : 0);
+		expect(await launch()).toBe(`RUNNING ${end ? CURRENT : NEXT}`);
+	});
+
+	/** Breaks when: asking for an exact version loses to a newer one that was already waiting. */
+	it.each([
+		"tool",
+		"terminal",
+		"auto",
+	] as const)("stays on the exact version asked for after a %s update was staged", async (source) => {
+		const update = () => (source === "auto" ? background() : runUpdate(source, options()));
+		expect(await update()).toMatchObject({ status: "staged" });
+		await adopt(`@pharaoh-so/mcp@${CURRENT}`);
+		// The launcher it installs refuses this fixture's unsigned releases anyway: put the test's back.
+		writeFileSync(join(root, "launcher-v1.mjs"), options().launcher ?? "");
+		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
+		expect(await runUpdate("tool", options())).toMatchObject({ status: "staged" });
+		expect(await launch()).toBe(`RUNNING ${NEXT}`);
+	});
+
+	/** Breaks when: a choice to stay put, an administrator's setup or an unproven version is overridden. */
+	it.each([
+		["switched off", () => setAutomaticUpdates(false, home), {}],
+		[
+			"installed by exact version",
+			async () => {
+				await adopt("@pharaoh-so/mcp@latest");
+				expect(heldVersionNote(root)).toBeNull();
+				await adopt(`@pharaoh-so/mcp@${CURRENT}`);
+				expect(heldVersionNote(root)).toContain(CURRENT);
+			},
+			{},
+		],
+		["set up by an administrator", () => admin("managed-mcp.json"), {}],
+		["set up in Codex's managed settings", () => admin("managed_config.toml"), {}],
+		[
+			"set up by an administrator while another start holds the lock",
+			() => {
+				admin("managed-mcp.json");
+				write(join(root, ".activate-lock", "owner.json"), JSON.stringify({ pid: process.pid }));
+			},
+			{},
+		],
+		[
+			"running a version still on trial",
+			() => write(join(root, "current.json"), JSON.stringify({ version: CURRENT, trial: true })),
+			{},
+		],
+		["an older session than the current version", () => {}, { running: "0.3.82" }],
+		[
+			"offered a release that didn't start",
+			() => write(join(root, "current.json"), JSON.stringify({ version: CURRENT, failed: [NEXT] })),
+			{},
+		],
+		[
+			"offered a release that didn't start before a reinstall",
+			async () => {
+				write(join(root, "current.json"), JSON.stringify({ version: CURRENT, failed: [NEXT] }));
+				await adopt("@pharaoh-so/mcp@latest");
+			},
+			{},
+		],
+	] as const)("leaves an install alone when it is %s", async (_name, prepare, overrides) => {
+		await prepare();
+		const adminDirs = [join(home, "admin")];
+		const running = "running" in overrides ? overrides.running : CURRENT;
+		// Only the one that has yet to learn which release is newest asks npm, or starts a process.
+		const asks = _name.startsWith("offered") ? 1 : 0;
+		const start = vi.fn();
+		vi.useFakeTimers({ now });
+		vi.stubEnv("CI", "");
+		vi.stubGlobal(Symbol.for("pharaoh.launcher"), { path: "", root, version: running });
+		armAutomaticUpdates(start, adminDirs);
+		vi.advanceTimersByTime(20_000);
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		vi.unstubAllGlobals();
+		expect(start).toHaveBeenCalledTimes(asks);
+		const fetchImpl = vi.fn(options().fetchImpl ?? fetch);
+		const run = await runBackgroundUpdate({
+			...options({ fetchImpl }),
+			running,
+			now: () => now,
+			adminDirs,
+		});
+		expect(run?.status).toBe(asks ? "refused" : undefined);
+		expect(fetchImpl.mock.calls.length > 0).toBe(asks > 0);
+		expect(pending()).toBe(false);
+	});
+
+	/** Breaks when: a version too old to update itself is said to, or a check "worked" before one did. */
+	it("says updates are on only when the installed version updates itself", async () => {
+		const says = () => describeAutomaticUpdates(home).replace("Automatic updates: ", "");
+		const install = "npx @pharaoh-so/mcp@latest install";
+		const tooOld = `not active yet; ${CURRENT} can't update itself. Run ${install}, then restart your client.`;
+		expect(says()).toBe(tooOld);
+		// What a newer version left before it fell back, or a person's own choice, changes nothing.
+		observeInstall(root, now, []);
+		expect(says()).toBe(tooOld);
+		expect(await setAutomaticUpdates(true, home)).toContain(tooOld);
+		write(
+			join(root, CURRENT, "node_modules/@pharaoh-so/mcp/package.json"),
+			JSON.stringify({ name: "@pharaoh-so/mcp", version: CURRENT, pharaohUpdatesItself: true }),
+		);
+		observeInstall(root, now, [join(home, "admin")]);
+		expect(await setAutomaticUpdates(true, home)).toBe("Automatic updates: on.");
+		admin("managed-mcp.json");
+		observeInstall(root, now, [join(home, "admin")]);
+		expect(await setAutomaticUpdates(true, home)).toContain("off; an administrator");
+		fault = "tampered";
+		setRoutes();
+		await background();
+		expect(says()).toMatch(/^on\. Failed checks: 1;/);
+		fault = "none";
+		setRoutes();
+		await background(now + DAY);
+		expect(says()).toBe("on. Last worked 2030-01-03.");
+	});
+
+	/** Breaks when: a choice made while a release waits is ignored at the next start, or lost in an update. */
+	it("drops a waiting release when switched off, and stays off after a manual update", async () => {
+		expect(await background()).toMatchObject({ status: "staged" });
+		const waiting = readFileSync(join(root, "pending.json"));
+		expect(await setAutomaticUpdates(false, home)).toContain("off");
+		expect(pending()).toBe(false);
+		// A worker that was already past its checks puts the release back: the launcher still refuses it.
+		writeFileSync(join(root, "pending.json"), waiting);
+		expect(await launch()).toBe(`RUNNING ${CURRENT}`);
+		expect(log().at(-1)).toMatchObject({ event: "discarded", reason: "automatic-updates-off" });
+		expect(await runUpdate("terminal", options())).toMatchObject({ status: "staged" });
+		expect(await launch()).toBe(`RUNNING ${NEXT}`);
+		expect(state().off).toBe(true);
+	});
+
+	/** Breaks when: a release that failed is started again by itself, whenever it was staged. */
+	it.each([
+		["auto", CURRENT],
+		["tool", NEXT],
+	])("starts a release that failed before only when a person asks: %s", async (source, runs) => {
+		expect(await background()).toMatchObject({ status: "staged" });
+		const waiting = JSON.parse(readFileSync(join(root, "pending.json"), "utf8"));
+		writeFileSync(join(root, "pending.json"), JSON.stringify({ ...waiting, source }));
+		write(join(root, "current.json"), JSON.stringify({ version: CURRENT, failed: [NEXT] }));
+		expect(await launch()).toBe(`RUNNING ${runs}`);
+		expect(pending()).toBe(false);
+	});
+
+	/** Breaks when: a release the person asked for is dropped as if Pharaoh had chosen it. */
+	it("keeps a waiting release once a person asks for it, even switched off", async () => {
+		expect(await background()).toMatchObject({ status: "staged" });
+		expect(await runUpdate("tool", options())).toMatchObject({ status: "staged" });
+		await setAutomaticUpdates(false, home);
+		expect(await launch()).toBe(`RUNNING ${NEXT}`);
+	});
+
+	/** Breaks when: an update or install reports success for a version removed while it waited for the lock. */
+	it.each([
+		["update", "rejected", CURRENT],
+		["update that found it waiting", "staged", NEXT],
+		["install", "rejected", CURRENT],
+	])("notices a version removed during an %s", async (kind, status, runs) => {
+		await background();
+		if (!kind.includes("waiting")) rmSync(join(root, "pending.json"));
+		write(join(root, ".activate-lock", "owner.json"), JSON.stringify({ pid: process.pid }));
+		const done = (kind.startsWith("update") ? runUpdate("tool", options()) : adopt("", NEXT)).then(
+			(result) => result,
+			() => ({ status: "rejected" }),
+		);
+		// A plain update says it found the folder there, then waits for the lock. The others get a moment.
+		if (kind === "update")
+			await vi.waitFor(
+				() => expect(readFileSync(join(root, "update.log"), "utf8")).toContain('"reused"'),
+				{ timeout: 10_000 },
+			);
+		else await new Promise((resolve) => setTimeout(resolve, 700));
+		rmSync(join(root, NEXT), { recursive: true });
+		rmSync(join(root, "pending.json"), { force: true });
+		rmSync(join(root, ".activate-lock"), { recursive: true });
+		expect(await done).toMatchObject({ status });
+		expect([pending(), await launch()]).toEqual([status === "staged", `RUNNING ${runs}`]);
+	});
+
+	/** Breaks when: the updater replaces a version a person installed while it waited its turn. */
+	it("leaves a version alone that a person installed while it waited", async () => {
+		write(
+			join(root, ".install-lock", "owner.json"),
+			JSON.stringify({ pid: process.pid, token: "p" }),
+		);
+		const run = background();
+		await new Promise((resolve) => setTimeout(resolve, 1_000));
+		write(join(root, NEXT, "mine"), "");
+		rmSync(join(root, ".install-lock"), { recursive: true });
+		expect(await run).toMatchObject({ status: "rejected" });
+		expect([existsSync(join(root, NEXT, "mine")), pending()]).toEqual([true, false]);
+	});
+
+	/** Breaks when: an install over a version on trial falls back to that one, which never answered. */
+	it("never falls back to a version still on trial when it was installed", async () => {
+		write(
+			join(root, "current.json"),
+			JSON.stringify({ version: "0.3.91", previous: "0.3.82", trial: true }),
+		);
+		await adopt("");
+		expect(JSON.parse(readFileSync(join(root, "current.json"), "utf8"))).toMatchObject({
+			version: CURRENT,
+			previous: "0.3.82",
+		});
+	});
+
+	/** Breaks when: old versions pile up, or one is deleted that a session, a pointer or an old registration still uses. */
+	it("removes only versions it installed itself that nothing uses", () => {
+		const versions = ["0.3.70", "0.3.71", "0.3.72", "0.3.73"];
+		for (const version of versions) {
+			cpSync(join(root, CURRENT), join(root, version), { recursive: true });
+			if (version !== "0.3.71")
+				write(join(root, version, ".pharaoh-verified.json"), '{"source":"auto"}');
+		}
+		write(join(root, "runs", "live.json"), JSON.stringify({ pid: process.pid, version: "0.3.72" }));
+		const current = { version: CURRENT, previous: "0.3.73" };
+		const at = (ago: number) =>
+			write(
+				join(root, "current.json"),
+				JSON.stringify({ ...current, appliedAt: new Date(now - ago).toISOString() }),
+			);
+		const left = () => versions.filter((version) => existsSync(join(root, version)));
+		at(60_000);
+		pruneVersions(root, now);
+		expect(left()).toEqual(versions);
+		at(DAY);
+		pruneVersions(root, now);
+		expect(left()).toEqual(["0.3.71", "0.3.72", "0.3.73"]);
 	});
 });
 

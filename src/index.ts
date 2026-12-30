@@ -24,6 +24,7 @@ import {
 } from "../project-memory/setup.mjs";
 import { logUpdate } from "../runtime/launcher-v1.mjs";
 import { runtimeRefusal } from "../runtime/pharaoh-tls.mjs";
+import { armAutomaticUpdates } from "./auto-update.js";
 import { AuthRequiredBackend, createSseBackend } from "./backend.js";
 import {
 	CLAUDE_DISPATCH,
@@ -423,6 +424,8 @@ async function refuseRuntime(args: string[], refusal: string): Promise<void> {
 			openssl: process.versions.openssl,
 		};
 		logUpdate(launcher.root, entry);
+		// An update still on trial steps aside: the launcher starts the previous version.
+		if (launcher.trial) process.exit(1);
 	}
 	const { runInspect } = await import("./inspect.js");
 	await runInspect(refusal);
@@ -957,6 +960,7 @@ async function runProxy(
 	{ server, serverArgv, feedClient, feedRegistration }: ProxyLaunch,
 	claudeDispatch = false,
 ): Promise<void> {
+	armAutomaticUpdates();
 	const scope = await proxyScope(args, claudeDispatch);
 	setMemoryInstallScope(scope);
 	const outcome = await loadStartupSignIn(server);
@@ -984,10 +988,12 @@ async function runProxy(
 		: undefined;
 	// A launch without feed flags can be shared. Only negotiation can identify
 	// the caller for repair, but an exact Codex registration can defer setup.
+	// An update on trial always defers it: its repair waits for the first answer.
 	const install =
 		launcher &&
 		outcome?.ok &&
-		(feedClient === "codex" ||
+		(launcher.trial ||
+			feedClient === "codex" ||
 			(!feedClient &&
 				verifiedCodingClients({
 					scope,

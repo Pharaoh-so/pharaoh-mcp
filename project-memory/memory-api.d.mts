@@ -42,6 +42,8 @@ type Readiness = {
 	diagnosticsControl?: DiagnosticControl | null;
 };
 
+export function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal;
+
 export function requestMemoryReadiness<Metadata extends boolean = false>(
 	repo: string,
 	credentials?: MemoryCredentials | null,
@@ -50,6 +52,7 @@ export function requestMemoryReadiness<Metadata extends boolean = false>(
 	metadata?: Metadata,
 	home?: string,
 	limit?: number,
+	signal?: AbortSignal,
 ): Promise<(Metadata extends true ? Readiness : string | null) | undefined>;
 
 export function refusedMemoryOff(response: Response): Promise<boolean | undefined>;
@@ -146,6 +149,7 @@ export function requestHandoffAuthority(
 		canSend?(): boolean;
 		/** Records a refusal for this home without joining its request window. */
 		denialHome?: string;
+		signal?: AbortSignal;
 	},
 ): Promise<HandoffAuthority>;
 

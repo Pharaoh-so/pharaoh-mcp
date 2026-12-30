@@ -23,7 +23,7 @@ import {
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { feedHash, privateFeedPath, readFeedJSON } from "../runtime/feed-io.mjs";
 import { feedRootForCredentials, readFeedSignIn, readOpenedFile } from "../runtime/feed-signin.mjs";
@@ -51,6 +51,7 @@ import {
 	withProtectedDirectory,
 	writableProfileDirectory,
 } from "../runtime/update-notice.mjs";
+import { holdVersion } from "./auto-update.js";
 import {
 	acquireCredentialsLock,
 	CREDENTIALS_PATH,
@@ -861,6 +862,8 @@ export interface VerifiedRuntimeOptions extends RuntimeOptions {
 	runAsync?: AsyncRuntimeRunner;
 	/** Verified release evidence: the stage installs exactly its lockfile (npm ci) and keeps its manifest. */
 	evidence?: ReleaseEvidence;
+	/** Leave a directory for this version that is already there, however it looks. */
+	onlyNew?: boolean;
 }
 
 /** The updater reports these two lock failures separately from an installation failure. */
@@ -1088,7 +1091,7 @@ export async function stageVerifiedRuntime(
 			const active = readPointer(root, "current.json");
 			return version === active?.version || version === active?.previous;
 		};
-		if (entryExists(destination) && protectedVersion())
+		if (entryExists(destination) && (options.onlyNew || protectedVersion()))
 			fail("Pharaoh already has this version installed.");
 		staging = mkdtempSync(join(root, `.stage-${version}-`));
 		privateDirectory(staging);
@@ -1168,20 +1171,33 @@ export function refreshLauncher(
 	return true;
 }
 
+/** The exact version npx was asked to run, from the package.json it keeps beside node_modules. */
+function requestedVersion(record: string): string | undefined {
+	try {
+		const spec = JSON.parse(readFileSync(record, "utf8"))._npx?.packages?.[0];
+		return /^@pharaoh-so\/mcp@(\d+\.\d+\.\d+)$/.exec(spec)?.[1];
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Put a managed runtime behind the stable launcher: copy this package's
  * launcher-v1.mjs beside the version directories (when it differs) and point
  * current.json at the version, under .activate-lock. A staged update no newer
  * than it is dropped. Registrations and hooks then name the launcher, and later
- * updates only move current.json. POSIX only.
+ * updates only move current.json. POSIX only. An install asked for by exact version
+ * (`npx @pharaoh-so/mcp@0.3.120 install`) holds that version.
  *
  * @param launch - The exact-version launch ensureRuntime returned
  * @param platform - Fixtures
+ * @param requested - Fixtures: npx's record of what was asked for
  * @returns The launcher's path, or null (Windows, or not a managed runtime)
  */
 export async function adoptLauncher(
 	launch: LaunchConfig,
 	platform: NodeJS.Platform = process.platform,
+	requested = fileURLToPath(new URL("../../../../package.json", import.meta.url)),
 ): Promise<string | null> {
 	if (platform === "win32") return null;
 	const entry = launch.args[0];
@@ -1189,24 +1205,33 @@ export async function adoptLauncher(
 	const root = dirname(versionDir);
 	const version = basename(versionDir);
 	if (basename(root) !== "mcp" || usableVersion(root, version) !== entry) return null;
-	// This package's own copy: install runs the version it installs, and older versions have none.
-	const launcher = placeLauncher(root, ownLauncher());
 	const adopted = await withActivateLock(
 		root,
 		() => {
+			// This package's own copy: install runs the version it installs, and older versions have none.
+			placeLauncher(root, ownLauncher());
+			// Only now is it safe from pruneVersions, which takes this lock too.
+			if (!usableVersion(root, version)) fail("Pharaoh's runtime was removed. Run install again.");
 			const current = readPointer(root, "current.json");
+			// The last version that answered a client, which one still on trial has not.
+			const last = current?.trial ? current.previous : current?.version;
 			writePointer(root, "current.json", {
 				version,
-				previous: current?.version === version ? current?.previous : current?.version,
+				previous:
+					last !== version ? last : current?.version === version ? current?.previous : undefined,
 				appliedAt: new Date().toISOString(),
+				// Releases that didn't start here stay left out, whatever is installed in between.
+				...(current?.failed ? { failed: current.failed } : {}),
 			});
+			// Asked for by exact version: stay on it. Any other install follows new releases.
+			holdVersion(root, requestedVersion(requested) === version ? version : undefined);
 			const pending = readPointer(root, "pending.json");
 			if (pending && !newerVersion(pending.version, version)) removePointer(root, "pending.json");
 		},
 		{ waitMs: 5_000 },
 	);
 	if (!adopted.held) fail("Another Pharaoh update is being applied.");
-	return launcher;
+	return join(root, LAUNCHER_NAME);
 }
 
 /**

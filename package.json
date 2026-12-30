@@ -73,6 +73,7 @@
 	"optionalDependencies": {
 		"@pharaoh-so/local-analyzer": "0.1.22"
 	},
+	"pharaohUpdatesItself": true,
 	"pharaohLocalAnalyzer": {
 		"version": "0.1.22",
 		"files": [

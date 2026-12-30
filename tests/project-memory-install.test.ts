@@ -37,6 +37,7 @@ import { syncChangeReviewPlugin } from "../project-memory/change-review-plugin.m
 import {
 	memoryActivePath,
 	memoryClientRoot,
+	projectMemorySession,
 	readActiveMemoryClients,
 } from "../project-memory/client-settings.mjs";
 import {
@@ -728,19 +729,34 @@ it("says once that a repair ran out of time, and nothing when Pharaoh just refus
 	const now = performance.now.bind(performance);
 	let [elapsed, slow] = [0, 0];
 	vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+	const limit = vi.spyOn(AbortSignal, "timeout");
+	const tries: number[] = [];
 	vi.stubGlobal("fetch", async () => {
+		tries.push(limit.mock.lastCall?.[0] ?? 0);
 		elapsed += slow;
 		return new Response(null, { status: 503 });
 	});
 	try {
 		await start(credentials);
 		expect([said(), (await call()).includes(LATE)]).toEqual([0, false]);
+		// The first try gets 3 s and says nothing. The one after it gets 20 s.
 		slow = 3000;
-		for (let i = 0; i < 2; i++) await proxy.setMemoryCredentials(credentials);
-		expect(said()).toBe(1);
+		await proxy.setMemoryCredentials(credentials);
+		await vi.waitFor(() => expect(tries.at(-1)).toBeGreaterThan(19_000));
+		expect(said()).toBe(0);
+		slow = 20_000;
+		for (let i = 0; i < 2; i++) {
+			const before = tries.length;
+			await proxy.setMemoryCredentials(credentials);
+			await vi.waitFor(() => expect(tries).toHaveLength(before + 2));
+			await vi.waitFor(() => expect(said()).toBe(1));
+		}
 		// The hooks are still old after a refusal, so the line stays until someone has seen it.
 		const later = managedMemoryRepair(launch);
 		await later.run(credentials);
+		expect(later.notices).toEqual([]);
+		await later.tryAgain();
+		expect(later.tryAgain()).toBeUndefined();
 		slow = 0;
 		await proxy.setMemoryCredentials(credentials);
 		await later.run(credentials);
@@ -754,6 +770,162 @@ it("says once that a repair ran out of time, and nothing when Pharaoh just refus
 	} finally {
 		await client.close();
 	}
+});
+
+it.each([
+	"answers",
+	"closes",
+	"signs in again",
+])("tries a late repair once more in the background, then %s", async (then) => {
+	configure({ enable: true });
+	const { proxy, client, repair, start } = managedLaunch("claude-code");
+	const previous = readActiveMemoryClients(home);
+	const next = upgrade();
+	const now = performance.now.bind(performance);
+	let elapsed = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+	const answer = Promise.withResolvers<void>();
+	const signals: AbortSignal[] = [];
+	const send = allowRepair();
+	const held = async (_url: URL | string, init?: RequestInit) => {
+		const signal = init?.signal as AbortSignal;
+		signals.push(signal);
+		// Headers arrive. The body waits, and ends early only through the request's own signal.
+		const body = new ReadableStream({
+			async start(controller) {
+				signal.addEventListener("abort", () => controller.error(signal.reason));
+				await answer.promise;
+				if (signal.aborted) return;
+				controller.enqueue(new Uint8Array(await grant().arrayBuffer()));
+				controller.close();
+			},
+		});
+		return new Response(body);
+	};
+	send.mockImplementationOnce(async () => {
+		elapsed += 3000;
+		return grant();
+	});
+	send.mockImplementationOnce(held as typeof grant);
+	const again = vi.spyOn(repair, "tryAgain");
+	try {
+		await start(credentials);
+		await vi.waitFor(() => expect(signals).toHaveLength(1));
+		const second = again.mock.results.find(({ value }) => value)?.value;
+		// The client works meanwhile, and no prompt is asked to wait.
+		await client.callTool({ name: "get_codebase_map", arguments: {} });
+		expect(readdirSync(memoryClientRoot(home)).filter((n) => n.startsWith("repair-"))).toEqual([]);
+		expect(readActiveMemoryClients(home)).toEqual(previous);
+		if (then === "answers") answer.resolve();
+		else if (then === "closes") await proxy.stop();
+		else await proxy.setMemoryCredentials(credentials);
+		expect(await second).toBe(then === "answers");
+		// Ended by the proxy, not by running out its 20 s.
+		expect(signals[0].reason?.name).toBe(then === "answers" ? undefined : "AbortError");
+		expect(readActiveMemoryClients(home)).toEqual(
+			then === "closes" ? previous : { codex: next, "claude-code": next },
+		);
+		expect(repair.notices).toEqual([]);
+	} finally {
+		answer.resolve();
+		await client.close();
+	}
+});
+
+it("tries again after one Git call took too long", async () => {
+	configure({ enable: true });
+	const { proxy, client, repair, down, up } = managedLaunch("codex");
+	const next = upgrade();
+	allowRepair();
+	// Git waits on this pipe until the refresh gives up on it.
+	const config = join(checkout, ".git/config");
+	const before = readFileSync(config, "utf8");
+	execFileSync("mkfifo", [join(home, "held")]);
+	appendFileSync(config, `[include]\n\tpath = ${join(home, "held")}\n`);
+	try {
+		await repair.run(credentials);
+		expect(readActiveMemoryClients(home).codex).not.toBe(next);
+		writeFileSync(config, before);
+		await proxy.startWithTransport(up);
+		await client.connect(down);
+		await vi.waitFor(() => expect(readActiveMemoryClients(home).codex).toBe(next));
+		expect(repair.notices).toEqual([]);
+	} finally {
+		writeFileSync(config, before);
+		await client.close();
+		await proxy.stop();
+	}
+});
+
+it("holds the second try until a deferred install is done", async () => {
+	configure({ enable: true });
+	const { create, client, down, up, repair } = managedLaunch("codex");
+	const next = upgrade();
+	const now = performance.now.bind(performance);
+	let elapsed = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+	const send = allowRepair().mockImplementationOnce(async () => {
+		elapsed += 3000;
+		return grant();
+	});
+	const installed = Promise.withResolvers<void>();
+	const install = vi.fn(() => installed.promise);
+	const proxy = create({ credentials, install });
+	try {
+		await proxy.startWithTransport(up);
+		await client.connect(down);
+		await client.listTools();
+		await client.callTool({ name: "get_codebase_map", arguments: {} });
+		await vi.waitFor(() => expect(install).toHaveBeenCalledOnce(), 5000);
+		expect(send).toHaveBeenCalledOnce();
+		installed.resolve();
+		await vi.waitFor(() => expect(readActiveMemoryClients(home).codex).toBe(next));
+		expect(send).toHaveBeenCalledTimes(3);
+		expect(repair.notices).toEqual([]);
+	} finally {
+		installed.resolve();
+		await client.close();
+		await proxy.stop();
+	}
+});
+
+it.each([
+	["the saved list names one it has", true],
+	["its last check named one it has", true],
+	["that check was for another sign-in", false],
+	["it has neither", false],
+	["the answer isn't a commit", false],
+	["the repo left the saved list", false],
+])("repairs a checkout without the newest mapped commit when %s: %s", async (when, repaired) => {
+	expect(configure({ enable: true })).toEqual([]);
+	const previous = readActiveMemoryClients(home);
+	const next = upgrade();
+	const head = git("rev-parse", "HEAD");
+	const missing = "a".repeat(40);
+	const checked = when.includes("check");
+	const revision = checked ? null : when === "it has neither" ? missing : head;
+	const project_memory = [{ repo, revision }];
+	const listed = { ...credentials, project_memory_session: SESSION, project_memory };
+	const session = when.includes("another") ? "another" : projectMemorySession(listed);
+	const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+	if (checked)
+		writeFileSync(
+			join(memoryClientRoot(home), `ready-${digest(repo.toLowerCase())}.json`),
+			JSON.stringify({ binding: digest(String(session)), revision: head }),
+			{ mode: 0o600 },
+		);
+	let saved = listed;
+	vi.stubGlobal("fetch", async () => {
+		if (when.includes("left")) saved = { ...listed, project_memory: [] };
+		return Response.json({ revision: when.includes("answer") ? [head] : missing });
+	});
+	await repairInstalledMemoryRuntimes(listed, {
+		...repairOptions(),
+		savedCredentials: () => saved,
+	});
+	expect(readActiveMemoryClients(home)).toEqual(
+		repaired ? { codex: next, "claude-code": next } : previous,
+	);
 });
 
 it("clears only the denied native feed revision before the next boundary", async () => {
@@ -1184,6 +1356,50 @@ it("opens managed Codex stdio at the entry point before signed repair returns", 
 			access.resolve(grant());
 			newer.resolve(grant());
 		}
+	}
+});
+
+/** Breaks when: a version on trial moves the memory setup before its first answer, or that answer waits for the repair. */
+it.each(
+	agents.flatMap((name) => [[name, "answers"] as const, [name, "closes"] as const]),
+)("moves the memory setup of %s for an update on trial only once it %s", async (name, end) => {
+	const { repair, args, root, version } = managedLaunch(name);
+	const previous = installPrevious({ clients: [name] });
+	const path = join(home, ".pharaoh/credentials.json");
+	credentials = await publishAuthorizedCredentials(credentials, path);
+	const { stdin, stdout } = proxyStreams();
+	const first = Promise.withResolvers<void>();
+	const info = { root, version, path: join(root, launcher.LAUNCHER_NAME) };
+	const trial = { ...info, trial: true, answered: first.promise };
+	vi.stubGlobal(Symbol.for("pharaoh.launcher"), trial);
+	const send = allowRepair();
+	const argv = [...process.argv.slice(0, 2), ...args];
+	vi.stubGlobal("process", Object.create(process, { argv: { value: argv } }));
+	vi.spyOn(refresh, "loadAndRefresh").mockResolvedValue({ ok: true, creds: credentials });
+	vi.spyOn(hints, "watchMemoryHint").mockReturnValue(() => {});
+	vi.spyOn(servers, "managedMemoryRepair").mockReturnValue(repair);
+	vi.spyOn(SseProxyBackend.prototype, "start").mockResolvedValue();
+	vi.spyOn(SseProxyBackend.prototype, "listTools").mockResolvedValue([]);
+	const start = vi.spyOn(ProxyServer.prototype, "start");
+	const run = vi.spyOn(repair, "run");
+	const client = new Client({ name, version: "1.2.3" });
+	try {
+		const entry = new URL("../src/index.ts", import.meta.url).pathname;
+		await import(/* @vite-ignore */ `${entry}?${name}-${end}`);
+		await vi.waitFor(() => expect(run).toHaveBeenCalled());
+		// Connecting and listing tools go ahead while the repair waits.
+		await client.connect(new StdioServerTransport(stdout, stdin));
+		await client.listTools();
+		expect(send).not.toHaveBeenCalled();
+		expect(readActiveMemoryClients(home)).toEqual({ [name]: previous });
+		if (end === "closes") await start.mock.contexts[0].stop();
+		first.resolve();
+		expect(await run.mock.results[0].value).toBe(end === "answers");
+		const pin = end === "answers" ? packagedMemoryBundle(packageRoot).sha256 : previous;
+		expect(readActiveMemoryClients(home)).toEqual({ [name]: pin });
+	} finally {
+		await client.close();
+		await start.mock.contexts[0]?.stop();
 	}
 });
 
@@ -1625,6 +1841,11 @@ it.each([
 ])("keeps current runtime plugin changes behind managed repair authority (%s)", async (mode) => {
 	const { start, proxy, client } = managedLaunch("claude-code");
 	const { register } = enableReview();
+	// Neither the newest mapped commit nor the one on the saved list is in this checkout.
+	if (mode === "revision") {
+		credentials.project_memory = [{ repo, revision: "b".repeat(40) }];
+		writeCredentials(credentials, join(home, ".pharaoh/credentials.json"));
+	}
 	const source = new URL("hooks/change-review-completion.js", packageRoot);
 	appendFileSync(source, "\n// plugin update\n");
 	if (mode === "deleted") rmSync(register);

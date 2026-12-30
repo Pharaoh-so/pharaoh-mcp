@@ -45,7 +45,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { memoryScopeMatches } from "../project-memory/install-scope.mjs";
 import { memoryEgressDecision } from "../project-memory/local.mjs";
-import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
+import { PROJECT_MEMORY_ORIGIN, requestSignal } from "../project-memory/memory-api.mjs";
 import {
 	type MemoryHookClient,
 	memoryDiagnosticsForClient,
@@ -202,7 +202,13 @@ async function repairFeedAccess(
 	credentials: Credentials,
 	repo: string,
 	deadline: number,
-	scope: { launch: MemoryLaunch; home: string; projectRoot?: string; current: () => boolean },
+	scope: {
+		launch: MemoryLaunch;
+		home: string;
+		projectRoot?: string;
+		current: () => boolean;
+		signal?: AbortSignal;
+	},
 ): Promise<boolean | "map-only"> {
 	const revoke = repairDenial(scope.launch, scope.home, scope.projectRoot, deadline);
 	if (!scope.current()) return false;
@@ -217,7 +223,7 @@ async function repairFeedAccess(
 			"Content-Type": "application/json",
 		},
 		body: JSON.stringify({ version: 1, repoSlug: repo }),
-		signal: AbortSignal.timeout(timeout),
+		signal: requestSignal(timeout, scope.signal),
 	});
 	if (response.status !== 200 || !response.body) {
 		void response.body?.cancel().catch(() => {});
@@ -332,6 +338,8 @@ function signalRepair(
 	}
 }
 
+/** What the second try gets. Nothing waits for it. */
+const SECOND_TRY_MS = 20_000;
 const REPAIR_TIMED_OUT =
 	"Pharaoh ran out of time to update its hooks. It tries again when your next session starts.";
 
@@ -347,6 +355,8 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 	let identified: MemoryHookClient | undefined;
 	let canEnroll: ((client: string, root?: string) => boolean) | undefined;
 	let endSignal: (() => void) | undefined;
+	let late = false;
+	let secondTry: AbortController | undefined;
 	const clearSignal = () => {
 		endSignal?.();
 		endSignal = undefined;
@@ -384,10 +394,18 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 			closed = true;
 			canEnroll = undefined;
 			clearSignal();
+			secondTry?.abort();
 		},
-		async run(next: Credentials | null, installing?: Promise<void>) {
+		/** One more try for a repair that ran out of time, in the background with a longer limit. */
+		tryAgain(installing?: Promise<void>) {
+			if (!closed && late) return this.run(credentials, installing, new AbortController());
+		},
+		async run(next: Credentials | null, installing?: Promise<void>, background?: AbortController) {
 			if (closed) return false;
 			const operation = ++generation;
+			late = false;
+			secondTry?.abort();
+			secondTry = background;
 			credentials = next;
 			canEnroll = undefined;
 			clearSignal();
@@ -403,6 +421,13 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 			};
 			const current = () => savedCredentials() !== null;
 			try {
+				// An update on trial may still hand back to the version before it, which must be able
+				// to read this setup. So nothing here may be what the first answer waits for.
+				const answered = launcherInfo()?.answered;
+				if (answered) {
+					await answered;
+					if (!current()) return false;
+				}
 				if (installing) {
 					await installing;
 					if (!current()) return false;
@@ -419,19 +444,28 @@ export function managedMemoryRepair(launch: MemoryLaunch) {
 						projectRoot = root;
 						return verifiedRepairClients(launch, home, root, identified);
 					},
+					...(background && { limit: SECOND_TRY_MS, signal: background.signal }),
 					starting(repo, deadline) {
-						if (projectRoot && current())
+						// A prompt waits for the first try only.
+						if (!background && projectRoot && current())
 							endSignal = signalRepair(home, projectRoot, repo, next, deadline);
 					},
 					feedAccess: (repo, deadline) =>
-						repairFeedAccess(next, repo, deadline, { launch, home, projectRoot, current }),
+						repairFeedAccess(next, repo, deadline, {
+							launch,
+							home,
+							projectRoot,
+							current,
+							signal: background?.signal,
+						}),
 					ended(how) {
 						if (!current()) return;
 						const unseen = notices.indexOf(REPAIR_TIMED_OUT);
 						if (how === "done") {
 							// The hooks are up to date, so a line nobody has seen yet goes.
 							if (unseen >= 0) notices.splice(unseen, 1);
-						} else if (!timeoutNoticed) {
+						} else if (!background) late = true;
+						else if (!timeoutNoticed) {
 							timeoutNoticed = true;
 							notices.push(REPAIR_TIMED_OUT);
 							process.stderr.write(`${REPAIR_TIMED_OUT}\n`);
@@ -755,6 +789,8 @@ export class ProxyServer {
 	private stopMemoryChecks?: () => void;
 	private repairing?: Promise<boolean>;
 	private installing?: Promise<void>;
+	private installSettled = false;
+	private secondTry?: Promise<boolean>;
 	private installDue = false;
 	private idleInstall?: ReturnType<typeof setTimeout>;
 	private startupRequests = new Set<RequestId>();
@@ -841,6 +877,7 @@ export class ProxyServer {
 				this.connectFeed();
 				this.followRoots();
 			}
+			this.retryLateRepair();
 			this.clientCapabilities = this.server.getClientCapabilities() ?? {};
 			const next = this.backend.withClientCapabilities?.(this.clientCapabilities) ?? this.backend;
 			// Only the backend that serves this client is told about it: a warm
@@ -1217,6 +1254,15 @@ export class ProxyServer {
 			this.connectFeed();
 		}
 		if (this.installDue) this.installOnce();
+		this.retryLateRepair();
+	}
+
+	/** Only once this proxy is serving, and never beside another writer of the same settings. */
+	private retryLateRepair(): void {
+		if (this.stopping || !this.started || !this.clientInitialized || this.repairing) return;
+		if (this.startup && !this.installSettled) return;
+		this.secondTry = this.memoryRepair?.tryAgain(this.installing);
+		if (this.secondTry) void this.finishRepair(this.secondTry);
 	}
 
 	private connectFeed(): void {
@@ -1270,11 +1316,17 @@ export class ProxyServer {
 			.then(() => (current() ? startup.install(current) : undefined))
 			.catch(() => {
 				// ALLOWED-CATCH: optional installation must release queued repair even on failure.
+			})
+			.finally(() => {
+				this.installSettled = true;
+				this.retryLateRepair();
 			});
 	}
 
 	/** Never prompts and never writes to stdout, which carries MCP. */
 	private ensureHooks(info: { name?: string; version?: string } | undefined): void {
+		// finishRepair comes back here when the second try is done.
+		if (this.repairing && this.repairing === this.secondTry) return;
 		if (!memoryScopeMatches(process.cwd(), this.installScope)) return;
 		const client = nativeMemoryClient(info);
 		if (this.managedHookClients && (!client || !this.managedHookClients().includes(client))) {
@@ -1297,12 +1349,14 @@ export class ProxyServer {
 			}
 			return;
 		}
-		reconcileClaudeStartup(
-			client ?? undefined,
-			this.installScope,
-			this.designServer,
-			this.memoryCredentials,
-		);
+		// A repair that started after connecting still reads these settings; finishRepair comes back here.
+		if (!this.startup || !this.repairing)
+			reconcileClaudeStartup(
+				client ?? undefined,
+				this.installScope,
+				this.designServer,
+				this.memoryCredentials,
+			);
 		// The MCP identity can arrive before device sign-in finishes.
 		const repair = this.memoryRepair;
 		const identified = client && repair?.identify(client, this.installing);
@@ -1436,6 +1490,7 @@ export class ProxyServer {
 				this.idleInstall.unref();
 				void this.setMemoryCredentials(this.startup.credentials);
 			}
+			this.retryLateRepair();
 		} catch (error) {
 			this.closeStartup();
 			throw error;

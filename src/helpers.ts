@@ -617,6 +617,7 @@ export function printUsage(): void {
 		"       pharaoh-mcp install [--scope global|local] [--path <repository>] [options]",
 		"       pharaoh-mcp cleanup --client <name> --scope global|local [--path <repository>]",
 		"       pharaoh-mcp update   Verify the newest release and stage it for your next session",
+		"       pharaoh-mcp update --off | --on   Turn automatic updates off or on",
 		"       pharaoh-mcp <tool> --repo <name> [flags] [--json] (use <tool> --help)",
 		"",
 		"Options:",

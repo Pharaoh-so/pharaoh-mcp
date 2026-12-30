@@ -16,12 +16,20 @@ export declare function receiptDigest(root: string, version: string): string | n
 export declare function withActivateLock<T>(
 	root: string,
 	work: () => T | Promise<T>,
-	options?: { waitMs?: number; now?: () => number },
+	options?: { waitMs?: number; now?: () => number; name?: string; staleMs?: number },
 ): Promise<{ held: true; value: T } | { held: false }>;
 export declare function withActivateLockSync<T>(
 	root: string,
 	work: () => T,
 ): { held: true; value: T } | { held: false };
+export declare const AUTO_STATE: string;
+export declare function automaticUpdatesHeld(
+	root: string,
+	version: unknown,
+): "off" | "managed" | "pinned" | "unreadable" | null;
+export declare function launcherRuns(
+	root: string,
+): { file: string; version?: string; state?: string; trial?: string; live: boolean }[];
 export declare function logUpdate(root: string, entry: Record<string, unknown>): void;
 export declare function activatePending(
 	root: string,

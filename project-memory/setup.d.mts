@@ -115,6 +115,10 @@ export function repairInstalledMemoryRuntimes(
 		feedAccess: (repo: string, deadline: number) => Promise<boolean | "map-only">;
 		/** Called when the repair is done or shown to be unneeded, or when its time ran out first. */
 		ended?: (how: "done" | "late") => void;
+		/** All the time it has, in milliseconds. */
+		limit?: number;
+		/** Ends its requests early. */
+		signal?: AbortSignal;
 	},
 ): Promise<string[]>;
 

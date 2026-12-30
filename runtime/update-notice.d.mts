@@ -40,6 +40,9 @@ export function copyUpdateNoticeHook(
 	options?: { existingOnly?: boolean },
 ): string | null;
 
+/** Whether an installed version updates itself, by its own package.json. */
+export function updatesItself(directory: string, version: unknown): boolean;
+
 /** One session start's output, or null while the install is current. */
 export function updateNotice(
 	client: string | undefined,

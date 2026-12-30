@@ -39,6 +39,7 @@ import {
 	privacyLine,
 	requestDeviceCode,
 } from "./auth.js";
+import { heldVersionNote } from "./auto-update.js";
 import {
 	CLIENT_LABELS,
 	codexHooksAllowed,
@@ -1054,6 +1055,8 @@ async function install(plan: InstallPlan, signal: AbortSignal): Promise<number> 
 	await attachRuntimeAnalytics(run);
 	reportDeadHooks(run);
 	reportSlowHookNode(run);
+	const held = launcher && heldVersionNote(dirname(launcher));
+	if (held) run.notes.push(held);
 
 	ui.progress.stop();
 	const connected = writeSummary(run);

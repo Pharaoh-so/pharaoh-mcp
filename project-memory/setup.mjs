@@ -52,7 +52,7 @@ import {
 	memoryInstallScope,
 	memorySettingsPath,
 } from "./install-scope.mjs";
-import { atomicWrite, checkout, git, hasMemoryGit, shellWord } from "./local.mjs";
+import { atomicWrite, checkout, git, gitTimeouts, hasMemoryGit, shellWord } from "./local.mjs";
 import {
 	requestHandoffAuthority,
 	requestMemory,
@@ -70,7 +70,7 @@ import {
 } from "./preferences.mjs";
 import {
 	checkoutMemoryHint,
-	hasMappedCommit,
+	hasAcceptedCommit,
 	legacySettingsPath,
 	projectMemoryHint,
 } from "./user-target.mjs";
@@ -581,9 +581,12 @@ export async function repairInstalledMemoryRuntimes(
 		starting,
 		feedAccess,
 		ended,
+		limit = 3000,
+		signal,
 	},
 ) {
-	const deadline = performance.now() + 3000;
+	const deadline = performance.now() + limit;
+	const slowGit = gitTimeouts();
 	let settled = false;
 	const settle = (clients) => {
 		settled = true;
@@ -682,6 +685,7 @@ export async function repairInstalledMemoryRuntimes(
 				background: true,
 				timeoutMs,
 				denialHome: home,
+				signal,
 			});
 			if (authority.canOpen !== false) return [];
 		} else if (access !== true) return [];
@@ -697,10 +701,12 @@ export async function repairInstalledMemoryRuntimes(
 				false,
 				home,
 				Infinity,
+				signal,
 			));
 		// The files also serve what works without Memory, and Pharaoh gives no mapped commit while it's off.
 		const off = memoryOff(credentials, home);
-		const proven = () => off || hasMappedCommit(target, revision, deadline);
+		const proven = () =>
+			off || hasAcceptedCommit(target, revision, savedCredentials(), home, deadline);
 		if (!proven()) return [];
 		verify();
 		if (plugin && changeReviewPluginNeedsRepair(options) !== reconcile) return [];
@@ -724,7 +730,8 @@ export async function repairInstalledMemoryRuntimes(
 	} finally {
 		if (settled) ended?.("done");
 		// A request's own time is rounded down, so it can end just before the deadline.
-		else if (performance.now() + 5 >= deadline) ended?.("late");
+		// One Git call has less time than the repair, so on a busy machine it can stop the repair first.
+		else if (performance.now() + 5 >= deadline || gitTimeouts() > slowGit) ended?.("late");
 	}
 }
 
