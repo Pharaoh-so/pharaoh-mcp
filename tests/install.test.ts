@@ -2263,6 +2263,37 @@ describe("NPX developer install", () => {
 		expect(launcherNotice?.hookSpecificOutput.additionalContext).toBe(
 			"Pharaoh 0.3.86 is available; this machine has 0.3.85. If the person asks to update Pharaoh, call pharaoh_update: it checks the release's npm signature and build provenance, and the new version runs when they next start Codex.",
 		);
+		// An install that updates itself: silent, unless updating stopped working or the release didn't start.
+		const pkg = join(runtimes, "0.3.85/node_modules/@pharaoh-so/mcp/package.json");
+		mkdirSync(dirname(pkg), { recursive: true });
+		// Longer than the launcher's own files may be.
+		const description = "x".repeat(8_000);
+		writeFileSync(pkg, JSON.stringify({ description, pharaohUpdatesItself: true }));
+		const day = 86_400_000;
+		const auto = (state: object, ago = 0, failed: string[] = []) => {
+			writeFileSync(join(runtimes, "current.json"), JSON.stringify({ version: "0.3.85", failed }));
+			const since = new Date(launcherNoon - ago).toISOString();
+			writeFileSync(join(runtimes, "auto-update.json"), JSON.stringify({ since, ...state }));
+			rmSync(join(directory, "update-notice-shown"), { recursive: true, force: true });
+			return updateNotice("codex", { directory, now: launcherNoon });
+		};
+		expect(auto({})).toBeNull();
+		expect(auto({}, 9 * day)).toBeNull();
+		expect(auto({ failures: 3 }, day)).toBeNull();
+		expect(auto({ failures: 3 }, 4 * day)?.systemMessage).toBe(
+			"Pharaoh couldn't update itself to 0.3.86. Run: npx @pharaoh-so/mcp@latest install, then restart Codex.",
+		);
+		const okAt = new Date(launcherNoon - day).toISOString();
+		expect(auto({ failures: 3, okAt }, 4 * day)).toBeNull();
+		expect(auto({}, 0, ["0.3.86"])?.systemMessage).toBe(
+			"Pharaoh 0.3.86 didn't start on this machine, so 0.3.85 keeps running. The next release installs itself.",
+		);
+		for (const choice of [{ off: true }, { managed: true }, { pinned: "0.3.85" }])
+			expect(auto(choice)).toEqual(launcherNotice);
+		// Back on a version too old to update itself, after one that did left its state: the usual notice.
+		writeFileSync(pkg, JSON.stringify({ description }));
+		for (const failed of [["0.3.86"], ["0.3.84"], []])
+			expect(auto({ failures: 3 }, 4 * day, failed)).toEqual(launcherNotice);
 		writeFileSync(join(runtimes, "pending.json"), '{"version":"0.3.86"}');
 		expect(updateNotice("codex", { directory })).toBeNull();
 	});

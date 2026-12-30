@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Pharaoh now updates itself on macOS and Linux. It checks npm about once a day in the background, verifies the release and runs it in your next session. If a release can't start, your last working version takes over. Turn it off with `npx @pharaoh-so/mcp@latest update --off`.
+- Installing an exact version with `npx @pharaoh-so/mcp@<version> install` now keeps you on that version.
+
 ### Fixed
 - Handoff now tells you when a checkout isn't on a branch, and how to make one. Before, it told you to check your sign-in, even when that was fine.
+- After an update, Pharaoh's hooks now finish updating in your first session, even on a slow connection or when your checkout doesn't have the latest commits yet. Before, design help, memory and answers from your saved files could stay off for several sessions.
 
 ## [0.3.145] - 2026-12-29 (prepared)
 

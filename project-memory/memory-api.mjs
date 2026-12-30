@@ -101,6 +101,12 @@ export async function refusedMemoryOff(response) {
 	await response.body?.cancel();
 }
 
+/** A request's own time limit, ended early when its caller stops. */
+export function requestSignal(timeoutMs, signal) {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([timeout, signal]) : timeout;
+}
+
 /** fetch over Pharaoh's hybrid-only TLS (runtime/pharaoh-tls.mjs). */
 async function pharaohFetch(url, init) {
 	const { pharaohFetch: send } = await import(TRANSPORT.href);
@@ -129,6 +135,7 @@ export async function requestMemoryReadiness(
 	metadata = false,
 	home,
 	limit = READY_TIMEOUT_MS,
+	signal,
 ) {
 	const expiresAt = Date.parse(credentials?.expires_at);
 	if (typeof credentials?.access_token !== "string" || !(expiresAt > Date.now())) return;
@@ -145,7 +152,7 @@ export async function requestMemoryReadiness(
 				Authorization: `Bearer ${credentials.access_token}`,
 			},
 			body: JSON.stringify({ repo, ...(clientName && { clientName }) }),
-			signal: AbortSignal.timeout(timeout),
+			signal: requestSignal(timeout, signal),
 		});
 		if (!response.ok) {
 			heard(await refusedMemoryOff(response));
@@ -195,6 +202,7 @@ export async function requestHandoffAuthority(
 		recovery,
 		// For a caller that sends outside the shared request window.
 		denialHome = home,
+		signal,
 	} = {},
 ) {
 	const origin = authenticatedHandoffOrigin(repo, credentials, server);
@@ -207,7 +215,7 @@ export async function requestHandoffAuthority(
 		timeoutMs,
 		origin,
 		background,
-		{ home, canSend, rateClock, launchId, recovery },
+		{ home, canSend, rateClock, launchId, recovery, signal },
 	);
 	if (!response.ok) throw await handoffRefusal(response, operation, denialHome);
 	const result = await responseJson(response).catch(() => null);
@@ -809,7 +817,7 @@ async function send(
 				...(background === true && { "X-Pharaoh-Handoff-Priority": "background" }),
 			},
 			body: JSON.stringify(payload),
-			signal: AbortSignal.timeout(remaining),
+			signal: requestSignal(remaining, pacing?.signal),
 		});
 	} catch {
 		throw new PilotError(

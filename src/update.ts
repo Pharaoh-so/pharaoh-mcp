@@ -1,13 +1,15 @@
 /**
- * The consented update: `pharaoh_update` and `npx @pharaoh-so/mcp@latest update`. Through
- * pharaoh_update the version already installed runs every check; through npx, npm's newest
- * release runs its own checks after npx has already run it, the same trust as `install`.
+ * Updates: the automatic one a running proxy starts in the background (runBackgroundUpdate;
+ * auto-update.ts decides when), and the one a person asks for with `pharaoh_update` or
+ * `npx @pharaoh-so/mcp@latest update`. In the background and through pharaoh_update the
+ * version already installed runs every check; through npx, npm's newest release runs its own
+ * checks after npx has already run it, the same trust as `install`.
  * Installs npm's newest release into a private stage, accepts it only when it is
  * provably the registry's tarball built by Pharaoh's own publishing workflow, and
  * stages it (pending.json) for the stable launcher to apply at the next session
  * start. Nothing here changes the running proxy or current.json, and any failed
- * check leaves the current version active. The one client setting it changes is
- * a Pharaoh registration still pinned to one version, which moves onto the
+ * check leaves the current version active. An update a person asked for changes one
+ * client setting: a Pharaoh registration still pinned to one version moves onto the
  * launcher (moveToLauncher) so that client follows updates too.
  *
  * Verification:
@@ -34,6 +36,7 @@ import { fileURLToPath } from "node:url";
 import { shellWord } from "../project-memory/local.mjs";
 import { memoryHookStateForClient } from "../project-memory/preferences.mjs";
 import {
+	automaticUpdatesHeld,
 	LAUNCHER_NAME,
 	logUpdate,
 	newerVersion,
@@ -50,6 +53,19 @@ import {
 	writePointer,
 } from "../runtime/launcher-v1.mjs";
 import { fetchReleaseEvidence } from "../runtime/release-evidence.mjs";
+import {
+	beginCheck,
+	checkDue,
+	checkingRelease,
+	dropWithdrawn,
+	endCheck,
+	hasRoom,
+	mayUpdateItself,
+	observeInstall,
+	pruneVersions,
+	setAutomaticUpdates,
+	skipRelease,
+} from "./auto-update.js";
 import {
 	CLIENT_LABELS,
 	claudeRecoveryRoot,
@@ -89,6 +105,12 @@ const WORKFLOW = {
 /** The manual path, always available: it runs whatever npm resolves, without these checks. */
 const MANUAL = "npx @pharaoh-so/mcp@latest install";
 const FETCH_TIMEOUT_MS = 15_000;
+/** The background updater ends itself after this long; its lock counts as abandoned a little later. */
+const BACKGROUND_LIMIT_MS = 10 * 60_000;
+const BACKGROUND_LOCK = ".update-lock";
+
+/** Who started an update: pharaoh_update, a terminal, or Pharaoh itself. */
+type UpdateSource = "tool" | "terminal" | "auto";
 
 /** A failed check, with a short reason the receipt records. */
 class UpdateRejected extends Error {
@@ -129,6 +151,10 @@ export interface UpdateOptions {
 	clients?: ClientInstallOptions;
 	/** Fixtures only: release keys to require instead of the ones pinned in the launcher. */
 	releasePins?: SignerPins;
+	/** The version whose background update this is; it stages only while that version is current. */
+	running?: string;
+	/** Fixtures only: the clock a background update goes by. */
+	now?: () => number;
 	/** Fixtures only: the launcher bytes an update puts in place, instead of this package's own. */
 	launcher?: Uint8Array;
 	runtime?: RuntimeOptions & Pick<VerifiedRuntimeOptions, "runAsync">;
@@ -136,6 +162,7 @@ export interface UpdateOptions {
 
 interface Manifest {
 	version: string;
+	deprecated?: unknown;
 	dist: {
 		tarball?: unknown;
 		integrity?: unknown;
@@ -199,14 +226,74 @@ export async function verifySigstoreBundle(
 	await verify(bundle as Parameters<typeof verify>[0], options);
 }
 
-async function getJson(url: string, options: UpdateOptions): Promise<unknown> {
+/** npm's JSON answer; with `goneIsNull`, null when npm says there is no such thing (any more). */
+async function getJson(url: string, options: UpdateOptions, goneIsNull = false): Promise<unknown> {
 	const res = await (options.fetchImpl ?? fetch)(url, {
 		headers: { accept: "application/json" },
 		redirect: "error",
 		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 	});
+	if (goneIsNull && [404, 410].includes(res.status)) return null;
 	if (!res.ok) throw new UpdateRejected("registry-unavailable", `npm answered ${res.status}.`);
 	return res.json();
+}
+
+/** How long a release must have been on npm before Pharaoh installs it by itself: time to check it live and withdraw it. */
+const SETTLE_MS = 2 * 60 * 60_000;
+
+/**
+ * Whether Pharaoh withdrew a release (`npm deprecate`). npm leaves `deprecated` out of one that
+ * isn't; any value but an empty one withdraws it.
+ */
+const withdrawn = ({ deprecated }: Manifest) => deprecated !== undefined && deprecated !== "";
+
+/**
+ * Why npm's newest release must wait, or null: "deprecated" when it was withdrawn, and for the
+ * background updater "too-new" while it is under two hours old and "unknown-age" when npm gives
+ * no publish time.
+ */
+async function releaseWaits(
+	manifest: Manifest,
+	registry: string,
+	source: UpdateSource,
+	options: UpdateOptions,
+): Promise<"deprecated" | "too-new" | "unknown-age" | null> {
+	if (withdrawn(manifest)) return "deprecated";
+	if (source !== "auto") return null;
+	const { time } = (await getJson(`${registry}@pharaoh-so%2fmcp`, options)) as {
+		time?: Record<string, unknown>;
+	};
+	const published = Date.parse(String(time?.[manifest.version]));
+	if (!Number.isFinite(published)) return "unknown-age";
+	return (options.now ?? Date.now)() - published < SETTLE_MS ? "too-new" : null;
+}
+
+/**
+ * Take back the waiting release when it has been withdrawn or removed from npm since, whatever
+ * npm calls newest now.
+ * A lookup or a lock that fails here fails the check, so it is tried again.
+ */
+async function dropWithdrawnPending(
+	root: string,
+	newest: Manifest,
+	registry: string,
+	options: UpdateOptions,
+): Promise<void> {
+	const version = readPointer(root, "pending.json")?.version;
+	if (typeof version !== "string" || !usableVersion(root, version)) return;
+	const waiting =
+		version === newest.version
+			? newest
+			: ((await getJson(
+					`${registry}@pharaoh-so%2fmcp/${version}`,
+					options,
+					true,
+				)) as Manifest | null);
+	if ((!waiting || withdrawn(waiting)) && !(await dropWithdrawn(root, version)))
+		throw new UpdateRejected(
+			"busy",
+			"Another Pharaoh update was being applied. Try again shortly.",
+		);
 }
 
 /**
@@ -220,6 +307,20 @@ function stagedIntact(root: string, pending: Record<string, unknown>, pins: Sign
 		receiptDigest(root, String(pending.version)) === pending.receiptDigest &&
 		(!releaseSigningRequired(pins) || stagedReleaseVerified(root, String(pending.version), pins))
 	);
+}
+
+/**
+ * A waiting release the person now asks for is theirs: switching automatic updates off keeps it.
+ * The caller holds the activation lock.
+ *
+ * @returns Whether `version` is still waiting
+ */
+function claimPending(root: string, version: unknown, source: UpdateSource): boolean {
+	const pending = readPointer(root, "pending.json");
+	if (pending?.version !== version) return false;
+	if (source !== "auto" && pending?.source === "auto")
+		writePointer(root, "pending.json", { ...pending, source });
+	return true;
 }
 
 /** The hex sha512 of an `sha512-<base64>` integrity value. */
@@ -386,12 +487,12 @@ async function verifyStage(
 /**
  * Verify npm's newest release and stage it for the next session start.
  *
- * @param source - Who asked: "tool" (pharaoh_update) or "terminal" (the CLI)
+ * @param source - Who asked: "tool" (pharaoh_update), "terminal" (the CLI) or "auto" (nobody)
  * @param options - Fixtures
  * @returns What happened; the receipt is in ~/.pharaoh/runtimes/mcp/update.log
  */
 export async function runUpdate(
-	source: "tool" | "terminal",
+	source: UpdateSource,
 	options: UpdateOptions = {},
 ): Promise<UpdateResult> {
 	const home = options.home ?? homedir();
@@ -417,13 +518,24 @@ export async function runUpdate(
 		// updater that stages without evidence would discard every update it stages.
 		if (result.status === "staged")
 			try {
-				refreshLauncher(root, current?.version as string, options.launcher);
+				// By the version current now: an older launcher never goes in front of a newer one.
+				await withActivateLock(
+					root,
+					() =>
+						refreshLauncher(
+							root,
+							String(readPointer(root, "current.json")?.version),
+							options.launcher,
+						),
+					{ waitMs: 5_000 },
+				);
 			} catch {
 				// The staged release still activates under the launcher there; the next update retries.
 			}
 	}
 	// Even with nothing newer, a client pinned to one version would never run a newer one.
-	const clients = movePinnedClients(root, home, options);
+	// Moving it changes a client's settings, so only when a person asked for the update.
+	const clients = source === "auto" ? [] : movePinnedClients(root, home, options);
 	const stranded =
 		result.status === "staged" || result.status === "current"
 			? strandedMemory(home, result.version, options)
@@ -522,7 +634,7 @@ async function signedRelease(
 
 /** Verify npm's newest release and stage it; `from` is the version current.json names. */
 async function stageNewest(
-	source: "tool" | "terminal",
+	source: UpdateSource,
 	root: string,
 	from: string,
 	options: UpdateOptions,
@@ -536,11 +648,43 @@ async function stageNewest(
 		version = manifest?.version;
 		if (typeof version !== "string" || !manifest.dist)
 			throw new UpdateRejected("registry-unavailable", "npm's answer had no version.");
-		const pending = readPointer(root, "pending.json");
+		await dropWithdrawnPending(root, manifest, registry, options);
 		if (!newerVersion(version, from)) return { status: "current", version: from };
+		const waits = await releaseWaits(manifest, registry, source, options);
+		if (waits)
+			return {
+				status: "refused",
+				reason: waits,
+				message:
+					waits === "deprecated"
+						? `Pharaoh ${version} was withdrawn. Pharaoh ${from} stays active.`
+						: `Pharaoh ${version} isn't known to be two hours old yet. Pharaoh ${from} stays active.`,
+			};
+		const pending = readPointer(root, "pending.json");
 		// A staged version that still checks out stands; a broken one is restaged below.
-		if (pending && !newerVersion(version, pending.version) && stagedIntact(root, pending, pins))
-			return { status: "staged", version: pending.version as string, from };
+		if (pending && !newerVersion(version, pending.version) && stagedIntact(root, pending, pins)) {
+			const claimed =
+				source === "auto" ||
+				(await withActivateLock(root, () => claimPending(root, pending.version, source), {
+					waitMs: 5_000,
+				}));
+			if (claimed !== true && !claimed.held)
+				throw new UpdateRejected(
+					"busy",
+					"Another Pharaoh update was being applied. Try again shortly.",
+				);
+			// Dropped or applied while this waited: the checks below decide again.
+			if (claimed === true || claimed.value)
+				return { status: "staged", version: pending.version as string, from };
+		}
+		const skipped = source === "auto" && skipRelease(root, version);
+		if (skipped)
+			return {
+				status: "refused",
+				reason: skipped,
+				message: `Pharaoh ${version} is left out. Pharaoh ${from} stays active.`,
+			};
+		if (source === "auto") await checkingRelease(root, version);
 		const evidence = releaseSigningRequired(pins)
 			? await signedRelease(version, manifest, pins, options)
 			: null;
@@ -552,8 +696,22 @@ async function stageNewest(
 		) {
 			logUpdate(root, { event: "reused", version, source });
 		} else {
+			// An older registration may run a version a person installed; only they replace it.
+			if (source === "auto" && existsSync(join(root, version)))
+				throw new UpdateRejected("already-present", "That version's folder is already there.");
+			// Only now: taking back a withdrawn release above needs no room.
+			if (source === "auto" && !hasRoom(root))
+				throw new UpdateRejected("no-room", "There is no room for another version.");
 			await stageVerifiedRuntime(
-				{ ...options.runtime, home, version, registry, ...(evidence && { evidence }) },
+				{
+					...options.runtime,
+					home,
+					version,
+					registry,
+					// Asked again once it is this update's turn: a person may have installed it meanwhile.
+					onlyNew: source === "auto",
+					...(evidence && { evidence }),
+				},
 				(stage) =>
 					verifyStage(
 						stage,
@@ -568,18 +726,33 @@ async function stageNewest(
 					),
 			);
 		}
-		const digest = receiptDigest(root, version);
 		const staged = await withActivateLock(
 			root,
 			() => {
 				// Another update or activation may have moved on meanwhile: report what holds now.
 				const now = readPointer(root, "current.json");
 				const queued = readPointer(root, "pending.json");
+				if (source === "auto" && !mayUpdateItself(root, options.running ?? getPackageVersion()))
+					return {
+						status: "refused",
+						reason: automaticUpdatesHeld(root, from) ?? "moved-on",
+						message: `Pharaoh ${version} was not staged.`,
+					} as const;
 				if (!newerVersion(version, now?.version))
 					return { status: "current", version: String(now?.version) } as const;
-				if (queued && !newerVersion(version, queued.version) && stagedIntact(root, queued, pins))
+				if (queued && !newerVersion(version, queued.version) && stagedIntact(root, queued, pins)) {
+					claimPending(root, queued.version, source);
 					return { status: "staged", version: String(queued.version), from } as const;
-				writePointer(root, "pending.json", { version, receiptDigest: digest, source });
+				}
+				// The background updater may have removed or replaced the directory until this lock.
+				const digest = receiptDigest(root, String(version));
+				const staging = { version, receiptDigest: digest, source };
+				if (!stagedIntact(root, staging, pins))
+					throw new UpdateRejected(
+						"busy",
+						"Another update changed that version. Try again shortly.",
+					);
+				writePointer(root, "pending.json", staging);
 				return null;
 			},
 			{ waitMs: 5_000 },
@@ -616,6 +789,60 @@ async function stageNewest(
 			message: `${message} Pharaoh ${from} stays active.`,
 		};
 	}
+}
+
+/**
+ * The background update: one at a time on this machine, at most once a day, backing off
+ * after a failure. It first puts this version's launcher in place, so the release it stages
+ * is re-checked at activation and can fall back; without that nothing is staged.
+ *
+ * @param options - Fixtures; `running` is this process's version, `adminDirs` where administrators' settings are
+ * @returns What happened, or null when nothing was due or another update is running
+ */
+export async function runBackgroundUpdate(
+	options: UpdateOptions & { adminDirs?: string[] } = {},
+): Promise<UpdateResult | null> {
+	const root = runtimesRoot(options.home ?? homedir());
+	const { running = getPackageVersion(), now = Date.now } = options;
+	if (!existsSync(root)) return null;
+	const run = await withActivateLock(
+		root,
+		async () => {
+			if (!observeInstall(root, now(), options.adminDirs) || !checkDue(root, running, now()))
+				return null;
+			await beginCheck(root, running, now());
+			let result: UpdateResult;
+			try {
+				// Under the lock, so a newer version made current meanwhile keeps its own launcher.
+				const placed = await withActivateLock(
+					root,
+					() => mayUpdateItself(root, running) && refreshLauncher(root, running, options.launcher),
+					{ waitMs: 5_000 },
+				);
+				if (!placed.held || !placed.value) throw new Error("This version is no longer current.");
+				pruneVersions(root, now());
+				result = await runUpdate("auto", options);
+			} catch (error) {
+				logUpdate(root, { event: "rejected", reason: "not-ready", source: "auto" });
+				result = { status: "rejected", reason: "not-ready", message: (error as Error).message };
+			}
+			const later =
+				result.status === "refused" && !["did-not-start", "deprecated"].includes(result.reason);
+			await endCheck(
+				root,
+				now(),
+				result.status === "rejected"
+					? // A full disk says nothing about the release, so it doesn't use up that one's attempts.
+						{ failed: result.reason === "no-room" ? undefined : result.version }
+					: later
+						? "later"
+						: "worked",
+			);
+			return result;
+		},
+		{ name: BACKGROUND_LOCK, staleMs: BACKGROUND_LIMIT_MS + 5 * 60_000 },
+	);
+	return run.held ? run.value : null;
 }
 
 /**
@@ -758,11 +985,28 @@ export async function runClaudeRecovery(args: string[], entry: string): Promise<
 }
 
 /**
- * `npx @pharaoh-so/mcp@latest update [--json]`, and the child process pharaoh_update runs.
+ * `npx @pharaoh-so/mcp@latest update [--json | --off | --on]`, and the child processes
+ * pharaoh_update (--from-tool) and the background updater (--background) run.
  * @param args - Arguments after `update`
  * @returns A shell exit status: 0 staged or already current, 1 otherwise
  */
 export async function runUpdateCommand(args: readonly string[]): Promise<number> {
+	if (args.includes("--background")) {
+		setTimeout(() => {
+			// The next check counts this one as failed (beginCheck).
+			logUpdate(runtimesRoot(homedir()), {
+				event: "rejected",
+				reason: "timed-out",
+				source: "auto",
+			});
+			process.exit(1);
+		}, BACKGROUND_LIMIT_MS).unref();
+		return (await runBackgroundUpdate())?.status === "rejected" ? 1 : 0;
+	}
+	if (args.includes("--off") || args.includes("--on")) {
+		process.stdout.write(`${await setAutomaticUpdates(!args.includes("--off"))}\n`);
+		return 0;
+	}
 	const result = await runUpdate(args.includes("--from-tool") ? "tool" : "terminal");
 	if (
 		args.length === 0 &&
