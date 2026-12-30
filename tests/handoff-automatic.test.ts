@@ -280,7 +280,7 @@ it("keeps only a reason for blocked edit requests, even outside the extracted ta
 		"Implement password reset by email.",
 		"Add a password_reset field.",
 		"Fix the login bug; run tests.",
-		"Fix the bug where `tasks` don't show up",
+		"Fix the bug where `tasks` and `cards` don't show up",
 		"Fix the password check using made-up values.",
 		"Change it to `return 2`.",
 		"Fix the parser. Next action: Check the credential.",
@@ -556,6 +556,94 @@ it("keeps a short authored objective and an explicitly labeled next action", () 
 		expect(screenHandoffPrompt(prompt), prompt).toBeUndefined();
 	expect(isHandoffContinuation("Please continue the saved task.")).toBe(true);
 	expect(isHandoffContinuation("Continue without editing any files.")).toBe(false);
+});
+
+it("saves nothing when the person asks not to save the chat, but still saves work on an app's saving", () => {
+	for (const ask of [
+		"without saving this conversation, it has client names.",
+		"without this chat being saved.",
+		"and keep going. This one shouldn't be saved.",
+		"soon. This chat shouldn’t be saved anywhere.",
+		"soon. Leave this chat unsaved.",
+		"soon. Turn off Handoff for this chat.",
+		"soon. Leave this out of Pharaoh.",
+		"soon. Keep Pharaoh out of this.",
+		"soon. Keep this to yourself.",
+		"soon. For your eyes only.",
+		"soon. Forget this chat afterwards.",
+		"soon. Save nothing.",
+		"soon. Hold off on saving this.",
+		"soon. Make sure this isn't saved.",
+		"soon. Don't hand this off.",
+		"soon. Pharaoh shouldn't see this.",
+		"soon. This chat is confidential.",
+		"soon. dont save this chat",
+		"soon. Don't let Handoff save this.",
+		"soon. I don't want this chat saved.",
+		"soon. Keep this chat private.",
+		"soon. Keep\nthis private.",
+		"with Handoff off.",
+		"soon. You don't need to save this chat.",
+		"soon. Nothing in this conversation should be saved.",
+	]) {
+		expect(screen(`Fix the parser ${ask}`), ask).toBeUndefined();
+		expect(isHandoffContinuation(`Continue ${ask}`), ask).toBe(false);
+	}
+	for (const work of [
+		"Fix the form so it closes without saving the draft.",
+		"Fix the form. It doesn't get saved.",
+		"Fix the page. The chat isn't saved after a reload.",
+		"Fix the login. This field shouldn't be saved.",
+		"Fix the store. This shouldn't be stored in plain text.",
+		"Add a delete this chat button.",
+		"Add an option to pause saving drafts.",
+		"Fix the cart. Nothing is saved after a reload.",
+		"Add an endpoint to delete the conversation.",
+		"Fix the back button so it closes without saving the conversation.",
+		"Fix the bug where this session cannot be saved.",
+		"Fix the settings page. The switch to turn off memory does nothing.",
+		"Fix the bot so agents can turn off handoff.",
+		"Refactor the import to stream the file and keep it out of memory.",
+		"Fix the loader so it starts over when there is no checkpoint.",
+		"Fix the drag handler. Don't hand it a null event.",
+		"Add an off the record mode to the chat app.",
+		"Fix the helper and make it private.",
+		"Fix the tests. Forget what I said about the timeout.",
+		"Fix the parser. Do not include tests in this conversation.",
+		"Fix the crash with memory off.",
+		"Fix the form. Save nothing if the title is empty.",
+		"Fix the auth bug. This request should not be logged.",
+		"Fix the sidebar. This chat isn't saved after a reload.",
+		"Fix the bug where users can't save this chat.",
+	])
+		expect(screen(work), work).toEqual(expect.objectContaining({ task: work }));
+});
+
+it("reads one code name in backticks as if it were typed plain, and refuses any other code", () => {
+	for (const name of ["parseCount", "parse_count", "count.js", "store.read()"]) {
+		const request = `Fix \`${name}\` so blank input returns zero. Do not push.`;
+		const plain = screen(request.replaceAll("`", ""));
+		expect(plain?.task).toContain(`Fix ${name} so blank input returns zero. Do not push.`);
+		expect(screen(request)).toEqual(plain);
+		expect(screen(request, request, { child: true })).toEqual({ reason: "unsafe_prompt" });
+		// Repeating the request of a task that already has a parent.
+		const repeated = { child: true, names: true };
+		expect(screen(request, request, repeated)?.goalRef).toBe(plain?.goalRef);
+	}
+	expect(screen("Fix the bug where `tasks` don't show up")).toMatchObject({
+		task: "Fix the bug where tasks don't show up",
+	});
+	for (const refused of [
+		"Fix `parseCount` and `parseTotal` so blank input returns zero.",
+		"Fix `rm -rf build` so it runs once.",
+		"Fix `src/count.js` so blank input returns zero.",
+		"Fix the parser with ```parseCount```.",
+		"Fix `parseCount so blank input returns zero.",
+		"Fix `parseCount` so it hides the password.",
+		"Fix the parser. Next action: run `parseCount` again.",
+	])
+		expect(screen(refused), refused).toEqual({ reason: "unsafe_prompt" });
+	expect(screen("Fix `parseCount`. Don't save this chat.")).toBeUndefined();
 });
 
 const native = it.skipIf(process.platform === "win32");
@@ -860,9 +948,7 @@ native.each(
 		else if (/^flaky-1-\d$/.test(plan))
 			expect(reply(post)).toEqual({
 				status: "unsaved",
-				message: expect.stringContaining(
-					stage === "pre" ? "can't confirm what changed" : "didn't save this edit",
-				),
+				message: expect.stringContaining("didn't save this edit"),
 			});
 		else expect(post.context).toBe("");
 		expect(catalog().tasks).toHaveLength(saves ? 1 : 0);
@@ -930,6 +1016,8 @@ const privacyPrompts = [
 	],
 	["Build a parser. Stop saving this field in the database.", true],
 	["Build a parser. Do not stop saving this conversation.", true],
+	["Build a parser without saving this chat.", false],
+	["Fix `parseCount` so blank input returns zero.", true],
 	["Build a parser.", true],
 ] as const;
 native.each(
@@ -1601,6 +1689,8 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 				context: expect.stringContaining("didn't save this edit"),
 				authorityRequests: 3,
 			});
+			// The outage is over. Its pause would hold the next edit back.
+			rmSync(join(memoryClientRoot(home), "request-window.json"));
 			expect(await retry("confirmation-revoked", "ready")).toEqual({
 				context: "",
 				authorityRequests: 2,

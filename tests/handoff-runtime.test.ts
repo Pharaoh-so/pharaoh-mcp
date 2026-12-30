@@ -1183,7 +1183,7 @@ it.each(clients)("checks %s access before saving or repairing", (client) => {
 		expect(withheld({ deny }, deny)).toBe("authority");
 		expect(catalog().tasks).toHaveLength(0);
 		expect(catalog().reservations).toHaveLength(1);
-		expect(withheld({ loseAck: true }, 3)).toBe("mirror");
+		expect(withheld({ loseAck: true }, 4)).toBe("mirror");
 		const [first] = catalog().tasks[0].revisions;
 		write(1);
 		expect(withheld({ deny }, deny)).toBe("authority");
@@ -1194,19 +1194,31 @@ it.each(clients)("checks %s access before saving or repairing", (client) => {
 	}
 }, 60000);
 
-it.each(clients)("checks consent again after %s mirror and before delivering a pin", (client) => {
+it.each(clients)("answers a %s save before its list is sent", (client) => {
 	for (const revoke of ["off", "cycle"]) {
 		const { qualify, pre, post, events, catalog, write } = installedTurn(client, "premium");
 		qualify();
 		pre(3);
 		write(3);
-		expect(post(3, { revoke })).toEqual({});
-		expect(events.at(-1).traffic.map(({ op }: { op: string }) => op)).toEqual([
-			"authority",
-			"authority",
-			"mirror",
-		]);
+		// Consent withdrawn while the list is on its way can't undo a save already answered.
+		expect(post(3, { revoke }).status).toBe("saved");
+		const ops = events.at(-1).traffic.map(({ op }: { op: string }) => op);
+		expect(ops).toEqual([...Array(3).fill("authority"), "mirror"]);
 		expect(catalog().tasks[0].revisions).toHaveLength(1);
+	}
+}, 45000);
+
+it.each(clients)("lets quick %s edits to one task share one list upload", (client) => {
+	const config = editSetup(client);
+	rmSync(join(memoryClientRoot(config.home), "handoff-v1", "denied-at"));
+	const driver = noopFixtures.editDriver({ ...config, plan: "trial", sync: true });
+	const { qualify, pre, post, events, write } = driver;
+	qualify();
+	for (const n of [3, 4]) {
+		pre(n);
+		write(n);
+		expect(post(n, { holdList: true }).status).toBe("saved");
+		expect(events.at(-1).lists).toBe(n === 3 ? 1 : 0);
 	}
 }, 45000);
 
@@ -1280,7 +1292,7 @@ it.each(clients)("opens the first real %s edit after 24 no-ops and a crash", asy
 	for (const [i, event] of events.entries()) {
 		const ops = event.traffic.map(({ op }: { op: string }) => op);
 		expect(ops).toEqual(
-			i < 5 ? ["authority"] : i === 50 ? ["authority", "authority", "mirror"] : [],
+			i < 5 ? ["authority"] : i === 50 ? [...Array(3).fill("authority"), "mirror"] : [],
 		);
 	}
 	expect(reply.status).toBe("saved");

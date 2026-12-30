@@ -1,6 +1,7 @@
 import type { memoryEgressDecision } from "./local.mjs";
 
 export const PROJECT_MEMORY_ORIGIN: "https://mcp.pharaoh.so";
+export const REFUSAL_PATIENCE_MS: number;
 export function tryCredentialLock(path: string, owner: string): (() => void) | null;
 export class PilotError extends Error {
 	constructor(message: string, rejected?: boolean, status?: number);
@@ -146,6 +147,8 @@ export function requestHandoffAuthority(
 		rateClock?(): number;
 		launchId?: string;
 		recovery?: HandoffResumeRecovery;
+		/** One hook's limit on waiting after a refusal. `end` is set at its first pause. */
+		patience?: { end?: number };
 		canSend?(): boolean;
 		/** Records a refusal for this home without joining its request window. */
 		denialHome?: string;

@@ -1381,8 +1381,11 @@ export function handoffPass(installation, binding, { home = homedir() } = {}) {
 			try {
 				const store = open();
 				prunePasses(store.directory);
-				seal(store, pass);
-				return pass;
+				// The lock keeps a list marked by another process from putting an older check back.
+				return withLocalStateLock(store.directory, name, () => {
+					seal(store, pass);
+					return pass;
+				});
 			} catch {
 				// The save goes on. The next hook asks Pharaoh again.
 			}
@@ -1390,9 +1393,12 @@ export function handoffPass(installation, binding, { home = homedir() } = {}) {
 		/** Remember which task list Pharaoh last received under this check. */
 		mark(id, mirrored) {
 			try {
-				const pass = read();
-				if (pass?.id === id) seal(open(), { ...pass, mirrored });
-				return pass?.id === id;
+				const store = open();
+				return withLocalStateLock(store.directory, name, () => {
+					const pass = read();
+					if (pass?.id === id) seal(store, { ...pass, mirrored });
+					return pass?.id === id;
+				});
 			} catch {
 				return false;
 			}

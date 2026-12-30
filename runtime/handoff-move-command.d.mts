@@ -59,6 +59,8 @@ export function createHandoffCatalogAccess(deps: MoveDependencies): () => Promis
 		mirrorFailure(): "full" | "conflict" | "stale" | "unavailable" | undefined;
 	}
 >;
+/** Arguments: client, target, conversation and, for another server, its address. */
+export function runHandoffListCommand(args: string[], deps: MoveDependencies): Promise<void>;
 export function runHandoffTaskCommand(args: string[], deps: MoveDependencies): Promise<number>;
 export function runHandoffMoveCommand(args: string[], deps: MoveDependencies): Promise<number>;
 export function runHandoffManagerCommand(args: string[], deps: MoveDependencies): Promise<number>;

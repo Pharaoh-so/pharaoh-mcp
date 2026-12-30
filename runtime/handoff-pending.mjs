@@ -45,8 +45,56 @@ const READ_ONLY = [
 	/\b(?:do not|don['’]t)\s+(?:(?:make|apply)\s+(?:any\s+)?(?:changes|edits)|(?:edit|modify|change|touch)\s+(?:any\s+)?(?:files|code|(?:the\s+)?(?:repo(?:sitory)?|source|worktree)))\b/i,
 	/\b(?:without making (?:any )?(?:changes|edits)|(?:review|inspect|investigate|explain|plan) only|only (?:review|inspect|investigate|explain|plan)|no (?:file|code) (?:changes|edits)|no (?:changes|edits)(?=[\s,.!?]*$|[.!?]|\s+please\b))\b/i,
 	/\bwithout\s+(?:editing|modifying|touching)(?=[\s,.!?]*$|\s+(?:any\s+)?(?:files|code|the (?:repo(?:sitory)?|worktree))\b)/im,
-	/\b(?:keep (?:this|it) private|(?:no|skip|disable|without|do not use|don['’]t use) (?:pharaoh )?(?:handoff|(?:project )?memory))\b/i,
+	/\b(?:keep\s+(?:this|it)\s+private|(?:no|skip|disable|without|do\s+not\s+use|don['’]?t\s+use)\s+(?:pharaoh\s+)?(?:handoff|(?:project\s+)?memory))\b/i,
 ];
+// Asking not to save this chat, in words that don't start with "do not save".
+//
+// People rarely say "this chat" about an app, so that with a word for not saving, or for private,
+// in one clause is an opt-out. APP leaves out clauses about an app's own users or bugs. Anything
+// looser ("this", "Handoff", "saving") counts only as an order of its own: "make it private",
+// "with memory off" and "delete the conversation" describe code. Missing an unusual wording is
+// better than silently dropping someone's work, and the docs name three phrases that always work.
+const TALK = String.raw`(?:this|our)\s+(?:whole\s+|entire\s+)?(?:chat|conversation|discussion|exchange)\b(?!['’]s)`;
+const APP = String.raw`(?<!\b(?:where|when|if|which|that|so|users?|people|button|banner|label)\b[^.!?;,\n]{0,80})`;
+// "Do not stop saving this chat" asks for the opposite.
+const WORDS = String.raw`(?:\s+(?!(?:stop|skip|avoid|forget)\b)[\w'’]+)`;
+const NOT = String.raw`(?:n['’]?t|\s*not|\s+never)`;
+const NEVER = String.raw`(?:do\s+not|don['’]?t|never)`;
+const NO = String.raw`\b(?:not|never|no|none|nothing|without|(?<!(?:\bnot|n['’]?t|\bnever)\s+(?:ever\s+)?)(?:avoid|stop|skip)|(?:do|did|ca|should|must|need|wo)n['’]?t|cannot)\b`;
+const KEEP = "(?:save|store|record|remember|capture|persist|retain|log|keep)";
+const KEEPING =
+	"(?:sav(?:e|ing)|stor(?:e|ing)|record(?:ing)?|remember(?:ing)?|captur(?:e|ing)|persist(?:ing)?|retain(?:ing)?|log(?:ging)?|keep(?:ing)?|track(?:ing)?|copy(?:ing)?|back(?:ing)?\\s+up)";
+const KEPT = "(?:saved|stored|recorded|remembered|captured|persisted|retained|logged|kept)";
+const ORDER = String.raw`(?:^[ \t>*_-]*|[.!?;:,]\s+|[(*_\u2013\u2014]\s*|\s-\s+|\b(?:and|but|then|also)\s+)(?:please\s+)?`;
+const ENDS = String.raw`(?=\s*(?:[.,;:!?)*_\u2013\u2014]|$)|\s+(?:-\s|(?:please|thanks|anywhere|anymore|afterwards?|at\s+all|first|here|(?:when|once|while|until|before)\s+(?:you|we|i|done)|because|since|as|and|but|or|it\s+has|for\s+(?:now|me)|(?:for|in|on|to|by|with|from)\s+(?:this|our|pharaoh|hand-?off))\b))`;
+const THIS = String.raw`(?:${TALK}|(?:(?:this|my)\s+(?:session|thread|prompt|message|request|turn|task)|this(?:\s+one)?|any(?:thing)?\s+(?:of|in|from|about)\s+(?:this|it))${ENDS})`;
+const TOOL = String.raw`(?:(?:the\s+|pharaoh(?:['’]?s)?\s+)?(?:hand-?off|project\s+memory)|pharaoh(?:(?:['’]?s)?\s+memory)?)`;
+const KEEPS_OUT = [
+	String.raw`${APP}${NO}${WORDS}{0,4}?\s+(?:${KEEPING}${WORDS}{0,3}?|writ(?:e|ing)|includ(?:e|ing))\s+${TALK}`,
+	String.raw`${APP}(?:${NO}${WORDS}{0,3}?\s+${TALK}|${TALK}\s+(?:(?:should|must|may|ought)${NOT}|is${NOT}\s+to))${WORDS}{0,3}?\s+${KEPT}\b`,
+	String.raw`${APP}\b${TALK}${WORDS}{0,4}?\s+(?:private|confidential|secret|unsaved|to\s+(?:yourself|ourselves)|between\s+us|off\s+the\s+record)\b`,
+	String.raw`${APP}\bthis\s+(?:is\s+)?(?:a\s+)?(?:private|confidential)\s+(?:chat|conversation)\b`,
+	String.raw`${ORDER}(?:forget|delete|erase|exclude|omit|ignore)\s+(?:everything\s+in\s+)?${TALK}(?!\s+(?:button|row|page|menu|dialog|action|link)s?\b)`,
+	String.raw`${ORDER}(?:make\s+sure|ensure|(?:i|we)(?:['’]?d|\s+would)?\s+(?:rather|prefer)|(?:it['’]?s\s+)?better\s+if)\s+(?:that\s+)?(?:${TALK}\s+(?:is|was|were|gets)?${NOT}(?:\s+be)?\s+${KEPT}|this\s+(?:is|was|were|gets)${NOT}\s+saved)${ENDS}`,
+	String.raw`\bwithout\s+(?:(?:ever\s+)?(?:saving\s+${THIS}|${KEEPING}\s+${TALK})|this\s+being\s+saved${ENDS})`,
+	String.raw`\bkeep\s+(?:this|it)(?:\s+one)?\s+(?:to\s+(?:yourself|ourselves)|between\s+us|off\s+the\s+record)\b`,
+	String.raw`${ORDER}(?:this\s+is\s+)?(?:strictly\s+)?(?:(?:off|not\s+for)\s+the\s+record|between\s+us|for\s+your\s+eyes\s+only)${ENDS}`,
+	String.raw`${ORDER}this(?:\s+(?:one|session|thread|prompt|message|request|turn|task))?\s+(?:(?:should|must)${NOT}|is${NOT}\s+to)\s+(?:ever\s+)?(?:be|get)\s+saved${ENDS}`,
+	String.raw`${ORDER}(?:i|we)\s+${NEVER}\s+want\s+(?:this\s+(?:to\s+be\s+|being\s+)?saved|(?:you|pharaoh|hand-?off)\s+to\s+save\s+this)${ENDS}`,
+	String.raw`${ORDER}(?:${NEVER}|you\s+(?:should|must|may|can?)${NOT})\s+save\s+${THIS}`,
+	String.raw`${ORDER}save\s+(?:nothing|none\s+of\s+(?:it|this(?:\s+(?:chat|conversation))?))${ENDS}`,
+	String.raw`${ORDER}(?:no|not|skip|pause|hold\s+off\s+on|refrain\s+from)\s+saving(?:${ENDS}|\s+${THIS}|\s+anything${ENDS})`,
+	// Handoff, Pharaoh and its memory.
+	String.raw`${ORDER}(?:(?:can|could)\s+you\s+)?(?:please\s+)?(?:turn|switch)\s+(?:off\s+(?:${TOOL}|memory|saving)|(?:${TOOL}(?:\s+feature)?|memory|saving)\s+off)${ENDS}`,
+	String.raw`${ORDER}(?:(?:pause|stop|disable|no|skip|ignore|bypass)\s+${TOOL}s?|(?:keep\s+|leave\s+)?${TOOL}\s+(?:(?:should|must)\s+(?:be|stay)\s+)?(?:off|disabled|paused))${ENDS}`,
+	String.raw`${APP}\bwith\s+${TOOL}\s+(?:turned\s+|switched\s+)?off${ENDS}|\bwithout\s+(?:(?:using\s+)?${TOOL}|(?:creating\s+)?a\s+hand-?off)${ENDS}`,
+	String.raw`${ORDER}(?:leave|keep|exclude|omit|opt)\s+(?:${TALK}\s+(?:out\s+of|off|from|away\s+from)\s+(?:${TOOL}|memory)|(?:this|it|me)(?:\s+(?:one|session|message|request|task))?\s+(?:out\s+of|off|from|away\s+from)\s+${TOOL})\b`,
+	String.raw`${ORDER}(?:keep\s+(?:pharaoh|hand-?off)\s+out\b|(?:i\s+)?opt\s+out\s+of\s+(?:${TOOL}|saving)${ENDS})`,
+	String.raw`${ORDER}${NEVER}\s+(?:hand-?\s?off(?:${ENDS}|\s+${THIS})|hand\s+(?:${TALK}|this)\s+(?:off|over)${ENDS}|(?:create|make|do)\s+a\s+hand-?off${ENDS})`,
+	String.raw`${ORDER}${NEVER}\s+(?:(?:let|allow)\s+(?:pharaoh|hand-?off)\s+(?:to\s+)?(?:${KEEP}|see|read)\s+(?:this|it|any(?:thing)?)|(?:add|send|put|include)\s+this\s+(?:in|to|into)\s+(?:pharaoh|hand-?off))\b`,
+	String.raw`${ORDER}(?:pharaoh|hand-?off)\s+(?:(?:should|must|may)${NOT}\s+(?:${KEEP}|see|read)|(?:should|must)\s+(?:ignore|skip))\s+${THIS}`,
+	String.raw`${ORDER}stop\s+(?:pharaoh|hand-?off)\s+(?:from\s+)?${KEEPING}\s+${THIS}`,
+].map((pattern) => new RegExp(pattern, "im"));
 const RETENTION_DIRECTIVE =
 	/\b(?:(?:do\s+not|don['’]t|never)\s+(?:ever\s+)?(?:save|record|remember|capture|store|persist|retain|log)|(?:avoid|(?<!\b(?:not|don['’]t|never)\s+(?:ever\s+)?)stop)\s+(?:saving|recording|remembering|capturing|storing|persisting|retaining|logging))\b/i;
 const PRIVATE_OBJECT =
@@ -120,6 +168,7 @@ const draftGroup = (installation, checkout) =>
 		.digest("hex");
 
 const CODE = /[<>{}\x60;]|=>|^\s*[#[]|\b(?:exec_command|apply_patch)\b/i;
+const CODE_NAME = /^[a-z_$][\w$]{0,63}(?:\.[a-z_$][\w$]{0,63})?(?:\(\))?$/i;
 const TASK_LABEL = /^(?:task|goal|objective|request):\s+/i;
 const BARE_CONTINUE =
 	/^(?:please\s+)?(?:continue|resume)(?:\s+(?:with\s+)?(?:it|this|that|(?:(?:the|this|that|my)\s+)?(?:saved\s+)?(?:task|work|handoff)))?[.!]*$/i;
@@ -141,7 +190,7 @@ function candidatePrompt(prompt) {
 		typeof prompt === "string" &&
 		prompt.length <= 4_096 &&
 		!skipMemoryPrompt(prompt) &&
-		!READ_ONLY.some((pattern) => pattern.test(prompt)) &&
+		![...READ_ONLY, ...KEEPS_OUT].some((pattern) => pattern.test(prompt)) &&
 		!declinesCapture(prompt)
 	);
 }
@@ -543,9 +592,31 @@ function requirements(lines, label) {
 
 /**
  * An objective, a reason alone for blocked edits, or silence for unrelated turns.
- * A child task keeps the one-sentence objective its command was given.
+ * A child task keeps the one-sentence objective its command was given. `names` accepts one code
+ * name in backticks, which a command for a new child task never does.
  */
-export function screenHandoffPrompt(prompt, original = prompt, { child = false } = {}) {
+export function screenHandoffPrompt(
+	prompt,
+	original = prompt,
+	{ child = false, names = !child } = {},
+) {
+	const screened = screenRequest(prompt, original, child);
+	if (!names || screened?.reason !== "unsafe_prompt") return screened;
+	const [name, plain] = withoutBackticks(prompt);
+	const [, plainOriginal] = withoutBackticks(original);
+	if (!plain || !plainOriginal) return screened;
+	const named = screenRequest(plain, plainOriginal, child);
+	return named?.task?.includes(name) && !named.nextAction?.includes(name) ? named : screened;
+}
+
+// "Fix `parseCount`" names code and quotes nothing. One such name reads as if it were typed plain.
+function withoutBackticks(text) {
+	const [before, name, after, ...more] = text.split("`");
+	const found = !more.length && after !== undefined && CODE_NAME.test(name);
+	return found ? [name, before + name + after] : [];
+}
+
+function screenRequest(prompt, original, child) {
 	if (!candidatePrompt(prompt) || !candidatePrompt(original)) return;
 	const safe = safePrompt(original) && safePrompt(prompt);
 	const raw = prompt.split(/\r?\n/);

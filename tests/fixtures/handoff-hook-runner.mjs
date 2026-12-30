@@ -33,6 +33,7 @@ import {
 } from "../../project-memory/memory-api.mjs";
 import { writeHookPreferences } from "../../project-memory/preferences.mjs";
 import { handoffPromptIntent } from "../../runtime/handoff.mjs";
+import { runHandoffListCommand } from "../../runtime/handoff-move-command.mjs";
 import {
 	handleLocalWorktreeHook,
 	runHook,
@@ -162,6 +163,7 @@ export default async function runHookEvent(event) {
 			performance.now = now;
 		}
 	}
+	const lists = [];
 	let grantBusy = false;
 	let releaseGrant;
 	let branchReads = 0;
@@ -333,6 +335,8 @@ export default async function runHookEvent(event) {
 					);
 				}
 			: undefined,
+		// The process that sends the list later. It runs here, once the hook has its answer.
+		sendHandoffList: (cwd, args) => lists.push({ cwd, args }),
 		handoffCount: hostedMode
 			? (repo, scope, taskIds, credentials, options) =>
 					timed(options, (limits) =>
@@ -454,6 +458,16 @@ export default async function runHookEvent(event) {
 			argv: [],
 			designDeadline: 2_400,
 		});
+	}
+	for (const { cwd, args } of lists) {
+		const fetcher = async (url, request) =>
+			String(url).endsWith("/mirror")
+				? hostedFetch("mirror")(url, request)
+				: Response.json({ ...scope, canOpen: false });
+		const analysis = await loadAnalysis();
+		const deps = { analysis, entry: launcher, viaLauncher: true, home, env: {}, cwd, rateClock };
+		// The installed command ignores a failure too.
+		await runHandoffListCommand(args, { ...deps, fetcher }).catch(() => {});
 	}
 
 	if (plan?.endsWith("-grant-analysis")) assert(grantBusy && !releaseGrant);
@@ -1110,7 +1124,9 @@ export async function launchEditHook(input) {
 	const [client, ...argv] = args;
 	assert.deepEqual(argv, [marker]);
 	const home = process.env.HOME;
-	const { host, proxyRoot, plan, sync, deny, revoke, loseAck } = json(join(home, "made-up.json"));
+	const { host, proxyRoot, plan, sync, deny, revoke, loseAck, holdList } = json(
+		join(home, "made-up.json"),
+	);
 	const { worktreeHookAnalysis: analysis } = await import(pathToFileURL(host));
 	const analyzer = analysis.installedLocalAnalyzer(proxyRoot);
 	assert(analyzer);
@@ -1163,6 +1179,7 @@ export async function launchEditHook(input) {
 	};
 	const metered = (fn) => (repo, scope, data, credentials, options) =>
 		fn(repo, scope, data, credentials, { ...options, fetcher });
+	const lists = [];
 	const result = await runHook(
 		client,
 		async () => ({
@@ -1170,6 +1187,7 @@ export async function launchEditHook(input) {
 			installedLocalAnalyzer: () => analyzer,
 			handoffMirror: sync ? metered(requestHandoffMirror) : undefined,
 			handoffCount: sync ? metered(requestHandoffCount) : undefined,
+			sendHandoffList: (cwd, list) => lists.push({ cwd, list }),
 		}),
 		{
 			home,
@@ -1181,11 +1199,17 @@ export async function launchEditHook(input) {
 	);
 	fs.renameSync = rename;
 	syncBuiltinESMExports();
+	for (const { cwd, list } of holdList ? [] : lists) {
+		const local = { ...analysis, installedLocalAnalyzer: () => analyzer };
+		const deps = { analysis: local, entry: launcher, viaLauncher: true, home, env: {}, cwd };
+		await runHandoffListCommand(list, { ...deps, fetcher }).catch(() => {});
+	}
 	const output = result?.hookSpecificOutput;
 	const context = output?.additionalContext ?? "";
 	process.stdout.write(
 		JSON.stringify({
 			traffic,
+			lists: lists.length,
 			reply: context.startsWith("{") ? JSON.parse(context) : {},
 			denied: output?.permissionDecisionReason,
 		}),
@@ -1307,6 +1331,7 @@ export default run; if (import.meta.main) await run(JSON.parse(readFileSync(0, "
 			call: input.tool_use_id,
 			ms: Math.round(performance.now() - start),
 			traffic: result.traffic,
+			lists: result.lists,
 			status: result.reply.status,
 		});
 		return result.reply;

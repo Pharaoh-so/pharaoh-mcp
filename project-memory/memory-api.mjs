@@ -200,6 +200,7 @@ export async function requestHandoffAuthority(
 		rateClock,
 		launchId,
 		recovery,
+		patience,
 		// For a caller that sends outside the shared request window.
 		denialHome = home,
 		signal,
@@ -215,7 +216,7 @@ export async function requestHandoffAuthority(
 		timeoutMs,
 		origin,
 		background,
-		{ home, canSend, rateClock, launchId, recovery, signal },
+		{ home, canSend, rateClock, launchId, recovery, patience, signal },
 	);
 	if (!response.ok) throw await handoffRefusal(response, operation, denialHome);
 	const result = await responseJson(response).catch(() => null);
@@ -570,6 +571,9 @@ const EXPLICIT = 28;
 const BUSY_MS = 15;
 // How long to wait for another hook on this computer to finish its own local update.
 const BUSY_LIMIT_MS = 3_000;
+// How long one hook sits out the pause after a refusal. The first pause is a second, so a brief
+// refusal still recovers, and an outage never holds an edit for the longer pauses after it.
+export const REFUSAL_PATIENCE_MS = 1_000;
 
 // The scheduling reference is derived locally by the verified supervisor or
 // bound hook. A reservation controls timing only. It never grants access.
@@ -664,6 +668,20 @@ function handoffDelay(pacing, background, observation, canDebit) {
 		pacing,
 		(state, now) => {
 			const wait = slotDelay(state, now, owner, 1, background);
+			if (pacing.patience) {
+				// A full window isn't a refusal. It keeps its own rules below.
+				const { until = 0, probeUntil = 0 } = state.cooldown ?? {};
+				const pause = until - now;
+				if (pause > 0) {
+					const at = performance.now();
+					pacing.patience.end ??= at + REFUSAL_PATIENCE_MS;
+					if (at + pause > pacing.patience.end) throw tooBusy(pause);
+				} else if (probeUntil > now) {
+					// Another hook is finding out whether Pharaoh is back. Its answer decides this one, so
+					// look again soon, as for a window it holds, instead of sleeping through its lease.
+					return undefined;
+				}
+			}
 			if (wait) return wait;
 			// Never reserve a slot. Check the cost of this call plus the final
 			// evidence check against the same snapshot, then charge only this call.
@@ -684,6 +702,9 @@ function handoffDelay(pacing, background, observation, canDebit) {
 	);
 }
 
+const tooBusy = (wait) =>
+	Object.assign(new PilotError(REFUSALS.get(429)[0], true, 429), { retryAfterMs: wait });
+
 function retryDelay(response) {
 	const value = response?.headers.get("retry-after");
 	if (!value) return;
@@ -691,7 +712,7 @@ function retryDelay(response) {
 	if (Number.isSafeInteger(ms) && ms >= 0) return ms;
 }
 
-async function recordHandoffResponse(pacing, response) {
+async function recordHandoffResponse(pacing, response, sent = true) {
 	const busy = response?.status === 429 || response?.status === 503;
 	if (!pacing?.home || (!pacing.probe && !busy)) return;
 	const hint = retryDelay(response) ?? 0;
@@ -699,7 +720,10 @@ async function recordHandoffResponse(pacing, response) {
 		const saved = windowState(pacing, (state, now) => {
 			const prior = state.cooldown;
 			const ownsProbe = pacing.probe && pacing.probe.lease === prior?.probeUntil;
-			if (busy || !response) {
+			if (!sent) {
+				// Nothing reached Pharaoh, so the next request may try instead of waiting out our lease.
+				if (ownsProbe) delete prior.probeUntil;
+			} else if (busy || !response) {
 				// Concurrent refusals belong to one round. Only a failed probe
 				// increases the backoff, even when several requests were in flight.
 				const backoff =
@@ -751,7 +775,7 @@ async function paceHandoff(
 			wait = canDebit ? BUSY_MS * 2 ** Math.min(++polls, 4) : BUSY_MS;
 		} else retries++;
 		if (retries > 4 || performance.now() + wait >= Math.min(deadline, busyUntil ?? deadline))
-			throw Object.assign(new PilotError(REFUSALS.get(429)[0], true, 429), { retryAfterMs: wait });
+			throw tooBusy(wait);
 		if (wait) await delay(wait, undefined, { signal: pacing.recovery?.signal });
 		if (performance.now() >= deadline) throw new PilotError(UNAVAILABLE);
 		if (canDebit && !(await pacing.recovery.refresh())) throw new PilotError(UNAVAILABLE, true);
@@ -800,11 +824,16 @@ async function send(
 				deadline,
 				end,
 			});
-			if (pacing.canSend && !pacing.canSend())
+			if (pacing.canSend && !pacing.canSend()) {
+				await recordHandoffResponse(pacing, undefined, false);
 				throw new PilotError("Handoff no longer has a current scope.", true);
+			}
 		}
 		remaining = Math.min(REQUEST_TIMEOUT_MS, Math.floor(deadline - performance.now()));
-		if (remaining < 1) throw new PilotError(UNAVAILABLE);
+		if (remaining < 1) {
+			await recordHandoffResponse(pacing, undefined, false);
+			throw new PilotError(UNAVAILABLE);
+		}
 	}
 	let response;
 	try {

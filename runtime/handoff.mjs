@@ -1,6 +1,7 @@
 /** Installed, on-device checkpoint commands. Only the verified repo slug goes to authority. */
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
@@ -44,6 +45,7 @@ import {
 	handoffWindowDelay,
 	PilotError,
 	PROJECT_MEMORY_ORIGIN,
+	REFUSAL_PATIENCE_MS,
 	reserveHandoffLaunch,
 } from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
@@ -108,6 +110,8 @@ const CHECKPOINT =
 	"Start with Pharaoh handoff checkpoint. For updates, keep the same task ID after checkpoint on the first line. Put JSON with task, nextAction and selector (file:function) on the next line.";
 const UNCHECKED = "Handoff couldn't check access to this repo, so it";
 const REPLY_MS = 300;
+// How long one background process has to send a task list before another may start.
+const LIST_SEND_MS = 15_000;
 const LOST_MESSAGE = `${UNCHECKED} won't save this message's edits. To save them, send the message again.`;
 const LOST_EDIT = `${UNCHECKED} didn't save this edit. The next edit tries again.`;
 const LOST_START =
@@ -751,6 +755,7 @@ export async function handoffCatalogConsent({
 	if (!current()) return;
 	return {
 		taskScope: scopeFor(authority, localInstallation, checkout, branch),
+		owner,
 		generation,
 		current,
 		tryWithConsent(action) {
@@ -761,6 +766,41 @@ export async function handoffCatalogConsent({
 		},
 	};
 }
+
+/** The kept access check for one checkout, client, sign-in and choice to use Handoff. */
+export function handoffListPass({
+	home,
+	localInstallation,
+	server,
+	checkout,
+	client,
+	owner,
+	generation,
+	credentials,
+}) {
+	const signIn = digest([credentials.access_token]);
+	return handoffPass(
+		localInstallation,
+		[
+			server,
+			checkout.repoSlug.toLowerCase(),
+			checkout.worktreeId,
+			client,
+			owner,
+			generation,
+			signIn,
+		],
+		{ home },
+	);
+}
+
+export function handoffListDigest(taskScope, home) {
+	const manifest = handoffManifest(taskScope, { home });
+	return manifest && digest([manifest.installationRef, manifest.taskIds]);
+}
+
+/** Names one account, checkout, branch and choice to use Handoff, without saying which. */
+export const handoffListTarget = (taskScope, generation) => digest([taskScope, generation]);
 
 /** Retry exactly the committed membership, including an empty last checkout. */
 export async function reconcileHandoff(taskScope, home, publish, afterConfirmedWrite = false) {
@@ -1346,6 +1386,14 @@ export async function runHandoff(input, options) {
 			conversationMemoryBinding(client, input.session_id)?.sessionRef === binding.sessionRef;
 		if (grantOrigin && !directResume) return unavailable();
 		let firstResume = directResume;
+		// Automatic work nobody supervises. Managed work has its own retries, and a person waits
+		// for the answer to a request they typed.
+		const ordinary = () =>
+			background &&
+			activeChoice(saved) &&
+			!launchId &&
+			!locator &&
+			!hasNativeManagerSession(lookup, routeOptions);
 		const requestAccess = async (optional, consented = () => true) => {
 			if (!canRequest() || !consented()) return;
 			const recovery = firstResume
@@ -1377,6 +1425,7 @@ export async function runHandoff(input, options) {
 					background,
 					launchId,
 					recovery,
+					patience: ordinary() ? options.accessRetry : undefined,
 					// A check that uses up the hook's time leaves none to say the save is lost.
 					timeoutMs: Math.max(
 						1,
@@ -1398,7 +1447,7 @@ export async function runHandoff(input, options) {
 			}
 		};
 		// One 5xx loses an ordinary automatic save, because nothing runs its hook again. Repeat
-		// that access check once per hook, never the write. Managed work has its own retries.
+		// that access check once per hook, never the write, and never through a long outage.
 		const askAccess = async (optional) => {
 			try {
 				return await requestAccess(optional);
@@ -1408,10 +1457,8 @@ export async function runHandoff(input, options) {
 				if (
 					!(error?.status >= 500) ||
 					!budget?.left ||
-					!background ||
-					!activeChoice(saved) ||
-					launchId ||
-					hasNativeManagerSession(lookup, routeOptions) ||
+					!ordinary() ||
+					wait > REFUSAL_PATIENCE_MS ||
 					performance.now() + wait >= deadline
 				)
 					throw error;
@@ -1424,24 +1471,17 @@ export async function runHandoff(input, options) {
 		// Automatic saves stay on this device, so one passed check covers them for up to six
 		// hours. A request someone made, managed work and any plan answer always ask again.
 		const pass =
-			background &&
-			activeChoice(saved) &&
-			!launchId &&
-			!locator &&
-			Date.parse(credentials.expires_at) > Date.now()
-				? handoffPass(
+			ordinary() && Date.parse(credentials.expires_at) > Date.now()
+				? handoffListPass({
+						home,
 						localInstallation,
-						[
-							configuredServer,
-							checkout.repoSlug.toLowerCase(),
-							checkout.worktreeId,
-							client,
-							saved.owner,
-							saved.generation,
-							digest([credentials.access_token]),
-						],
-						{ home },
-					)
+						server: configuredServer,
+						checkout,
+						client,
+						owner: saved.owner,
+						generation: saved.generation,
+						credentials,
+					})
 				: undefined;
 		const reusable = () =>
 			pass && canRequest() && !hasNativeManagerSession(lookup, routeOptions) && unmanaged();
@@ -1889,13 +1929,11 @@ export async function runHandoff(input, options) {
 				return false;
 			}
 		};
-		const mirror = async ({ afterConfirmedWrite = false } = {}) => {
+		// `later` is for a save nobody waits on: a separate process sends the list after this hook.
+		const mirror = async ({ afterConfirmedWrite = false, later = false } = {}) => {
 			if (!analysis.handoffMirror || !canSend()) return false;
 			const id = passId;
-			const listed = () => {
-				const manifest = handoffManifest(taskScope, { home });
-				return manifest && digest([manifest.installationRef, manifest.taskIds]);
-			};
+			const listed = () => handoffListDigest(taskScope, home);
 			const list = listed();
 			const kept = id && list ? pass.read() : undefined;
 			if (
@@ -1905,6 +1943,19 @@ export async function runHandoff(input, options) {
 				!handoffRetirementPending(taskScope, { home })
 			)
 				return true;
+			// That process reads its own home folder, so another home never uses this sign-in.
+			if (later && list && reusable() && analysis.sendHandoffList && home === homedir()) {
+				// Quick edits to one task share the process already sending its list.
+				const [sending, since] = kept?.id === id ? (kept?.mirrored?.split(" ") ?? []) : [];
+				if (sending === list && Math.abs(Date.now() - Number(since)) < LIST_SEND_MS) return;
+				if (id) pass.mark(id, `${list} ${Date.now()}`);
+				return analysis.sendHandoffList(checkout.root, [
+					client,
+					handoffListTarget(taskScope, record.generation),
+					binding.sessionRef,
+					...(configuredServer ? [configuredServer] : []),
+				]);
+			}
 			// Another hook can send at the same time, so nothing counts as sent until this ends.
 			if (id) pass.mark(id);
 			const sent = await reconcileHandoff(taskScope, home, publish, afterConfirmedWrite);
@@ -2452,7 +2503,7 @@ export async function runHandoff(input, options) {
 			const savedCard = choice.update(
 				() => stillEnabled() && sameCheckout() && saveBoundary(active, saveCard),
 			);
-			if (savedCard?.status === "saved") await mirror({ afterConfirmedWrite: true });
+			if (savedCard?.status === "saved") await mirror({ afterConfirmedWrite: true, later: true });
 			return;
 		}
 		if (child) {
@@ -2492,7 +2543,10 @@ export async function runHandoff(input, options) {
 			// Repeating a request keeps whatever a later message added to its task.
 			let objective = screened;
 			if (matching?.child)
-				objective = screenHandoffPrompt(automaticPrompt, input.prompt, { child: true });
+				objective = screenHandoffPrompt(automaticPrompt, input.prompt, {
+					child: true,
+					names: true,
+				});
 			else if (matching && screened.task) {
 				const { task, nextAction } = matching.checkpoint.authored;
 				const extended = extendRequest(
@@ -3047,7 +3101,7 @@ export async function runHandoff(input, options) {
 			);
 			if (savedRevision?.status === "saved") {
 				if (marked) mirrorGuard = liveSource;
-				await mirror({ afterConfirmedWrite: true });
+				await mirror({ afterConfirmedWrite: true, later: true });
 			}
 			return savedRevision;
 		};
