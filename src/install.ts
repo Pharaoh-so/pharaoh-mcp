@@ -25,6 +25,7 @@ import {
 	deadPharaohHooks,
 	guardedPharaohHooks,
 	ownAbsolutePharaohHooks,
+	refusedHookSettings,
 	syncLocalWorktreeHooks,
 	syncUpdateNoticeHook,
 	writePortableHookShim,
@@ -1458,6 +1459,13 @@ async function installHooks(run: ConnectedInstall): Promise<void> {
 	if (options.offerNativeDelegation) await offerDelegation(run, delegationTargets);
 }
 
+/** Why a client got no hooks and what to do: for paths Windows refused, the change its check needs. */
+function hookFailure(label: string, refused: string[]): string {
+	return refused.length
+		? `${label} hooks are off: ${refused.join(" and ")} may be open to other Windows accounts. In Properties > Security > Advanced, make yourself the owner. Keep yourself, SYSTEM and Administrators, remove anyone else, then run ${INSTALL_COMMAND}.`
+		: `${label}: saved-worktree hooks could not be configured. Hosted queries remain available. Run ${INSTALL_COMMAND} to try again.`;
+}
+
 /** Saved-worktree hooks for each verified coding client; a client whose hooks fail keeps hosted queries. */
 function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): void {
 	const { options, dependencies, scope, launcher, configuredLaunch, codingClients } = run;
@@ -1485,7 +1493,7 @@ function syncWorktreeHooks(run: ConnectedInstall, managedProxyRoot: string): voi
 			});
 		} catch {
 			dependencies.write(
-				`${CLIENT_LABELS[client]}: saved-worktree hooks could not be configured. Hosted queries remain available.`,
+				hookFailure(CLIENT_LABELS[client], refusedHookSettings(client, { scope })),
 			);
 		}
 	}

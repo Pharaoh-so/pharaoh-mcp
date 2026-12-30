@@ -51,6 +51,7 @@ import {
 import {
 	ensurePrivateDirectory,
 	privatePath,
+	privateStorageRefusalText,
 	readRuntimeJSON,
 	runtimeLock,
 	writeRuntimeJSON,
@@ -1289,6 +1290,33 @@ function settingsHandlers(client, options) {
 			(Array.isArray(group?.hooks) ? group.hooks : []).map((handler) => ({ event, handler })),
 		),
 	);
+}
+
+/**
+ * The client's settings folder and file that the Windows reader refuses, so no hook writer will
+ * touch them. Both are asked, so the person can fix them together. Read-only; a path that is
+ * absent or couldn't be checked isn't named, and other platforms have none.
+ * @param {"claude-code" | "codex"} client
+ * @param {{ settingsPath?: string, home?: string, env?: NodeJS.ProcessEnv, scope?: { kind: "global" } | { kind: "local", root: string } }} [options]
+ * @returns {string[]}
+ */
+export function refusedHookSettings(client, options = {}) {
+	if (process.platform !== "win32") return [];
+	let path;
+	try {
+		path = options.settingsPath ?? runtimeSettingsPath(client, options);
+	} catch {
+		// A relative CODEX_HOME, CLAUDE_CONFIG_DIR or project root names no settings to check.
+		return [];
+	}
+	return [dirname(path), path].filter((item) => {
+		try {
+			privatePath(item, item !== path);
+			return false;
+		} catch (error) {
+			return privateStorageRefusalText(error) !== undefined;
+		}
+	});
 }
 
 /**

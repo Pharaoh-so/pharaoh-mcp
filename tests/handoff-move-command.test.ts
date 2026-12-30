@@ -274,6 +274,7 @@ describe("interrupted native resume", () => {
 		{ mode: "slow draft claim", plan: "slow-draft-analysis" },
 		{ mode: "grant lock", age: null, plan: "busy-grant-analysis" },
 		{ mode: "grant lock after crash", plan: "busy-grant-analysis" },
+		{ mode: "slow upload", plan: "slow-upload-analysis" },
 		...["superseded", "withdraw", "held", "switch", "generation", "expiry"].map((cause) => ({
 			mode: `${cause} grant`,
 			age: null,
@@ -326,7 +327,7 @@ describe("interrupted native resume", () => {
 			if (mode === "empty") fs.unlinkSync(reader.fieldFile(fixture.lock, "owner-"));
 		}
 		const result = await reader.readOnce(fixture, { plan });
-		const hostedRequests = checks === 3 ? ["mirror"] : [];
+		const hostedRequests = checks === 3 && mode !== "slow upload" ? ["mirror"] : [];
 		expect(result.elapsed).toBeLessThan(19_000);
 		expect(result).toMatchObject({ authorityRequests: checks, hostedRequests });
 		if (!checks) expect(fixture.bytes()).toBe(before);
@@ -562,10 +563,13 @@ describe("interrupted native resume", () => {
 
 function windowFixture() {
 	const { home } = mirrorFixture();
-	const clock = { now: Date.now() };
+	const started = Date.now();
+	const clock = { now: started };
 	const pacing = { home, rateClock: () => clock.now };
 	const fetcher = vi.fn(async () => Response.json(authority));
 	const request = (launchId?: string) => {
+		// The 50 ms run on the same clock, so a slow disk can't use them up.
+		vi.spyOn(performance, "now").mockImplementation(() => clock.now - started);
 		const options = { ...pacing, timeoutMs: 50, fetcher, launchId, background: !!launchId };
 		return requestHandoffAuthority("fixture/project", credentialsFor(180_000), options);
 	};
@@ -706,8 +710,6 @@ it.each([429, 503])("keeps one active probe across a late HTTP %s", async (statu
 
 it("ignores a prior probe's late success after a new refusal", async () => {
 	const { pacing, clock, fetcher, request, probe } = windowFixture();
-	const initialTime = clock.now;
-	vi.spyOn(performance, "now").mockImplementation(() => clock.now - initialTime);
 	fetcher.mockImplementation(async () => new Response(null, { status: 503 }));
 	const rejected = await Promise.allSettled([request(), request(), request()]);
 	expect(rejected.map((result) => result.status)).toEqual(Array(3).fill("rejected"));

@@ -147,6 +147,21 @@ export default async function runHookEvent(event) {
 			return Response.json({ status: "mirrored" });
 		};
 	}
+	// These requests are optional and stop after half a second. A stalled test machine doesn't count
+	// against that. "slow-upload" and slow windows do.
+	async function timed(options, request) {
+		assert(options.timeoutMs <= 500);
+		const now = performance.now;
+		const started = performance.now();
+		let reads = 0;
+		if (!slowWindow)
+			performance.now = () => started + (plan === "slow-upload-analysis" && reads++ ? 550 : 0);
+		try {
+			return await request({ ...options, rateClock });
+		} finally {
+			performance.now = now;
+		}
+	}
 	let grantBusy = false;
 	let releaseGrant;
 	let branchReads = 0;
@@ -312,20 +327,20 @@ export default async function runHookEvent(event) {
 							return allowed;
 						};
 					}
-					return requestHandoffMirror(repo, scope, manifest, credentials, {
-						...options,
-						rateClock,
-						fetcher: hostedFetch("mirror"),
-					});
+					const fetcher = hostedFetch("mirror");
+					return timed(options, (limits) =>
+						requestHandoffMirror(repo, scope, manifest, credentials, { ...limits, fetcher }),
+					);
 				}
 			: undefined,
 		handoffCount: hostedMode
 			? (repo, scope, taskIds, credentials, options) =>
-					requestHandoffCount(repo, scope, taskIds, credentials, {
-						...options,
-						rateClock,
-						fetcher: hostedFetch("count"),
-					})
+					timed(options, (limits) =>
+						requestHandoffCount(repo, scope, taskIds, credentials, {
+							...limits,
+							fetcher: hostedFetch("count"),
+						}),
+					)
 			: undefined,
 		handoffAuthority(repo, credentials, options) {
 			assert.equal(typeof options.fetcher, "function");
