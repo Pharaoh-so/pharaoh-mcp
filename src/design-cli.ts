@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { validDesignQuery, validDesignRules } from "../runtime/design-contract.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
+import { privateStorageRefusalText } from "../runtime/runtime-storage.mjs";
 import { pollForToken, printActivationPrompt, requestDeviceCode } from "./auth.js";
 import {
 	acquireCredentialsLock,
@@ -45,7 +46,8 @@ export function safeDesignError(e: unknown) {
 		? e
 		: new DesignError(
 				2,
-				"Could not complete design analysis. Verify the checkout, package installation and command arguments.",
+				privateStorageRefusalText(e) ??
+					"Could not complete design analysis. Verify the checkout, package installation and command arguments.",
 			);
 }
 async function designLogin(origin: string, scope: "design:draft" | "design:read") {

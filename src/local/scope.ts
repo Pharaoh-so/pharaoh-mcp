@@ -15,6 +15,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { privateStorageRefusal } from "../../runtime/runtime-storage.mjs";
 import type { CheckoutEvidence, VerifiedCheckout } from "./dispatch.js";
 import { installedLocalAnalyzer } from "./worker-host.js";
 
@@ -923,6 +924,7 @@ function windowsInventory(
 		["private-path", "ensure-directory", privateParent],
 		deadline,
 	);
+	if (parentCheck.status === 1 && !parentCheck.error) throw privateStorageRefusal(privateParent);
 	if (parentCheck.error || parentCheck.status !== 0) return;
 	const scratch = join(privateParent, `local-inventory-${randomUUID()}`);
 	try {

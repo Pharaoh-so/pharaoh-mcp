@@ -30,6 +30,7 @@ import {
 	writePortableHookShim,
 } from "../runtime/runtime-hooks.mjs";
 import { RUNTIME_CLIENTS } from "../runtime/runtime-native.mjs";
+import { WINDOWS_UNAVAILABLE } from "../runtime/runtime-storage.mjs";
 import { copyUpdateNoticeHook, writeUpdateState } from "../runtime/update-notice.mjs";
 import {
 	authIdentity,
@@ -1452,10 +1453,7 @@ async function installHooks(run: ConnectedInstall): Promise<void> {
 		});
 	if (analyzer) syncWorktreeHooks(run, managedProxyRoot);
 	// The feed is independent of analyzer, memory, and runtime-analytics enrollment.
-	if (process.platform === "win32" && codingClients.length)
-		dependencies.write(
-			"Native context updates are unavailable on Windows. Hosted queries remain available.",
-		);
+	if (process.platform === "win32" && codingClients.length) dependencies.write(WINDOWS_UNAVAILABLE);
 	const delegationTargets = await installFeedHooks(run, managedProxyRoot);
 	if (options.offerNativeDelegation) await offerDelegation(run, delegationTargets);
 }

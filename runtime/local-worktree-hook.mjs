@@ -49,8 +49,10 @@ import {
 import {
 	ensurePrivateDirectory,
 	privatePath,
+	privateStorageRefusalText,
 	readRuntimeJSON,
 	runtimeLock,
+	WINDOWS_UNAVAILABLE,
 	writeRuntimeJSON,
 } from "./runtime-storage.mjs";
 
@@ -1024,20 +1026,23 @@ export function handleLocalWorktreeHook(input, options) {
 	const session = nativeSession ? hash(JSON.stringify([client, nativeSession])) : undefined;
 	const turn = nativeTurn ? hash(nativeTurn) : undefined;
 	let directory;
+	let refusal;
 	try {
 		directory = privateDirectory(
 			home,
 			Boolean((binding || options.memoryRuntime) && session && event === "UserPromptSubmit"),
 		);
-	} catch {
+	} catch (error) {
 		// Hosted-only installs need no private directory.
+		refusal = privateStorageRefusalText(error);
 	}
 
 	if (claimed) {
+		if (refusal && claimed !== "memory") return deny(refusal);
 		try {
 			return preTool(directory, input, { ...options, binding, home, now }, session, turn);
 		} catch {
-			return deny(claimedTool(input) === "memory" ? MEMORY_REFUSAL : RETRY_CUE);
+			return deny(claimed === "memory" ? MEMORY_REFUSAL : RETRY_CUE);
 		}
 	}
 	try {
@@ -1066,7 +1071,11 @@ export function handleLocalWorktreeHook(input, options) {
 		// (#2120). Empty additionalContext (not the old hosted-default sentence) so clients still
 		// get valid JSON while users who never use local blast radius pay no tokens. A readiness
 		// grant still returns its challenge cue below.
-		if (event === "SessionStart") return context(event, "");
+		// A refused directory silences every later event, so the person hears why as the session opens.
+		if (event === "SessionStart")
+			return refusal && input.source !== "compact"
+				? { ...context(event, ""), systemMessage: refusal }
+				: context(event, "");
 		if (event === "UserPromptSubmit") {
 			if (!session || !directory) return context(event, "");
 			const prior = currentEpoch(directory, session);
@@ -2703,6 +2712,12 @@ export async function runHook(
 					storage: conversationStorage,
 				});
 		}
+		// Asking again cannot help on native Windows. The checkpoint above is still marked local.
+		if (handoffPrompt && process.platform === "win32")
+			return context(
+				input.hook_event_name,
+				JSON.stringify({ status: "unavailable", message: WINDOWS_UNAVAILABLE }),
+			);
 		const message = await handoffTurn(input, handoffOptions);
 		if (managedEdit === false) return denyManagedEdit();
 		// A lost grant or stale turn must never deliver the earlier reply, even its status.

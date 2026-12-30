@@ -2480,6 +2480,21 @@ describe("NPX developer install", () => {
 		expect(output.join("\n")).toContain("Other MCP clients: https://mcp.pharaoh.so/mcp");
 	});
 
+	it("names once what native Windows doesn't have yet, in place of the Handoff note", async () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		onTestFinished(() => void Object.defineProperty(process, "platform", platform));
+		// Only the hook and summary steps see win32. Filesystem setup runs on the host.
+		const updateNotice = async () => {
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		};
+		const dependencies = { updateNotice };
+		expect(await runFixture({ dependencies, afterConfigure: async () => {} })).toBe(0);
+		expect(output.filter((line) => line.includes("Windows"))).toEqual([
+			"On Windows, automatic Memory, design cues, Handoff and agent swarm notices aren't available yet.",
+		]);
+		expect(output.join("\n")).not.toContain("macOS");
+	});
+
 	it("configures a Cursor-only machine with the install server's MCP URL", async () => {
 		const cursorPath = join(home, ".cursor", "mcp.json");
 		const server = "https://staging.pharaoh.test";

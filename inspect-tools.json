@@ -464,7 +464,7 @@
     {
       "name": "pharaoh_save_settings",
       "title": "Save Settings",
-      "description": "Saves a switch the user flips on Pharaoh's settings card. No other user can see whether Memory is on for them. Anyone with access to the account's repos can see whether PR Guard is on, and only an owner can flip it.\n\nCALL THIS WHEN:\n• The user flips a switch or presses Continue on the card. The card calls it by itself, with a key that only it has\n\nRETURNS: Each switch and whether it's on.",
+      "description": "Saves a switch the user flips on Pharaoh's settings card, or that they pressed Continue. No other user can see whether Memory is on for them. Anyone with access to the account's repos can see whether PR Guard is on, and only an owner can flip it.\n\nCALL THIS WHEN:\n• The user flips a switch or presses Continue on the card. The card calls it by itself, with a key that only it has\n\nRETURNS: Each switch and whether it's on.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -530,7 +530,7 @@
     {
       "name": "pharaoh_manage_repo",
       "title": "Refresh Repo",
-      "description": "Re-map a repo now. Every repo is mapped during the trial and on Pro, and re-maps on every push.\n\n• refresh_repo { repo, full? }: queue a re-map of one repo.\n\nCALL THIS WHEN:\n• A repo's graph looks out of date, or needs a full rebuild\n\nRETURNS: The queued job.",
+      "description": "Re-map a repo now. The new map replaces the saved one, which everyone with access to the repo in Pharaoh reads.\n\n• refresh_repo { repo, full? }: queue a re-map of one repo.\n\nCALL THIS WHEN:\n• A repo's graph looks out of date, or needs a full rebuild\n\nRETURNS: The queued job.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",

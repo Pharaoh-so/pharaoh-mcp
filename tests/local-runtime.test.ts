@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { privateStorageRefusal } from "../runtime/runtime-storage.mjs";
 import { createLocalAuthorization } from "../src/local/authorization.js";
 import type { LocalDelivery, LocalHost } from "../src/local/contracts.js";
 import { formatLocalBlastRadius, formatOneHopCallers } from "../src/local/format.js";
@@ -125,6 +126,20 @@ async function answer(
 	const result = await runtime.answer(route, new AbortController().signal, onDelivery);
 	return { result, onDelivery, permit, confirm: recapture, commit, abort };
 }
+
+it("says why only when private storage was refused", async () => {
+	const refused = privateStorageRefusal("C:\\Users\\made-up\\.pharaoh");
+	for (const [error, text] of [
+		[refused, refused.message],
+		[new Error("Worktree inventory unavailable"), "Local worktree analysis could not finish."],
+	] as const) {
+		vi.mocked(captureLocalSnapshot).mockRejectedValueOnce(error);
+		const { result, abort } = await answer(oneHop);
+		expect(result._meta).toMatchObject({ errorCode: "local_unavailable" });
+		expect(JSON.stringify(result.content)).toContain(JSON.stringify(text).slice(1, -1));
+		expect(abort).toHaveBeenCalled();
+	}
+});
 
 it("refuses one-hop requests for an older verified analyzer before authorization", async () => {
 	vi.clearAllMocks();

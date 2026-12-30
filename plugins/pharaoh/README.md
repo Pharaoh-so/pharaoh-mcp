@@ -20,6 +20,8 @@ Open Claude Code in a local checkout of a repo Pharaoh maps and work as usual. C
 
 Every repo is live during the trial and on Pro. If your account stays unpaid for 90 days after your trial or last subscription ends, updates stop. get_codebase_map keeps answering from saved graphs.
 
+One Pro subscription covers every account the payer owns. It also adds a seat for each other person Pharaoh answered in those accounts in the last 30 days.
+
 ## What data it sends, and where
 
 This is a summary. The [privacy policy](https://pharaoh.so/docs/use-pharaoh/terms-and-privacy#privacy) has the complete list of what's recorded, why and for how long.
