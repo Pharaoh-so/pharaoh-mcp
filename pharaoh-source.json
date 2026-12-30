@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "a8526d35ef07a3e8f2332c1d735e4f56444fa8dc",
-  "payloadSha256": "6b53e7237ff659519fa523455cfca5a8ca657e2713e8ac9e48c531e0735f7395",
+  "commit": "e244e7befd3329c1aa37b2584c38cf0573f98779",
+  "payloadSha256": "b6e176355f8988521eb3aa9d64b3dcdac711e83f8fd279c53fea638c29ccc544",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -21,12 +21,12 @@
     },
     {
       "path": ".mcp.json",
-      "sha256": "a5e7edc68e9623c2a9b5f6e8bffe2a50655e10f05108922dc1b3ab4df40fa037",
+      "sha256": "d791d7684d7dd819b97bc2d3801ee65aec0f127e10217302ccd0c47b1351b7d7",
       "mode": "100644"
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "6d71063b117e8dc1ad66d631304514afdcb572e5b3ad0b3ee09fc132b90be7b3",
+      "sha256": "bc828219f6dd51ee6f4db73f68f91081ea315f1e5ef2e156455a72f767dd9412",
       "mode": "100644"
     },
     {
@@ -56,7 +56,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "185d8e25c6fce57b9437bf8134c76601863ca7545af12a915bc1848bb5559259",
+      "sha256": "904be89ee48dd00552f75773f618aa971fb3c29f1f52bb39510ac865e42f13b0",
       "mode": "100644"
     },
     {
@@ -91,7 +91,7 @@
     },
     {
       "path": "plugins/pharaoh/.claude-plugin/plugin.json",
-      "sha256": "bbccd147d39324a29afb4ac090bd8e2077527722294d53e2f8f3bc411a08ae46",
+      "sha256": "fde248fb3fe1114ea071865b87ba70bfdf45fc8dca7ca31e5c583ff0b38a1c3c",
       "mode": "100644"
     },
     {
@@ -1193,6 +1193,11 @@
       "path": "tests/handoff-evidence.test.ts",
       "sha256": "b4fc4fe21e95b5dedf0ea30073e34654c845f628e73c5e4d3e11cab0f72b1de5",
       "mode": "100644"
+    },
+    {
+      "path": "tests/handoff-hook-runner.test.ts",
+      "sha256": "54fa844abfb48496fe0e75833ddf7a3703384b5a52e32afc22f1f9c7cb7af775",
+      "mode": "100755"
     },
     {
       "path": "tests/handoff-machine-move.test.ts",
