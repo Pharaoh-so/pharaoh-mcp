@@ -39,7 +39,11 @@ type Binding = {
 
 /** Only the managed launch can bind a client and checkout. Never accept these as tool arguments. */
 export interface HandoffHost {
-	bind(client: MemoryHookClient, root?: string): Binding | undefined;
+	/** `refused` says why the client's folders name no single checkout, when the person can fix it. */
+	bind(
+		client: MemoryHookClient,
+		roots?: readonly string[],
+	): Binding | { refused: string } | undefined;
 }
 const READ = "pharaoh_handoff";
 const WRITE = "pharaoh_handoff_manage";
@@ -484,19 +488,22 @@ export class HandoffConnection {
 			backend === this.backend() &&
 			client === nativeMemoryClient(this.server.getClientVersion()) &&
 			this.available();
-		let root: string | undefined;
+		let folders: string[] | undefined;
 		const capabilities = this.server.getClientCapabilities();
 		if (capabilities?.roots) {
 			// A silent root switch cannot invalidate the synchronous guard inside a catalog write.
 			if (capabilities.roots.listChanged !== true) return;
 			const { roots } = await this.server.listRoots(undefined, { signal, timeout: 2000 });
-			if (roots.length !== 1 || !same()) return;
-			root = roots[0].uri;
-			const url = new URL(root);
-			if (url.protocol !== "file:" || url.search || url.hash || url.host) return;
+			if (!same()) return;
+			folders = roots.map(({ uri }) => uri);
+			const plain = ({ protocol, search, hash, host }: URL) =>
+				protocol !== "file:" || !(search || hash || host);
+			if (!folders.every((uri) => plain(new URL(uri)))) return;
 		}
-		const bound = this.host.bind(client, root);
-		if (!bound || !same() || (!root && client === "codex" && !bound.requiresThread)) return;
+		const bound = this.host.bind(client, folders);
+		if (!bound || !same()) return;
+		if ("refused" in bound) return bound;
+		if (!folders && client === "codex" && !bound.requiresThread) return;
 		// Inventory and ordinary per-thread Codex clients can both omit roots. Only the latter negotiates a lease.
 		if (
 			bound.requiresThread &&
@@ -511,6 +518,9 @@ export class HandoffConnection {
 	async tools(signal: AbortSignal): Promise<Tool[]> {
 		try {
 			const scoped = await this.resolve(signal);
+			// Listed so a call can say which folders are in the way.
+			if (scoped && "refused" in scoped)
+				return [tool(false, supportsApps(this.server.getClientCapabilities())), tool(true, false)];
 			if (!scoped?.current()) return [];
 			return [
 				tool(false, supportsApps(this.server.getClientCapabilities())),
@@ -586,6 +596,7 @@ export class HandoffConnection {
 			);
 		try {
 			const scoped = await this.resolve(signal);
+			if (scoped && "refused" in scoped) return refusal(scoped.refused);
 			if (!scoped?.current()) return refusal();
 			if (scoped.bound.requiresThread || request.action === "batch") {
 				if (
@@ -623,6 +634,7 @@ export class HandoffConnection {
 				const check = await this.resolve(signal);
 				if (
 					!check ||
+					"refused" in check ||
 					scoped.bound.root !== check.bound.root ||
 					!scoped.current() ||
 					!check.current()

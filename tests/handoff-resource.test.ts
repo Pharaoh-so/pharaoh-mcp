@@ -115,9 +115,9 @@ async function harness({
 		async (_req: HandoffTaskRequest, _current: () => boolean): Promise<Record<string, unknown>> =>
 			snapshot,
 	);
-	const bind = vi.fn((client: string, root: string | undefined) =>
-		client === "codex" && (root === "file:///work" || (!root && (local || threadHost)))
-			? { root: "/work", current: () => true, run, requiresThread: !root && (local || threadHost) }
+	const bind = vi.fn((client: string, roots?: readonly string[]) =>
+		client === "codex" && (`${roots}` === "file:///work" || (!roots && (local || threadHost)))
+			? { root: "/work", current: () => true, run, requiresThread: !roots && (local || threadHost) }
 			: undefined,
 	);
 	const host: HandoffHost = { bind: bind as HandoffHost["bind"] };
@@ -265,7 +265,7 @@ it("names a missing branch and passes on no other refusal text", async () => {
 	expect(await refused("private detail")).toMatch(/checkout and sign-in/);
 });
 
-it("keeps direct access closed on a one-shot or unverified client, mixed roots or a global unbound directory", async () => {
+it("keeps direct access closed on a one-shot or unverified client or a global unbound directory", async () => {
 	for (const options of [
 		{ registered: false },
 		{ roots: false },
@@ -276,10 +276,6 @@ it("keeps direct access closed on a one-shot or unverified client, mixed roots o
 		expect((await call()).isError).toBe(true);
 		expect(run).not.toHaveBeenCalled();
 	}
-	const { call, list, run } = await harness();
-	list.mockResolvedValueOnce({ roots: [{ uri: "file:///work" }, { uri: "file:///other" }] });
-	expect((await call()).isError).toBe(true);
-	expect(run).not.toHaveBeenCalled();
 	const local = await harness({ roots: false, local: true });
 	expect((await local.call()).isError).toBe(true);
 	expect(local.run).not.toHaveBeenCalled();

@@ -1,21 +1,26 @@
 /** The managed launch must prove caller, registration, server, checkout, and hook consent. */
 
-import { resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { conversationMemoryBinding } from "../project-memory/local.mjs";
 import { PROJECT_MEMORY_ORIGIN } from "../project-memory/memory-api.mjs";
 import type { HandoffManagerSession } from "../runtime/handoff.mjs";
 import type { Backend } from "../src/backend.js";
-import { HandoffConnection } from "../src/handoff-tools.js";
+import { HandoffConnection, type HandoffHost } from "../src/handoff-tools.js";
 import { handoffHost } from "../src/local-host.js";
+import { handoffFixtureAnalyzer } from "./fixtures/memory-runtime.js";
 
 const f = vi.hoisted(() => ({
 	credentials: vi.fn(),
 	registration: vi.fn(),
 	verified: vi.fn(),
 	checkout: vi.fn(),
+	analyzer: undefined as unknown,
 	access: vi.fn(),
 	catalog: vi.fn(),
 	manager: vi.fn(),
@@ -29,13 +34,18 @@ vi.mock("../runtime/feed-identity.mjs", async (original) => ({
 	readFeedRegistration: f.registration,
 }));
 vi.mock("../src/client-install.js", () => ({ verifiedCodingClients: f.verified }));
-vi.mock("../src/local/scope.js", async (original) => ({
-	...(await original<typeof import("../src/local/scope.js")>()),
-	resolveLocalCheckout: f.checkout,
-}));
-vi.mock("../src/local/worker-host.js", () => ({
-	installedLocalAnalyzer: () => ({ reader: "fixture" }),
-}));
+vi.mock("../src/local/scope.js", async (original) => {
+	const scope = await original<typeof import("../src/local/scope.js")>();
+	return {
+		...scope,
+		resolveLocalCheckout: f.checkout.mockImplementation(scope.resolveLocalCheckout),
+	};
+});
+vi.mock("../src/local/worker-host.js", async (original) => {
+	const host = await original<typeof import("../src/local/worker-host.js")>();
+	const installed = (path?: string) => f.analyzer ?? host.installedLocalAnalyzer(path);
+	return { ...host, installedLocalAnalyzer: installed };
+});
 vi.mock("../runtime/handoff-move-command.mjs", () => ({ createHandoffCatalogAccess: f.access }));
 vi.mock("../runtime/handoff-tasks.mjs", async (original) => ({
 	...(await original<typeof import("../runtime/handoff-tasks.mjs")>()),
@@ -45,7 +55,17 @@ vi.mock("../runtime/handoff.mjs", () => ({ runAuthorizedHandoffManager: f.manage
 
 const savedArgs = process.argv;
 const registration = "224b3702-3471-4a3e-a70c-84d05d3d3219";
-const root = resolve("fictional-checkout");
+f.analyzer = handoffFixtureAnalyzer(afterAll).analyzer;
+const home = realpathSync(mkdtempSync(join(tmpdir(), "handoff-folders-")));
+afterAll(() => rmSync(home, { recursive: true, force: true }));
+const root = join(home, "repo");
+const git = (...args: string[]) => execFileSync("git", ["-C", home, ...args]);
+const repo = (name: string, host: string) => {
+	git("init", "-q", "-b", "main", name);
+	git("-C", name, "remote", "add", "origin", `https://${host}/example/work.git`);
+	return join(home, name);
+};
+repo("repo", "github.com");
 const uri = pathToFileURL(root).href;
 const feed = ["--feed-client", "codex", "--feed-registration", registration];
 const launch = (...extra: string[]) => {
@@ -57,22 +77,61 @@ beforeEach(() => {
 	f.credentials.mockReturnValue({ sse_url: new URL("/sse", PROJECT_MEMORY_ORIGIN).href });
 	f.registration.mockReturnValue(registration);
 	f.verified.mockReturnValue(["codex", "claude-code"]);
-	f.checkout.mockReturnValue({ kind: "checkout", checkout: { root, worktreeId: "fixture" } });
+	vi.spyOn(process, "cwd").mockReturnValue(root);
 	f.catalog.mockResolvedValue({ status: "ok" });
 });
 afterEach(() => {
 	process.argv = savedArgs;
 });
 
+/** Bind to the repo's folder, or to a client without roots. A refusal has no `current`. */
+const bind = (host: HandoffHost, client: "codex" | "claude-code", roots = [uri]) =>
+	host.bind(client, roots) as Exclude<ReturnType<HandoffHost["bind"]>, { refused: string }>;
+
+it("uses the one repo among a chat's folders, and says why when there are two", async () => {
+	const [plain, branch] = [join(home, "plain"), join(home, "branch")];
+	mkdirSync(plain);
+	const author = ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid"];
+	git("-C", "repo", ...author, "commit", "-q", "--allow-empty", "-m", "a");
+	git("-C", "repo", "worktree", "add", "-q", "-b", "side", branch);
+	let folders: string[] = [];
+	const c = managed(true, true, () => folders);
+	/** The same chat's next call after its folders change. */
+	const open = async (...paths: string[]) => {
+		folders = paths.map((path) => pathToFileURL(path).href);
+		c.rootsChanged();
+		f.access.mockClear();
+		const names = (await c.tools(signal)).map(({ name }) => name).join();
+		const reply = await c.call("pharaoh_handoff", { handoff: { action: "list" } }, signal);
+		return [f.access.mock.calls[0]?.[0].cwd, names, JSON.stringify(reply.content)];
+	};
+	expect((await open(root, plain))[0]).toBe(root);
+	expect((await open(plain, root, join(root, ".git/..")))[0]).toBe(root);
+	expect((await open(branch, plain))[0]).toBe(branch);
+	for (const second of [branch, repo("other", "github.com"), repo("gitlab", "gitlab.com")])
+		for (const list of [
+			[root, second],
+			[second, plain, root],
+		])
+			expect(await open(...list)).toEqual([
+				undefined,
+				"pharaoh_handoff,pharaoh_handoff_manage",
+				expect.stringContaining("more than one repo or worktree open"),
+			]);
+	expect((await open(root, join(home, "gone")))[2]).toContain("couldn't check every folder");
+	expect((await open(plain)).slice(0, 2)).toEqual([undefined, ""]);
+	expect((await open(root))[0]).toBe(root);
+});
+
 it("never takes global cwd, a claimed peer, a changed profile, or a different scoped checkout as authority", () => {
 	const global = handoffHost();
 	expect(global.bind("codex")).toBeUndefined();
-	expect(global.bind("claude-code", uri)).toBeUndefined();
+	expect(bind(global, "claude-code")).toBeUndefined();
 	const local = handoffHost({ kind: "local", root });
 	expect(local.bind("codex")).toBeUndefined();
-	expect(local.bind("codex", uri)?.current()).toBe(true);
-	expect(handoffHost({ kind: "local", root: resolve("other") }).bind("codex", uri)).toBeUndefined();
-	const bound = global.bind("codex", uri);
+	expect(bind(local, "codex")?.current()).toBe(true);
+	expect(bind(handoffHost({ kind: "local", root: resolve("other") }), "codex")).toBeUndefined();
+	const bound = bind(global, "codex");
 	expect(bound).toBeDefined();
 	expect(f.verified).toHaveBeenCalledWith(
 		expect.objectContaining({
@@ -86,7 +145,7 @@ it("never takes global cwd, a claimed peer, a changed profile, or a different sc
 	);
 	f.registration.mockReturnValue("rotated");
 	expect(bound?.current()).toBe(false);
-	expect(global.bind("codex", uri)).toBeUndefined();
+	expect(bind(global, "codex")).toBeUndefined();
 	expect(f.catalog).not.toHaveBeenCalled();
 });
 
@@ -98,7 +157,7 @@ it.each([
 	launch(...(server ? ["--server", server] : []));
 	f.credentials.mockReturnValue({ sse_url: new URL("/sse", server ?? PROJECT_MEMORY_ORIGIN).href });
 	const global = handoffHost();
-	const bound = global.bind("codex", uri);
+	const bound = bind(global, "codex");
 	expect(bound).toBeDefined();
 	await bound?.run({ action: "list" }, () => true);
 	expect(f.access).toHaveBeenCalledWith(
@@ -106,18 +165,18 @@ it.each([
 	);
 	const current = f.catalog.mock.calls[0][1].current;
 	expect(current()).toBe(true);
-	f.checkout.mockReturnValue({ kind: "checkout", checkout: { root, worktreeId: "changed" } });
+	f.checkout.mockReturnValueOnce({ kind: "checkout", checkout: { root, worktreeId: "changed" } });
 	expect(current()).toBe(false);
 	f.credentials.mockReturnValue({ sse_url: "https://wrong.invalid/sse" });
-	expect(global.bind("codex", uri)).toBeUndefined();
+	expect(bind(global, "codex")).toBeUndefined();
 });
 
 it("supports verified Claude Code with no feed, then closes when registration is removed", () => {
 	process.argv = savedArgs.slice(0, 2);
 	f.verified.mockReturnValue(["claude-code"]);
 	const host = handoffHost();
-	expect(host.bind("codex", uri)).toBeUndefined();
-	const bound = host.bind("claude-code", uri);
+	expect(bind(host, "codex")).toBeUndefined();
+	const bound = bind(host, "claude-code");
 	expect(bound?.current()).toBe(true);
 	f.verified.mockReturnValue([]);
 	expect(bound?.current()).toBe(false);
@@ -129,7 +188,7 @@ it.each([
 ])("requires native rootless Codex proof for %j", (scope) => {
 	const connection = { codexCheckout: vi.fn(() => root) };
 	const host = handoffHost(scope, connection);
-	const active = host.bind("codex");
+	const active = host.bind("codex") as ReturnType<typeof bind>;
 	expect(active?.requiresThread).toBe(true);
 	expect(
 		handoffHost({ kind: "local", root: resolve("different") }, connection).bind("codex"),
@@ -147,14 +206,14 @@ const thread = "12345678-1234-1234-1234-123456789abc";
 const start = { op: "start", grant: "g".repeat(32) };
 const signal = new AbortController().signal;
 
-function managed(roots: boolean, lease = true) {
+function managed(roots: boolean, lease = true, folders = () => [uri]) {
 	const server = {
 		getClientVersion: () => ({ name: "codex-mcp-client", version: "0.1" }),
 		getClientCapabilities: () => ({
 			...(roots && { roots: { listChanged: true } }),
 			...(lease && { extensions: { "codex/connection-lease": {} } }),
 		}),
-		listRoots: async () => ({ roots: [{ uri }] }),
+		listRoots: async () => ({ roots: folders().map((uri) => ({ uri })) }),
 		setNotificationHandler: vi.fn(),
 	} as unknown as Server;
 	const backend = { name: "sse", matchesCredentials: () => true } as unknown as Backend;

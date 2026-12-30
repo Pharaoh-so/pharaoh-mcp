@@ -47,17 +47,20 @@ export interface NativeFeedOptions extends FeedOptions {
 
 const MAX_ROOTS = 16;
 
-/** An existing folder with no .git at or above it; an unreadable one throws. */
-function outsideGit(directory: string): boolean {
+/** The folder at or above this one that holds .git, or none; an unreadable one throws. */
+export function gitFolder(directory: string): string | null {
 	let current = realpathSync(directory);
-	if (!lstatSync(current).isDirectory()) return false;
 	while (!lstatSync(join(current, ".git"), { throwIfNoEntry: false })) {
 		const parent = dirname(current);
-		if (parent === current) return true;
+		if (parent === current) return null;
 		current = parent;
 	}
-	return false;
+	return current;
 }
+
+/** An existing folder with no .git at or above it; an unreadable one throws. */
+const outsideGit = (directory: string) =>
+	lstatSync(realpathSync(directory)).isDirectory() && gitFolder(directory) === null;
 
 /**
  * The one checkout the roots name, read as the native hook reads its own folder, or none.

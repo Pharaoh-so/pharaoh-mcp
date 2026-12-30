@@ -43,10 +43,11 @@ import {
 	fingerprintLocalSources,
 	listLocalCheckoutPaths,
 	resolveLocalCheckout,
+	rootCheckouts,
 } from "./local/scope.js";
 import { isLocalSourcePath } from "./local/snapshot.js";
 import { installedLocalAnalyzer } from "./local/worker-host.js";
-import type { NativeFeedRuntime } from "./native-feed.js";
+import { gitFolder, type NativeFeedRuntime } from "./native-feed.js";
 import { renewOriginBoundSignIn, sameCredentialSnapshot } from "./refresh.js";
 import { getPackageVersion, launcherInfo, runningEntry } from "./version.js";
 
@@ -135,6 +136,11 @@ export function localHost(scope?: InstallScope): LocalHost {
 	};
 }
 
+const SEVERAL_CHECKOUTS =
+	"This chat has more than one repo or worktree open, so Handoff can't tell which one to use. Start a chat in the one you want, without the others.";
+const UNCHECKED_FOLDER =
+	"Pharaoh couldn't check every folder in this chat, so Handoff stopped before using the wrong one. Try again, or start a chat with only the folder you want.";
+
 /**
  * Bind the exact installed launch, including feed flags and server provenance.
  * A global install cannot infer a checkout from the proxy's working directory.
@@ -151,18 +157,22 @@ export function handoffHost(
 		server = value("--server");
 	const origin = new URL(server ?? PROJECT_MEMORY_ORIGIN).origin;
 	return {
-		bind(client, root) {
-			const requiresThread = !root && (client === "codex" || scope?.kind !== "local");
+		bind(client, roots) {
+			const requiresThread = !roots && (client === "codex" || scope?.kind !== "local");
 			if (requiresThread && (feed !== "codex" || !native?.codexCheckout())) return;
 			if ((feed || registration) && (feed !== client || !registration)) return;
-			const cwd = root ? fileURLToPath(root) : process.cwd();
 			const analyzer = installedLocalAnalyzer();
 			if (!analyzer) return;
+			const found = roots && rootCheckouts(roots, analyzer.reader);
+			if (found?.checkouts.length === 0) return;
+			const own = scope?.kind === "local" && scope.root;
+			const named = found?.checkouts.find(({ root }) => root === own) ?? found?.checkouts[0];
+			const cwd = named?.root ?? process.cwd();
 			const resolve = () => {
 				const evidence = resolveLocalCheckout(cwd, analyzer.reader);
 				return evidence.kind === "checkout" ? evidence.checkout : undefined;
 			};
-			const checkout = resolve();
+			const checkout = named ?? resolve();
 			if (!checkout || (scope?.kind === "local" && checkout.root !== scope.root)) return;
 			const current = () => {
 				const credentials = readCredentials();
@@ -180,6 +190,13 @@ export function handoffHost(
 				}).includes(client);
 			};
 			if (!current()) return;
+			if (found && !found.complete) return { refused: UNCHECKED_FOLDER };
+			// Two worktrees of one repo hold different branches, so they count as two. So does a repo
+			// without a GitHub remote, which `found` leaves out: the chat may be working there.
+			const elsewhere = (uri: string) =>
+				uri.startsWith("file:") &&
+				(gitFolder(fileURLToPath(uri)) ?? checkout.root) !== checkout.root;
+			if (roots?.some(elsewhere)) return { refused: SEVERAL_CHECKOUTS };
 			const catalogAccess = async () => {
 				const { createHandoffCatalogAccess } = await import("../runtime/handoff-move-command.mjs");
 				return createHandoffCatalogAccess({
