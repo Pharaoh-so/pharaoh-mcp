@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.149] - 2026-12-30 (prepared)
+
 ### Fixed
 - On Windows, when Pharaoh can't add its hooks because an app's settings aren't private to your account, install now names the folder or file and says what to change. `--doctor` points it out too. Before, install only said the hooks could not be configured.
 
-## [0.3.148] - 2026-12-30 (prepared)
+## [0.3.148] - 2026-12-30
 
 ### Fixed
 - Handoff now says when an edit wasn't saved because Pharaoh couldn't be reached, or because it came more than 30 minutes after your message. Your agent sees the reason and what to do. Before, the edit was lost without a word.
