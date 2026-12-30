@@ -6,7 +6,7 @@ import type {
 	FirstPromptHistoryOptions,
 	FirstPromptOutcome,
 } from "../runtime/local-worktree-hook.mjs";
-import { designFile, nonProduction } from "./design-coverage.js";
+import { designFile } from "./design-coverage.js";
 import { type ApplicableHistory, applicableHistory, type HistoryItem } from "./design-history.js";
 import type { VerifiedCheckout } from "./local/dispatch.js";
 import {
@@ -16,7 +16,11 @@ import {
 	readLocalHistory,
 	resolveLocalCheckout,
 } from "./local/scope.js";
-import { capturePromptDesignSnapshot, type LocalSnapshot } from "./local/snapshot.js";
+import {
+	capturePromptDesignSnapshot,
+	type LocalSnapshot,
+	nonProduction,
+} from "./local/snapshot.js";
 import { installedLocalAnalyzer, runDesignAnalysis } from "./local/worker-host.js";
 
 const outputPath = /^(?:[\w@+()[\].-]+\/)*[\w@+()[\].-]+$/;

@@ -120,7 +120,8 @@ function chat(machine: Machine, client: Client, session_id: string, tier = "prem
 		const runner = machine.machine === "source" ? "handoff-machine-runner.mjs" : hookRunner;
 		const args = { input, client, actor: 42, plan, hostedMode: "ready", authorityDelay: delay };
 		const reply = await invoke(machine, runner, args);
-		if (delay && hook_event_name !== "PreToolUse")
+		// An automatic save can reuse an earlier check. Anything a person sends asks twice.
+		if (delay && hook_event_name === "UserPromptSubmit")
 			expect(reply.authorityRequests).toBeGreaterThanOrEqual(2);
 		return reply.context as string;
 	};

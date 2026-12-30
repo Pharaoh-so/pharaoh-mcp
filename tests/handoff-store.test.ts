@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -20,6 +28,7 @@ import {
 	type HandoffWriterReview,
 	handoffDraftCipher,
 	handoffManifest,
+	handoffPass,
 	handoffRetirementPending,
 	importHandoff,
 	initializeHandoffDraft,
@@ -34,6 +43,12 @@ import {
 	settleHandoffEdit,
 	withHandoffManagerState,
 } from "../project-memory/handoff-store.mjs";
+import {
+	PROJECT_MEMORY_ORIGIN,
+	requestHandoffAuthority,
+	requestHandoffCount,
+	requestHandoffMirror,
+} from "../project-memory/memory-api.mjs";
 import { reconcileHandoff } from "../runtime/handoff.mjs";
 import { discardHandoffCheckoutDrafts } from "../runtime/handoff-pending.mjs";
 
@@ -1357,4 +1372,99 @@ it("retains replay protection in a full legacy catalog and admits edits when its
 	expect(readCatalog().noChange).toEqual({});
 	const ids = readCatalog().reservations.map((row: { id: string }) => row.id);
 	expect(ids).toEqual([fresh.id, edit.id]);
+});
+
+const access = {
+	actor: 67,
+	tenantId: "fixture-tenant",
+	installationId: 17,
+	githubRepoId: 44,
+	repoAccessEpoch: 1,
+};
+const HOUR = 60 * 60_000;
+function keptPass(binding: unknown[] = ["made-up-token"]) {
+	handoffDraftCipher(scope, { home, create: true });
+	return handoffPass(scope.localInstallation, binding, { home });
+}
+
+it("keeps a passed check just under six hours, private and for one sign-in", () => {
+	vi.useFakeTimers();
+	onTestFinished(() => {
+		vi.useRealTimers();
+	});
+	const start = Date.now();
+	const pass = keptPass();
+	expect(pass.read()).toBeUndefined();
+	const saved = pass.save({ ...access, canOpen: true } as typeof access, start);
+	expect(pass.read()).toEqual({ id: saved?.id, scope: access, checkedAt: start });
+	expect(keptPass(["other-token"]).read()).toBeUndefined();
+
+	const directory = join(memoryRoot(), "handoff-v1");
+	const passes = () => readdirSync(directory).filter((name) => name.startsWith("pass-"));
+	const [file] = passes();
+	const path = join(directory, file);
+	expect(readFileSync(path, "utf8")).toMatch(/^[\w-]+$/);
+	expect(file).not.toContain("made-up-token");
+
+	vi.setSystemTime(start + 6 * HOUR - 30_001);
+	expect(pass.read()?.checkedAt).toBe(start);
+	vi.setSystemTime(start + 6 * HOUR - 30_000);
+	expect(pass.read()).toBeUndefined();
+	vi.setSystemTime(start - 1);
+	expect(pass.read()).toBeUndefined();
+
+	vi.setSystemTime(start + 7 * HOUR);
+	utimesSync(path, new Date(start), new Date(start));
+	keptPass(["next-token"]).save(access, Date.now());
+	expect(passes()).toHaveLength(1);
+	expect(passes()).not.toContain(file);
+	writeFileSync(join(directory, passes()[0]), "damaged");
+	expect(keptPass(["next-token"]).read()).toBeUndefined();
+});
+
+it("records the list it sent only on the check that sent it", () => {
+	const pass = keptPass();
+	const first = pass.save(access, Date.now());
+	expect(pass.mark(first?.id ?? "", "list-a")).toBe(true);
+	expect(pass.read()?.mirrored).toBe("list-a");
+	const second = pass.save(access, Date.now());
+	expect(pass.mark(first?.id ?? "", "list-b")).toBe(false);
+	expect(pass.read()).toMatchObject({ id: second?.id });
+	expect(pass.read()).not.toHaveProperty("mirrored");
+});
+
+it.each([
+	["authority", 401, true],
+	["authority", 403, true],
+	["authority", 404, true],
+	["mirror", 403, true],
+	["count", 404, true],
+	["authority", 429, false],
+	["authority", 503, false],
+	["mirror", 409, false],
+] as const)("ends a kept check when %s answers %i: %s", async (operation, status, ends) => {
+	const pass = keptPass();
+	const started = Date.now() - 1;
+	pass.save(access, started);
+	const credentials = {
+		access_token: "made-up",
+		expires_at: new Date(Date.now() + HOUR).toISOString(),
+		sse_url: `${PROJECT_MEMORY_ORIGIN}/sse`,
+	};
+	const options = {
+		home,
+		canSend: () => true,
+		fetcher: async () => new Response(null, { status }),
+	};
+	const manifest = { installationRef: "a".repeat(32), sequence: 1, taskIds: [] };
+	const request = {
+		authority: () => requestHandoffAuthority(scope.repo, credentials, options),
+		mirror: () => requestHandoffMirror(scope.repo, access, manifest, credentials, options),
+		count: () => requestHandoffCount(scope.repo, access, [], credentials, options),
+	}[operation];
+	await expect(request()).rejects.toThrow();
+	expect(pass.read()?.checkedAt).toBe(ends ? undefined : started);
+	// An answer to a check that began before the refusal can't bring it back.
+	pass.save(access, started);
+	expect(Boolean(pass.read())).toBe(!ends);
 });

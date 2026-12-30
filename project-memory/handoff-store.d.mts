@@ -67,6 +67,27 @@ export function handoffDraftCipher(
 	| null
 	| undefined;
 
+type HandoffAccess = Pick<
+	HandoffScope,
+	"tenantId" | "installationId" | "githubRepoId" | "repoAccessEpoch"
+> & { actor: number };
+export interface HandoffPass {
+	readonly id: string;
+	readonly scope: HandoffAccess;
+	readonly checkedAt: number;
+	readonly mirrored?: string;
+}
+
+export function handoffPass(
+	installation: string,
+	binding: readonly unknown[],
+	options?: StoreOptions,
+): {
+	read(): HandoffPass | undefined;
+	save(authority: HandoffAccess, checkedAt: number): HandoffPass | undefined;
+	mark(id: string, mirrored?: string): boolean;
+};
+
 type Absent = "missing" | "retired" | "invalidated";
 type WriteFailure = "busy" | "limit";
 type SavedHandoff = { status: "saved" | "unchanged"; taskId: string; pin: string };

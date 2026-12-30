@@ -30,7 +30,7 @@ import {
 	runHandoffTasks,
 } from "../runtime/handoff-tasks.mjs";
 import { worktreeHookAnalysis } from "../src/local-host.js";
-import { checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
+import { askEveryTime, checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
 
 const draftScope = {
 	localInstallation: "a".repeat(64),
@@ -466,17 +466,23 @@ function longTurn(client: string) {
 	const { cwd, session, write, editFile, catalog } = checkout;
 	const codex = client === "codex";
 	let n = 1;
-	const send = (input: object, later = 0, turn = 1, plan = "premium", session_id = "long-turn") =>
-		session({ session_id, ...turnId(client, turn) }, { client, plan, later })(input);
+	const send = (
+		input: object,
+		later = 0,
+		turn = 1,
+		plan = "premium",
+		session_id = "long-turn",
+		hostedMode?: string,
+	) => session({ session_id, ...turnId(client, turn) }, { client, plan, later, hostedMode })(input);
 	const begin = (later = 0, plan?: string) => {
 		const value = ++n;
 		const id = `long-edit-${value}`;
 		const call = codex ? patchCall(id) : editFile(id, "target.ts");
 		const pre = send(beforeEdit(call), later, 1, plan);
-		const finish = (after = later, plan?: string) => {
+		const finish = (after = later, plan?: string, hostedMode?: string) => {
 			write("target.ts", `export function target() { return ${value}; }\n`);
 			const response = codex ? success : { filePath: join(cwd, "target.ts") };
-			return send(afterEdit(call, response), after, 1, plan);
+			return send(afterEdit(call, response), after, 1, plan, undefined, hostedMode);
 		};
 		return { pre, finish };
 	};
@@ -553,6 +559,68 @@ native.each(
 );
 
 native.each(["codex", "claude-code"])(
+	"saves for six hours on one access check, until Pharaoh refuses or the sign-in changes (%s)",
+	(client) => {
+		const { home, send, begin, revisions } = longTurn(client);
+		const HOUR = 60 * MINUTE;
+		const signIn = (access_token: string) => {
+			const path = join(home, ".pharaoh", "credentials.json");
+			const saved = JSON.parse(readFileSync(path, "utf8"));
+			const expires_at = new Date(Date.now() + 24 * HOUR).toISOString();
+			writeFileSync(path, JSON.stringify({ ...saved, access_token, expires_at }), { mode: 0o600 });
+		};
+		signIn("fixture-access");
+		const asked = (later: number, plan?: string) => {
+			const { pre, finish } = begin(later, plan);
+			const post = finish(later, plan);
+			return [pre.authorityRequests, post.authorityRequests, post.context.includes('"saved"')];
+		};
+		expect(asked(0)).toEqual([1, 0, true]);
+		// Pharaoh would refuse now, but neither hook asks.
+		expect(asked(0, "access-revoked")).toEqual([0, 0, true]);
+		const next = (later: number, turn: number) =>
+			send(submission("Please continue the made-up parser."), later, turn).authorityRequests;
+		expect(next(6 * HOUR - 5 * MINUTE, 2)).toBe(0);
+		expect(next(6 * HOUR, 3)).toBe(1);
+
+		// Opening saved work asks every time.
+		const reopened = send(submission(resume), 6 * HOUR, 1, "premium", "reader");
+		expect(reopened.authorityRequests).toBeGreaterThan(0);
+
+		send(submission("Fix the made-up parser again."), 0);
+		signIn("fixture-access-renewed");
+		const count = revisions();
+		// The fixture's service knows only the first token, so asking also loses this save.
+		expect(asked(0)).toEqual([1, 1, false]);
+		signIn("fixture-access");
+		expect(revisions()).toBe(count);
+	},
+	40000,
+);
+
+native.each(["codex", "claude-code"])(
+	"asks again after a refused save, and saves once access is back (%s)",
+	(client) => {
+		const { begin, revisions } = longTurn(client);
+		// The save is already on this device when Pharaoh refuses the task count.
+		const saved = begin().finish(0, "premium", "mirror-denied");
+		expect(saved).toMatchObject({ authorityRequests: 0, hostedRequests: ["mirror"] });
+		expect(reply(saved).status).toBe("saved");
+		const refused = begin(0, "access-revoked");
+		expect(refused.pre.authorityRequests).toBe(1);
+		expect(refused.finish(0, "access-revoked")).toMatchObject({
+			authorityRequests: 1,
+			context: "",
+		});
+		expect(revisions()).toBe(1);
+		const back = begin();
+		expect(back.pre.authorityRequests).toBe(1);
+		expect(back.finish().authorityRequests).toBe(0);
+	},
+	40000,
+);
+
+native.each(["codex", "claude-code"])(
 	"frees an edit that never finished after 5 minutes, and still saves a slow one before that (%s)",
 	(client) => {
 		const { send, begin, edit, revisions, catalog } = longTurn(client);
@@ -591,7 +659,8 @@ native.each(
 )(
 	"repeats one refused access check per automatic edit ($client, $stage, $plan)",
 	({ client, stage, plan, checks, saves }) => {
-		const { begin, catalog } = longTurn(client);
+		const { home, begin, catalog } = longTurn(client);
+		askEveryTime(home);
 		const { pre, finish } = begin(0, stage === "pre" ? plan : "trial");
 		const post = finish(0, stage === "post" ? plan : "trial");
 		expect((stage === "pre" ? pre : post).authorityRequests).toBe(checks);
@@ -771,7 +840,9 @@ native.each(["codex", "claude-code"])(
 			expect(reply(done).status).toBe("saved");
 		}
 		const three = line("3 tasks", "them");
-		expect(start()).toBe(three);
+		// A trial that ends is noticed once its last access check runs out.
+		check("free", DAY / 4);
+		expect(start(DAY / 4)).toBe(three);
 		check("free", 6 * DAY);
 		expect(start(6 * DAY)).toBeUndefined();
 		check("free", 8 * DAY);
@@ -798,6 +869,7 @@ native.each(["codex", "claude-code"])(
 		quiet("Memory off here", undefined);
 		rmSync(preferences);
 		quiet("Memory back on", three);
+		due();
 		expect(check("rejected").authorityRequests).toBe(1);
 		quiet("sign-in refused", today);
 		check("free");
@@ -1177,7 +1249,9 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 			expect(runEdit("PostToolUse", "noop").context).toBe("");
 			expect(summary()).toEqual(empty);
 		}
-		expect((await runEdit("PreToolUse", "changed")).authorityRequests).toBe(1);
+		// An earlier edit's check covers this one. The very first edit has none yet.
+		const checked = fresh || (!crossClient && !example && !continuingTask);
+		expect((await runEdit("PreToolUse", "changed")).authorityRequests).toBe(checked ? 0 : 1);
 		write(2);
 		const baseline = { head: captureHead, branch: "main" };
 		const task =
@@ -1274,6 +1348,7 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 				return saved.pin;
 			}
 			expect(runEdit("PostToolUse", "changed", { turn_id: "other-turn" }).context).toBe("");
+			askEveryTime(home);
 			expect(runEdit("PostToolUse", "changed", {}, 43).context).toBe("");
 			const failedConfirmation = retry("confirmation-unavailable");
 			// An automatic edit asks once more before it gives up.
@@ -1287,7 +1362,8 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 			const unavailableMirror = await retry("free", "mirror-offline");
 			expect(unavailableMirror.context).toMatch(/"status":"saved","pin":"[\w-]+"/);
 			expect(unavailableMirror.hostedRequests).toEqual(["mirror"]);
-			expect(unavailableMirror.authorityRequests).toBe(2);
+			// Pharaoh's refusal ended the earlier check. This hook asks once and keeps the answer.
+			expect(unavailableMirror.authorityRequests).toBe(1);
 			expect(existsSync(hostedState)).toBe(false);
 			const { pin } = JSON.parse(unavailableMirror.context);
 			expect(runEdit("PostToolUse", "changed").context).toBe("");
@@ -1559,7 +1635,7 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 		for (const command of [resume, "Please continue"]) {
 			const admission = prompt(continuing, command, "premium");
 			if (command === "Please continue") {
-				expect(admission.authorityRequests).toBe(1);
+				expect(admission.authorityRequests).toBe(0);
 				expect(admission.context).not.toContain(objective);
 			} else
 				expect(JSON.parse(admission.context)).toMatchObject({ status: "opened", pin: revision });
@@ -1568,11 +1644,13 @@ function recoverEdits(run: typeof native, rows: typeof cases) {
 			for (let editNumber = 0; editNumber < 2; editNumber++) {
 				const call = `continued-edit-${++value}`;
 				const pre = runEdit("PreToolUse", call, nativeTurn, 42, "free", "ready");
-				expect(pre).toMatchObject({ authorityRequests: 1, hostedRequests: [] });
+				expect(pre).toMatchObject({ authorityRequests: 0, hostedRequests: [] });
 				write(value);
 				const post = runEdit("PostToolUse", call, nativeTurn, 42, "free", "ready");
 				expect(post.context).toMatch(/"status":"saved"/);
-				expect(post).toMatchObject({ authorityRequests: 2, hostedRequests: ["mirror"] });
+				// One earlier check covers these saves, and an unchanged task list is sent once.
+				const sent = command === resume && editNumber === 0 ? ["mirror"] : [];
+				expect(post).toMatchObject({ authorityRequests: 0, hostedRequests: sent });
 				const next = JSON.parse(post.context).pin;
 				expect(next).not.toBe(revision);
 				revision = next;
@@ -1634,7 +1712,9 @@ native(
 						const root = memoryClientRoot(home);
 						const drafts = memoryFiles(home, "handoff-turn-v2-").map((name) => join(root, name));
 						const before = drafts.map((path) => readFileSync(path));
+						const askOnce = askEveryTime(home);
 						send({ ...native, ...completion }, { client, plan: "confirmation-unavailable" });
+						askOnce();
 						const changed = drafts.filter(
 							(path, index) => !before[index].equals(readFileSync(path)),
 						);

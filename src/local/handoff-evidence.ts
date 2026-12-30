@@ -265,20 +265,22 @@ function dirtySources(
 	return dirty;
 }
 
-function prioritizedPaths(
-	inventory: NonNullable<ReturnType<typeof listSavedCheckoutPaths>>,
-	tree: ReadonlyMap<string, string> | undefined,
+/** The watched file, then the staged and untracked ones: what a bounded capture reads first. */
+function targetedPaths(
+	{ paths, indexEntries }: SavedInventory,
+	tree: GitTree | undefined,
 	selector: string | undefined,
 ) {
 	const watched = selector?.split(":")[0];
-	const selected = new Set<string>();
-	if (watched && isLocalSourcePath(watched)) selected.add(watched);
-	// Include known staged and untracked candidates before sampling still-indexed files.
-	const { paths, indexEntries } = inventory;
 	const targeted = paths.filter(
 		(path) => !indexEntries.has(path) || (tree && tree.get(path) !== indexEntries.get(path)),
 	);
-	for (const path of [...targeted, ...paths]) {
+	return watched && isLocalSourcePath(watched) ? [watched, ...targeted] : targeted;
+}
+
+function prioritizedPaths(inventory: SavedInventory, targeted: readonly string[]) {
+	const selected = new Set<string>();
+	for (const path of [...targeted, ...inventory.paths]) {
 		if (selected.size >= FALLBACK_SOURCE_FILES) break;
 		if (isLocalSourcePath(path)) selected.add(path);
 	}
@@ -329,12 +331,13 @@ export async function captureHandoffEvidence(
 				: new Map<string, string>();
 			const gaps = new Set(before.gaps);
 			if (!tree) gaps.add("history-unavailable");
+			const targeted = targetedPaths(inventory, tree, selector);
 			const capture = (saved: typeof inventory) =>
-				captureLocalSnapshot(checkout, analyzer.reader, signal, "one-hop", saved);
+				captureLocalSnapshot(checkout, analyzer.reader, signal, "one-hop", saved, targeted);
 			let selected: ReadonlySet<string> | undefined;
 			let snapshot = await capture(inventory).catch(() => undefined);
 			if (!snapshot && sameGitHead(before, readHandoffCheckout(checkout, analyzer, signal))) {
-				selected = prioritizedPaths(inventory, tree, selector);
+				selected = prioritizedPaths(inventory, targeted);
 				const paths = inventory.paths.filter((path) => selected?.has(path));
 				const omitted = inventory.omitted.filter((path) => selected?.has(path));
 				snapshot = await capture({ ...inventory, paths, omitted });
@@ -733,6 +736,10 @@ export async function resumeHandoffEvidence(
 			active,
 			"one-hop",
 			inventory,
+			[
+				...targetedPaths(inventory, undefined, selector),
+				...(matched ? baseline.dirty.map(({ path }) => path) : []),
+			],
 		);
 		return { inventory, snapshot };
 	};

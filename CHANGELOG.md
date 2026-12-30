@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On the Free plan, a new Claude Code or Codex chat now tells you how many tasks Handoff saved in that checkout, with a link to open them with Pro. You see it at most once a week per repo.
 
 ### Fixed
+- Handoff no longer waits on the server for every edit. One access check now covers automatic saves for up to 6 hours. Reopening saved work still checks every time.
 - Two chats that reopen saved work at the same moment on a busy computer now both get it. Before, one could say that Pharaoh reached its request limit when it hadn't.
 - Handoff keeps saving your edits for 30 minutes after your message, up from 5. It also keeps saving after the chat is compacted, or after Claude Code moves to another folder in the same checkout. Before, those edits were lost without a word.
 - Handoff now asks again once when GitHub or Pharaoh is briefly unavailable during an automatic save. Before, that one refusal lost the save without a word.
@@ -20,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Memory no longer counts a check as passed when the passing result came from an earlier command in the same chain. It also stopped saving commands that contain a full path on your computer.
 - In worktrees made by the Claude desktop app, answers from your saved files, design cues and notices between agents now work.
 - Asking who calls a function in your saved files now lists the callers Pharaoh can prove, even when part of the repo can't be traced. Before, one unreadable file could empty the whole list. A list that may be missing callers says so.
+- Design help and questions about your saved files now work in repos with more than 2,048 source files. Pharaoh reads the files closest to your question first, skips tests before anything else, and says when it left files out. Before, it refused to answer.
+- Asking who calls a function in your saved files no longer comes back empty because a test folder has a linked or unreadable `tsconfig.json`.
 - A question about your saved files no longer fails when the first reply from Pharaoh is lost. It asks once more.
 - On Windows, `pharaoh-mcp design context` now works when you run it as administrator, if you signed in as a normal user. Answers about callers from your saved files still need your AI app to run as a normal user.
 - Pharaoh now keeps reconnecting until its server is back, however long your computer sleeps or the network is out. Before, it quit after about a minute, and the Claude desktop app left it off.

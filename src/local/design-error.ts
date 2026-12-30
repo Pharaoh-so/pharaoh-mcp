@@ -1,4 +1,4 @@
-/** The error design commands throw when they stop. The snapshot can throw it without importing the projection client. */
+/** The error design commands throw when they stop. */
 
 /** A design command stopped. `code` is the process exit code and `message` is safe to print. */
 export class DesignError extends Error {

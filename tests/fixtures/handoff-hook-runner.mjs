@@ -122,6 +122,7 @@ export default async function runHookEvent(event) {
 					: ["localTaskIds", "repo", "scope"],
 			);
 			if (hostedMode === `${operation}-offline`) return new Response(null, { status: 503 });
+			if (hostedMode === `${operation}-denied`) return new Response(null, { status: 404 });
 			if (hostedMode === "mirror-conflict" && hostedRequests.length === 1)
 				return Response.json({ error: "conflict" }, { status: 409 });
 			const manifests = existsSync(hostedFile) ? JSON.parse(readFileSync(hostedFile, "utf8")) : {};

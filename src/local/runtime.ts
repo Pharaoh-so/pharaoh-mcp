@@ -56,8 +56,20 @@ async function answerLocal(
 	try {
 		signal.throwIfAborted();
 		const { checkout, query } = route;
+		// The file in "src/a.ts", "src/a.ts:run" or "org/repo:src/a.ts:run".
+		const prefix = `${checkout.repoSlug}:`.toLowerCase();
+		const [file] = query.entity
+			.slice(query.entity.toLowerCase().startsWith(prefix) ? prefix.length : 0)
+			.split(":");
 		const capture = () =>
-			captureLocalSnapshot(checkout, analyzer.reader, signal, query.oneHop ? "one-hop" : undefined);
+			captureLocalSnapshot(
+				checkout,
+				analyzer.reader,
+				signal,
+				query.oneHop ? "one-hop" : undefined,
+				undefined,
+				[file],
+			);
 		authorization = createLocalAuthorization({ server, signIn, expectedSignIn });
 		permit = await authorization.reserve(checkout.repoSlug, signal);
 		// A stale capture never earns an answer. Try once more if a save races a query.

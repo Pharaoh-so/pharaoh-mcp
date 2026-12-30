@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { basename, dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
@@ -10,6 +11,7 @@ import {
 } from "./client-settings.mjs";
 import { memorySwitch, recordMemoryLock } from "./graph-cues.mjs";
 import {
+	atomicWrite,
 	diagnosticEventForEgress,
 	memoryEgressDecision,
 	REPO,
@@ -191,6 +193,8 @@ export async function requestHandoffAuthority(
 		rateClock,
 		launchId,
 		recovery,
+		// For a caller that sends outside the shared request window.
+		denialHome = home,
 	} = {},
 ) {
 	const origin = authenticatedHandoffOrigin(repo, credentials, server);
@@ -205,7 +209,7 @@ export async function requestHandoffAuthority(
 		background,
 		{ home, canSend, rateClock, launchId, recovery },
 	);
-	if (!response.ok) throw await refusal(response, operation);
+	if (!response.ok) throw await handoffRefusal(response, operation, denialHome);
 	const result = await responseJson(response).catch(() => null);
 	const scope = handoffScope(result);
 	if (!scope || typeof result.canOpen !== "boolean")
@@ -288,7 +292,7 @@ async function requestHandoffMetadata(
 		background,
 		{ home, canSend, rateClock, launchId, recovery, operationEnd },
 	);
-	if (!response.ok) throw await refusal(response, operation);
+	if (!response.ok) throw await handoffRefusal(response, operation, home);
 	return responseJson(response);
 }
 
@@ -817,6 +821,30 @@ async function send(
 		await recordHandoffResponse(pacing, response);
 	}
 	return response;
+}
+
+const denialPath = (home) => join(memoryClientRoot(home), "handoff-v1", "denied-at");
+
+/** When Pharaoh last refused a Handoff request here. A passed check from before it is void. */
+export function handoffDeniedAt(home) {
+	try {
+		const at = Number(readFileSync(denialPath(home), "utf8"));
+		return Number.isSafeInteger(at) ? at : Infinity;
+	} catch (error) {
+		return error.code === "ENOENT" ? 0 : Infinity;
+	}
+}
+
+async function handoffRefusal(response, operation, home) {
+	if (home && [401, 403, 404].includes(response.status)) {
+		try {
+			// No lock: a busy one must not keep a refused account's earlier check in use.
+			atomicWrite(denialPath(home), String(Date.now()));
+		} catch {
+			// No directory means no saved check. A disk that can't be written can't take a save either.
+		}
+	}
+	return refusal(response, operation);
 }
 
 async function refusal(response, operation) {

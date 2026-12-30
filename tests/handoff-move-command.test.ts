@@ -297,7 +297,8 @@ describe("interrupted native resume", () => {
 		const fixture = mode === "fresh" ? await ownEdit(test) : savedEdit();
 		const initial = fixture.state().all;
 		const before = fixture.bytes();
-		expect(initial).toHaveLength(5);
+		// The saved edit asked for access once and sent its task list. The prompt before it asked too.
+		expect(initial).toHaveLength(3);
 		if (age !== null) {
 			await reader.abandonLock(fixture.home, age);
 			expect(fs.readdirSync(fixture.lock)).toHaveLength(1);
@@ -517,7 +518,7 @@ describe("interrupted native resume", () => {
 		await expect(pending).resolves.toMatchObject({ canOpen: true });
 		expect(arm).toHaveBeenCalledOnce();
 		expect(fetcher).toHaveBeenCalledOnce();
-		expect(fixture.state().all).toHaveLength(6);
+		expect(fixture.state().all).toHaveLength(4);
 		expect(fs.existsSync(fixture.lock)).toBe(false);
 	}
 

@@ -144,8 +144,12 @@ export function requestHandoffAuthority(
 		launchId?: string;
 		recovery?: HandoffResumeRecovery;
 		canSend?(): boolean;
+		/** Records a refusal for this home without joining its request window. */
+		denialHome?: string;
 	},
 ): Promise<HandoffAuthority>;
+
+export function handoffDeniedAt(home: string): number;
 
 type HandoffMetadataOptions = {
 	recovery?: HandoffResumeRecovery;

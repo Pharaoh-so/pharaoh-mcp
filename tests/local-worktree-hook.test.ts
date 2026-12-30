@@ -19,7 +19,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	assertMemoryActivationCompatible,
@@ -425,6 +425,45 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		expect(inventory?.paths).toContain(path);
 		expect(readFileSync(join(checkout.root, path), "utf8")).toBe("saved");
 	});
+	it("reads what matters most in a checkout above the file limit", async () => {
+		const { a } = linkedFixture(true);
+		const { reader, checkout } = verifiedLinkedCheckout(a);
+		const add = (path: string, text = "") => {
+			mkdirSync(dirname(join(a, path)), { recursive: true });
+			writeFileSync(join(a, path), text);
+		};
+		const capture = (mode?: "design" | "one-hop", first?: string[]) =>
+			captureLocalSnapshot(checkout, reader, new AbortController().signal, mode, undefined, first);
+		// Named to sort last, where a plain cut-off would drop them.
+		const kept = ["zz/caller.ts", "zz/package.json", "zz/theme.css"];
+		for (const path of kept) add(path, "{}");
+		for (let i = 0; i < 2_100; i++) add(`a/tests/t${i}.ts`);
+		const asked = "a/tests/t2099.ts";
+
+		const design = await capture("design", [asked]);
+		const paths = [...design.sources.keys(), ...design.configFiles.keys()];
+		expect(paths).toEqual(expect.arrayContaining([...kept, asked]));
+		expect(paths.length).toBeLessThanOrEqual(2_048);
+		expect(design).toMatchObject({ incomplete: true, leftOut: expect.any(Array) });
+		expect(design.leftOut?.every((path) => path.startsWith("a/tests/"))).toBe(true);
+		expect((await capture()).incomplete).toBe(true);
+		// Exact callers never come from tests, so naming the unread ones keeps that answer whole.
+		const exact = await capture("one-hop");
+		expect(exact.sources.has("zz/caller.ts")).toBe(true);
+		expect(exact.incomplete).toBe(false);
+		expect(exact.omittedSources?.length).toBeGreaterThan(50);
+
+		// Too much production code: the files around the question win, and the answer is partial.
+		for (let i = 0; i < 2_100; i++) add(`b/f${i}.ts`);
+		add("zz.ts");
+		// A bare name is no file, and a file at the top says nothing about distant folders.
+		for (const first of [["zz/new.tsx"], ["zz/new.tsx", "run"], ["zz/new.tsx", "top.ts"]]) {
+			const near = await capture("design", first);
+			expect(near.sources.has("zz/caller.ts")).toBe(true);
+			expect(near.leftOut?.some((path) => path.startsWith("b/"))).toBe(true);
+		}
+		expect((await capture("design", ["top.ts"])).sources.has("zz.ts")).toBe(true);
+	});
 	it("preserves one-hop saved paths, callers and omissions across the entry limit", async () => {
 		const { a, parent } = linkedFixture(true);
 		const { reader, checkout } = verifiedLinkedCheckout(a);
@@ -472,6 +511,19 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 			rmSync(join(a, "tsconfig.json"), { force: true });
 		}
 		expect(new Set(refused).size).toBe(4);
+		// A linked config in a test folder casts no doubt, until a config outside that folder extends it.
+		const fixture = "tests/fixtures/app";
+		mkdirSync(join(a, fixture), { recursive: true });
+		writeFileSync(join(a, fixture, "tsconfig.json"), '{ "extends": "./tsconfig.base.json" }');
+		symlinkSync("../base.json", join(a, fixture, "tsconfig.base.json"));
+		const doubt = async () => (await capture()).configReadRefused;
+		expect(await doubt()).toBeUndefined();
+		for (const base of ["tsconfig.base.json", "tsconfig.json"]) {
+			writeFileSync(join(a, "tsconfig.json"), JSON.stringify({ extends: `./${fixture}/${base}` }));
+			expect(await doubt()).toBe(true);
+		}
+		rmSync(join(a, "tsconfig.json"));
+		rmSync(join(a, "tests"), { recursive: true });
 		mkdirSync(deps);
 		writeFileSync(join(a, visible), "target();");
 		const include = "node_modules/*\n!node_modules/visible.ts\n";

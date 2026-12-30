@@ -138,6 +138,16 @@ it("refuses one-hop requests for an older verified analyzer before authorization
 	expect(runLocalAnalyzer).not.toHaveBeenCalled();
 });
 
+it("asks the capture for the file a selector names, never its function or repo", async () => {
+	vi.mocked(captureLocalSnapshot).mockResolvedValue(snapshot("code"));
+	const named = ["src/saved.ts", "src/saved.ts:target", "Example/Work:src/saved.ts:Box.target"];
+	for (const entity of named) {
+		vi.mocked(captureLocalSnapshot).mockClear();
+		await answer({ entity, entityType: "function", depth: 1 });
+		expect(vi.mocked(captureLocalSnapshot).mock.lastCall?.[5]).toEqual(["src/saved.ts"]);
+	}
+});
+
 describe("saved-worktree delivery freshness", () => {
 	it.each([
 		"answered",

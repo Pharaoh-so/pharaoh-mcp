@@ -64,7 +64,7 @@ import {
 	turnStore,
 	withLocalStateLock,
 } from "../project-memory/local.mjs";
-import { PilotError, requestMemory } from "../project-memory/memory-api.mjs";
+import { handoffDeniedAt, PilotError, requestMemory } from "../project-memory/memory-api.mjs";
 import {
 	changeReviewEnabled,
 	memoryDiagnosticsForClient,
@@ -1404,7 +1404,12 @@ it.each(
 	});
 	vi.stubGlobal("fetch", send);
 	try {
+		const saves = join(memoryClientRoot(home), "handoff-v1");
+		mkdirSync(saves, { mode: 0o700 });
+		expect(handoffDeniedAt(home)).toBe(0);
 		await start(credentials);
+		expect(handoffDeniedAt(home)).toBeGreaterThan(0);
+		rmSync(saves, { recursive: true });
 		expect(installedFiles()).toBe(before);
 		allowRecording = true;
 		await proxy.setMemoryCredentials(credentials);
@@ -4156,6 +4161,18 @@ it("keeps the Local receipt plugin private and preserves an edited file and disa
 	expect(existsSync(join(mod, ".claude-plugin/plugin.json"))).toBe(false);
 });
 
+/**
+ * Gives the review more time in this test's copy of the hook. It stops without a word after 350 ms, and
+ * its git calls alone can take longer on a busy machine. The 350 ms have a test of their own. The limits
+ * of the hook itself stay: a case below proves that capture has the longer one.
+ */
+function unhurriedReview() {
+	const hook = new URL("project-memory/pharaoh-memory-hook.mjs", packageRoot);
+	const source = readFileSync(hook, "utf8");
+	expect(source).toContain("now() + 350, deadline - 700");
+	writeFileSync(hook, source.replace("now() + 350", "now() + 9e3"));
+}
+
 function enableReview(capture = false) {
 	const settings = configureClaude({ ...reviewChoice, capture }, capture);
 	expect(configureChangeReview(true, installOptions())).toEqual([]);
@@ -4183,6 +4200,7 @@ it.each([
 	false,
 	true,
 ])("keeps the receipt after a continuation unless final delivery is superseded (%s)", async (queued) => {
+	unhurriedReview();
 	const { settings, register } = enableReview();
 	const hooks = await reviewHandlers(register);
 	const answer = { text: "Done" };
@@ -4461,6 +4479,7 @@ it.each([
 ])("binds deferred shell edits to the original sign-in through %s", async (change) => {
 	// Keep the published file for inspection. No detached test sender contacts a service.
 	writeFileSync(new URL("project-memory/diagnostics-sender.mjs", packageRoot), "export {};\n");
+	unhurriedReview();
 	const settings = configureClaude({ ...reviewChoice, capture: true }, true);
 	setChangeReview(true, home);
 	await retrieval(SESSION);
@@ -4536,6 +4555,7 @@ export function bindCompletionTurn(input, options) {
 `,
 		);
 	}
+	unhurriedReview();
 	const { settings, register } = enableReview(true);
 	await retrieval(SESSION);
 
