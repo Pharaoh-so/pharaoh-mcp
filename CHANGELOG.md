@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Installing an exact version with `npx @pharaoh-so/mcp@<version> install` now keeps you on that version.
 
 ### Changed
-- The README of the Pharaoh plugin in Claude's directory now says when a teammate adds a seat.
+- The README of the Pharaoh plugin in Claude's directory now says when a teammate adds a seat, and which questions need Pro after the trial.
 
 ### Fixed
 - Handoff now tells you when a checkout isn't on a branch, and how to make one. Before, it told you to check your sign-in, even when that was fine.

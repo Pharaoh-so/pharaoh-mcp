@@ -8,7 +8,7 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { RUNTIME_TOOL_NAMES, runtimeUuid } from "./runtime-native.mjs";
 import { runtimeSettingsPath, runtimeTargetId } from "./runtime-scope.mjs";
-import { ensurePrivateDirectory, privatePath } from "./runtime-storage.mjs";
+import { ensurePrivateDirectory, privatePath, writeNewPrivateFile } from "./runtime-storage.mjs";
 
 export {
 	runtimeScopeFromArguments,
@@ -197,8 +197,11 @@ export function writeHookSettings(
 		else mkdirSync(dirname(path), { mode: 0o700 });
 	}
 	try {
-		writeFileSync(temporary, `${JSON.stringify(next, null, "\t")}\n`, { flag: "wx", mode: 0o600 });
-		if (windows) privatePath(temporary);
+		const text = `${JSON.stringify(next, null, "\t")}\n`;
+		if (windows) {
+			writeNewPrivateFile(temporary, text);
+			privatePath(temporary);
+		} else writeFileSync(temporary, text, { flag: "wx", mode: 0o600 });
 		if (currentSettingsIdentity(path) !== identity)
 			throw new Error("Native hook settings changed during setup.");
 		renameSync(temporary, path);

@@ -36,6 +36,6 @@ This is a summary. The [privacy policy](https://pharaoh.so/docs/use-pharaoh/term
 
 ## Privacy
 
-Mapping doesn't keep source files, function bodies, environment variable values, commit messages or diffs. If you turn on optional diagnostics in a supported client, saved excerpts can include code.
+Mapping doesn't keep source files, function bodies, environment variable values, commit messages or diffs.
 
 Uninstalling the GitHub App revokes its access and starts a 30-day retention period, after which the account's graphs and data are deleted. What stays: a record under your GitHub user ID that you unsubscribed or that your address bounced, so you're never emailed again; your own records, if you also belong to another Pharaoh account; and the payment records Stripe is required to keep. Records on their own clock, such as alert records, server logs and hosting backups, age out on it. Pharaoh runs on Render, Neo4j Aura and Cloudflare, and the [privacy policy](https://pharaoh.so/docs/use-pharaoh/terms-and-privacy#privacy) lists every provider and retention period. For a data request, email privacy@pharaoh.so.

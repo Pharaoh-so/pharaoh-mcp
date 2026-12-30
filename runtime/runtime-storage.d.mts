@@ -1,10 +1,13 @@
 import type { Stats } from "node:fs";
 
-/** Validate a regular path and its owner-only mode or ACL. */
-export function privatePath(path: string, directory?: boolean): Stats;
+/** Validate a regular path and its owner-only mode or ACL, checking again if it was replaced. */
+export function privatePath(path: string, directory?: boolean, retries?: number): Stats;
 
 /** Read a bounded private JSON file, starting over up to `retries` times if it was replaced. */
 export function readRuntimeJSON(path: string, limit?: number, retries?: number): unknown;
+
+/** Write a new user-owned file on Windows; an existing or swapped one is refused. */
+export function writeNewPrivateFile(path: string, text: string): void;
 
 /** Create one owner-private directory or validate an existing one. */
 export function ensurePrivateDirectory(path: string): void;

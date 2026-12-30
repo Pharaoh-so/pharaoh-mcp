@@ -18,7 +18,7 @@ Open Claude Code in a local checkout of a repo Pharaoh maps and work as usual. C
 2. Install the Pharaoh GitHub App on the personal account or organization that owns your code, and choose the repositories it can read: https://github.com/apps/pharaoh-so/installations/new
 3. Wait for the first map. The setup page at https://mcp.pharaoh.so/setup shows its progress.
 
-Every repo is live during the trial and on Pro. If your account stays unpaid for 90 days after your trial or last subscription ends, updates stop. get_codebase_map keeps answering from saved graphs.
+Every repo is live during the trial and on Pro. After the trial, an account without Pro keeps `get_codebase_map`, and questions about functions, callers, modules and unused code need Pro. If the account stays unpaid for 90 days after your trial or last subscription ends, updates stop and `get_codebase_map` keeps answering from saved graphs.
 
 One Pro subscription covers every account the payer owns. It also adds a seat for each other person Pharaoh answered in those accounts in the last 30 days.
 
@@ -38,6 +38,6 @@ This is a summary. The [privacy policy](https://pharaoh.so/docs/use-pharaoh/term
 
 ## Privacy
 
-Mapping doesn't keep source files, function bodies, environment variable values, commit messages or diffs. If you turn on optional diagnostics in a supported client, saved excerpts can include code.
+Mapping doesn't keep source files, function bodies, environment variable values, commit messages or diffs.
 
 Uninstalling the GitHub App revokes its access and starts a 30-day retention period, after which the account's graphs and data are deleted. What stays: a record under your GitHub user ID that you unsubscribed or that your address bounced, so you're never emailed again; your own records, if you also belong to another Pharaoh account; and the payment records Stripe is required to keep. Records on their own clock, such as alert records, server logs and hosting backups, age out on it. Pharaoh runs on Render, Neo4j Aura and Cloudflare, and the [privacy policy](https://pharaoh.so/docs/use-pharaoh/terms-and-privacy#privacy) lists every provider and retention period. For a data request, email privacy@pharaoh.so.
