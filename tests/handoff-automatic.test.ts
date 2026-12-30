@@ -26,6 +26,7 @@ import {
 import { pickHandoffTasks } from "../runtime/handoff-picker.mjs";
 import {
 	type HandoffTaskSummary,
+	NO_BRANCH,
 	rememberHandoffPlan,
 	runHandoffTasks,
 } from "../runtime/handoff-tasks.mjs";
@@ -492,6 +493,26 @@ function longTurn(client: string) {
 	send(submission("Fix the made-up parser."));
 	return { ...checkout, codex, send, begin, edit, compacted, revisions };
 }
+
+native.each(["codex", "claude-code"])(
+	"says a checkout has no branch when someone asks for saved work (%s)",
+	(client) => {
+		const { edit, git, revisions, send } = longTurn(client);
+		edit();
+		expect(revisions()).toBe(1);
+		git("switch", "-q", "--detach");
+		edit();
+		expect(revisions()).toBe(1);
+		const ask = (turn: number, command = "resume", plan = "premium") =>
+			reply(send(submission(`Pharaoh handoff ${command}`), 0, turn, plan, `ask-${turn}`));
+		expect(ask(2)).toEqual({ status: "unavailable", message: NO_BRANCH });
+		expect(ask(3, "tasks")).toEqual({ status: "unavailable", message: NO_BRANCH });
+		expect(ask(4, "resume", "rejected").message).toMatch(/sign-in|sign in/i);
+		git("switch", "-q", "main");
+		expect(ask(5).status).toBe("opened");
+	},
+	60_000,
+);
 
 native.each(["codex", "claude-code"])(
 	"keeps saving for 30 minutes, through a compaction and a move inside the checkout (%s)",

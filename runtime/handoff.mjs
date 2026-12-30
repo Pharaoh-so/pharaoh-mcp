@@ -58,6 +58,7 @@ import {
 import {
 	claimLockedHandoffLine,
 	lockedHandoffPlan,
+	NO_BRANCH,
 	parseHandoffTaskArgs,
 	runHandoffTasks,
 } from "./handoff-tasks.mjs";
@@ -1170,6 +1171,7 @@ export async function runHandoff(input, options) {
 			intent?.kind === "manage"
 				? await analysis.readHandoffCheckout(checkout, analyzer, signal)
 				: grantOrigin;
+		if (original?.branch === null && FULL_HEAD.test(original.head)) failure = NO_BRANCH;
 		if (
 			intent?.kind === "manage" &&
 			(!runtimeUuid(input.session_id) ||
@@ -1439,8 +1441,10 @@ export async function runHandoff(input, options) {
 		if (
 			!live.branch &&
 			!nativeManagerRoute({ ...taskScope, localInstallation: lookup }, routeOptions)
-		)
+		) {
+			failure = NO_BRANCH;
 			return unavailable();
+		}
 
 		const matchesCheckout = (identity, expectedHead) =>
 			identity?.worktreeId === checkout.worktreeId &&

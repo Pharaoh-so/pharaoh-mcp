@@ -89,6 +89,8 @@ export interface HandoffCatalogSession {
 	reconcile(): Promise<boolean>;
 }
 
+/** Shown where someone asks for saved work in a checkout that has no branch. */
+export const NO_BRANCH: string;
 export function validHandoffTaskRequest(request: unknown): request is HandoffTaskRequest;
 export function parseHandoffTaskArgs(args: string[]): HandoffTaskRequest | undefined;
 export function runHandoffTasks(
