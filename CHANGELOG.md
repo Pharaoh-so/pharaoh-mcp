@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.148] - 2026-12-30 (prepared)
+
 ### Fixed
 - Handoff now says when an edit wasn't saved because Pharaoh couldn't be reached, or because it came more than 30 minutes after your message. Your agent sees the reason and what to do. Before, the edit was lost without a word.
 - In Claude's desktop app, a Code chat gets its Handoff, design and saved-file tools back by itself after the app replaces Pharaoh's tool list: with your next message, or within about five minutes while Claude is working. Before, they could stay missing for the rest of the chat.
 
-## [0.3.147] - 2026-12-30 (prepared)
+## [0.3.147] - 2026-12-30
 
 ### Added
 - On Windows, Pharaoh now shows your agent the components, callers and style tokens to reuse before it starts on a design request. Turn it off with `npx @pharaoh-so/mcp@latest --disable-native-context`.
