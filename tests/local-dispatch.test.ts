@@ -512,10 +512,7 @@ process.once("message", ({ operation, files }) => {
 	it("serves a local answer even when hosted startup fails", async () => {
 		let forwarded = 0;
 		let written = false;
-		let settleAnswer!: (value: boolean) => void;
-		const delivery = new Promise<boolean>((resolve) => {
-			settleAnswer = resolve;
-		});
+		const { promise: delivery, resolve: settleAnswer } = Promise.withResolvers<boolean>();
 		const proxy = new ProxyServer(
 			{
 				name: "sse",

@@ -41,6 +41,18 @@ export function handoffMoveConsent(
 >;
 
 export const handoffCatalogConsent: typeof handoffMoveConsent;
+export function handoffListTarget(taskScope: HandoffScope, generation: string): string;
+export function handoffListDigest(taskScope: HandoffScope, home: string): string | undefined;
+export function handoffListPass(options: {
+	home: string;
+	localInstallation: string;
+	server?: string;
+	checkout: { repoSlug: string; worktreeId: string };
+	client: string;
+	owner: string;
+	generation: string;
+	credentials: { access_token: string };
+}): ReturnType<typeof handoffPass>;
 export function reconcileHandoff(
 	taskScope: HandoffScope,
 	home: string,

@@ -450,9 +450,12 @@ async function runSubcommand(args: string[]): Promise<boolean> {
 			await runHandoffSupervisor(launchId, client, server);
 			return true;
 		}
-		const { runHandoffManagerCommand, runHandoffMoveCommand, runHandoffTaskCommand } = await import(
-			"../runtime/handoff-move-command.mjs"
-		);
+		const {
+			runHandoffListCommand,
+			runHandoffManagerCommand,
+			runHandoffMoveCommand,
+			runHandoffTaskCommand,
+		} = await import("../runtime/handoff-move-command.mjs");
 		const { worktreeHookAnalysis } = await import("./local-host.js");
 		const { readProjectEditProof } = await import("./handoff-project-edits.js");
 		const deps = {
@@ -462,6 +465,11 @@ async function runSubcommand(args: string[]): Promise<boolean> {
 			entry: runningEntry(fileURLToPath(import.meta.url)),
 			viaLauncher: Boolean(launcherInfo()),
 		};
+		if (args[1] === "--send-list") {
+			// Nobody reads this process. What it can't send goes with the next save.
+			await runHandoffListCommand(args.slice(2), deps).catch(() => {});
+			return true;
+		}
 		process.exitCode =
 			args[1] === "manager"
 				? await runHandoffManagerCommand(args.slice(2), deps)

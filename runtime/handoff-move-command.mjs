@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { projectHandoff } from "../project-memory/handoff-store.mjs";
+import { sessionLocalSensitivity } from "../project-memory/local.mjs";
 import * as api from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
@@ -156,6 +157,7 @@ function verifiedAccess(
 		launchId,
 		preflight,
 		background = false,
+		conversation,
 	},
 	catalog,
 ) {
@@ -185,6 +187,7 @@ function verifiedAccess(
 			return (
 				now?.worktreeId === checkout.worktreeId &&
 				now.repoSlug === checkout.repoSlug &&
+				(!conversation || sessionLocalSensitivity(conversation, { home }) !== "unknown") &&
 				JSON.stringify(setup()) === JSON.stringify(selected) &&
 				Date.parse(credentials.expires_at) > Date.now() &&
 				JSON.stringify(credentialsAt()) === JSON.stringify(credentials)
@@ -313,6 +316,17 @@ function verifiedAccess(
 				tryWithConsent: (action) => consent.tryWithConsent(() => valid() && action()),
 				withConsent: (action) => consent.withConsent(() => valid() && action()),
 				mirrorFailure: () => mirrorFailure,
+				pass: () =>
+					handoff.handoffListPass({
+						home,
+						localInstallation: consent.taskScope.localInstallation,
+						server,
+						checkout,
+						client: selected.client,
+						owner: consent.owner,
+						generation,
+						credentials,
+					}),
 				async reconcile() {
 					mirrorFailure = undefined;
 					try {
@@ -360,6 +374,33 @@ function verifiedAccess(
 				}),
 		};
 	};
+}
+
+/**
+ * Send one checkout's task list after the hook that saved a task has answered. The save is already
+ * on this device. Every check runs again here, and an unsent list goes with the next save or resume.
+ */
+export async function runHandoffListCommand([client, target, sessionRef, server], deps) {
+	const home = deps.home ?? homedir();
+	// In an outage or a full request window, leave the next requests to edits that need them.
+	if (api.handoffWindowDelay({ home, rateClock: deps.rateClock }, 2) > 1_000) return;
+	const access = createHandoffCatalogAccess({
+		...deps,
+		client,
+		server,
+		background: true,
+		conversation: { client, sessionRef },
+	});
+	const session = await access();
+	const { taskScope, generation } = session;
+	// Another account, checkout, branch or choice has its own list. Never send it in this one's place.
+	if (handoff.handoffListTarget(taskScope, generation) !== target) return;
+	const pass = session.pass();
+	const id = pass.read()?.id;
+	const list = handoff.handoffListDigest(taskScope, home);
+	const sent = (await session.reconcile()) && handoff.handoffListDigest(taskScope, home) === list;
+	// An unsent list is free for the next save to send at once.
+	if (id) pass.mark(id, sent ? list : undefined);
 }
 
 function catalogCommandArgs(args) {

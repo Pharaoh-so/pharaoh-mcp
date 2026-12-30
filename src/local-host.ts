@@ -5,6 +5,7 @@
  * compiled analysis, which the hook loads from this file's place in the build.
  * So neither src/local nor runtime/ imports anything above it.
  */
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,6 +28,7 @@ import type {
 } from "../runtime/local-worktree-hook.mjs";
 import { reconcileClaudeLinks } from "../runtime/runtime-hooks.mjs";
 import { runtimeUuid } from "../runtime/runtime-native.mjs";
+import { localEntryUrl } from "../runtime/runtime-scope.mjs";
 import { repairClaudeDiscovery, verifiedCodingClients } from "./client-install.js";
 import { type Credentials, readCredentials } from "./credentials.js";
 import { readFirstPromptDesign, visualRequest } from "./design-first-prompt.js";
@@ -289,6 +291,16 @@ export const worktreeHookAnalysis: LocalWorktreeAnalysis = {
 	},
 	handoffCount: requestHandoffCount,
 	handoffMirror: requestHandoffMirror,
+	sendHandoffList(root, args) {
+		const child = spawn(
+			process.execPath,
+			[fileURLToPath(localEntryUrl()), "handoff", "--send-list", ...args],
+			{ cwd: root, detached: true, stdio: "ignore", windowsHide: true },
+		);
+		// The list stays unsent, and the next save tries again.
+		child.on("error", () => {});
+		child.unref();
+	},
 	readHandoffCheckout,
 	captureHandoffEvidence,
 	resumeHandoffEvidence,

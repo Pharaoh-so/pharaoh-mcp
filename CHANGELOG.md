@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Handoff now saves a request that names one piece of code in backticks, like "Fix `parseCount` so blank input returns zero." Before, it asked your agent to restate the task.
+- Handoff now saves nothing when you say so in other words, like "Fix the parser without saving this chat" or "Leave this chat unsaved." Before, only wording like "Do not save this chat" worked.
+- Handoff now adds about half a second less to each edit. It now tells Pharaoh which tasks are open after your agent has moved on. Before, each edit waited for that, and it often didn't get through, so the count on your other computers could be out of date.
+- When Pharaoh can't be reached, Handoff no longer holds up your edits. Before, the first edit could wait about 14 seconds. Your agent still hears that the edits won't be saved.
 - Your terminal or chat now tells you when to compare the sign-in code in your browser and when to type it in.
 
 ## [0.3.149] - 2026-12-30 (prepared)

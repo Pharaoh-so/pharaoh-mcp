@@ -238,6 +238,7 @@ it("finds every function the hook command reads in the module it loads", async (
 		"readHandoffCheckout",
 		"resolveLocalCheckout",
 		"resumeHandoffEvidence",
+		"sendHandoffList",
 		"verifiedCodingClients",
 		"verifyHandoffSourceTree",
 		"visualRequest",

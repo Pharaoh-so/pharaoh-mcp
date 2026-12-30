@@ -52,10 +52,11 @@ export function installHandoffFixture(
 	home: string,
 	machine?: "source" | "destination",
 	check = expect,
+	entry?: string,
 ) {
-	const launcher = join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
-	mkdirSync(dirname(launcher), { recursive: true, mode: 0o700 });
-	writeFileSync(launcher, "// Synthetic fixture launch identity.\n", { mode: 0o700 });
+	const launcher = entry ?? join(home, ".pharaoh", "runtimes", "mcp", "launcher-v1.mjs");
+	mkdirSync(join(home, ".pharaoh", "runtimes", "mcp"), { recursive: true, mode: 0o700 });
+	if (!entry) writeFileSync(launcher, "// Synthetic fixture launch identity.\n", { mode: 0o700 });
 	const options = { home, env: {} };
 	const clients = [
 		{ client: "codex", path: join(home, ".codex", "config.toml") },
@@ -64,8 +65,9 @@ export function installHandoffFixture(
 	const launch = { command: process.execPath, args: [launcher] };
 	const configured = configureClients([...clients], launch, options);
 	check(configured.map(({ status }) => status)).toEqual(["configured", "configured"]);
+	const hook = entry ? join(dirname(entry), "../runtime/local-worktree-hook.mjs") : launcher;
 	for (const { client } of clients)
-		syncLocalWorktreeHooks(client, launcher, { ...options, viaLauncher: true });
+		syncLocalWorktreeHooks(client, hook, { ...options, viaLauncher: !entry });
 	const credentials = {
 		access_token: machine === "source" ? "fixture-source-access" : "fixture-access",
 		refresh_token: machine ? `fixture-${machine}-refresh` : "fixture-refresh",
@@ -84,9 +86,10 @@ export function checkoutFixture(
 	mode: "linked" | "caller",
 	turnSpacingMs = 0,
 	test?: TestContext,
+	entry?: string,
 ) {
 	const shared = sharedHost();
-	const launcher = installHandoffFixture(home, undefined, test?.expect);
+	const launcher = installHandoffFixture(home, undefined, test?.expect, entry);
 	const sibling = join(home, "checkout");
 	const cwd = mode === "linked" ? join(home, "linked") : sibling;
 	mkdirSync(sibling);

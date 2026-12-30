@@ -232,6 +232,8 @@ export interface LocalWorktreeAnalysis {
 	handoffAuthority?: typeof requestHandoffAuthority;
 	handoffCount?: typeof requestHandoffCount;
 	handoffMirror?: typeof requestHandoffMirror;
+	/** Start a process that sends the task list once this hook has answered. */
+	sendHandoffList?(root: string, args: string[]): void;
 	readHandoffCheckout?: typeof readHandoffCheckout;
 	verifyHandoffSourceTree?: typeof verifyHandoffSourceTree;
 	captureHandoffEvidence?: typeof captureHandoffEvidence;

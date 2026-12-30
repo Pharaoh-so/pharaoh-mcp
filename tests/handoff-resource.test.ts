@@ -658,10 +658,7 @@ it("keeps numbered text and structured order aligned when children saved more re
 it("invalidates a pending action when its client closes the connection", async () => {
 	const { client, call, run } = await harness();
 	const observed: boolean[] = [];
-	let completed!: () => void;
-	const checked = new Promise<void>((resolve) => {
-		completed = resolve;
-	});
+	const { promise: checked, resolve: completed } = Promise.withResolvers<void>();
 	run.mockImplementationOnce(async (_request, current) => {
 		await client.close();
 		observed.push(current());

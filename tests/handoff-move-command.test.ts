@@ -1,8 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import * as fs from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay, setImmediate } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import {
 	type HandoffManifest,
@@ -19,10 +23,12 @@ import {
 	reserveHandoffLaunch,
 } from "../project-memory/memory-api.mjs";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
+import { handoffListDigest, handoffListTarget } from "../runtime/handoff.mjs";
 import * as move from "../runtime/handoff-move.mjs";
 import {
 	createHandoffCatalogAccess,
 	createHandoffMoveAccess,
+	runHandoffListCommand,
 	runHandoffMoveCommand,
 } from "../runtime/handoff-move-command.mjs";
 import { NO_BRANCH, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
@@ -92,13 +98,13 @@ function mirrorFixture() {
 }
 
 async function savedMirror() {
-	const { home, access, sent, replies } = mirrorFixture();
+	const { home, access, sent, replies, transport } = mirrorFixture();
 	const session = await access();
 	const scope = session.taskScope;
 	const checkpoint = { task: "fixture" };
 	const saved = saveHandoff(scope, { sessionRef: "b".repeat(64), cursor: 0, checkpoint }, { home });
 	if (saved.status !== "saved") throw new Error("missing fixture");
-	return { home, access, sent, replies, session, scope, saved };
+	return { home, access, sent, replies, session, scope, saved, transport };
 }
 
 it("preserves the pending close through a full mirror and retries only the exact conflicting membership", async () => {
@@ -161,6 +167,81 @@ it("names a missing branch, but never in place of a refused sign-in", async () =
 	branch = "main";
 	expect(await list()).toMatchObject({ status: "ok" });
 });
+
+it("sends a saved list later, only for the checkout it was started for", async () => {
+	const { home, session, scope, sent, replies, transport } = await savedMirror();
+	const pass = session.pass();
+	pass.save(authority, Date.now());
+	const target = handoffListTarget(scope, session.generation);
+	const send = (to = target) =>
+		runHandoffListCommand(["codex", to, "c".repeat(64)], transport).catch(() => {});
+	const list = handoffListDigest(scope, home);
+	// A list another process is sending is free again once that fails.
+	pass.mark(pass.read()?.id ?? "", `${list} ${Date.now()}`);
+	await send(handoffListTarget({ ...scope, branch: "other" }, session.generation));
+	expect(sent).toHaveLength(0);
+	replies.push(() => new Response(null, { status: 503, headers: { "Retry-After": "5" } }));
+	await send();
+	expect(sent).toHaveLength(1);
+	expect(pass.read()).not.toHaveProperty("mirrored");
+	await send();
+	expect(sent).toHaveLength(1);
+	fs.rmSync(join(home, ".pharaoh", "project-memory-client", "request-window.json"));
+	await send();
+	expect(sent).toHaveLength(2);
+	expect(pass.read()?.mirrored).toBe(list);
+	writeHookPreferences({ codex: { memory: false } }, home);
+	await send();
+	expect(sent).toHaveLength(2);
+});
+
+it("sends the list from a process of its own", async () => {
+	const home = install.temporaryHome();
+	// An installed package: this build beside the pinned analyzer.
+	const { proxyRoot } = install.sharedHost();
+	const root = join(home, "installed");
+	const source = fileURLToPath(new URL("../", import.meta.url));
+	fs.cpSync(proxyRoot, root, { recursive: true });
+	for (const name of ["dist", "runtime", "project-memory"])
+		fs.cpSync(join(source, name), join(root, name), { recursive: true });
+	for (const name of fs.readdirSync(join(source, "node_modules")))
+		if (!name.startsWith(".") && name !== "@pharaoh-so")
+			fs.symlinkSync(join(source, "node_modules", name), join(root, "node_modules", name));
+	const entry = join(root, "dist", "index.js");
+	const { cwd } = install.checkoutFixture(home, "caller", 0, undefined, entry);
+	const load = (path: string) => import(join(root, path));
+	const { worktreeHookAnalysis: analysis } = await load("dist/local-host.js");
+	const installed = await load("runtime/handoff-move-command.mjs");
+	const fetcher = async () => Response.json(authority);
+	const deps = { analysis, home, cwd, entry, env: {}, client: "codex", fetcher };
+	const session = await installed.createHandoffCatalogAccess(deps)();
+	const { taskScope, generation } = session;
+	const work = { sessionRef: "b".repeat(64), cursor: 0, checkpoint: { task: "fixture" } };
+	expect(saveHandoff(taskScope, work, { home }).status).toBe("saved");
+	const pass = session.pass();
+	pass.save(authority, Date.now());
+	const seen: string[] = [];
+	const server = createServer((request, response) => {
+		seen.push(`${request.url?.split("/").pop()}`);
+		response.end(JSON.stringify(seen.length === 1 ? authority : { status: "mirrored" }));
+	});
+	await once(server.listen(0, "127.0.0.1"), "listening");
+	const reroute = `import https from "node:https"; import http from "node:http"; import { syncBuiltinESMExports } from "node:module";
+		https.request = (url, { agent, ...options }, reply) => http.request("http://127.0.0.1:${(server.address() as AddressInfo).port}" + new URL(url).pathname, options, reply);
+		syncBuiltinESMExports();`;
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("NODE_OPTIONS", `--import=data:text/javascript,${encodeURIComponent(reroute)}`);
+	try {
+		const target = handoffListTarget(taskScope, generation);
+		analysis.sendHandoffList(cwd, ["codex", target, "c".repeat(64)]);
+		const list = handoffListDigest(taskScope, home);
+		await vi.waitFor(() => expect(pass.read()?.mirrored).toBe(list), { timeout: 15_000 });
+		expect(seen).toEqual(["authority", "mirror"]);
+	} finally {
+		vi.unstubAllEnvs();
+		server.close();
+	}
+}, 20_000);
 
 function preflightFixture() {
 	const { transport } = mirrorFixture();
@@ -574,10 +655,7 @@ function windowFixture() {
 		return requestHandoffAuthority("fixture/project", credentialsFor(180_000), options);
 	};
 	const probe = () => {
-		let respond!: (value: Response) => void;
-		const reply = new Promise<Response>((resolve) => {
-			respond = resolve;
-		});
+		const { promise: reply, resolve: respond } = Promise.withResolvers<Response>();
 		fetcher.mockReturnValueOnce(reply);
 		return { active: request(), respond };
 	};
@@ -685,6 +763,52 @@ it.each([429, 503])("shares HTTP %s cooldown and backs off one probe at a time",
 	await request();
 	await request();
 	expect(fetcher).toHaveBeenCalledTimes(5);
+});
+
+it("holds an edit for one short pause, never a longer one", async () => {
+	const { home } = mirrorFixture();
+	const refusal = (after?: string) =>
+		new Response(null, { status: 503, headers: after ? { "Retry-After": after } : {} });
+	const fetcher = vi.fn(async () => Response.json(authority));
+	const ask = async (patience: { end?: number }, canSend = () => true) => {
+		const options = { home, timeoutMs: 8_000, fetcher, background: true, patience, canSend };
+		const started = performance.now();
+		const request = requestHandoffAuthority("fixture/project", credentialsFor(60_000), options);
+		const [{ status, reason }] = (await Promise.allSettled([request])) as PromiseRejectedResult[];
+		return { status: reason?.status ?? status, waited: performance.now() - started > 700 };
+	};
+	fetcher.mockResolvedValueOnce(refusal());
+	expect((await ask({})).status).toBe(503);
+	const hook = {};
+	expect(await ask(hook)).toEqual({ status: "fulfilled", waited: true });
+	fetcher.mockResolvedValueOnce(refusal());
+	expect((await ask({})).status).toBe(503);
+	// This hook already spent its second.
+	expect(await ask(hook)).toEqual({ status: 429, waited: false });
+	// Handoff was turned off during this wait. The request it never sent leaves the next one free.
+	expect(await ask({}, () => false)).toEqual({ status: "rejected", waited: true });
+	expect(handoffWindowDelay({ home })).toBe(0);
+	fetcher.mockResolvedValueOnce(refusal("5"));
+	expect((await ask({})).status).toBe(503);
+	expect(await ask({})).toEqual({ status: 429, waited: false });
+	expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+it.each([200, 503])("follows another hook's check that ends in HTTP %s", async (status) => {
+	const { pacing, clock, fetcher, request, probe } = windowFixture();
+	fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+	await expect(request()).rejects.toMatchObject({ status: 503 });
+	clock.now += 1000;
+	const { active, respond } = probe();
+	const options = { ...pacing, timeoutMs: 50, fetcher, background: true, patience: {} };
+	const edit = requestHandoffAuthority("fixture/project", credentialsFor(180_000), options);
+	const settled = Promise.allSettled([active, edit]);
+	await delay(60);
+	expect(fetcher).toHaveBeenCalledTimes(2);
+	respond(status === 200 ? Response.json(authority) : new Response(null, { status }));
+	const [, { status: outcome }] = await settled;
+	expect(outcome).toBe(status === 200 ? "fulfilled" : "rejected");
+	expect(fetcher).toHaveBeenCalledTimes(status === 200 ? 3 : 2);
 });
 
 it.each([429, 503])("keeps one active probe across a late HTTP %s", async (status) => {
