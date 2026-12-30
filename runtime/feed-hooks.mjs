@@ -55,7 +55,7 @@ export function nativeFeedEnabled(client, options = {}) {
 
 /** Persist an explicit feed choice independently of memory and runtime analytics. */
 export function setNativeFeedEnabled(client, enabled, options = {}) {
-	if (!CLIENTS.includes(client) || typeof enabled !== "boolean" || process.platform === "win32")
+	if (!CLIENTS.includes(client) || typeof enabled !== "boolean")
 		throw new Error("Native context preferences are unavailable for this client.");
 	const root = ensureSettingsRoot(options);
 	writeRuntimeJSON(root, `choice-${client}.json`, { version: 1, enabled }, 1024);

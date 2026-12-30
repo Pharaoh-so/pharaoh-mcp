@@ -2490,7 +2490,7 @@ describe("NPX developer install", () => {
 		const dependencies = { updateNotice };
 		expect(await runFixture({ dependencies, afterConfigure: async () => {} })).toBe(0);
 		expect(output.filter((line) => line.includes("Windows"))).toEqual([
-			"On Windows, automatic Memory, design cues, Handoff and agent swarm notices aren't available yet.",
+			"On Windows, automatic Memory, Handoff and agent swarm notices aren't available yet.",
 		]);
 		expect(output.join("\n")).not.toContain("macOS");
 	});

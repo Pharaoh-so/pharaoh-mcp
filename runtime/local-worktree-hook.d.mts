@@ -383,7 +383,7 @@ export function runHook(
 		argv?: string[];
 		home?: string;
 		env?: NodeJS.ProcessEnv;
-		/** When the design read must end, on `performance.now()`'s clock; 2400 in a hook process. */
+		/** When the design read must end, on `performance.now()`'s clock; 2400 in a hook process, 4000 on Windows. */
 		designDeadline?: number;
 		/** Recheck ownership of the Claude status-line wrapper before quota recovery. */
 		quotaCurrent?: (projectRoot?: string) => boolean;
