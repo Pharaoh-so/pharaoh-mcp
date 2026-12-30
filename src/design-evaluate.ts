@@ -22,7 +22,12 @@ import {
 } from "./design-projection.js";
 import type { VerifiedCheckout } from "./local/dispatch.js";
 import { resolveLocalCheckout, sameLocalCheckout } from "./local/scope.js";
-import { captureLocalSnapshot, type LocalSnapshot, readDesignVision } from "./local/snapshot.js";
+import {
+	captureLocalSnapshot,
+	isTestPath,
+	type LocalSnapshot,
+	readDesignVision,
+} from "./local/snapshot.js";
 import {
 	installedLocalAnalyzer,
 	type LocalAnalyzer,
@@ -203,7 +208,9 @@ export async function readDesignContext(
 	if (!validDesignQuery(query))
 		throw new DesignError(2, "Provide a valid checkout-relative UI target.");
 	const initial = await observedVision(checkout, analyzer, signal);
-	const snapshot = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
+	const capture = () =>
+		captureLocalSnapshot(checkout, analyzer.reader, signal, "design", undefined, [target]);
+	const snapshot = await capture();
 	const supported = designFile.test(target);
 	const analyzed = supported
 		? await runDesignAnalysis(analyzer, snapshot, query, signal)
@@ -259,7 +266,7 @@ export async function readDesignContext(
 	}
 	if (latest.candidate !== initial.candidate || latest.unavailable !== initial.unavailable)
 		throw new DesignError(2, "VISION.md changed during this run. Run again.");
-	const checked = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
+	const checked = await capture();
 	if (checked.fingerprint !== snapshot.fingerprint)
 		throw new DesignError(2, "Saved design files changed during this run. Run again.");
 	checkedCheckout(checkout, analyzer);
@@ -418,7 +425,16 @@ export async function runDesignLint(
 		? await ciPolicy(origin, checkout, options.bundle, signal, options.requirePq)
 		: await approvedProjection(origin, checkout.repoSlug, signal, options.requirePq);
 	const initial = await vision(checkout, analyzer, signal);
-	const snapshot = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
+	const targets = policy.rules.flatMap((rule) =>
+		rule.kind === "css-token" ? [rule.file] : [rule.file, rule.component.file],
+	);
+	const capture = () =>
+		captureLocalSnapshot(checkout, analyzer.reader, signal, "design", undefined, targets);
+	const snapshot = await capture();
+	// A component behind an unread file is skipped without a word, so only unread tests are safe.
+	const { leftOut } = snapshot;
+	if (leftOut && (targets.some(isTestPath) || !leftOut.every(isTestPath)))
+		throw new DesignError(2, `${checkout.root} has more files than design lint can read at once.`);
 	if (options.bundle) confirmCiInputs(checkout, snapshot, initial.text);
 	const result = await runDesignAnalysis(
 		analyzer,
@@ -433,7 +449,7 @@ export async function runDesignLint(
 	const native = options.eslint ? await runEslint(checkout.root, result.findings, signal) : 0;
 	if ((await vision(checkout, analyzer, signal)).candidate !== initial.candidate)
 		throw new DesignError(2, "VISION.md changed during this run. Run again.");
-	const checked = await captureLocalSnapshot(checkout, analyzer.reader, signal, "design");
+	const checked = await capture();
 	if (checked.fingerprint !== snapshot.fingerprint)
 		throw new DesignError(2, "Saved design files changed during this run. Run again.");
 	checkedCheckout(checkout, analyzer);

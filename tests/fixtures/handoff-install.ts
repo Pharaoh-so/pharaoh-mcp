@@ -33,6 +33,15 @@ function compileHost() {
 	return { analyzer, proxyRoot, dist, host: join(dist, "local-host.js") };
 }
 /** One compiled host and verified analyzer for every home in a test file. Nothing writes to them. */
+/** Make every hook ask Pharaoh, as when a passed check can't be kept. Returns the undo. */
+export function askEveryTime(home: string) {
+	const directory = join(home, ".pharaoh", "project-memory-client", "handoff-v1");
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	const marker = join(directory, "denied-at");
+	writeFileSync(marker, "unreadable", { mode: 0o600 });
+	return () => rmSync(marker);
+}
+
 export function sharedHost() {
 	shared ??= compileHost();
 	return shared;

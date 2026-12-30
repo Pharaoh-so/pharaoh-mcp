@@ -54,7 +54,12 @@ import { readProjectEditProof } from "../src/handoff-project-edits.js";
 import { captureHandoffEvidence, type HandoffEvidence } from "../src/local/handoff-evidence.js";
 import { resolveLocalCheckout } from "../src/local/scope.js";
 import { worktreeHookAnalysis } from "../src/local-host.js";
-import { afterFile, checkoutFixture, temporaryHome } from "./fixtures/handoff-install.js";
+import {
+	afterFile,
+	askEveryTime,
+	checkoutFixture,
+	temporaryHome,
+} from "./fixtures/handoff-install.js";
 
 const authority = {
 	actor: 42,
@@ -120,7 +125,7 @@ it.each(entryPoints)("requires safe checkout state on first %s", async (entry) =
 		...(process.platform === "win32" ? [] : ["link"]),
 		undefined,
 	]) {
-		const { move, turn, root, path, requests } = guardFixture();
+		const { move, turn, root, path, requests } = guardFixture(origin, false);
 		const target = join(root, "target");
 		if (state === "link") {
 			writeFileSync(target, "protected", { mode: 0o600 });
@@ -216,8 +221,9 @@ it("stops a busy draft at expiry or revocation", async () => {
 	expect(drafts()).toEqual([]);
 });
 
-function guardFixture(server = origin) {
+function guardFixture(server = origin, ask = true) {
 	const home = temporaryHome();
+	if (ask) askEveryTime(home);
 	const requests = vi.fn(
 		async (): Promise<Parameters<typeof handoffMoveConsent>[0]["authority"]> => authority,
 	);
@@ -337,8 +343,8 @@ const noopFixtures = await import(
 
 // Real sealed draft, private catalog and quota ledger. Only the native callbacks,
 // Git reads and service responses are simulated.
-async function globalTurn(count = 2) {
-	const fixture = guardFixture();
+async function globalTurn(count = 2, ask = true) {
+	const fixture = guardFixture(origin, ask);
 	const { options, baseline, requests, installation } = fixture;
 	const client = "claude-code";
 	const session_id = "made-up-edit-session";
@@ -597,8 +603,16 @@ it("keeps missing, expired, busy, corrupt and full drafts out of local admission
 	}
 });
 
-it.each(["Pre", "Post"])("re-enters managed routing on publication during %s", async (phase) => {
-	const { pre, post, options, scope, binding, requests, catalog, managedEdit } = await globalTurn();
+it.each([
+	["Pre", "asking every time"],
+	["Post", "asking every time"],
+	["Pre", "with a kept check"],
+	["Post", "with a kept check"],
+	["Post", "right after a kept answer"],
+])("re-enters managed routing on publication during %s, %s", async (phase, access) => {
+	const { pre, post, options, scope, binding, requests, catalog, managedEdit, grant } =
+		await globalTurn(2, access === "asking every time");
+	const late = access === "right after a kept answer";
 	if (phase === "Post") await pre(3);
 	const assignment = {
 		id: "made-up",
@@ -620,15 +634,29 @@ it.each(["Pre", "Post"])("re-enters managed routing on publication during %s", a
 				ledger.runs.push({ id: "fixture", authority: store.authority, assignments: [assignment] });
 			},
 		);
-	const locate = handoffStore.handoffDraftLocator;
-	const spy = vi.spyOn(handoffStore, "handoffDraftLocator").mockImplementationOnce((...args) => {
-		publish();
-		return locate(...args);
-	});
+	const { handoffDraftLocator: locate, handoffPass: keep } = handoffStore;
+	const spy = late
+		? vi.spyOn(handoffStore, "handoffPass").mockImplementationOnce((...args) => {
+				const pass = keep(...args);
+				const read = () => {
+					const kept = pass.read();
+					expect(kept).toBeDefined();
+					publish();
+					return kept;
+				};
+				return { ...pass, read };
+			})
+		: vi.spyOn(handoffStore, "handoffDraftLocator").mockImplementationOnce((...args) => {
+				publish();
+				return locate(...args);
+			});
+	// A real change leaves the local shortcut for the path that needs access.
+	if (late) grant.disk = "b";
 	requests.mockClear().mockRejectedValue(new HandoffAuthorityRevoked());
 	try {
 		await (phase === "Pre" ? pre : post)(3);
 		expect(spy).toHaveBeenCalled();
+		if (late) expect(requests).toHaveBeenCalledTimes(1);
 		if (phase === "Pre") expect(managedEdit).toHaveBeenCalledWith(false);
 		expect(catalog().reservations).toEqual(before);
 		expect(catalog().tasks).toHaveLength(0);
@@ -1136,11 +1164,17 @@ const installedTurn = (client: string, plan = "trial", sync = true) =>
 
 it.each(clients)("checks %s access before saving or repairing", (client) => {
 	for (const deny of [1, 2]) {
-		const { qualify, pre, post, events, catalog, write } = installedTurn(client);
+		const config = editSetup(client);
+		const { qualify, pre, post, events, catalog, write } = noopFixtures.editDriver({
+			...config,
+			plan: "trial",
+			sync: true,
+		});
 		qualify();
 		pre(25);
 		write(25);
 		const withheld = (options: object, count: number) => {
+			askEveryTime(config.home);
 			expect(post(25, options)).toEqual({});
 			const calls = events.at(-1).traffic;
 			expect(calls).toHaveLength(count);
@@ -1215,6 +1249,7 @@ it.each(clients)("never credits failed or ambiguous %s callbacks", (client) => {
 
 function editSetup(client: string, upgraded = false) {
 	const home = temporaryHome();
+	askEveryTime(home);
 	const { launcher, cwd, host, proxyRoot, headA } = checkoutFixture(
 		home,
 		upgraded ? "linked" : "caller",
@@ -1989,7 +2024,8 @@ nativeTest(
 nativeTest(
 	"retains automatic edits through compaction, quota recovery and card changes",
 	() => {
-		const fixture = nativeFixture(temporaryHome());
+		const home = temporaryHome();
+		const fixture = nativeFixture(home);
 		const { cwd, write, event, command, resumePin } = fixture;
 		const { claude, transcript, latestClaudePin, claudeSettings, installedClaude } = fixture;
 		write("target.ts", "export function target() { return 4; }\n");
@@ -2082,10 +2118,12 @@ nativeTest(
 		statusLine(usage);
 		expect(latestClaudePin()).toBe(missingSummary);
 		const quotaPost = { ...claudePost, ...quotaTurn, tool_use_id: "quota-edit" };
+		const askOnce = askEveryTime(home);
 		expect(claude(quotaPost, "confirmation-unavailable")).toMatchObject({
 			context: "",
 			authorityRequests: 3,
 		});
+		askOnce();
 		statusLine({ ...usage, session_id: "claude-quota-other" });
 		statusLine({ ...usage, prompt_id: "different-quota-turn" });
 		statusLine({ ...usage, prompt_id: { invalid: true } });

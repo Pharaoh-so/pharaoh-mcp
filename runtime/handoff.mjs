@@ -19,6 +19,7 @@ import {
 	discardHandoffReservations,
 	finishHandoff,
 	handoffManifest,
+	handoffPass,
 	handoffRetirementPending,
 	handoffRetirementTarget,
 	hasNativeManagerSession,
@@ -1341,7 +1342,7 @@ export async function runHandoff(input, options) {
 		};
 		// One 5xx loses an ordinary automatic save, because nothing runs its hook again. Repeat
 		// that access check once per hook, never the write. Managed work has its own retries.
-		const authorize = async (optional = false) => {
+		const askAccess = async (optional) => {
 			try {
 				return await requestAccess(optional);
 			} catch (error) {
@@ -1362,6 +1363,48 @@ export async function runHandoff(input, options) {
 				// Consent can be withdrawn while waiting here or for a request slot.
 				return requestAccess(optional, () => enabled(choice, saved.owner, saved.generation));
 			}
+		};
+		// Automatic saves stay on this device, so one passed check covers them for up to six
+		// hours. A request someone made, managed work and any plan answer always ask again.
+		const pass =
+			background &&
+			activeChoice(saved) &&
+			!launchId &&
+			!locator &&
+			Date.parse(credentials.expires_at) > Date.now()
+				? handoffPass(
+						localInstallation,
+						[
+							configuredServer,
+							checkout.repoSlug.toLowerCase(),
+							checkout.worktreeId,
+							client,
+							saved.owner,
+							saved.generation,
+							digest([credentials.access_token]),
+						],
+						{ home },
+					)
+				: undefined;
+		const reusable = () =>
+			pass && canRequest() && !hasNativeManagerSession(lookup, routeOptions) && unmanaged();
+		// A Free account can upgrade at any time. While its "Open them with Pro" line is still to
+		// be shown, its messages ask, so the next chat knows the current plan. Edits don't wait.
+		const planDue = () =>
+			input.hook_event_name === "UserPromptSubmit" &&
+			lockedHandoffPlan(home, checkout.repoSlug, credentials)?.due;
+		let passId;
+		const authorize = async (optional = false, asked = false) => {
+			const kept = !asked && reusable() && !planDue() ? pass.read() : undefined;
+			if (kept) {
+				passId = kept.id;
+				return kept.scope;
+			}
+			const checkedAt = Date.now();
+			const latest = await askAccess(optional);
+			if (latest && reusable() && consentOwner(latest) === saved.owner)
+				passId = pass.save(latest, checkedAt)?.id;
+			return latest;
 		};
 		// A native edit has only one Pre/Post pair. Retry transient access
 		// failures inside that hook, never the mutation or a denied request.
@@ -1450,7 +1493,7 @@ export async function runHandoff(input, options) {
 			(record ? enabled(choice, owner, record.generation) : choice.read() === undefined);
 		const confirm = async (premium = false, expectedHead, optional = false) => {
 			if (!stillEnabled()) return false;
-			const latest = await authorize(optional);
+			const latest = await authorize(optional, premium);
 			if (!latest || (premium && latest.canOpen !== true) || !stillEnabled()) return false;
 			const scopeNow = scopeFor(latest, localInstallation, checkout, branchScope);
 			if (quoted(taskScope) !== quoted(scopeNow)) return false;
@@ -1464,6 +1507,18 @@ export async function runHandoff(input, options) {
 				? routes.verifiedManagerRoute(taskScope, routeOptions, locator, record?.generation)
 				: nativeManagerRoute(taskScope, routeOptions);
 		let route = routeForHook();
+		if (route && authority.canOpen === undefined) {
+			// This work became managed after a kept answer, which says nothing about the plan.
+			const latest = await authorize(false, true);
+			if (
+				!latest ||
+				quoted(scopeFor(latest, localInstallation, checkout, branchScope)) !== quoted(taskScope)
+			)
+				return unavailable();
+			authority = latest;
+			route = routeForHook();
+			if (!route) return unavailable();
+		}
 		if (recovered && route) return unavailable();
 		if (launchId && route?.launchId !== launchId) return unavailable();
 		if (route) {
@@ -1777,7 +1832,25 @@ export async function runHandoff(input, options) {
 		};
 		const mirror = async ({ afterConfirmedWrite = false } = {}) => {
 			if (!analysis.handoffMirror || !canSend()) return false;
-			return reconcileHandoff(taskScope, home, publish, afterConfirmedWrite);
+			const id = passId;
+			const listed = () => {
+				const manifest = handoffManifest(taskScope, { home });
+				return manifest && digest([manifest.installationRef, manifest.taskIds]);
+			};
+			const list = listed();
+			const kept = id && list ? pass.read() : undefined;
+			if (
+				kept?.id === id &&
+				kept?.mirrored === list &&
+				!legacyHandoffManifest(taskScope, { home }) &&
+				!handoffRetirementPending(taskScope, { home })
+			)
+				return true;
+			// Another hook can send at the same time, so nothing counts as sent until this ends.
+			if (id) pass.mark(id);
+			const sent = await reconcileHandoff(taskScope, home, publish, afterConfirmedWrite);
+			if (sent && id && list && listed() === list) pass.mark(id, list);
+			return sent;
 		};
 		const nativePrompt = () => ({
 			client,

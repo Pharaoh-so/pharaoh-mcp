@@ -398,21 +398,40 @@ describe("design context failures", () => {
 			"Open a Git worktree with a single github.com origin to use design intelligence.",
 		);
 	});
-	it("names the design file cap and leaves blast-radius capture unchanged", async () => {
+	it("lints past unread tests, but never without a file that shipped code can import", async () => {
+		const analyzer = { root: "/a", entry: "/a/worker", reader: "/a/reader" };
+		const rule = { id: "gold", kind: "css-token", file: "src/ui.css" };
+		vi.spyOn(snapshot, "readDesignVision").mockResolvedValue({ status: "absent" });
 		vi.spyOn(scope, "sameLocalCheckout").mockReturnValue(true);
-		vi.spyOn(scope, "listLocalCheckoutPaths").mockReturnValue(
-			Array.from({ length: 2049 }, (_, i) => `src/f${i}.ts`),
-		);
-		const signal = AbortSignal.timeout(1000);
-		await expect(
-			snapshot.captureLocalSnapshot(designCheckout, "/reader", signal, "design"),
-		).rejects.toMatchObject({
+		vi.spyOn(projection, "approvedProjection").mockResolvedValue({ rules: [rule] } as never);
+		vi.spyOn(worker, "runDesignAnalysis").mockResolvedValue({
+			kind: "lint",
+			findings: [],
+			evaluated: ["gold"],
+			unknown: [],
+			partial: true,
+		} as never);
+		const captured = vi.spyOn(snapshot, "captureLocalSnapshot");
+		const lint = (...leftOut: string[]) => {
+			captured.mockResolvedValue({ leftOut, sources: new Map(), fingerprint: "same" } as never);
+			return evaluate.runDesignLint(
+				"https://pharaoh.test",
+				designCheckout,
+				analyzer,
+				{ eslint: false },
+				AbortSignal.timeout(1000),
+			);
+		};
+		expect((await lint("tests/ui.test.ts")).code).toBe(0);
+		expect(captured.mock.lastCall?.[5]).toEqual(["src/ui.css"]);
+		const refusal = {
 			code: 2,
-			message: "/repo/ui has 2049 design files, above the 2048 file limit.",
-		});
-		const blast = snapshot.captureLocalSnapshot(designCheckout, "/reader", signal);
-		await expect(blast).rejects.toThrow("Worktree exceeds the local file limit");
-		await expect(blast).rejects.not.toBeInstanceOf(DesignError);
+			message: "/repo/ui has more files than design lint can read at once.",
+		};
+		for (const path of ["src/theme.css", "src/generated/index.ts", "vendor/button.tsx"])
+			await expect(lint("tests/ui.test.ts", path)).rejects.toMatchObject(refusal);
+		rule.file = "tests/ui.css";
+		await expect(lint("tests/ui.test.ts")).rejects.toMatchObject(refusal);
 	});
 	it("says why an answer is partial, and stays quiet when it is not", async () => {
 		const target = "components/ui/button.tsx";

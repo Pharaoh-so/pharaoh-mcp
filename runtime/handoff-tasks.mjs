@@ -193,7 +193,7 @@ export async function runHandoffTasks(
 }
 
 // What Pharaoh last said about this account's plan, kept on this device so a new chat can read
-// it without asking. It never grants access: every save and resume still asks Pharaoh.
+// it without asking. It never grants access, and a save that reuses an earlier check leaves it as is.
 const REPEAT_WRITE_MS = 10 * 60_000;
 // Past this, someone may have upgraded since, so the plan counts as unknown.
 const FRESH_MS = 24 * 60 * 60_000;

@@ -1,9 +1,8 @@
 import type { DesignContext } from "../runtime/design-contract.mjs";
+import { nonProduction } from "./local/snapshot.js";
 
 /** Extensions for which designAnalysisV1 proves source and token references. */
 export const designFile = /\.(?:css|[cm]?[jt]sx?)$/i;
-export const nonProduction =
-	/(?:^|\/)(?:tests?|__tests__|__mocks__|__fixtures__|fixtures?|examples?|stories|e2e|benchmarks?|node_modules|vendor|dist|build|generated|coverage)(?:\/|$)|\.(?:test|spec|stories|d|min)\.[a-z]+$/i;
 
 /** Keep fixture evidence available when explicitly examining a fixture. */
 export function manualDesignEvidence(target: string, response: DesignContext) {

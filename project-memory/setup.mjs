@@ -681,6 +681,7 @@ export async function repairInstalledMemoryRuntimes(
 			const authority = await requestHandoffAuthority(target.repo, credentials, {
 				background: true,
 				timeoutMs,
+				denialHome: home,
 			});
 			if (authority.canOpen !== false) return [];
 		} else if (access !== true) return [];

@@ -3,7 +3,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, isAbsolute, posix } from "node:path";
-import { DesignError } from "./design-error.js";
 import type { VerifiedCheckout } from "./dispatch.js";
 import {
 	listLocalCheckoutPaths,
@@ -44,6 +43,14 @@ const SKIP_DIRS = new Set([
 const CONFIG_NAME =
 	/^(?:tsconfig(?:\.[a-z\d_.-]+)?\.json|jsconfig\.json|package\.json|manifest\.json|pyproject\.toml|nuxt\.config\.[cm]?[jt]s)$/i;
 const TS_CONFIG_NAME = /^(?:tsconfig(?:\.[a-z\d_.-]+)?|jsconfig)\.json$/i;
+/** Paths that never ship: tests, fixtures, examples and generated files. */
+export const nonProduction =
+	/(?:^|\/)(?:tests?|__tests__|__mocks__|__fixtures__|fixtures?|examples?|stories|e2e|benchmarks?|node_modules|vendor|dist|build|generated|coverage)(?:\/|$)|\.(?:test|spec|stories|d|min)\.[a-z]+$/i;
+/** Folders whose files the exact-caller analyzer reads as tests and skips. */
+const TEST_FOLDER = /(?:^|\/)(?:tests?|__tests__|__mocks__|fixtures|e2e)\//i;
+const TEST_NAME = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+/** Whether the path is a test or its support. Shipped code may import generated or vendored files, but not these. */
+export const isTestPath = (path: string) => TEST_FOLDER.test(path) || TEST_NAME.test(path);
 const MINIFIED_NAME = /\.(?:min\.[cm]?js|bundle\.[m]?js)$/i;
 
 interface Candidate {
@@ -61,6 +68,8 @@ export interface LocalSnapshot {
 	readonly incomplete: boolean;
 	/** One-hop source paths that exist but weren't read: left out of the inventory, or refused. */
 	readonly omittedSources?: readonly string[];
+	/** Paths past the file limit in an answer that carries no omitted-path list. */
+	readonly leftOut?: readonly string[];
 	/** A resolver config was refused, so what it says about imports is unknown. */
 	readonly configReadRefused?: true;
 	/** Comparison key for before-delivery revalidation. */
@@ -102,6 +111,56 @@ function candidates(paths: readonly string[], design: boolean): Candidate[] {
 			selected.push({ path, kind: "source" });
 	}
 	return selected;
+}
+
+/**
+ * The files one capture reads. Above the limit it keeps the asked-for files, then configs, then
+ * production sources, then the rest with tests last. Files nearest the asked-for ones go first.
+ * @param files - Every eligible file, in inventory order
+ * @param first - Files the question names
+ * @returns What to read, in inventory order, and what the limit left out
+ */
+function withinLimit(files: readonly Candidate[], first: ReadonlySet<string>) {
+	if (files.length <= MAX_FILES) return { read: files, leftOut: [] };
+	const folderOf = (path: string) => path.split("/").slice(0, -1).join("/");
+	const asked = [...new Set([...first].map(folderOf))].map((folder) => folder.split("/"));
+	const steps = new Map<string, number>();
+	// Folder steps up and back down to the closest asked-for file.
+	const distance = (path: string) => {
+		const folder = folderOf(path);
+		const known = steps.get(folder);
+		if (known !== undefined) return known;
+		const parts = folder.split("/").filter(Boolean);
+		let nearest = Number.POSITIVE_INFINITY;
+		for (const target of asked) {
+			const names = target.filter(Boolean);
+			let shared = 0;
+			while (shared < names.length && names[shared] === parts[shared]) shared++;
+			nearest = Math.min(nearest, names.length + parts.length - 2 * shared);
+		}
+		steps.set(folder, nearest);
+		return nearest;
+	};
+	const rank = ({ path, kind }: Candidate) => {
+		if (first.has(path)) return 0;
+		if (kind === "config") return 1;
+		if (isTestPath(path)) return 4;
+		return nonProduction.test(path) ? 3 : 2;
+	};
+	const kept = new Set(
+		files
+			.map((file) => ({ file, rank: rank(file), distance: distance(file.path) }))
+			.sort(
+				(a, b) => a.rank - b.rank || (a.distance < b.distance ? -1 : +(a.distance > b.distance)),
+			)
+			// Leave room for the configs that other configs extend.
+			.slice(0, MAX_FILES - MAX_EXTENDS_FILES)
+			.map(({ file }) => file),
+	);
+	return {
+		read: files.filter((file) => kept.has(file)),
+		leftOut: files.filter((file) => !kept.has(file)),
+	};
 }
 
 function encode(items: readonly Candidate[]): Buffer {
@@ -195,7 +254,9 @@ function decode(output: Buffer, items: readonly Candidate[]): DecodedSnapshot {
 			if (status !== 1) {
 				incomplete = true;
 				if (kind === "source") refusedSources.push(path);
-				else configReadRefused = true;
+				// A test folder's TypeScript config only steers test files, unless a config outside extends it.
+				else if (!TS_CONFIG_NAME.test(posix.basename(path)) || !TEST_FOLDER.test(path))
+					configReadRefused = true;
 			}
 		} else if (kind === "source") sources.set(path, bytes);
 		else configFiles.set(path, bytes.toString("utf8"));
@@ -261,7 +322,7 @@ async function captureInheritedConfigs(
 	const fingerprint = createHash("sha256").update(snapshot.fingerprint);
 	let { incomplete, configReadRefused } = snapshot;
 	let additional = 0;
-	const visit = async (path: string, depth: number): Promise<void> => {
+	const visit = async (path: string, depth: number, root = path): Promise<void> => {
 		if (visited.has(path)) return;
 		if (visiting.has(path) || depth > MAX_EXTENDS_DEPTH) {
 			incomplete = true;
@@ -284,7 +345,7 @@ async function captureInheritedConfigs(
 			additional++;
 			bytes += frame.length - FRAME_BYTES;
 			fingerprint.update(parent.fingerprint);
-			configReadRefused ||= parent.configReadRefused;
+			if (parent.incomplete && !TEST_FOLDER.test(root)) configReadRefused = true;
 			content = parent.configFiles.get(path);
 			if (content === undefined) {
 				incomplete = true;
@@ -301,14 +362,17 @@ async function captureInheritedConfigs(
 		visiting.add(path);
 		if (dependencies) {
 			incomplete ||= dependencies.incomplete;
-			for (const dependency of dependencies.paths) await visit(dependency, depth + 1);
+			for (const dependency of dependencies.paths) await visit(dependency, depth + 1, root);
 		}
 		visiting.delete(path);
 		visited.add(path);
 	};
-	for (const path of snapshot.configFiles.keys()) {
-		if (TS_CONFIG_NAME.test(posix.basename(path))) await visit(path, 0);
-	}
+	// Test folders last: a config both sides extend is then judged for the production side.
+	const roots = [...snapshot.configFiles.keys()].filter((path) =>
+		TS_CONFIG_NAME.test(posix.basename(path)),
+	);
+	for (const inTests of [false, true])
+		for (const path of roots) if (TEST_FOLDER.test(path) === inTests) await visit(path, 0);
 	return {
 		...snapshot,
 		configFiles,
@@ -324,6 +388,10 @@ async function captureInheritedConfigs(
  * @param checkout - Verified worktree from the native hook or CLI invocation
  * @param reader - Trusted absolute path to the packaged native reader
  * @param signal - Cancellation for the reader subprocess
+ * @param mode - Which files count, and how the answer says some were left out
+ * @param savedInventory - Paths the caller already listed
+ * @param first - Files the question names, read before any other when the repo is over the limit.
+ *   Anything that isn't a source path is ignored
  * @returns Saved-file capture used for one local query
  */
 export async function captureLocalSnapshot(
@@ -332,24 +400,19 @@ export async function captureLocalSnapshot(
 	signal: AbortSignal,
 	mode?: "design" | "one-hop",
 	savedInventory?: ReturnType<typeof listSavedCheckoutPaths>,
+	first: Iterable<string> = [],
 ): Promise<LocalSnapshot> {
 	if (!sameLocalCheckout(checkout, reader)) throw new Error("Worktree identity changed");
 	const saved =
 		mode === "one-hop" ? (savedInventory ?? listOneHopCheckoutPaths(checkout, reader)) : undefined;
 	const inventory = mode === "one-hop" ? saved?.paths : listLocalCheckoutPaths(checkout, reader);
 	if (!inventory) throw new Error("Worktree inventory unavailable");
-	const files = candidates(inventory, mode === "design");
-	if (files.length > MAX_FILES) {
-		// Blast-radius capture keeps the generic error. Design context names the cap and the checkout.
-		if (mode === "design")
-			throw new DesignError(
-				2,
-				`${checkout.root} has ${files.length} design files, above the ${MAX_FILES} file limit.`,
-			);
-		throw new Error("Worktree exceeds the local file limit");
-	}
+	const { read: files, leftOut } = withinLimit(
+		candidates(inventory, mode === "design"),
+		new Set(candidates([...first], true).map(({ path }) => path)),
+	);
 	const output = await readConfined(reader, checkout, files, signal);
-	const { refusedSources, ...snapshot } = await captureInheritedConfigs(
+	const { refusedSources, ...captured } = await captureInheritedConfigs(
 		decode(output, files),
 		files,
 		inventory,
@@ -365,9 +428,23 @@ export async function captureLocalSnapshot(
 						(path) => SOURCE_EXTENSIONS.has(posix.extname(path)) && !isLocalSourcePath(path),
 					),
 					...refusedSources,
+					...leftOut.filter(({ kind }) => kind === "source").map(({ path }) => path),
 				]),
 			].sort()
 		: [];
+	const snapshot: LocalSnapshot = leftOut.some(({ kind }) => kind === "config")
+		? { ...captured, incomplete: true, configReadRefused: true }
+		: captured;
+	if (!saved && leftOut.length > 0) {
+		const paths = leftOut.map(({ path }) => path);
+		const fingerprint = createHash("sha256").update(snapshot.fingerprint);
+		return {
+			...snapshot,
+			incomplete: true,
+			leftOut: paths,
+			fingerprint: fingerprint.update(JSON.stringify(paths)).digest("hex"),
+		};
+	}
 	if (omitted.length === 0) return snapshot;
 	if (omitted.length > MAX_FILES) throw new Error("Worktree exceeds the local file limit");
 	return {

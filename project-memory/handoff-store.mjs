@@ -17,6 +17,8 @@ import {
 	openSync,
 	readdirSync,
 	readSync,
+	rmSync,
+	statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -25,6 +27,7 @@ import { memoryClientRoot } from "./client-settings.mjs";
 import { safeRecap } from "./execute-turn.mjs";
 import { encodePortableBrief, encodeProjectMove, signProjectMove } from "./handoff-portable.mjs";
 import { atomicWrite, REPO, withLocalStateLock } from "./local.mjs";
+import { handoffDeniedAt } from "./memory-api.mjs";
 
 const DIGEST = /^[a-f0-9]{64}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_-]{32}$/;
@@ -1333,6 +1336,73 @@ export function handoffRetirementPending(scope, { home = homedir() } = {}) {
 		);
 	} catch (error) {
 		return error.code !== "ENOENT";
+	}
+}
+
+// Ends early enough that the longest hook still finishes its save within six hours.
+const PASS_MS = 6 * 60 * 60_000 - 30_000;
+const PASS_FILE = /^pass-[a-f0-9]{64}$/;
+
+/**
+ * One passed access check, sealed and reused only for automatic saves on this device. The
+ * binding names the exact sign-in, repo, checkout, client and consent it was made for.
+ */
+export function handoffPass(installation, binding, { home = homedir() } = {}) {
+	const name = `pass-${createHash("sha256").update(JSON.stringify(binding)).digest("hex")}`;
+	const context = Buffer.from(JSON.stringify(["handoff-pass-v1", installation, name]));
+	const open = () => {
+		const paths = installationPaths(installation, home);
+		return { path: join(paths.directory, name), directory: paths.directory, key: readKey(paths) };
+	};
+	const seal = ({ path, key }, pass) =>
+		atomicWrite(path, sealPayload(key, context, JSON.stringify(pass)));
+	const read = () => {
+		try {
+			const { path, key } = open();
+			const pass = JSON.parse(openPayload(key, context, privateBytes(path, 4096).toString("utf8")));
+			const age = Date.now() - pass.checkedAt;
+			if (age >= 0 && age < PASS_MS && pass.checkedAt > handoffDeniedAt(home)) return pass;
+		} catch {
+			// Without a readable pass, the hook asks Pharaoh.
+		}
+	};
+	return {
+		read,
+		/** `checkedAt` is when the check began, so a refusal during it still wins. */
+		save({ actor, tenantId, installationId, githubRepoId, repoAccessEpoch }, checkedAt) {
+			const scope = { actor, tenantId, installationId, githubRepoId, repoAccessEpoch };
+			const pass = { id: opaqueId(), scope, checkedAt };
+			try {
+				const store = open();
+				prunePasses(store.directory);
+				seal(store, pass);
+				return pass;
+			} catch {
+				// The save goes on. The next hook asks Pharaoh again.
+			}
+		},
+		/** Remember which task list Pharaoh last received under this check. */
+		mark(id, mirrored) {
+			try {
+				const pass = read();
+				if (pass?.id === id) seal(open(), { ...pass, mirrored });
+				return pass?.id === id;
+			} catch {
+				return false;
+			}
+		},
+	};
+}
+
+function prunePasses(directory) {
+	const expired = (path) => Date.now() - statSync(path).mtimeMs > PASS_MS;
+	for (const name of readdirSync(directory).filter((name) => PASS_FILE.test(name))) {
+		const path = join(directory, name);
+		try {
+			if (expired(path)) rmSync(path, { force: true });
+		} catch {
+			// Another hook removed it first.
+		}
 	}
 }
 
