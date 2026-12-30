@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.146] - 2026-12-30 (prepared)
+
 ### Added
 - Pharaoh now updates itself on macOS and Linux. It checks npm about once a day in the background, verifies the release and runs it in your next session. If a release can't start, your last working version takes over. Turn it off with `npx @pharaoh-so/mcp@latest update --off`.
 - Installing an exact version with `npx @pharaoh-so/mcp@<version> install` now keeps you on that version.
@@ -27,8 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Answers from your saved files now work in repos where Git tracks more than about 7,500 files. Before, Pharaoh couldn't read Git's list of them.
 - Asking for the exact lines that call a function now finds calls inside small helper functions too. Calls inside callbacks, which may run later or never, are listed apart from the callers.
 - A long list of callers is now shortened, and Pharaoh says how many it left out. Before, it refused to answer.
+- Pins the local analyzer 0.1.23.
 
-## [0.3.145] - 2026-12-29 (prepared)
+## [0.3.145] - 2026-12-30
 
 ### Added
 - Ask for Pharaoh settings and the switches for Memory and PR Guard open in the chat. A flip saves at once. PR Guard's switch shows for account owners, and an app that can't draw the card gets a link to the settings page.

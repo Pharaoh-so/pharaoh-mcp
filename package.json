@@ -1,7 +1,7 @@
 {
 	"name": "@pharaoh-so/mcp",
 	"mcpName": "so.pharaoh/pharaoh",
-	"version": "0.3.145",
+	"version": "0.3.146",
 	"description": "Pharaoh developer install for Claude Code, Codex, Claude Desktop and Cursor: architecture tools and shell queries.",
 	"type": "module",
 	"main": "dist/index.js",
@@ -71,11 +71,11 @@
 		"smol-toml": "1.9.0"
 	},
 	"optionalDependencies": {
-		"@pharaoh-so/local-analyzer": "0.1.22"
+		"@pharaoh-so/local-analyzer": "0.1.23"
 	},
 	"pharaohUpdatesItself": true,
 	"pharaohLocalAnalyzer": {
-		"version": "0.1.22",
+		"version": "0.1.23",
 		"files": [
 			{
 				"path": "LICENSE",
@@ -83,35 +83,35 @@
 			},
 			{
 				"path": "THIRD_PARTY_NOTICES",
-				"sha256": "597959047368d018ce949aa4d646a28b604b4a868b0337ec68986cb8d52de1d3"
+				"sha256": "c365a04282bf2f8251bd9dbb5b9ff950b59e0c46d99858ddb01eb6a9ce08f21c"
 			},
 			{
 				"path": "dist/analyzer.mjs",
-				"sha256": "e8a75ef441706c156a82479e85b7120530bf1d261932fabe83fd4a5d146e7c39"
+				"sha256": "0fa2b068c0d0adb21d7a8133ff76a0372c220c1a7bced701e382ad2a722d373e"
 			},
 			{
 				"path": "dist/bin/darwin-arm64/capture",
-				"sha256": "56b3c50ac32e4084d6ab6052e577bdb47161c7dd8b7838b86a6f92990bd52709"
+				"sha256": "f8058487aeb421190e4b160c08cc80afe9c230e9a237c6dc7d86712cb515f520"
 			},
 			{
 				"path": "dist/bin/darwin-x64/capture",
-				"sha256": "5b79bb90d0b1f49b7ce7e7eb5930d33ae9fc3012102ad13d1313c80bed3ae6df"
+				"sha256": "f95333c998495b399b5759800b78a76dde6c54f19e04fb2d5091dfab1867b052"
 			},
 			{
 				"path": "dist/bin/linux-arm64/capture",
-				"sha256": "e74dc269ee4d3c7d2e337455a5584bdecb532d692070b4256c8670113e8acaf0"
+				"sha256": "c7ee189c95c93b67570ff89c0a7ebc4eb23930cf4b13c9040f340715edb16fcc"
 			},
 			{
 				"path": "dist/bin/linux-x64/capture",
-				"sha256": "a36f450931931021cbbb6221bb8f74bb032cc19097d248626c4a9eeb65cdc425"
+				"sha256": "83a9799cf32cb044cdb9d23126d7602e4ab247f639ab3df2ce322d5500652ef1"
 			},
 			{
 				"path": "dist/bin/win32-arm64/capture.exe",
-				"sha256": "7a4b6c754da8e467beec9025fdd2ba3c207607bc59f3fbaff681dde6cb7e5107"
+				"sha256": "679ad9ad9ac7be8594351732eca293a235c8ea7644d0a2e374b8a36c0bf6db9f"
 			},
 			{
 				"path": "dist/bin/win32-x64/capture.exe",
-				"sha256": "5acab123884ce4dbd453ae94ab8ddfa1df21a7da6daf4f4669495eba7235088c"
+				"sha256": "803fe13ef29eaacd5162754885a500acd1039d543329a511b36eca285037f24e"
 			},
 			{
 				"path": "dist/wasm/tree-sitter-python.wasm",
@@ -119,11 +119,11 @@
 			},
 			{
 				"path": "dist/wasm/tree-sitter-tsx.wasm",
-				"sha256": "79e5da75ea62855a0cd67177685f0164eac87d5f630b3cbe1e0a099751ad30f8"
+				"sha256": "ee0ca989adc05de61c87e4215f758703a249c0cffe77a6c8c38aee7d80025e1e"
 			},
 			{
 				"path": "dist/wasm/tree-sitter-typescript.wasm",
-				"sha256": "778025db5a8be0e70f8ccc3671e486dfeddd048c25d9e8a70c26de2e1bf6f97d"
+				"sha256": "0daeb978e922ad8030b88d9c5893fda1e82882c873c6377293390b0fa00b9f75"
 			},
 			{
 				"path": "dist/wasm/web-tree-sitter.wasm",
@@ -131,7 +131,7 @@
 			},
 			{
 				"path": "package.json",
-				"sha256": "0a97921df7e6790baa52d407c4230d6d448e3415e2993efd560f9616e873a207"
+				"sha256": "e32e9c23a819a797ded20c657dab80ac710f862e8d0563768455637d2e1dbb85"
 			}
 		]
 	},
