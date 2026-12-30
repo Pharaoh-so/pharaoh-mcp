@@ -121,6 +121,7 @@ export function localHost(scope?: InstallScope): LocalHost {
 		signIn: savedSignIn(),
 		scope,
 		entry,
+		desktopApp: process.env.CLAUDE_CODE_ENTRYPOINT === "claude-desktop",
 		managedClients: () =>
 			verifiedCodingClients({
 				scope,

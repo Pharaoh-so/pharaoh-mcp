@@ -35,6 +35,7 @@ import {
 } from "../project-memory/local.mjs";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import {
+	admitAppMemoryCall,
 	consumeLocalWorktreeContext,
 	consumeNativeMemoryCall,
 	handleLocalWorktreeHook,
@@ -1440,6 +1441,11 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 			}
 		};
 		mkdirSync(join(root, "src"));
+		const entry = join(home, "hook-fixture/dist/index.js");
+		const clear = (term: string) => {
+			const args = { repo: query.repo, terms: [term] };
+			return admitAppMemoryCall(entry, "pharaoh_memory_recall", args, { home })();
+		};
 		for (const prompt_id of ["first", "second"]) {
 			const caller = `export function ${prompt_id}() { return localOnly(); }`;
 			writeFileSync(join(root, "src/edited.ts"), `export function localOnly() {}\n${caller}\n`);
@@ -1453,6 +1459,15 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 				expect(run({ ...identity, ...memoryTool, mcp_server, tool_input })).toBe("");
 				expect(nativeMemoryCallCurrent(recall())).toBe(true);
 				expect(recall()).toBeUndefined();
+				// The desktop app's copy has its own record, which this server never takes.
+				const app = {
+					...memoryTool,
+					tool_use_id: "app",
+					mcp_server: { name: "pharaoh", source: "sdk" },
+				};
+				expect(run({ ...identity, ...app, tool_input })).toBe("");
+				expect(recall()).toBeUndefined();
+				expect(clear("stable")).toBe(true);
 			}
 			const tool_use_id = `probe-${prompt_id}`;
 			const probe = { ...identity, ...status, mcp_server, tool_use_id, tool_input: { challenge } };
@@ -1474,6 +1489,8 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 				consumeLocalWorktreeContext(ready.token, args, runtime);
 			rejectOtherServers(blast);
 			expect(run(blast)).toBe("");
+			// This chat is local now, so the app's copy holds what it recorded, and only that.
+			expect([clear("stable"), clear("another question")]).toEqual([false, true]);
 			expect(claim(other)).toBeUndefined();
 			const claimed = claim();
 			expect(claimed).toEqual(ready.checkout);
@@ -1702,6 +1719,44 @@ describe.skipIf(process.platform === "win32")("native local-worktree proof", () 
 		const mcp_server = { name: "pharaoh", source: "project" };
 		const shadowed = preTool({ ...query, local_context: token }, START, { mcp_server });
 		expect(shadowed?.hookSpecificOutput.permissionDecision).toBe("deny");
+		// Another server gets no retry and no hosted query: either would send it the selector.
+		for (const source of ["project", "sdk"]) {
+			const event = { ...turn, ...status, mcp_server: { name: "pharaoh", source } };
+			for (const tool_input of [
+				{ challenge: "a".repeat(43) },
+				{ ...query, local_context: token },
+			]) {
+				const reason = handleLocalWorktreeHook({ ...event, tool_input }, options())
+					?.hookSpecificOutput.permissionDecisionReason;
+				expect(reason).toContain("Checking again won't change that");
+				expect(reason).not.toContain("hosted");
+			}
+		}
+	});
+
+	it("says what clears each refusal of this client's own server", () => {
+		const challenge = getChallenge(prompt());
+		const refusal = (args: object, overrides: object = {}) =>
+			handleLocalWorktreeHook({ ...turn, ...status, ...overrides, tool_input: args }, options())
+				?.hookSpecificOutput.permissionDecisionReason;
+		const guess = { ...query, local_context: "b".repeat(43) };
+		expect(refusal(guess)).toContain("Call pharaoh_local_worktree_status with the challenge");
+		expect(refusal({ challenge })).toBeUndefined();
+		const { token } = verifyRuntimeSession(generation, challenge, { now: START }) ?? {};
+		const lookup = { ...query, local_context: token };
+		expect(refusal({ challenge }, { tool_use_id: "again" })).toContain("already used");
+		expect(refusal(guess)).toContain("already used");
+		expect(refusal({ ...lookup, extra: 1.5 })).toContain("can't use these arguments");
+		expect(refusal({ ...lookup, repo: "other" })).toContain(
+			`This checkout is ${checkout.repoSlug}`,
+		);
+		expect(refusal(lookup)).toBeUndefined();
+		expect(refusal(lookup, { tool_use_id: "twice" })).toContain("hasn't run yet");
+		evidence = { kind: "hosted-only" };
+		expect(refusal(lookup)).toContain("isn't in a checkout");
+		evidence = { kind: "checkout", checkout };
+		handleLocalWorktreeHook({ ...turn, hook_event_name: "Stop" }, options());
+		expect(refusal(lookup)).toContain("The next message can start a new check");
 	});
 
 	it("keeps Codex transport proofs in simultaneous sibling worktrees separate", () => {

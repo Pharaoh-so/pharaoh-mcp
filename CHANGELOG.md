@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - On Windows, setting Pharaoh up as administrator no longer turns off answers from your saved files in your normal sessions. If that already happened to you, it now fixes itself.
+- In Claude's desktop app, a Code chat can now ask who calls a function in your saved files. The app runs its own copy of Pharaoh beside the chat's, and that copy can't read your folder, so the question was always refused. It now goes to the chat's own copy. When Pharaoh can't answer from saved files, it says why and what clears it.
 
 ## [0.3.146] - 2026-12-30 (prepared)
 

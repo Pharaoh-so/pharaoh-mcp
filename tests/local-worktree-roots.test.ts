@@ -1,6 +1,14 @@
 /** A desktop worktree session starts this proxy in the main checkout; the client's roots name the worktree. */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeProcess from "node:process";
@@ -18,6 +26,7 @@ import { setMemoryInstallScope } from "../project-memory/install-scope.mjs";
 import { nativeFeedRegistration } from "../runtime/feed-hooks.mjs";
 import { feedRoot, readFeedJSON } from "../runtime/feed-io.mjs";
 import {
+	appMemoryRuntimeBinding,
 	handleLocalWorktreeHook,
 	localWorktreeBinding,
 	localWorktreeClaimCurrent,
@@ -67,6 +76,8 @@ interface Options {
 	session?: Place; // where the native session runs
 	local?: Place; // a Local install's root
 	remote?: false; // the repository has no GitHub remote
+	appCopy?: true; // Claude's desktop app passes its own copy, which answers every tool both list
+	desktopApp?: true; // the app's entrypoint value, which a `claude -p` started in its chats inherits
 }
 
 /** A stdio proxy started in `cwd` as Claude Code launches it, the real hook run in-process for `session`. */
@@ -97,7 +108,12 @@ async function desktopSession(o: Options = {}) {
 	const local = o.local && { kind: "local" as const, root: p[o.local] };
 	setMemoryInstallScope(local);
 	const [entry, client] = [join(home, "launcher"), "claude-code" as const];
-	const managed = { entry, signIn: savedSignIn(saved), managedClients: () => [client] };
+	const managed = {
+		entry,
+		signIn: savedSignIn(saved),
+		managedClients: () => [client],
+		desktopApp: o.appCopy || o.desktopApp,
+	};
 	const runtime = createLocalBlastRuntime(server, { ...managed, scope: local });
 	if (!runtime) throw new Error("Missing local runtime");
 	const answered: string[] = [];
@@ -154,11 +170,22 @@ async function desktopSession(o: Options = {}) {
 	if (o.roots) mcp.setRequestHandler(ListRootsRequestSchema, listRoots);
 	cleanup.push(() => mcp.close().finally(() => proxy.stop()));
 	await mcp.connect(new StdioServerTransport(output, input));
+	// One long-lived copy outside any checkout, under the app's own client name.
+	const app = new Client({ name: "claude-ai", version: "1.0.0" });
+	if (o.appCopy) {
+		const [appInput, appOutput] = [new PassThrough(), new PassThrough()];
+		vi.spyOn(io, "stdin", "get").mockReturnValue(appInput);
+		vi.spyOn(io, "stdout", "get").mockReturnValue(appOutput);
+		const copy = new ProxyServer(backend, undefined, createLocalBlastRuntime(server, managed));
+		await copy.start();
+		cleanup.push(() => app.close().finally(() => copy.stop()));
+		await app.connect(new StdioServerTransport(appOutput, appInput));
+	}
 	const binding = localWorktreeBinding(client, entry, credentials, local);
 	const memoryRuntime = nativeMemoryRuntimeBinding(client, entry, local);
 	const resolveCheckout = (path: string) => scope.resolveLocalCheckout(path, analyzer.reader);
-	const hookOptions = { home, client, binding, memoryRuntime, resolveCheckout };
-	const mcp_server = { name: "pharaoh", source: local ? "local" : "user" };
+	const appMemoryRuntime = appMemoryRuntimeBinding(entry);
+	const hookOptions = { home, client, binding, memoryRuntime, appMemoryRuntime, resolveCheckout };
 	const session = { session_id: "made-up-session", cwd: p[o.session ?? "worktree"] };
 	let [prompts, uses] = [0, 0];
 	const hook = (event: object) =>
@@ -171,16 +198,21 @@ async function desktopSession(o: Options = {}) {
 	};
 	/** A tool call the native client approved with its PreToolUse hook first; returns its text. */
 	const call = async (name: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+		const toApp = o.appCopy && name !== STATUS;
+		const mcp_server = { name: "pharaoh", source: toApp ? "sdk" : local ? "local" : "user" };
 		const tool = { tool_name: `mcp__pharaoh__${name}`, tool_use_id: `${++uses}`, mcp_server };
-		hook({ hook_event_name: "PreToolUse", ...tool, tool_input: args });
-		const result = await mcp.callTool({ name, arguments: args }, undefined, { signal });
+		const decision = hook({ hook_event_name: "PreToolUse", ...tool, tool_input: args });
+		const denied = decision?.hookSpecificOutput.permissionDecisionReason;
+		if (o.appCopy && denied) return denied; // the client never sends a denied call
+		const copy = toApp ? app : mcp;
+		const result = await copy.callTool({ name, arguments: args }, undefined, { signal });
 		return (result as CallToolResult).content.map((c) => ("text" in c ? c.text : "")).join("");
 	};
 	const changeRoots = async (next: (paths: Paths) => string[]) => {
 		listed = next(p);
 		await mcp.sendRootsListChanged().then(tick);
 	};
-	const seen = { mcp, sent, hold, callTool, roots, waits, rootReads, answered };
+	const seen = { mcp, app, hook, sent, hold, callTool, roots, waits, rootReads, answered };
 	return { ...p, ...seen, feed, credentials, registered, prompt, call, changeRoots };
 }
 type Session = Awaited<ReturnType<typeof desktopSession>>;
@@ -194,6 +226,106 @@ async function expectSession(s: Session, root: string | undefined) {
 	if (root) expect(await s.call("get_blast_radius", blast(status))).toBe("local answer");
 	expect(s.answered).toEqual(root ? [root] : []);
 }
+
+describe.skipIf(process.platform === "win32")(
+	"a Code chat beside the desktop app's own copy",
+	() => {
+		const open = () => desktopSession({ appCopy: true, cwd: "worktree" });
+
+		it("answers a saved-file lookup on the tool only this chat's server lists", async () => {
+			const s = await open();
+			const challenge = s.prompt();
+			// Without a checked connection, the shared tool says to check first.
+			expect(await s.call("get_blast_radius", { ...target, scope: "local" })).toMatch(
+				/Call pharaoh_local_worktree_status with the challenge/,
+			);
+			const status = await s.call(STATUS, { challenge });
+			expect(status).toContain("call pharaoh_local_worktree_status again with local_context");
+			const lookup = blast(status);
+			expect(await s.call("get_blast_radius", lookup)).toMatch(
+				/Send the same arguments to pharaoh_local_worktree_status instead/,
+			);
+			expect(await s.call(STATUS, { ...lookup, repo: "example/other" })).toContain(REPO);
+			expect(await s.call(STATUS, { ...lookup, scope: "hosted" })).toContain("can't use these");
+			expect(await s.call(STATUS, { ...lookup, challenge })).toContain("can't use these arguments");
+			expect(s.answered).toEqual([]);
+			expect(await s.call(STATUS, lookup)).toBe("local answer");
+			expect(await s.call(STATUS, { ...lookup, scope: "local", depth: 1 })).toBe("local answer");
+			expect(s.answered).toEqual([s.worktree, s.worktree]);
+			// A lookup no hook approved is refused here, never forwarded.
+			const unapproved = await s.mcp.callTool({ name: STATUS, arguments: { ...lookup, depth: 2 } });
+			expect(unapproved.isError).toBe(true);
+			expect(s.callTool).not.toHaveBeenCalled();
+			s.hook({ hook_event_name: "Stop" });
+			expect(await s.call(STATUS, lookup)).toContain("checking again won't change that");
+		});
+
+		it("holds a recall once any chat that sent the same one used saved files", async () => {
+			const s = await open();
+			const other = { ...recallArgs, terms: ["another question"] };
+			const status = await s.call(STATUS, { challenge: s.prompt() });
+			// One copy serves every chat. Both chats' hooks approve the same arguments before either is sent.
+			const second = { session_id: "second-chat", prompt_id: "second-prompt" };
+			s.hook({ hook_event_name: "UserPromptSubmit", ...second });
+			const mcp_server = { name: "pharaoh", source: "sdk" };
+			const recall = {
+				hook_event_name: "PreToolUse",
+				tool_name: `mcp__pharaoh__${RECALL}`,
+				mcp_server,
+			};
+			const approve = (id: string, tool_input: object) =>
+				s.hook({ ...recall, ...second, tool_use_id: id, tool_input });
+			expect(approve("same", recallArgs)).toBeUndefined();
+			const send = async (args: Record<string, unknown>) =>
+				JSON.stringify(await s.app.callTool({ name: RECALL, arguments: args }));
+			const records = join(s.home, ".pharaoh", "local-worktree", "memory-calls.json");
+			const gate = Promise.withResolvers<void>();
+			s.hold.sends = gate.promise;
+			const waiting = [s.call(RECALL, recallArgs), send(recallArgs)];
+			await tick();
+			expect(s.callTool).toHaveBeenCalledTimes(2);
+			expect(await s.call(STATUS, blast(status))).toBe("local answer");
+			const recorded = readFileSync(records);
+			// The records expire or make room for others while both calls wait.
+			writeFileSync(records, JSON.stringify({ version: 1, calls: [] }));
+			gate.resolve();
+			// Identical arguments can't say which chat a call came from, so neither goes out.
+			for (const reply of await Promise.all(waiting)) expect(reply).toContain(WITHHELD);
+			writeFileSync(records, recorded);
+			expect(await send(recallArgs)).toContain(WITHHELD);
+			// Unreadable records prove nothing, so the call is held until a hook writes good ones.
+			writeFileSync(records, "{");
+			expect(await send(other)).toContain(WITHHELD);
+			expect(s.sent).toEqual([]);
+			expect(await s.call(RECALL, recallArgs)).toContain("used local checkout analysis");
+			// The second chat's own question still goes out.
+			expect(approve("own", other)).toBeUndefined();
+			expect(await send(other)).toContain("remembered");
+		});
+
+		it("answers on both tools when only the app's entrypoint value was inherited", async () => {
+			const s = await desktopSession({ desktopApp: true, cwd: "worktree" });
+			const status = await s.call(STATUS, { challenge: s.prompt() });
+			expect(status).toContain("call pharaoh_local_worktree_status again with local_context");
+			expect(await s.call(STATUS, blast(status))).toBe("local answer");
+			expect(await s.call("get_blast_radius", { ...blast(status), depth: 1 })).toBe("local answer");
+		});
+
+		it("never lets an ended turn's unused record hold back an ordinary chat", async () => {
+			const s = await open();
+			s.prompt();
+			const event = { hook_event_name: "PreToolUse", tool_name: `mcp__pharaoh__${RECALL}` };
+			const mcp_server = { name: "pharaoh", source: "sdk" };
+			const recall = { ...event, mcp_server, tool_use_id: "unused", tool_input: recallArgs };
+			expect(s.hook(recall)).toBeUndefined();
+			s.hook({ hook_event_name: "Stop" });
+			// The app's copy also answers chats without hooks, so a call it can't record goes ahead.
+			expect(s.hook({ ...recall, tool_use_id: "late" })).toBeUndefined();
+			const reply = await s.app.callTool({ name: RECALL, arguments: recallArgs });
+			expect(JSON.stringify(reply)).toContain("remembered");
+		});
+	},
+);
 
 describe.skipIf(process.platform === "win32")("desktop worktree sessions", () => {
 	const one = (p: Paths) => [uri(p.worktree)];

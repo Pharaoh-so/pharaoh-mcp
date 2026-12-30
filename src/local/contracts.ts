@@ -29,6 +29,8 @@ export interface LocalHost {
 	readonly scope?: { kind: "global" } | { kind: "local"; root: string };
 	/** The launch entry client registrations name: the launcher that started this process, or dist/index.js. */
 	readonly entry: string;
+	/** Claude's desktop app started this chat, so its own copy of Pharaoh answers shared tools. */
+	readonly desktopApp?: boolean;
 	/** The coding clients whose registration runs exactly `entry`. */
 	managedClients(): ReadonlyArray<"claude-code" | "codex">;
 }

@@ -953,6 +953,14 @@ describe("observed native payload contracts", () => {
 			ctx.store
 				.readObservations({ cohort: ctx.cohort })
 				.map((entry: { kind: string; paths: string[] }) => [entry.kind, entry.paths]);
+		// The readiness tool selects a file only when it carries the lookup itself.
+		const lookup = { ...structured, tool_name: "mcp__pharaoh__pharaoh_local_worktree_status" };
+		const reads = observed();
+		deliver(lookup, ctx.options);
+		expect(observed()).toEqual(reads);
+		const tool_input = { ...structured.tool_input, local_context: "a".repeat(43) };
+		deliver({ ...lookup, tool_input }, ctx.options);
+		expect(observed()).toEqual([...reads, ["read", [PATH]]]);
 		const earlier = observed();
 		const patch = {
 			...ctx.checkpoint,

@@ -564,12 +564,19 @@ it("records only post-snapshot native-array provenance and preserves valid foote
 		indexedCommit: commit,
 		refreshedAt,
 	});
-	graph(["Scope: local saved worktree", graphAnswer]);
-	expect(run().graph).toMatchObject({
-		scope: "local-saved-worktree",
-		indexedCommit: null,
-		refreshedAt: null,
-	});
+	// Beside the desktop app's own copy, the lookup goes to the readiness tool.
+	for (const tool of ["get_blast_radius", "pharaoh_local_worktree_status"]) {
+		graph(["Scope: local saved worktree", graphAnswer], tool);
+		expect(run().graph).toMatchObject({
+			tool: expect.stringContaining(tool),
+			scope: "local-saved-worktree",
+			indexedCommit: null,
+			refreshedAt: null,
+		});
+	}
+	// Its connection check answers nothing about the code.
+	graph(["Pharaoh can analyze saved files in this worktree."], "pharaoh_local_worktree_status");
+	expect(run().graph).toMatchObject({ scope: "local-saved-worktree" });
 	for (const [tool, footer] of [
 		["get_blast_radius", warning],
 		["pharaoh_recon", `No matching functions found.\n${warning}`],
