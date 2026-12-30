@@ -67,6 +67,16 @@ function makeTempHome(): string {
 	return mkdtempSync(join(tmpdir(), "pharaoh-install-skills-"));
 }
 
+let home: string;
+/** Give each test in a block its own `home`, with `folder` in it. */
+function freshHome(folder = "") {
+	beforeEach(() => {
+		home = makeTempHome();
+		mkdirSync(join(home, folder), { recursive: true });
+	});
+	afterEach(() => rmSync(home, { recursive: true, force: true }));
+}
+
 /** Every test that doesn't check registration runs without a `claude` CLI. */
 const NO_CLI = { claude: () => false };
 
@@ -120,16 +130,7 @@ function managedSkill(directory: string, source: string): void {
 // 2026-10-17 security review's PoCs: each asserts the secure behaviour.
 
 describe("runInstallSkills — Claude Code plugin", () => {
-	let home: string;
-
-	beforeEach(() => {
-		home = makeTempHome();
-		mkdirSync(join(home, ".claude"), { recursive: true });
-	});
-
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
+	freshHome(".claude");
 
 	it("writes a one-plugin local marketplace: manifests and the Grep routing hook, no skills", () => {
 		runInstallSkills(home, NO_CLI);
@@ -588,15 +589,7 @@ describe("automatic skill setup for verified coding clients", () => {
 });
 
 describe("runInstallSkills — no platform", () => {
-	let home: string;
-
-	beforeEach(() => {
-		home = makeTempHome();
-	});
-
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
+	freshHome();
 
 	it("does not create any directories when no platform detected", () => {
 		expect(() => runInstallSkills(home, NO_CLI)).not.toThrow();
@@ -609,16 +602,7 @@ describe("runInstallSkills — no platform", () => {
 });
 
 describe("uninstallClaudePlugin", () => {
-	let home: string;
-
-	beforeEach(() => {
-		home = makeTempHome();
-		mkdirSync(join(home, ".claude"), { recursive: true });
-	});
-
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
+	freshHome(".claude");
 
 	it("uninstalls through the claude CLI and removes the local marketplace", () => {
 		runInstallSkills(home, NO_CLI);
@@ -839,16 +823,7 @@ describe("parseArgs backward compat — --install-skills is not a parseArgs conc
 // explicit list drifts from the bundled catalog.
 
 describe("SC-6: runInstallSkills never edits Claude Code permissions", () => {
-	let home: string;
-
-	beforeEach(() => {
-		home = makeTempHome();
-		mkdirSync(join(home, ".claude"), { recursive: true });
-	});
-
-	afterEach(() => {
-		rmSync(home, { recursive: true, force: true });
-	});
+	freshHome(".claude");
 
 	it("leaves permissions.allow alone (a destructive tool must still prompt)", () => {
 		const settingsPath = join(home, ".claude", "settings.json");

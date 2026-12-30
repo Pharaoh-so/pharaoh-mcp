@@ -18,7 +18,12 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
-import type { CallToolResult, ClientCapabilities, Tool } from "@modelcontextprotocol/sdk/types.js";
+import {
+	type CallToolResult,
+	type ClientCapabilities,
+	type Tool,
+	ToolListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 import type { MemoryHookState } from "../project-memory/preferences.mjs";
 import { pharaohFetch, pharaohHop } from "../runtime/pharaoh-tls.mjs";
 import type { RuntimeRequestMetadata } from "../runtime/runtime-client.mjs";
@@ -70,6 +75,8 @@ export interface Backend {
 	/** Check an authenticated handback without exposing credentials to callers. */
 	matchesCredentials?(creds: Credentials): boolean;
 	listTools(options?: RequestOptions): Promise<Tool[]>;
+	/** The connection behind the current tool list: a new object once it reconnects or its list changes. */
+	listSource?(): object | undefined;
 	callTool(
 		name: string,
 		args: Record<string, unknown>,
@@ -246,6 +253,8 @@ export class SseProxyBackend implements Backend {
 	private downstream: DownstreamClient | null = null;
 	/** The client whose `connect` has finished; null while connecting or after its transport closed. */
 	private connectedClient: Client | null = null;
+	/** Stands for the current connection's tool list; see listSource. */
+	private listedBy = {};
 	private readonly readyWaiters = new Set<() => void>();
 	/** Requests awaiting an answer on each client, including one whose stream was replaced. */
 	private readonly inFlight = new Map<Client, number>();
@@ -337,6 +346,9 @@ export class SseProxyBackend implements Backend {
 			{ name: "pharaoh-proxy", version: getPackageVersion() },
 			{ capabilities: this.clientCapabilities },
 		);
+		client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+			this.listedBy = {};
+		});
 		this.transport = transport;
 		this.client = client;
 		try {
@@ -357,6 +369,7 @@ export class SseProxyBackend implements Backend {
 		// A stop or a newer connect while this one was in flight owns the backend now.
 		if (this.stopped || this.client !== client) return;
 		this.connectedClient = client;
+		this.listedBy = {};
 		this.wakeWaiters();
 		// Every new upstream session (reconnects too) hears which client this is,
 		// without holding up startup or reconnect supervision.
@@ -547,6 +560,10 @@ export class SseProxyBackend implements Backend {
 			client.listTools(undefined, options),
 		);
 		return res.tools;
+	}
+
+	listSource(): object | undefined {
+		return this.connectedClient ? this.listedBy : undefined;
 	}
 
 	async callTool(

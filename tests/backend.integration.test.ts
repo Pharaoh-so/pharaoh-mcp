@@ -224,31 +224,16 @@ describe("ProxyServer with AuthRequiredBackend", () => {
 		expect(await harness.client.readResource({ uri })).toEqual(shell);
 	});
 
-	it("propagates the gateway auth response with _meta intact", async () => {
-		const canonicalAuth = harness.authResponse;
-		const res = await harness.client.callTool({
-			name: "get_codebase_map",
-			arguments: { repo: "acme/example" },
-		});
-		expect(res.isError).toBe(true);
-		// Content text is preserved verbatim.
-		expect(res.content).toEqual(canonicalAuth.content);
-		// _meta survives the SDK round-trip.
-		const meta = (res as { _meta?: Record<string, unknown> })._meta;
-		expect(meta).toBeDefined();
-		expect(meta?.auth_url).toBe(canonicalAuth._meta.auth_url);
-		expect(meta?.user_code).toBe(canonicalAuth._meta.user_code);
-		expect(meta?.expires_in_seconds).toBe(canonicalAuth._meta.expires_in_seconds);
-		expect(harness.calls()).toBe(1);
-	});
-
-	it("routes unknown tool names through the same gateway call", async () => {
-		// The backend handles any tool call by delegating to the gateway, even
-		// a name outside the catalog, so the agent's first call never hits
-		// "tool not found".
-		const res = await harness.client.callTool({ name: "search_functions", arguments: {} });
-		expect(res.isError).toBe(true);
-		expect(harness.calls()).toBe(1);
+	// The backend hands any call to the gateway, even one for a name outside the catalog, so
+	// the agent's first call never hits "tool not found".
+	it("propagates the gateway auth response with _meta intact, for any tool name", async () => {
+		const { content, _meta } = harness.authResponse;
+		for (const [i, name] of ["get_codebase_map", "search_functions", "not_a_tool"].entries()) {
+			const res = await harness.client.callTool({ name, arguments: { repo: "acme/example" } });
+			expect(res).toMatchObject({ isError: true, _meta });
+			expect(res.content).toEqual(content);
+			expect(harness.calls()).toBe(i + 1);
+		}
 	});
 });
 
@@ -716,11 +701,8 @@ it("stops a minute after its client closes stdin, answering the call still runni
 
 describe("ProxyServer.setBackend swap", () => {
 	function liveCatalog(names: string[], description = "full") {
-		const tools: Tool[] = names.map((name) => ({
-			name,
-			description,
-			inputSchema: { type: "object" },
-		}));
+		const inputSchema = { type: "object" as const };
+		const tools: Tool[] = names.map((name) => ({ name, description, inputSchema }));
 		return new StubBackend(tools, { content: [{ type: "text", text: "ok" }], isError: false });
 	}
 
@@ -773,21 +755,13 @@ describe("ProxyServer.setBackend swap", () => {
 		expect(callRes.isError).toBe(false);
 		expect(calls()).toBe(0); // gateway never saw this call
 
-		await closeAll();
-	});
-
-	it("second swap fires another notification", async () => {
-		// Guards against "fire-once-then-stop" regressions — the SDK can coalesce
-		// notifications silently if the capability isn't declared correctly.
-		const { client, proxy, closeAll } = await wireAuth();
-		const changed = catalogChanges(client);
-
-		for (const names of [[], ["x"]]) {
-			await proxy.setBackend(liveCatalog(names, ""));
+		// Every later swap fires again: the SDK can coalesce notifications silently
+		// if the capability isn't declared correctly.
+		for (const [i, later] of [[], ["x"]].entries()) {
+			await proxy.setBackend(liveCatalog(later, ""));
 			await client.listTools(); // Synchronize the notification with the client.
+			expect(changed).toHaveBeenCalledTimes(i + 2);
 		}
-		expect(changed).toHaveBeenCalledTimes(2);
-
 		await closeAll();
 	});
 

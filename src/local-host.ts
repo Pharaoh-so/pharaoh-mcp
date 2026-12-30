@@ -123,6 +123,7 @@ export function localHost(scope?: InstallScope): LocalHost {
 		scope,
 		entry,
 		desktopApp: process.env.CLAUDE_CODE_ENTRYPOINT === "claude-desktop",
+		chat: process.env.CLAUDE_CODE_SESSION_ID,
 		managedClients: () =>
 			verifiedCodingClients({
 				scope,

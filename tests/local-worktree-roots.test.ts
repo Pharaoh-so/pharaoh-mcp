@@ -34,6 +34,7 @@ import {
 } from "../runtime/local-worktree-hook.mjs";
 import type { Backend } from "../src/backend.js";
 import { saveAuthorizedCredentials } from "../src/credentials.js";
+import { HandoffConnection } from "../src/handoff-tools.js";
 import { createLocalBlastRuntime } from "../src/local/runtime.js";
 import * as scope from "../src/local/scope.js";
 import * as workers from "../src/local/worker-host.js";
@@ -77,6 +78,8 @@ interface Options {
 	local?: Place; // a Local install's root
 	remote?: false; // the repository has no GitHub remote
 	appCopy?: true; // Claude's desktop app passes its own copy, which answers every tool both list
+	slow?: true; // looking at the start folder fails until the test sets `disk.slow` to false
+	chat?: string; // the native chat id Claude Code gives the process it starts
 	desktopApp?: true; // the app's entrypoint value, which a `claude -p` started in its chats inherits
 }
 
@@ -104,6 +107,11 @@ async function desktopSession(o: Options = {}) {
 	const { analyzer } = handoffFixtureAnalyzer();
 	vi.spyOn(workers, "installedLocalAnalyzer").mockReturnValue(analyzer);
 	const rootReads = vi.spyOn(scope, "rootCheckouts");
+	const [disk, look] = [{ slow: o.slow }, scope.resolveLocalCheckout];
+	if (o.slow)
+		vi.spyOn(scope, "resolveLocalCheckout").mockImplementation((...args) =>
+			disk.slow ? { kind: "unverified" } : look(...args),
+		);
 	vi.spyOn(process, "cwd").mockReturnValue(p[o.cwd ?? "main"]);
 	const local = o.local && { kind: "local" as const, root: p[o.local] };
 	setMemoryInstallScope(local);
@@ -113,6 +121,7 @@ async function desktopSession(o: Options = {}) {
 		signIn: savedSignIn(saved),
 		managedClients: () => [client],
 		desktopApp: o.appCopy || o.desktopApp,
+		chat: o.chat,
 	};
 	const runtime = createLocalBlastRuntime(server, { ...managed, scope: local });
 	if (!runtime) throw new Error("Missing local runtime");
@@ -131,7 +140,14 @@ async function desktopSession(o: Options = {}) {
 		sent.push(name);
 		return { content: [{ type: "text", text: "remembered" }] };
 	});
-	const backend = { name: "sse", listTools: async () => [], callTool } as unknown as Backend;
+	const inputSchema = { type: "object" as const };
+	const hosted = { lists: 0, repo: "one's repo", connection: {} };
+	const listTools = async () => {
+		hosted.lists++;
+		return [{ name: "hosted", title: hosted.repo, inputSchema }];
+	};
+	const lists = { listTools, listSource: () => hosted.connection };
+	const backend = { name: "sse", ...lists, callTool } as unknown as Backend;
 	const feed = new NativeFeedRuntime({
 		client,
 		registration: nativeFeedRegistration(client, { home }),
@@ -149,7 +165,11 @@ async function desktopSession(o: Options = {}) {
 			: [];
 		return names.map((name) => readFeedJSON(join(directory, name), 2048)?.checkout);
 	};
-	const proxy = new ProxyServer(backend, undefined, runtime, local, undefined, feed);
+	// Handoff's own checks have their own tests; a chat that names itself lists its tools.
+	const tasks = o.chat ? { bind: () => ({ current: () => true }) as never } : undefined;
+	const none = undefined;
+	if (o.chat) vi.spyOn(HandoffConnection.prototype, "available").mockReturnValue(true);
+	const proxy = new ProxyServer(backend, none, runtime, local, none, feed, none, none, tasks);
 	const [input, output] = [new PassThrough(), new PassThrough()];
 	const io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = nodeProcess;
 	vi.spyOn(io, "stdin", "get").mockReturnValue(input);
@@ -171,7 +191,7 @@ async function desktopSession(o: Options = {}) {
 	cleanup.push(() => mcp.close().finally(() => proxy.stop()));
 	await mcp.connect(new StdioServerTransport(output, input));
 	// One long-lived copy outside any checkout, under the app's own client name.
-	const app = new Client({ name: "claude-ai", version: "1.0.0" });
+	const app = new Client({ name: "local-agent-mode-pharaoh", version: "1.0.0" });
 	if (o.appCopy) {
 		const [appInput, appOutput] = [new PassThrough(), new PassThrough()];
 		vi.spyOn(io, "stdin", "get").mockReturnValue(appInput);
@@ -212,7 +232,10 @@ async function desktopSession(o: Options = {}) {
 		listed = next(p);
 		await mcp.sendRootsListChanged().then(tick);
 	};
-	const seen = { mcp, app, hook, sent, hold, callTool, roots, waits, rootReads, answered };
+	const signInAs = (github_login: string) =>
+		saveAuthorizedCredentials({ ...credentials, github_login }, saved);
+	const chat = { mcp, app, hook, disk, hosted, signInAs };
+	const seen = { ...chat, sent, hold, callTool, roots, waits, rootReads, answered };
 	return { ...p, ...seen, feed, credentials, registered, prompt, call, changeRoots };
 }
 type Session = Awaited<ReturnType<typeof desktopSession>>;
@@ -225,6 +248,16 @@ async function expectSession(s: Session, root: string | undefined) {
 	expect(s.sent.filter((name) => name === RECALL)).toEqual(root ? [RECALL] : []);
 	if (root) expect(await s.call("get_blast_radius", blast(status))).toBe("local answer");
 	expect(s.answered).toEqual(root ? [root] : []);
+}
+
+/** The tools listed again once `change` has made the chat's copy send a notice. */
+async function listedAfter(s: Session, change: () => unknown) {
+	const noticed = new Promise<void>((resolve) =>
+		s.mcp.setNotificationHandler(ToolListChangedNotificationSchema, () => resolve()),
+	);
+	await change();
+	await noticed;
+	return (await s.mcp.listTools()).tools.map((tool) => tool.title ?? tool.name);
 }
 
 describe.skipIf(process.platform === "win32")(
@@ -301,6 +334,40 @@ describe.skipIf(process.platform === "win32")(
 			// The second chat's own question still goes out.
 			expect(approve("own", other)).toBeUndefined();
 			expect(await send(other)).toContain("remembered");
+		});
+
+		it("offers this chat's own tools again on each message, for one hosted list per account", async () => {
+			const s = await desktopSession({ appCopy: true, chat: "made-up-session" });
+			const own = [STATUS, "design_context", "pharaoh_handoff", "pharaoh_handoff_manage"];
+			const again = () => listedAfter(s, () => s.prompt());
+			for (const repo of ["one's repo", "one's repo", "one's repo", "two's repo"]) {
+				if (repo !== s.hosted.repo) await s.signInAs("someone-else");
+				s.hosted.repo = repo;
+				expect(await again()).toEqual(expect.arrayContaining([...own, repo]));
+			}
+			expect(s.hosted.lists).toBe(2);
+		});
+
+		it("sends a terminal chat no notice, and reads its hosted list each time", async () => {
+			const s = await desktopSession({ chat: "made-up-session" });
+			const notice = vi.fn();
+			s.mcp.setNotificationHandler(ToolListChangedNotificationSchema, notice);
+			s.prompt();
+			await new Promise((resolve) => setTimeout(resolve, 300)); // well past a watch event
+			expect(notice).not.toHaveBeenCalled();
+			await s.mcp.listTools();
+			await s.mcp.listTools();
+			expect(s.hosted.lists).toBe(2);
+		});
+
+		it("offers saved files after a slow disk made its first look fail", async () => {
+			const slow = { desktopApp: true, session: "main", slow: true } as const;
+			const s = await desktopSession({ ...slow, chat: "made-up-session" });
+			expect(JSON.stringify(await s.mcp.listTools())).not.toContain(STATUS);
+			s.disk.slow = undefined;
+			let challenge = "";
+			expect(await listedAfter(s, () => (challenge = s.prompt()))).toContain(STATUS);
+			expect(await s.call(STATUS, { challenge })).toContain(READY);
 		});
 
 		it("answers on both tools when only the app's entrypoint value was inherited", async () => {
