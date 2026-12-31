@@ -29,7 +29,6 @@ import {
 	installedLocalAnalyzer,
 	localAnalyzerInstallStatus,
 	runLocalAnalyzer,
-	runLocalExportInventory,
 } from "../src/local/worker-host.js";
 import { ProxyServer } from "../src/proxy-server.js";
 
@@ -108,17 +107,6 @@ describe("saved-worktree routing", () => {
 			report.mockReturnValue({ header: { glibcVersionRuntime: "2.34" } });
 			expect(localAnalyzerInstallStatus(proxy)).toBe("ready");
 			expect(installedLocalAnalyzer(proxy)?.reader).toBe(reader);
-			expect(installedLocalAnalyzer(proxy)?.savedExportInventoryV1).toBeUndefined();
-			writeFileSync(
-				join(analyzer, "package.json"),
-				JSON.stringify({
-					name: "@pharaoh-so/local-analyzer",
-					version: "1.2.3",
-					pharaohCapabilities: { savedExportInventoryV1: true },
-				}),
-			);
-			pinAnalyzer(proxy, analyzer);
-			expect(installedLocalAnalyzer(proxy)?.savedExportInventoryV1).toBe(true);
 			const store = join(scratch, "node_modules", ".pnpm");
 			const pnpmProxy = join(store, "@pharaoh-so+mcp@4.0.0", "node_modules", "@pharaoh-so", "mcp");
 			const pnpmAnalyzer = join(
@@ -167,53 +155,6 @@ describe("saved-worktree routing", () => {
 			pinAnalyzer(proxy, analyzer);
 			expect(installedLocalAnalyzer(proxy)?.root).toBe(analyzer);
 		});
-	});
-
-	it("forks only capable export workers and rejects malformed or expired replies", async () => {
-		const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-export-worker-")));
-		try {
-			const entry = join(scratch, "fixture.mjs");
-			const marker = join(scratch, "started");
-			writeFileSync(
-				entry,
-				`import { writeFileSync } from "node:fs";
-writeFileSync("started", "yes");
-process.once("message", ({ operation, files }) => {
-	const file = files[0];
-	if (file.path === "src/slow.ts") return setTimeout(() => {}, 10_000);
-	process.send({ operation, files: [{
-		path: file.path,
-		sha256: file.path === "src/bad.ts" ? "b".repeat(64) : file.sha256,
-		status: "complete",
-		exports: [{ name: "entryPoint", kind: "function" }],
-	}] }, () => process.disconnect());
-});`,
-			);
-			const analyzer = { root: scratch, entry, reader: entry };
-			const signal = new AbortController().signal;
-			const files = (path: string) => [{ path, sha256: "a".repeat(64), bytes: new Uint8Array() }];
-			await expect(
-				runLocalExportInventory(analyzer, files("src/ok.ts"), signal),
-			).resolves.toBeUndefined();
-			expect(existsSync(marker)).toBe(false);
-			const verified = { ...analyzer, savedExportInventoryV1: true as const };
-			await expect(runLocalExportInventory(verified, files("src/ok.ts"), signal)).resolves.toEqual([
-				{
-					path: "src/ok.ts",
-					sha256: "a".repeat(64),
-					status: "complete",
-					exports: [{ name: "entryPoint", kind: "function" }],
-				},
-			]);
-			await expect(
-				runLocalExportInventory(verified, files("src/bad.ts"), signal),
-			).resolves.toBeUndefined();
-			await expect(
-				runLocalExportInventory(verified, files("src/slow.ts"), AbortSignal.timeout(250)),
-			).resolves.toBeUndefined();
-		} finally {
-			rmSync(scratch, { recursive: true, force: true });
-		}
 	});
 
 	const proof = "a".repeat(43);

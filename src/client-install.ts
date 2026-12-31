@@ -1686,30 +1686,25 @@ function privateNames(path: string, limit = 1024) {
 	}
 }
 
-// readScopeRevision in .124 persists this state before a proof or a root exists.
+// readScopeRevision in .124 persists this state before a proof or a root exists. Versions
+// with the retired preview notices also wrote their empty fields.
 function revisionOnly(state: Document) {
-	const lists = [
-		"events",
-		"previewEvents",
-		"recipients",
-		"observations",
-		"receipts",
-		"hostedWatches",
-	];
-	const keys = [
+	const lists = ["events", "recipients", "observations", "receipts"];
+	const retiredLists = ["previewEvents", "hostedWatches"];
+	const required = [
 		"version",
 		"cohort",
 		"revision",
 		"updatedAt",
 		"sequence",
 		"eviction",
-		"previewEviction",
 		"producer",
 		...lists,
 	];
+	const known = new Set([...required, "previewEviction", ...retiredLists]);
 	return (
-		Object.keys(state).length === keys.length &&
-		keys.every((key) => Object.hasOwn(state, key)) &&
+		Object.keys(state).every((key) => known.has(key)) &&
+		required.every((key) => Object.hasOwn(state, key)) &&
 		state.version === 1 &&
 		typeof state.revision === "string" &&
 		/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(state.revision) &&
@@ -1717,10 +1712,14 @@ function revisionOnly(state: Document) {
 		Number(state.updatedAt) > 0 &&
 		state.sequence === 0 &&
 		state.eviction === 0 &&
-		state.previewEviction === 0 &&
+		(state.previewEviction ?? 0) === 0 &&
 		object(state.producer) &&
 		!Object.keys(state.producer).length &&
-		lists.every((key) => Array.isArray(state[key]) && !state[key].length)
+		lists.every((key) => Array.isArray(state[key]) && !state[key].length) &&
+		retiredLists.every((key) => {
+			const list = state[key] ?? [];
+			return Array.isArray(list) && !list.length;
+		})
 	);
 }
 
@@ -3090,7 +3089,7 @@ function supportsRegisteredProxy(
  * of either feature in the checkout as consent to override a disabled profile.
  * Only the parent layer may be missing. Unreadable layers are never eligible.
  */
-export function codexHooksAllowed(path: string, userPath = path): boolean {
+function codexHooksAllowed(path: string, userPath = path): boolean {
 	try {
 		for (const layer of new Set([userPath, path])) {
 			const { text } = snapshot(layer);

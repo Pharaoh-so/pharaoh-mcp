@@ -31,7 +31,6 @@ import { askYesNo, parseArgs, pickOption, unknownTopLevelFlag } from "../src/hel
 import {
 	allowReadTools,
 	claudePluginState,
-	cleanupInstallExtras,
 	describeAgentInstructionOutcome,
 	describeClaudeMdOutcome,
 	instructionStates,
@@ -971,36 +970,30 @@ describe("the shared coding-agent instruction consent", () => {
 		rmSync(home, { recursive: true, force: true });
 	});
 
-	it("adds the line for both verified clients without asking and preserves their instructions", async () => {
+	it("adds the line for both verified clients without asking and preserves their instructions", () => {
 		mkdirSync(join(home, ".claude"));
 		mkdirSync(join(home, ".codex"));
 		const claude = join(home, ".claude", "CLAUDE.md");
 		const codex = join(home, ".codex", "AGENTS.md");
 		writeFileSync(claude, "My Claude rules.\n");
 		writeFileSync(codex, "My Codex rules.");
-		const ask = vi.fn(async () => true);
-		const results = await offerAgentInstructionLines(["claude-code", "codex"], ask, true, home);
-		expect(ask).not.toHaveBeenCalled();
+		const results = offerAgentInstructionLines(["claude-code", "codex"], home);
 		expect(results.map((result) => result.outcome)).toEqual(["added", "added"]);
 		expect(readFileSync(claude, "utf-8")).toContain(`My Claude rules.\n<!-- pharaoh-mcp:start`);
 		expect(readFileSync(codex, "utf-8")).toContain(`My Codex rules.\n<!-- pharaoh-mcp:start+nl`);
 		expect(readFileSync(codex, "utf-8")).toContain(line);
-		ask.mockClear();
 		expect(
-			(await offerAgentInstructionLines(["claude-code", "codex"], ask, true, home)).map(
-				(result) => result.outcome,
-			),
+			offerAgentInstructionLines(["claude-code", "codex"], home).map((result) => result.outcome),
 		).toEqual(["current", "current"]);
-		expect(ask).not.toHaveBeenCalled();
 		uninstallClaudePlugin(home, NO_CLI.claude);
 		expect(readFileSync(claude, "utf-8")).toBe("My Claude rules.\n");
 		expect(readFileSync(codex, "utf-8")).toBe("My Codex rules.");
 	});
 
-	it("honors CODEX_HOME and only touches requested clients", async () => {
+	it("honors CODEX_HOME and only touches requested clients", () => {
 		const configured = join(home, "codex-config");
 		vi.stubEnv("CODEX_HOME", configured);
-		const result = await offerAgentInstructionLines(["codex"], async () => true, true, home);
+		const result = offerAgentInstructionLines(["codex"], home);
 		expect(result[0]).toMatchObject({
 			client: "codex",
 			path: join(configured, "AGENTS.md"),
@@ -1011,29 +1004,28 @@ describe("the shared coding-agent instruction consent", () => {
 		expect(existsSync(join(home, ".claude"))).toBe(false);
 	});
 
-	it("writes to a nonempty Codex global override without changing AGENTS.md", async () => {
+	it("writes to a nonempty Codex global override without changing AGENTS.md", () => {
 		mkdirSync(join(home, ".codex"));
 		const agents = join(home, ".codex", "AGENTS.md");
 		const override = join(home, ".codex", "AGENTS.override.md");
 		writeFileSync(agents, "Regular rules.\n");
 		writeFileSync(override, "Override rules.\n");
-		const ask = vi.fn(async (_question: string) => true);
-		const result = await offerAgentInstructionLines(["codex"], ask, true, home);
+		const result = offerAgentInstructionLines(["codex"], home);
 		expect(result[0]).toMatchObject({ path: override, outcome: "added" });
 		expect(readFileSync(override, "utf-8")).toContain(line);
 		expect(readFileSync(agents, "utf-8")).toBe("Regular rules.\n");
 	});
 
-	it.each(["", " \n\t"])("falls back to AGENTS.md for an empty override %j", async (contents) => {
+	it.each(["", " \n\t"])("falls back to AGENTS.md for an empty override %j", (contents) => {
 		mkdirSync(join(home, ".codex"));
 		const override = join(home, ".codex", "AGENTS.override.md");
 		writeFileSync(override, contents);
-		const result = await offerAgentInstructionLines(["codex"], async () => true, true, home);
+		const result = offerAgentInstructionLines(["codex"], home);
 		expect(result[0]).toMatchObject({ path: join(home, ".codex", "AGENTS.md"), outcome: "added" });
 		expect(readFileSync(override, "utf-8")).toBe(contents);
 	});
 
-	it("preserves an unsafe override and reports attention instead of trusting AGENTS.md", async () => {
+	it("preserves an unsafe override and reports attention instead of trusting AGENTS.md", () => {
 		mkdirSync(join(home, ".codex"));
 		const agents = join(home, ".codex", "AGENTS.md");
 		const override = join(home, ".codex", "AGENTS.override.md");
@@ -1041,62 +1033,49 @@ describe("the shared coding-agent instruction consent", () => {
 		writeFileSync(agents, line + "\n");
 		writeFileSync(target, "Private override rules.\n");
 		symlinkSync(target, override);
-		const ask = vi.fn(async () => true);
-		const result = await offerAgentInstructionLines(["codex"], ask, true, home);
+		const result = offerAgentInstructionLines(["codex"], home);
 		expect(result[0]).toMatchObject({ path: override, outcome: "kept" });
 		expect(describeAgentInstructionOutcome(result[0])).toContain("need attention");
-		expect(ask).not.toHaveBeenCalled();
 		expect(readFileSync(agents, "utf-8")).toBe(line + "\n");
 		expect(readFileSync(target, "utf-8")).toBe("Private override rules.\n");
 	});
 
-	it.skipIf(process.getuid?.() === 0)(
-		"preserves an unreadable higher-priority override",
-		async () => {
-			mkdirSync(join(home, ".codex"));
-			const override = join(home, ".codex", "AGENTS.override.md");
-			writeFileSync(override, "Private override rules.\n");
-			chmodSync(override, 0o000);
-			try {
-				const ask = vi.fn(async () => true);
-				expect((await offerAgentInstructionLines(["codex"], ask, true, home))[0]).toMatchObject({
-					path: override,
-					outcome: "kept",
-				});
-				expect(ask).not.toHaveBeenCalled();
-				expect(existsSync(join(home, ".codex", "AGENTS.md"))).toBe(false);
-			} finally {
-				chmodSync(override, 0o600);
-			}
-			expect(readFileSync(override, "utf-8")).toBe("Private override rules.\n");
-		},
-	);
+	it.skipIf(process.getuid?.() === 0)("preserves an unreadable higher-priority override", () => {
+		mkdirSync(join(home, ".codex"));
+		const override = join(home, ".codex", "AGENTS.override.md");
+		writeFileSync(override, "Private override rules.\n");
+		chmodSync(override, 0o000);
+		try {
+			expect(offerAgentInstructionLines(["codex"], home)[0]).toMatchObject({
+				path: override,
+				outcome: "kept",
+			});
+			expect(existsSync(join(home, ".codex", "AGENTS.md"))).toBe(false);
+		} finally {
+			chmodSync(override, 0o600);
+		}
+		expect(readFileSync(override, "utf-8")).toBe("Private override rules.\n");
+	});
 
-	it("cleans unchanged managed blocks from both global filenames when selection changes", async () => {
+	it("cleans unchanged managed blocks from both global filenames when selection changes", () => {
 		mkdirSync(join(home, ".codex"));
 		const agents = join(home, ".codex", "AGENTS.md");
 		const override = join(home, ".codex", "AGENTS.override.md");
 		writeFileSync(agents, "Regular rules.\n");
-		await offerAgentInstructionLines(["codex"], async () => true, true, home);
+		offerAgentInstructionLines(["codex"], home);
 		writeFileSync(override, "Override rules.\n");
-		const ask = vi.fn(async () => true);
-		expect((await offerAgentInstructionLines(["codex"], ask, true, home))[0]).toMatchObject({
+		expect(offerAgentInstructionLines(["codex"], home)[0]).toMatchObject({
 			path: override,
 			outcome: "added",
 		});
-		expect(ask).not.toHaveBeenCalled();
 		uninstallClaudePlugin(home, NO_CLI.claude);
 		expect(readFileSync(agents, "utf-8")).toBe("Regular rules.\n");
 		expect(readFileSync(override, "utf-8")).toBe("Override rules.\n");
 	});
 
-	it("adds the line without a terminal", async () => {
-		const ask = vi.fn(async () => false);
-		expect((await offerAgentInstructionLines(["claude-code"], ask, false, home))[0].outcome).toBe(
-			"added",
-		);
+	it("adds the line without a terminal", () => {
+		expect(offerAgentInstructionLines(["claude-code"], home)[0].outcome).toBe("added");
 		expect(readFileSync(join(home, ".claude", "CLAUDE.md"), "utf-8")).toContain(line);
-		expect(ask).not.toHaveBeenCalled();
 	});
 
 	// Breaks when: a saved no (plain or Codex JSON) no longer stops the write, --clean or
@@ -1105,14 +1084,12 @@ describe("the shared coding-agent instruction consent", () => {
 		["claude-code", "claude-md-answer", "no\n"],
 		["codex", "codex-agents-answer", "no\n"],
 		["codex", "codex-agents-answer", '{"answer":"no","path":"/elsewhere/AGENTS.md"}\n'],
-	] as const)("a saved %s no %j stands, through cleanup too", async (client, file, saved) => {
+	] as const)("a saved %s no %j stands, through cleanup too", (client, file, saved) => {
 		const answer = join(home, ".pharaoh", file);
 		mkdirSync(join(home, ".pharaoh"), { recursive: true });
 		writeFileSync(answer, saved);
 		for (let run = 0; run < 2; run++) {
-			expect(
-				(await offerAgentInstructionLines([client], async () => true, true, home))[0],
-			).toMatchObject({
+			expect(offerAgentInstructionLines([client], home)[0]).toMatchObject({
 				outcome: "answered",
 			});
 			uninstallClaudePlugin(home, NO_CLI.claude);
@@ -1122,242 +1099,32 @@ describe("the shared coding-agent instruction consent", () => {
 		expect(existsSync(join(home, ".codex", "AGENTS.md"))).toBe(false);
 	});
 
-	it("never adds back a line removed by hand, and cleanup forgets only the yes", async () => {
+	it("never adds back a line removed by hand, and cleanup forgets only the yes", () => {
 		const clients = ["claude-code", "codex"] as const;
 		const files = [join(home, ".claude", "CLAUDE.md"), join(home, ".codex", "AGENTS.md")];
-		await offerAgentInstructionLines(clients, async () => true, true, home);
+		offerAgentInstructionLines(clients, home);
 		for (const file of files) writeFileSync(file, "My own rules.\n");
-		expect(
-			(await offerAgentInstructionLines(clients, async () => true, true, home)).map(
-				(result) => result.outcome,
-			),
-		).toEqual(["answered", "answered"]);
+		expect(offerAgentInstructionLines(clients, home).map((result) => result.outcome)).toEqual([
+			"answered",
+			"answered",
+		]);
 		for (const file of files) expect(readFileSync(file, "utf-8")).toBe("My own rules.\n");
 		uninstallClaudePlugin(home, NO_CLI.claude);
 		expect(existsSync(join(home, ".pharaoh", "claude-md-answer"))).toBe(false);
 		expect(existsSync(join(home, ".pharaoh", "codex-agents-answer"))).toBe(false);
-		expect(
-			(await offerAgentInstructionLines(clients, async () => true, true, home)).map(
-				(result) => result.outcome,
-			),
-		).toEqual(["added", "added"]);
+		expect(offerAgentInstructionLines(clients, home).map((result) => result.outcome)).toEqual([
+			"added",
+			"added",
+		]);
 	});
 
-	it.skipIf(typeof process.getuid !== "function")(
-		"offers pilot delegation separately per client and preserves declines and manual removal",
-		async () => {
-			const clients = ["claude-code", "codex"] as const;
-			mkdirSync(join(home, ".claude"));
-			mkdirSync(join(home, ".codex"));
-			const claude = join(home, ".claude", "CLAUDE.md");
-			const codex = join(home, ".codex", "AGENTS.md");
-			writeFileSync(claude, "Claude policy.");
-			writeFileSync(codex, "Codex policy.");
-			await offerAgentInstructionLines(clients, async () => true, true, home);
-			const originalClaude = readFileSync(claude, "utf-8");
-			const originalCodex = readFileSync(codex, "utf-8");
-			const pilot = (ask: (question: string) => Promise<boolean>, terminal = true) =>
-				offerAgentInstructionLines(clients, ask, terminal, home, "pharaoh-native-delegation-v1");
-			const ask = vi.fn(async (question: string) => question.includes(claude));
-
-			expect((await pilot(ask, false)).map((result) => result.outcome)).toEqual([
-				"no-terminal",
-				"no-terminal",
-			]);
-			expect(ask).not.toHaveBeenCalled();
-			expect((await pilot(ask)).map((result) => result.outcome)).toEqual(["added", "declined"]);
-			expect(ask).toHaveBeenCalledTimes(2);
-			expect(ask.mock.calls[0][0]).toContain("[y/N]");
-			expect(ask.mock.calls[0][0]).not.toContain(codex);
-			expect(ask.mock.calls[1][0]).not.toContain(claude);
-			expect(readFileSync(claude, "utf-8")).toContain("clear independent outcome");
-			expect(readFileSync(codex, "utf-8")).toBe(originalCodex);
-			ask.mockClear();
-			expect((await pilot(ask)).map((result) => result.outcome)).toEqual(["current", "answered"]);
-			writeFileSync(claude, originalClaude);
-			expect((await pilot(ask)).map((result) => result.outcome)).toEqual(["answered", "answered"]);
-			expect(ask).not.toHaveBeenCalled();
-			expect(readFileSync(claude, "utf-8")).toBe(originalClaude);
-		},
-	);
-
-	it.skipIf(typeof process.getuid !== "function")(
-		"cleans untouched pilot and lookup blocks and allows managed guidance to be reapplied",
-		async () => {
-			const clients = ["claude-code", "codex"] as const;
-			mkdirSync(join(home, ".claude"));
-			mkdirSync(join(home, ".codex"));
-			const claude = join(home, ".claude", "CLAUDE.md");
-			const codex = join(home, ".codex", "AGENTS.md");
-			writeFileSync(claude, "Claude policy.");
-			writeFileSync(codex, "Codex policy.");
-			await offerAgentInstructionLines(clients, async () => true, true, home);
-			await offerAgentInstructionLines(
-				clients,
-				async () => true,
-				true,
-				home,
-				"pharaoh-native-delegation-v1",
-			);
-			const edited = readFileSync(codex, "utf-8").replace(
-				"clear independent outcome",
-				"reviewed outcome",
-			);
-			writeFileSync(codex, edited);
-
-			uninstallClaudePlugin(home, NO_CLI.claude);
-			expect(readFileSync(claude, "utf-8")).toBe("Claude policy.");
-			expect(readFileSync(codex, "utf-8")).toContain("reviewed outcome");
-			expect(readFileSync(codex, "utf-8")).not.toContain(line);
-			const ask = vi.fn(async () => true);
-			const [result] = await offerAgentInstructionLines(
-				["claude-code"],
-				ask,
-				true,
-				home,
-				"pharaoh-native-delegation-v1",
-			);
-			expect(result.outcome).toBe("added");
-			expect(ask).toHaveBeenCalledTimes(1);
-		},
-	);
-
-	it.skipIf(typeof process.getuid !== "function")(
-		"can retry an affirmative answer after an instruction write fails",
-		async () => {
-			mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-			mkdirSync(join(home, ".codex"));
-			const path = join(home, ".codex", "AGENTS.md");
-			const original = "a".repeat(64 * 1024);
-			writeFileSync(path, original);
-			const ask = vi.fn(async () => true);
-			const offer = () =>
-				offerAgentInstructionLines(["codex"], ask, true, home, "pharaoh-native-delegation-v1");
-			expect((await offer())[0].outcome).toBe("failed");
-			expect(readFileSync(path, "utf8")).toBe(original);
-			writeFileSync(path, "Code policy.\n");
-			expect((await offer())[0].outcome).toBe("added");
-			expect(ask).toHaveBeenCalledTimes(2);
-		},
-	);
-
-	it.skipIf(typeof process.getuid !== "function")(
-		"ignores pilot-only guidance in the legacy instruction classifier",
-		async () => {
-			mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-			const results = await offerAgentInstructionLines(
-				["claude-code"],
-				async () => true,
-				true,
-				home,
-				"pharaoh-native-delegation-v1",
-			);
-			expect(results[0].outcome).toBe("added");
-			expect(instructionStates("claude-code", home, home, {})).toEqual({
-				user: "none",
-				managed: "absent",
-				project: "unknown",
-			});
-		},
-	);
-
-	it.skipIf(typeof process.getuid !== "function")(
-		"honors a new Codex override during pilot consent",
-		async () => {
-			mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-			mkdirSync(join(home, ".codex"));
-			const codex = join(home, ".codex", "AGENTS.md");
-			const override = join(home, ".codex", "AGENTS.override.md");
-			writeFileSync(codex, "Codex policy.");
-			const [result] = await offerAgentInstructionLines(
-				["codex"],
-				async () => {
-					writeFileSync(override, "Keep the task in one agent.");
-					return true;
-				},
-				true,
-				home,
-				"pharaoh-native-delegation-v1",
-			);
-			expect(result.outcome).toBe("kept");
-			expect(readFileSync(codex, "utf-8")).toBe("Codex policy.");
-			expect(readFileSync(override, "utf-8")).toBe("Keep the task in one agent.");
-		},
-	);
-
-	it.skipIf(typeof process.getuid !== "function")(
-		"removes only the selected Global client's pilot guidance on scoped cleanup",
-		async () => {
-			const clients = ["claude-code", "codex"] as const;
-			await offerAgentInstructionLines(clients, async () => true, true, home);
-			await offerAgentInstructionLines(
-				clients,
-				async () => true,
-				true,
-				home,
-				"pharaoh-native-delegation-v1",
-			);
-			const codex = join(home, ".codex", "AGENTS.md");
-			const claude = join(home, ".claude", "CLAUDE.md");
-			const before = readFileSync(claude, "utf-8");
-			expect(cleanupInstallExtras({ kind: "global" }, ["codex"], home)).toEqual([]);
-			expect(readFileSync(codex, "utf-8")).toContain(line);
-			expect(readFileSync(codex, "utf-8")).not.toContain("pharaoh-native-delegation-v1:start");
-			expect(readFileSync(claude, "utf-8")).toBe(before);
-		},
-	);
-
-	it.skipIf(typeof process.getuid !== "function")(
-		"cleans the recorded pilot profile and keeps removing managed skills if guidance is unsafe",
-		async () => {
-			mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-			const first = join(home, "first-codex");
-			const second = join(home, "second-codex");
-			mkdirSync(first);
-			mkdirSync(second);
-			const firstPath = join(first, "AGENTS.md");
-			const secondPath = join(second, "AGENTS.md");
-			writeFileSync(firstPath, "First profile.");
-			writeFileSync(secondPath, "Second profile.");
-			const offer = () =>
-				offerAgentInstructionLines(
-					["codex"],
-					async () => true,
-					true,
-					home,
-					"pharaoh-native-delegation-v1",
-				);
-			vi.stubEnv("CODEX_HOME", first);
-			expect((await offer())[0].outcome).toBe("added");
-			vi.stubEnv("CODEX_HOME", second);
-			expect(cleanupInstallExtras({ kind: "global" }, ["codex"], home)).toEqual([]);
-			expect(readFileSync(firstPath, "utf8")).toBe("First profile.");
-			expect(readFileSync(secondPath, "utf8")).toBe("Second profile.");
-
-			expect((await offer())[0].outcome).toBe("added");
-			const edited = readFileSync(secondPath, "utf8").replace(
-				"clear independent outcome",
-				"reviewed outcome",
-			);
-			writeFileSync(secondPath, edited);
-			managedSkill(join(home, ".agents", "skills", "pharaoh-plan"), "plan");
-			const skill = join(home, ".agents", "skills", "pharaoh-plan", "SKILL.md");
-			expect(cleanupInstallExtras({ kind: "global" }, ["codex"], home)).toEqual([
-				expect.stringContaining("could not safely remove codex pilot"),
-			]);
-			expect(readFileSync(secondPath, "utf8")).toBe(edited);
-			expect(existsSync(skill)).toBe(false);
-		},
-	);
-
-	it("preserves symlinks, invalid UTF-8 and broken managed blocks", async () => {
+	it("preserves symlinks, invalid UTF-8 and broken managed blocks", () => {
 		mkdirSync(join(home, ".codex"));
 		const agents = join(home, ".codex", "AGENTS.md");
 		const target = join(home, "mine.md");
 		writeFileSync(target, "mine\n");
 		symlinkSync(target, agents);
-		const ask = vi.fn(async () => true);
-		expect((await offerAgentInstructionLines(["codex"], ask, true, home))[0].outcome).toBe("kept");
+		expect(offerAgentInstructionLines(["codex"], home)[0].outcome).toBe("kept");
 		expect(readFileSync(target, "utf-8")).toBe("mine\n");
 		rmSync(agents);
 		for (const content of [
@@ -1365,16 +1132,13 @@ describe("the shared coding-agent instruction consent", () => {
 			Buffer.from("<!-- pharaoh-mcp:start -->\nMissing end.\n"),
 		]) {
 			writeFileSync(agents, content);
-			expect((await offerAgentInstructionLines(["codex"], ask, true, home))[0].outcome).toBe(
-				"kept",
-			);
+			expect(offerAgentInstructionLines(["codex"], home)[0].outcome).toBe("kept");
 			expect(readFileSync(agents)).toEqual(content);
 		}
-		expect(ask).not.toHaveBeenCalled();
 	});
 
-	it("cleanup preserves a changed Codex managed block and the user's lines around it", async () => {
-		await offerAgentInstructionLines(["codex"], async () => true, true, home);
+	it("cleanup preserves a changed Codex managed block and the user's lines around it", () => {
+		offerAgentInstructionLines(["codex"], home);
 		const agents = join(home, ".codex", "AGENTS.md");
 		const changed = `My rules.\n${readFileSync(agents, "utf-8").replace(line, "My own Pharaoh instruction.")}Below.\n`;
 		writeFileSync(agents, changed);

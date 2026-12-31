@@ -43,8 +43,3 @@ export function resolveFeedProfile(
 	contract?: string;
 	pilotHostVersion?: string | null;
 };
-/** Read explicit per-client enrollment for feed features awaiting wider qualification. */
-export function nativeFeedPreviewEnabled(
-	client: "codex" | "claude-code",
-	options?: { home?: string },
-): boolean;

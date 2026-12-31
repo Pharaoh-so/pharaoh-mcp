@@ -19,7 +19,6 @@ import {
 	deriveFeedCohortKey,
 	feedCheckoutIdentity,
 	feedServerOrigin,
-	nativeFeedPreviewEnabled,
 	readFeedBranch,
 	readFeedHeadIdentity,
 	readFeedSignInGeneration,
@@ -30,16 +29,11 @@ import { launchFeedMaintenance } from "./feed-launcher.mjs";
 import { nativeSaveHostInstance } from "./feed-native-host.mjs";
 import { canonicalRecapTool } from "./feed-recap.mjs";
 import {
-	boundHostedModuleWatch,
 	createFeedStore,
 	FEED_PACKET_BYTES,
 	feedAuthorizationIdentity,
 	formatFeedEvent,
 	formatNativeSave,
-	HOSTED_MODULE_WATCH_KEY,
-	HOSTED_MODULE_WATCH_PREFIX,
-	hostedModuleWatchText,
-	isHostedFeedModule,
 } from "./feed-store.mjs";
 import { nativeIdentifier } from "./runtime-native.mjs";
 import { boundaryPrefix, recordSearchFollowup } from "./search-followups.mjs";
@@ -109,7 +103,7 @@ function confirmedClaudeFile(requested, reported, checkout) {
 		return false;
 	}
 }
-// The opt-in pilot is qualified separately from the existing feed and preview.
+// The opt-in pilot is qualified separately from the existing feed.
 function savePilotEnabled(client, profile) {
 	return (
 		process.platform === "darwin" &&
@@ -223,44 +217,6 @@ function pharaohFileSelector(tool, input, repo) {
 		// The hosted search also accepts substrings. Observe only path-shaped selectors.
 		return input.file;
 	return null;
-}
-function hostedModuleWatch(payload, client, repo) {
-	const input = payload.tool_input;
-	const response = payload.tool_response;
-	if (
-		payload.tool_name !== "mcp__pharaoh__get_module_context" ||
-		!record(input) ||
-		failed(response) ||
-		!matchesVerifiedRepo(input.repo, repo, false) ||
-		!isHostedFeedModule(input.module)
-	)
-		return null;
-	if (client === "claude-code" && Array.isArray(response))
-		return contentArrayWatch(response, repo, input.module);
-	if (!record(response?._meta)) return null;
-	const watch = boundHostedModuleWatch(response._meta[HOSTED_MODULE_WATCH_KEY], input);
-	return watch?.repo === repo ? watch.module : null;
-}
-function contentArrayWatch(response, repo, module) {
-	if (response.length < 2) return null;
-	const expected = hostedModuleWatchText(repo, module);
-	let found = false;
-	for (const block of response) {
-		if (failed(block)) return null;
-		if (typeof block?.text !== "string" || !block.text.startsWith(HOSTED_MODULE_WATCH_PREFIX))
-			continue;
-		if (found || !isExactWatchBlock(block, expected)) return null;
-		found = true;
-	}
-	return found ? module : null;
-}
-function isExactWatchBlock(block, expected) {
-	return (
-		record(block) &&
-		block.type === "text" &&
-		Object.keys(block).length === 2 &&
-		block.text === expected
-	);
 }
 function shareReceipt(payload, client) {
 	if (payload.tool_name !== "mcp__pharaoh__pharaoh_share" || failed(payload.tool_response))
@@ -534,11 +490,10 @@ function childPacket(run) {
 		...scope,
 		maxChars: MAX_OUTPUT - Buffer.byteLength(GAP),
 		seedChars: Buffer.byteLength(seed),
-		preview: nativeFeedPreviewEnabled(options.client, options),
 	});
 	if (batchStale(batch, run, proof)) return null;
-	const packet = renderPacket(batch, store, cohort, options, seed);
-	if (Buffer.byteLength(packet.context) > MAX_OUTPUT || run.late()) return null;
+	const baseContext = renderContext(batch, seed);
+	if (Buffer.byteLength(baseContext) > MAX_OUTPUT || run.late()) return null;
 	const saveBatch =
 		saveScope &&
 		saveScope.authorizationIdentity === batch.authorizationIdentity &&
@@ -546,22 +501,22 @@ function childPacket(run) {
 		currentSavePilot(run)
 			? store.drainNativeSaves({
 					...saveScope,
-					maxBytes: MAX_OUTPUT - Buffer.byteLength(packet.context),
+					maxBytes: MAX_OUTPUT - Buffer.byteLength(baseContext),
 				})
 			: null;
-	const saveContext = saveBatch ? withSaves(packet.context, saveBatch) : packet.context;
+	const saveContext = saveBatch ? withSaves(baseContext, saveBatch) : baseContext;
 	// Legacy and save items keep priority; dependency notices use only the bytes left.
 	const dependency = advanceDependency(run, batch, saveContext);
 	const fragments = dependency?.fragments ?? [];
-	if (!packet.context && !saveBatch && !fragments.length) return null;
-	const output = emission(run, proof, batch, packet);
+	if (!baseContext && !saveBatch && !fragments.length) return null;
+	const output = emission(run, proof, batch, baseContext);
 	const claim = saveBatch ? { ...saveScope, claimId: saveBatch.claimId } : undefined;
 	pendingSaves.set(output, {
 		run,
 		claim,
 		proof,
 		batch,
-		baseContext: packet.context,
+		baseContext,
 		saveContext,
 		dependency: dependency?.claim ? dependency : undefined,
 	});
@@ -602,20 +557,6 @@ function recordToolUse(payload, options, store, scope, checkout, proof, toolUseI
 	if (observed) store.recordObservation({ ...scope, ...observed, toolUseId, savePilot });
 	const receiptId = shareReceipt(payload, options.client);
 	if (receiptId) store.consumeShareReceipt({ ...scope, receiptId });
-	if (
-		proof &&
-		payload.tool_name === "mcp__pharaoh__get_module_context" &&
-		nativeFeedPreviewEnabled(options.client, options)
-	)
-		recordModuleWatch(payload, options.client, store, scope);
-}
-function recordModuleWatch(payload, client, store, scope) {
-	const { cohort } = scope;
-	const authorizationIdentity = store.currentAuthorizationIdentity({ cohort });
-	const watchProof = authorizationIdentity && store.readAccessProof({ cohort });
-	const module = watchProof && hostedModuleWatch(payload, client, watchProof.repo);
-	if (module && authorizationIdentity)
-		store.recordHostedModuleWatch({ ...scope, module, authorizationIdentity });
 }
 function proofStale(proof, checkout, signIn, server) {
 	return (
@@ -670,42 +611,13 @@ function batchStale(batch, { options, signIn, store, cohort, checkout, event, no
 		readFeedSignInGeneration(options) !== signIn
 	);
 }
-function renderPacket(batch, store, cohort, options, seed) {
-	const hostedIds = batch.events.filter((entry) => entry.hosted).map((entry) => entry.id);
-	const hostedCurrent = hostedIds.length
-		? new Set(
-				store.currentHostedModuleNoticeIds({
-					cohort,
-					authorizationIdentity: batch.authorizationIdentity,
-					ids: hostedIds,
-				}),
-			)
-		: undefined;
-	const previewStillEnabled =
-		(batch.hostedGap || batch.events.some((entry) => entry.previewOnly === true)) &&
-		nativeFeedPreviewEnabled(options.client, options);
-	const hostedGap = batch.hostedGap && previewStillEnabled;
-	const visible = batch.events.filter(
-		(entry) =>
-			entry.previewOnly !== true ||
-			(previewStillEnabled && (!entry.hosted || hostedCurrent?.has(entry.id))),
-	);
-	// Claims are independent. Only hide a fallback when its fact reached this packet.
-	const enriched = new Set(
-		visible
-			.filter((entry) => entry.previewOnly === true && entry.kind === "fact" && entry.dedupeKey)
-			.map((entry) => entry.dedupeKey),
-	);
-	const rendered = visible.filter(
-		(entry) => entry.kind !== "invalidation" || !enriched.has(entry.dedupeKey),
-	);
-	let context = rendered.map(formatFeedEvent).join("\n");
-	if (batch.gap || hostedGap) context = GAP + context;
+function renderContext(batch, seed) {
+	let context = batch.events.map(formatFeedEvent).join("\n");
+	if (batch.gap) context = GAP + context;
 	if (batch.seedNeeded) context = seed + context;
-	return { context, hostedIds, hostedGap, rendered };
+	return context;
 }
-function emission({ event, checkout, store, cohort, scope }, proof, batch, packet) {
-	const { context, hostedIds, hostedGap, rendered } = packet;
+function emission({ event, checkout, store, cohort, scope }, proof, batch, context) {
 	const output = { hookSpecificOutput: { hookEventName: event, additionalContext: context } };
 	// A caller must confirm the successful stdout handoff; assembly is not emission.
 	if (batch?.claimId)
@@ -719,11 +631,7 @@ function emission({ event, checkout, store, cohort, scope }, proof, batch, packe
 				...scope,
 				claimId: batch.claimId,
 				authorizationIdentity: batch.authorizationIdentity,
-				hostedGap,
-				renderedEventIds: rendered.map((entry) => entry.id),
-				hostedNoticeIds: hostedIds.length
-					? rendered.filter((entry) => entry.hosted).map((entry) => entry.id)
-					: undefined,
+				renderedEventIds: batch.events.map((entry) => entry.id),
 			});
 		});
 	return output;

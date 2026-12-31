@@ -8,21 +8,15 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	lastNativeClientBuild,
-	nativeFeedHooksReady,
+	nativeFeedDependencyState,
 	nativeFeedRegistration,
 	setNativeFeedDependencyMode,
 	setNativeFeedEnabled,
-	setNativeFeedPreviewEnabled,
 	syncNativeFeedHooks,
 } from "../runtime/feed-hooks.mjs";
 import { deriveFeedCohortKey, readFeedSignInGeneration } from "../runtime/feed-identity.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
-import {
-	createFeedStore,
-	type FeedConnection,
-	HOSTED_MODULE_WATCH_KEY,
-	hostedModuleWatchText,
-} from "../runtime/feed-store.mjs";
+import { createFeedStore, type FeedConnection } from "../runtime/feed-store.mjs";
 import {
 	type Credentials,
 	readCredentials,
@@ -94,75 +88,6 @@ afterEach(() => {
 });
 
 describe("native feed proxy lifecycle", () => {
-	it.each([
-		{
-			adapter: "claude-code" as const,
-			info: { name: "claude-code", version: "2.1.328" },
-			eligible: true,
-		},
-		{
-			adapter: "claude-code" as const,
-			info: { name: "claude-code", version: "999.0.0" },
-			eligible: false,
-		},
-		{ adapter: "codex" as const, info: CLIENT, eligible: false },
-	])("adds hosted watch text only to eligible preview calls for $info.name $info.version", async ({
-		adapter,
-		info,
-		eligible,
-	}) => {
-		const value = new NativeFeedRuntime({
-			...scope(),
-			client: adapter,
-			registration: nativeFeedRegistration(adapter, { home }),
-			credentials: CREDENTIALS,
-		});
-		runtimes.push(value);
-		value.start();
-		value.connect(info);
-
-		const input = { repo: "fixture/repo", module: "auth" };
-		const content = [{ type: "text" as const, text: "Hosted module body." }];
-		const success = { content, _meta: { [HOSTED_MODULE_WATCH_KEY]: { version: 1, ...input } } };
-		let reply: CallToolResult = success;
-		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-		const proxy = new ProxyServer(
-			{ name: "sse", listTools: async () => [], callTool: async () => reply },
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			value,
-		);
-		const client = new Client(info);
-		const call = (name = "get_module_context", args = input) =>
-			client.callTool({ name, arguments: args });
-		try {
-			await proxy.startWithTransport(serverTransport);
-			await client.connect(clientTransport);
-			expect(await call()).toMatchObject(success);
-			setNativeFeedPreviewEnabled(adapter, true, { home });
-			const previewBody = eligible
-				? [...content, { type: "text", text: hostedModuleWatchText(input.repo, input.module) }]
-				: content;
-			expect(await call()).toMatchObject({ ...success, content: previewBody });
-
-			expect(await call("search_functions")).toMatchObject(success);
-			expect(await call(undefined, { ...input, repo: "other/repo" })).toMatchObject(success);
-			expect(await call(undefined, { ...input, module: "another" })).toMatchObject(success);
-			reply = { ...success, isError: true };
-			expect(await call()).toMatchObject(reply);
-			reply = { content };
-			expect(await call()).toMatchObject(reply);
-			reply = success;
-			setNativeFeedEnabled(adapter, false, { home });
-			expect(await call()).toMatchObject(success);
-		} finally {
-			await client.close();
-			await proxy.stop();
-		}
-	});
-
 	it("brings Claude Code feed hooks from before #1948 up to date at session start, without install", async () => {
 		vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, ".claude"));
 		const path = join(home, ".claude", "settings.json");
@@ -173,7 +98,7 @@ describe("native feed proxy lifecycle", () => {
 		setNativeFeedDependencyMode("claude-code", "off", { home });
 		syncNativeFeedHooks("claude-code", hookPath, hook);
 		setNativeFeedDependencyMode("claude-code", null, { home });
-		expect(nativeFeedHooksReady("claude-code", hookPath, hook)).toBe(false);
+		expect(nativeFeedDependencyState("claude-code", { home })).toBe("off-hooks");
 
 		const feed = new NativeFeedRuntime({ ...scope(), client: "claude-code", registration: claude });
 		runtimes.push(feed);
@@ -197,9 +122,7 @@ describe("native feed proxy lifecycle", () => {
 			await proxy.stop();
 			vi.unstubAllEnvs();
 		}
-		expect(nativeFeedHooksReady("claude-code", hookPath, { ...hook, settingsPath: path })).toBe(
-			true,
-		);
+		expect(nativeFeedDependencyState("claude-code", { home, settingsPath: path })).toBe("on");
 		expect(JSON.parse(readFileSync(path, "utf8")).hooks.PostToolUseFailure).toHaveLength(1);
 	});
 
@@ -345,7 +268,7 @@ describe("native feed proxy lifecycle", () => {
 	});
 });
 
-it("binds Handoff only to the initialized Codex checkout and current sign-in, independently of preview", async () => {
+it("binds Handoff only to the initialized Codex checkout and current sign-in", async () => {
 	const value = runtime();
 	value.start();
 	expect(value.codexCheckout()).toBeUndefined();

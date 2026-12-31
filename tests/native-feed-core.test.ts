@@ -14,11 +14,9 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { setNativeFeedPreviewEnabled } from "../runtime/feed-hooks.mjs";
 import {
 	deriveFeedCohortKey,
 	feedCheckoutIdentity,
-	nativeFeedPreviewEnabled,
 	readFeedBranch,
 	readFeedSignInGeneration,
 	resolveFeedCheckout,
@@ -33,7 +31,6 @@ import {
 	feedAuthorizationIdentity,
 	feedProofIdentity,
 	formatNativeSave,
-	type HostedFeedPublication,
 	summarizeNativeSaves,
 } from "../runtime/feed-store.mjs";
 
@@ -70,8 +67,6 @@ function finding(
 }
 const observe = (actor: Worker, paths: string[], kind?: string) =>
 	store.recordObservation({ ...workerScope(actor), paths, kind });
-const watchModule = (actor: Worker, module: string, authorizationIdentity: string) =>
-	store.recordHostedModuleWatch({ ...workerScope(actor), module, authorizationIdentity });
 const workerBoundary = (
 	actor: Worker,
 	recapBoundary: NonNullable<Parameters<typeof store.registerRecipient>[0]["recapBoundary"]>,
@@ -80,39 +75,6 @@ const stateFile = () => join(feedRoot(options()), "state", `${cohort}.json`);
 const readState = () => JSON.parse(readFileSync(stateFile(), "utf8"));
 const writeState = (s: Record<string, unknown>) =>
 	writeFeedJSON(join(feedRoot(options()), "state"), `${cohort}.json`, s, 262144);
-/** Reproduce the state fields an older launcher rebinds, preserving unknown lanes verbatim. */
-function rotateLegacyProof(prior: FeedAccessProof, awareOfPreview: boolean) {
-	const snapshot = readState(),
-		next = { ...prior, actor: prior.actor + 1, scopeRevision: randomUUID() };
-	const proofIdentity = feedProofIdentity(next);
-	const previewScope = feedHash(JSON.stringify([proofIdentity, next.scopeRevision]));
-	const reset = awareOfPreview ? {} : { seeded: false, claimed: [], pendingClaims: [] };
-	writeState({
-		...snapshot,
-		proofIdentity,
-		revision: next.scopeRevision,
-		...(awareOfPreview
-			? { previewScope }
-			: { events: [], observations: [], receipts: [], producer: {} }),
-		recipients: snapshot.recipients.map((row: Record<string, unknown>) => ({
-			...row,
-			proofIdentity,
-			capability: null,
-			...reset,
-		})),
-	});
-	writeFeedJSON(join(feedRoot(options()), "proofs"), `${cohort}.json`, next, 4096);
-	return { next, previewScope };
-}
-function overlapInput(agent: string, observationId: string, path: string) {
-	return {
-		...scope(agent),
-		observationId,
-		path,
-		provenance: { head: "a".repeat(40), fingerprint: "b".repeat(64) },
-		authorizationIdentity: store.currentAuthorizationIdentity({ cohort })!,
-	};
-}
 function authorizedWorkers(...agents: string[]) {
 	const proof = authorize();
 	for (const id of agents) recipient(id);
@@ -133,16 +95,6 @@ function recipient(agentId: string, interests = ["src/shared.ts"]) {
 	expect(store.registerFeedRoot({ cohort, rootId, checkout })).toBe(true);
 	expect(store.registerRecipient({ ...scope(agentId), checkout, interests })).toBe(true);
 }
-const publication = (
-	index: number,
-	modules: HostedFeedPublication["modules"],
-): HostedFeedPublication => ({
-	commit: String(index).repeat(40),
-	signature: "a".repeat(16),
-	generation: 7,
-	time: `2026-11-19T00:0${index}:00Z`,
-	modules,
-});
 const profile = () =>
 	resolveFeedProfile({
 		...options(),
@@ -327,317 +279,25 @@ describe("native feed authorization and sibling claims", () => {
 		expect(first.events).toHaveLength(1);
 		expect(store.drainRecipient(scope("worker-b"))).toMatchObject({ events: [], gap: true });
 	});
-	it("keeps preview notices outside the old v1 fallback's events and routes each proven author once", () => {
+	it("drops what an earlier release saved for the retired notices and still delivers file changes", () => {
 		authorizedWorkers("worker-a", "worker-b");
-		setNativeFeedPreviewEnabled("codex", true, options());
-		const path = "src/shared.ts";
-		for (const agentId of ["worker-a", "worker-b", "worker-a"]) {
-			expect(observe(agentId, [path], "read")).toBe(true);
-		}
-		for (const observation of store.readObservations({ cohort })) {
-			expect(store.publishOverlap(overlapInput(observation.agentId, observation.id, path))).toBe(
-				"published",
-			);
-		}
-		const base = finding("worker-a", "invalidation", "Saved file changed.", [path]);
-		expect(base).not.toBeNull();
-		setNativeFeedPreviewEnabled("codex", false, options());
-		const wire = readState;
-		// The previous runtime's v1 reader enumerates state.events only.
-		expect(wire().events).toEqual([base]);
-		expect(wire().previewEvents).toMatchObject([{ agentId: "worker-a" }, { agentId: "worker-b" }]);
-		const preview = () => nativeFeedPreviewEnabled("codex", options());
-		expect(store.drainRecipient({ ...scope("worker-b"), preview: preview() })?.events).toEqual([
-			base,
-		]);
-		setNativeFeedPreviewEnabled("codex", true, options());
-		for (const [reader, peer] of [
-			["worker-a", "worker-b"],
-			["worker-b", "worker-a"],
-		]) {
-			const drain = () => store.drainRecipient({ ...scope(reader), preview: preview() });
-			expect(drain()?.events).toMatchObject([{ agentId: peer, previewOnly: true }]);
-			expect(drain()?.events).toEqual([]);
-		}
-		authorize(2);
-		expect(wire().previewEvents).toEqual([]);
-	});
-
-	it("drops preview notices across a legacy proof rotation in the same epoch", () => {
-		const prior = authorizedWorkers("worker-a", "worker-b");
-		const path = "src/shared.ts";
-		expect(observe("worker-a", [path], "read")).toBe(true);
-		const [observation] = store.readObservations({ cohort });
-		expect(store.publishOverlap(overlapInput("worker-a", observation.id, path))).toBe("published");
-		expect(readState().previewEvents).toHaveLength(1);
-		const { next } = rotateLegacyProof(prior, false);
-
-		expect(store.readAccessProof({ cohort })).toMatchObject({
-			actor: next.actor,
-			epoch: prior.epoch,
+		const base = finding("worker-a", "invalidation", "Saved file changed.");
+		const access = store.readAccessProof({ cohort });
+		const state = readState();
+		const retired = { ...base, id: randomUUID(), kind: "fact", previewOnly: true };
+		writeState({
+			...state,
+			previewScope: store.currentAuthorizationIdentity({ cohort }),
+			previewEvents: [retired],
+			previewEviction: 3,
+			hostedScope: store.currentAuthorizationIdentity({ cohort }),
+			hostedWatches: [{ module: "auth", rootId, agentId: "worker-b" }],
+			dormantHostedProof: access,
+			recipients: state.recipients.map((row: object) => ({ ...row, pendingHostedGapClaim: "x" })),
 		});
-		expect(readState().previewEvents).toHaveLength(1);
-		expect(store.drainRecipient({ ...scope("worker-b"), preview: true })?.events).toEqual([]);
-		expect(readState().previewEvents).toEqual([]);
-	});
-
-	it("drops hosted watch baselines when an overlap-only runtime rebinds the preview lane", () => {
-		const prior = authorizedWorkers("worker-a");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		expect(watchModule("worker-a", "auth", authorizationIdentity)).toBe(true);
-		expect(store.readHostedModuleWatches({ cohort, authorizationIdentity })).toEqual(["auth"]);
-
-		const { previewScope } = rotateLegacyProof(prior, true);
-
-		expect(store.currentAuthorizationIdentity({ cohort })).toBe(previewScope);
-		expect(store.readHostedModuleWatches({ cohort, authorizationIdentity: previewScope })).toEqual(
-			[],
-		);
-	});
-
-	it.each([
-		"revocation",
-		"rotation",
-	])("retains dormant hosted watches through expiry until %s", (change) => {
-		authorizedWorkers("worker-a");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		const access = { cohort, authorizationIdentity };
-		const input = { ...scope("worker-a"), module: "auth", authorizationIdentity };
-		const read = () => store.drainRecipient({ ...scope("worker-a"), preview: true });
-		const first = publication(1, [{ module: "auth", edges: [] }]);
-		const next = publication(2, [{ module: "auth", edges: [["auth", "db"]] }]);
-		expect(store.recordHostedModuleWatch(input)).toBe(true);
-		expect(store.applyHostedModulePublication({ ...access, publication: first })).toBe(true);
-		time += 60_001;
-		store.pruneExpired();
-		time += 10_000;
-		store.pruneExpired();
-		expect(existsSync(join(feedRoot(options()), "proofs", `${cohort}.json`))).toBe(false);
-		// A wall-clock rollback cannot authorize a previously expired proof.
-		time -= 20_000;
-		expect(store.readAccessProof({ cohort })).toBeNull();
-		expect(store.readHostedModuleWatches(access)).toEqual([]);
-		expect(store.recordHostedModuleWatch(input)).toBe(false);
-		expect(store.applyHostedModulePublication({ ...access, publication: next })).toBe(false);
-		expect(read()).toBeNull();
-
-		authorize();
-		expect(store.currentAuthorizationIdentity({ cohort })).toBe(authorizationIdentity);
-		expect(store.readHostedModuleWatches(access)).toEqual(["auth"]);
-		expect(store.applyHostedModulePublication({ ...access, publication: next })).toBe(true);
-		expect(read()?.events).toMatchObject([
-			{ kind: "fact", summary: expect.stringContaining("auth dependencies changed") },
-		]);
-
-		if (change === "revocation") {
-			expect(store.clearFeedScope(access)).toBe(true);
-			authorize();
-		} else authorize(2);
-		const refreshed = store.currentAuthorizationIdentity({ cohort });
-		if (!refreshed) throw new Error("Fixture feed access was unavailable");
-		expect(refreshed).not.toBe(authorizationIdentity);
-		expect(store.readHostedModuleWatches({ cohort, authorizationIdentity: refreshed })).toEqual([]);
-	});
-
-	it("keeps complete hosted evidence across same-stamp timeouts and invalidates incomplete advances", () => {
-		authorizedWorkers("worker-a", "worker-b");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		const apply = (value: HostedFeedPublication) =>
-			expect(
-				store.applyHostedModulePublication({ cohort, authorizationIdentity, publication: value }),
-			).toBe(true);
-		const read = (agentId: string) => {
-			const input = scope(agentId);
-			const result = store.drainRecipient({ ...input, preview: true });
-			if (result?.claimId)
-				store.markEmitted({
-					...input,
-					claimId: result.claimId,
-					hostedGap: result.hostedGap,
-					hostedNoticeIds: result.events.filter((event) => event.hosted).map((event) => event.id),
-				});
-			return result?.events;
-		};
-		for (const [agentId, module] of [
-			["worker-a", "auth"],
-			["worker-b", "db"],
-		])
-			expect(watchModule(agentId, module, authorizationIdentity)).toBe(true);
-
-		const missing = { module: "db", edges: null };
-		apply(publication(1, [{ module: "auth", edges: [] }, missing]));
-		apply(publication(1, [{ module: "auth", edges: null }, missing]));
-		expect(read("worker-a")).toEqual([]);
-		expect(read("worker-b")).toEqual([]);
-
-		apply(publication(2, [{ module: "auth", edges: [["auth", "db"]] }, missing]));
-		expect(read("worker-a")).toMatchObject([
-			{ kind: "fact", summary: expect.stringContaining("auth dependencies changed") },
-		]);
-		expect(read("worker-b")).toMatchObject([
-			{ kind: "invalidation", summary: expect.stringContaining("db needs a dependency recheck") },
-		]);
-
-		apply(
-			publication(3, [
-				{ module: "auth", edges: null },
-				{ module: "db", edges: [] },
-			]),
-		);
-		expect(read("worker-a")).toMatchObject([
-			{ kind: "invalidation", summary: expect.stringContaining("auth needs a dependency recheck") },
-		]);
-		expect(read("worker-b")).toMatchObject([
-			{ kind: "invalidation", summary: expect.stringContaining("db needs a dependency recheck") },
-		]);
-		apply(
-			publication(3, [
-				{ module: "auth", edges: null },
-				{ module: "db", edges: [] },
-			]),
-		);
-		expect(read("worker-a")).toEqual([]);
-		expect(read("worker-b")).toEqual([]);
-	});
-
-	it.each([
-		"notice expiry",
-		"proof expiry",
-		"supersession",
-		"retirement",
-	])("reports a missed hosted notice only to its preview recipient after %s", (loss) => {
-		authorizedWorkers("worker-a", "worker-b");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		const access = { cohort, authorizationIdentity };
-		const watcher = scope("worker-a");
-		const sibling = scope("worker-b");
-		for (const initial of [watcher, sibling]) {
-			const claimId = store.drainRecipient(initial)?.claimId;
-			if (!claimId) throw new Error("Fixture seed was not claimed");
-			expect(store.markEmitted({ ...initial, claimId })).toBe(true);
-		}
-		expect(watchModule(watcher, "auth", authorizationIdentity)).toBe(true);
-		const apply = (value: HostedFeedPublication) =>
-			expect(store.applyHostedModulePublication({ ...access, publication: value })).toBe(true);
-		const changed: HostedFeedPublication["modules"] = [{ module: "auth", edges: [["auth", "db"]] }];
-		apply(publication(1, [{ module: "auth", edges: [] }]));
-		if (loss === "proof expiry") time += 10_000;
-		apply(publication(2, changed));
-		if (loss === "notice expiry") {
-			time += 30_000;
-			authorize();
-			time += 30_001;
-		} else if (loss === "proof expiry") {
-			time += 50_001;
-			store.pruneExpired();
-			expect(store.drainRecipient({ ...watcher, preview: true })).toBeNull();
-			authorize();
-		} else if (loss === "supersession") apply(publication(3, changed));
-		else expect(store.retireHostedModuleNotices(access)).toBe(true);
-
-		const quiet = { events: [], gap: false, hostedGap: false };
-		expect(store.drainRecipient(watcher)).toMatchObject(quiet);
-		expect(store.drainRecipient({ ...sibling, preview: true })).toMatchObject(quiet);
-		const preview = () => store.drainRecipient({ ...watcher, preview: true });
-		expect(preview()).toMatchObject({ ...quiet, hostedGap: true });
-		const wire = readState();
-		expect(wire.recipients).toContainEqual(
-			expect.objectContaining({ agentId: watcher.agentId, pendingClaims: [] }),
-		);
-		// An abandoned preview claim stays invisible to the base feed and can be claimed again.
-		expect(store.drainRecipient(watcher)).toMatchObject(quiet);
-		const claim = preview();
-		expect(claim).toMatchObject({ ...quiet, hostedGap: true });
-		if (!claim?.claimId) throw new Error("Fixture hosted gap was not claimed");
-		expect(store.markEmitted({ ...watcher, claimId: claim.claimId, hostedGap: true })).toBe(true);
-		expect(preview()).toMatchObject(quiet);
-	});
-
-	it.each([
-		false,
-		true,
-	])("counts only the hosted notice confirmed in a mixed batch (visible=%s)", (visible) => {
-		authorizedWorkers("worker-a", "worker-b");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		const access = { cohort, authorizationIdentity };
-		const watcher = scope("worker-a");
-		const preview = () => store.drainRecipient({ ...watcher, preview: true });
-		expect(watchModule(watcher, "auth", authorizationIdentity)).toBe(true);
-		expect(finding("worker-b", "invalidation", "Saved file changed.")).not.toBeNull();
-		const first = publication(1, [{ module: "auth", edges: [] }]);
-		const changed = publication(2, [{ module: "auth", edges: [["auth", "db"]] }]);
-		expect(store.applyHostedModulePublication({ ...access, publication: first })).toBe(true);
-		expect(store.applyHostedModulePublication({ ...access, publication: changed })).toBe(true);
-		const claim = preview();
-		const hosted = claim?.events.find((event) => event.hosted);
-		const base = claim?.events.find((event) => !event.previewOnly);
-		if (!claim?.claimId || !hosted || !base)
-			throw new Error("Fixture did not claim a mixed packet");
-
-		if (!visible) {
-			expect(store.retireHostedModuleNotices(access)).toBe(true);
-			expect(store.currentHostedModuleNoticeIds({ ...access, ids: [hosted.id] })).toEqual([]);
-		}
-		// Supplying the base ID as a hosted acknowledgment must not affect delivery tracking.
-		expect(
-			store.markEmitted({
-				...watcher,
-				claimId: claim.claimId,
-				authorizationIdentity,
-				hostedNoticeIds: visible ? [hosted.id] : [base.id],
-			}),
-		).toBe(true);
-		if (visible) expect(store.retireHostedModuleNotices(access)).toBe(true);
-		expect(preview()).toMatchObject({ events: [], gap: false, hostedGap: !visible });
-	});
-
-	it("keeps individually current hosted IDs when a selected batch is partly stale", () => {
-		authorizedWorkers("worker-a");
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		const watcher = scope("worker-a");
-		const access = { cohort, authorizationIdentity };
-		for (const module of ["auth", "db"])
-			expect(watchModule(watcher, module, authorizationIdentity)).toBe(true);
-		const first = publication(1, [
-			{ module: "auth", edges: [] },
-			{ module: "db", edges: [] },
-		]);
-		const next = publication(2, [
-			{ module: "auth", edges: [["auth", "api"]] },
-			{ module: "db", edges: [["auth", "db"]] },
-		]);
-		expect(store.applyHostedModulePublication({ ...access, publication: first })).toBe(true);
-		expect(store.applyHostedModulePublication({ ...access, publication: next })).toBe(true);
-		const ids = store
-			.drainRecipient({ ...watcher, preview: true })
-			?.events.map((event) => event.id);
-		if (!ids || ids.length !== 2) throw new Error("Fixture did not claim two hosted notices");
-		const [stale, current] = ids;
-		const directory = join(feedRoot(options()), "state");
-		const filename = `${cohort}.json`;
-		const state = JSON.parse(readFileSync(join(directory, filename), "utf8"));
-		const event = state.previewEvents.find((value: { id: string }) => value.id === stale);
-		event.createdAt = time - 60_001;
-		writeFeedJSON(directory, filename, state, 262_144);
-		expect(store.currentHostedModuleNoticeIds({ ...access, ids })).toEqual([current]);
-	});
-
-	it("distinguishes terminal overlap exclusions from temporary store contention", () => {
-		authorizedWorkers("worker-a");
-		const path = "src/shared.ts";
-		expect(observe("worker-a", [path], "read")).toBe(true);
-		const [observation] = store.readObservations({ cohort });
-		const input = overlapInput("worker-a", observation.id, path);
-		expect(store.publishOverlap(input)).toBe("irrelevant");
-		recipient("worker-b");
-		expect(
-			store.publishOverlap({ ...input, provenance: { ...input.provenance, head: "bad" } }),
-		).toBe("irrelevant");
-		const lock = join(feedRoot(options()), "state", `${cohort}.lock`);
-		mkdirSync(lock, { mode: 0o700 });
-		expect(store.publishOverlap(input)).toBe("retry");
-		rmSync(lock, { recursive: true });
-		expect(store.publishOverlap(input)).toBe("published");
+		expect(store.readAccessProof({ cohort })).toEqual(access);
+		expect(store.drainRecipient(scope("worker-b"))?.events).toEqual([base]);
+		expect(JSON.stringify(readState())).not.toMatch(/preview|hosted/i);
 	});
 	it("rejects undeliverable reports and defers a valid report until the seed fits", () => {
 		authorizedWorkers("worker-a", "worker-b");
@@ -703,27 +363,6 @@ describe("native feed authorization and sibling claims", () => {
 		expect(store.markEmitted(emitted)).toBe(false);
 		expect(store.registerFeedRoot({ cohort, rootId, checkout })).toBe(true);
 		expect(store.markEmitted(emitted)).toBe(true);
-	});
-	it("applies the full load's dormant-proof rule when a check reads only the scope", () => {
-		authorizedWorkers("worker-a");
-		const access = store.readAccessProof({ cohort });
-		const bound = store.currentAuthorizationIdentity({ cohort });
-		const state = readState();
-		writeState({ ...state, dormantHostedProof: access, hostedScope: "f".repeat(64) });
-		expect(store.readAccessProof({ cohort })).toEqual(access);
-		expect(store.readProducerState({ cohort })).toEqual({});
-		expect(store.currentScope({ cohort })).toEqual({ authorizationIdentity: bound, producer: {} });
-		expect(store.drainRecipient(scope("worker-a"))).not.toBeNull();
-		writeState({
-			...readState(),
-			dormantHostedProof: access,
-			hostedScope: bound,
-			hostedWatches: [],
-		});
-		expect(store.readAccessProof({ cohort })).toBeNull();
-		expect(store.readProducerState({ cohort })).toBeNull();
-		expect(store.currentScope({ cohort })).toBeNull();
-		expect(store.drainRecipient(scope("worker-a"))).toBeNull();
 	});
 	it("withdraws expired access and clears retained data when the epoch changes", () => {
 		authorizedWorkers("worker-a", "worker-b");
@@ -956,18 +595,12 @@ describe("authorized native session accounting", () => {
 		"previous claim",
 		"malformed",
 		"older hook",
-	])("acknowledges the current packet and hosted notice with %s recap metadata without crediting unverified rows", (mode) => {
+	])("acknowledges the current packet with %s recap metadata without crediting unverified rows", (mode) => {
 		start();
 		const reader = scope("reader");
 		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		const access = { cohort, authorizationIdentity };
-		expect(watchModule(reader, "auth", authorizationIdentity)).toBe(true);
-		const baseline = publication(1, [{ module: "auth", edges: [] }]);
-		const changed = publication(2, [{ module: "auth", edges: [["auth", "db"]] }]);
-		for (const published of [baseline, changed])
-			expect(store.applyHostedModulePublication({ ...access, publication: published })).toBe(true);
-		const packet = store.drainRecipient({ ...reader, preview: true })!;
-		const notice = packet.events.find((e) => e.hosted)!;
+		const notice = finding("writer", "reported")!;
+		const packet = store.drainRecipient(reader)!;
 		const snapshot = state();
 		const run = snapshot.recap.runs[0];
 		if (mode === "missing") delete run.pending;
@@ -979,7 +612,6 @@ describe("authorized native session accounting", () => {
 			...reader,
 			claimId: packet.claimId!,
 			authorizationIdentity,
-			hostedNoticeIds: [notice.id],
 		};
 		expect(store.markEmitted({ ...mark, renderedEventIds: ["invalid"] })).toBe(false);
 		expect(
@@ -994,12 +626,7 @@ describe("authorized native session accounting", () => {
 		).toBe(true);
 		expect(store.markEmitted(mark)).toBe(false);
 		expect(recap().runs[0]).toMatchObject({ partial: true, handedOff: {}, distinctFiles: 0 });
-		expect(store.retireHostedModuleNotices(access)).toBe(true);
-		expect(store.drainRecipient({ ...reader, preview: true })).toMatchObject({
-			hostedGap: false,
-			gap: false,
-			events: [],
-		});
+		expect(store.drainRecipient(reader)).toMatchObject({ events: [], gap: false });
 	});
 	it("supersedes a single outstanding claim with a gap and rejects acknowledgements for the old claim or its events", () => {
 		start();
@@ -1157,14 +784,12 @@ describe("authorized native session accounting", () => {
 	it.each([
 		"current",
 		"older recipient metadata",
-	])("drops %s correlation before preview capacity checks and preserves transport acknowledgements", (mode) => {
+	])("drops %s correlation before capacity checks and preserves transport acknowledgements", (mode) => {
 		start();
 		const reader = scope("reader");
 		const writer = scope("writer");
 		const row = finding(writer, "reported")!;
 		const claim = store.drainRecipient(reader)!;
-		const authorizationIdentity = store.currentAuthorizationIdentity({ cohort })!;
-		expect(watchModule(reader, "auth", authorizationIdentity)).toBe(true);
 		const snapshot = state();
 		const entry = snapshot.recipients.find(
 			(r: { agentId: string }) => r.agentId === reader.agentId,
@@ -1182,14 +807,10 @@ describe("authorized native session accounting", () => {
 		snapshot.padding = "";
 		snapshot.padding = "x".repeat(262144 - Buffer.byteLength(JSON.stringify(snapshot)) - 16);
 		writeState(snapshot);
-		const preview = finding(writer, "fact", undefined, undefined, { previewOnly: true });
-		expect(preview).not.toBeNull();
+		const next = finding(writer, "invalidation")!;
 		const saved = state();
-		expect(saved.events.map((e: { id: string }) => e.id)).toEqual([row.id]);
-		expect(saved.previewEvents.map((e: { id: string }) => e.id)).toEqual([preview?.id]);
-		expect(saved.hostedWatches).toHaveLength(1);
+		expect(saved.events.map((e: { id: string }) => e.id)).toEqual([row.id, next.id]);
 		expect(saved.recipients).toHaveLength(snapshot.recipients.length);
-		expect(saved.previewEviction).toBe(snapshot.previewEviction);
 		expect(
 			saved.recipients.every((r: { recapClaim?: unknown }) => r.recapClaim === undefined),
 		).toBe(true);
@@ -1421,7 +1042,7 @@ describe("verified same-job sibling save pilot", () => {
 		expect(store.markNativeSaveEmitted(receipt(q.claimId, oldReader))).toBe(false);
 	});
 
-	it("keeps a burst of saves outside existing findings, preview events, and their packet budget", () => {
+	it("keeps a burst of saves outside existing findings and their packet budget", () => {
 		for (let i = 0; i < 13; i++) joinWorker(`worker-${i}`);
 		joinWorker("last");
 		joinWorker("seventeenth");
@@ -1429,16 +1050,11 @@ describe("verified same-job sibling save pilot", () => {
 		expect(
 			store.registerRecipient({ ...scope("reader"), checkout, interests: ["src/existing.ts"] }),
 		).toBe(true);
-		for (const [kind, previewOnly] of [
-			["reported", false],
-			["invalidation", false],
-			["fact", true],
-		] as const)
+		for (const kind of ["reported", "invalidation"] as const)
 			expect(
 				store.publishFinding({
 					...scope("writer"),
 					kind,
-					...(previewOnly ? { previewOnly: true as const } : {}),
 					summary: "Existing event.",
 					references: ["src/existing.ts"],
 				}),
@@ -1448,9 +1064,10 @@ describe("verified same-job sibling save pilot", () => {
 		expect(save("overflow", paths)).toBe(false);
 		expect(claim("seventeenth")).toBeNull();
 		expect(claim("reader", 0)).toBeNull();
-		expect(
-			store.drainRecipient({ ...scope("reader"), preview: true })?.events.map((e) => e.kind),
-		).toEqual(["reported", "invalidation", "fact"]);
+		expect(store.drainRecipient(scope("reader"))?.events.map((e) => e.kind)).toEqual([
+			"reported",
+			"invalidation",
+		]);
 		expect(pilotRuns()?.[0]).toMatchObject({ captured: 3, paths: 60, opportunities: 900 });
 		expect(pilotRuns()?.[0].capacityMisses).toBeGreaterThan(0);
 		const state = readState();
@@ -1460,7 +1077,6 @@ describe("verified same-job sibling save pilot", () => {
 		expect(finding("writer", "reported", "Another saved fact.", ["src/existing.ts"])).toBeTruthy();
 		const after = readState();
 		expect(after.events).toHaveLength(3);
-		expect(after.previewEvents).toHaveLength(1);
 		expect(after.nativeSaves?.ops.length ?? 0).toBeLessThan(3);
 		expect(Buffer.byteLength(JSON.stringify(after))).toBeLessThanOrEqual(262144);
 	});

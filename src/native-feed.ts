@@ -9,7 +9,6 @@ import { recordNativeClientBuild, refreshNativeFeedHooks } from "../runtime/feed
 import {
 	deriveFeedCohortKey,
 	feedServerOrigin,
-	nativeFeedPreviewEnabled,
 	readFeedRegistration,
 	readFeedSignInGeneration,
 	resolveFeedCheckout,
@@ -18,12 +17,9 @@ import {
 import { nativeSaveHostInstance } from "../runtime/feed-native-host.mjs";
 import { readFeedSignIn } from "../runtime/feed-signin.mjs";
 import {
-	boundHostedModuleWatch,
 	createFeedStore,
 	type FeedConnection,
 	type FeedOptions,
-	HOSTED_MODULE_WATCH_KEY,
-	hostedModuleWatchText,
 	SHARE_TEXT_MAX,
 	type ShareFinding,
 	type ShareFindingRefusal,
@@ -348,23 +344,6 @@ export class NativeFeedRuntime {
 			exactConnectionId: this.id,
 			now: (this.options.now ?? Date.now)(),
 		}).admit;
-	}
-
-	/** Carry the hosted success through the native Claude hook's content-only response. */
-	withHostedModuleWatch(input: Record<string, unknown>, result: CallToolResult): CallToolResult {
-		if (
-			this.options.client !== "claude-code" ||
-			this.metadata?.name !== "claude-code" ||
-			result.isError ||
-			!Array.isArray(result.content) ||
-			result.content.length === 0
-		)
-			return result;
-		const watch = boundHostedModuleWatch(result._meta?.[HOSTED_MODULE_WATCH_KEY], input);
-		if (!watch || !this.available() || !nativeFeedPreviewEnabled("claude-code", this.options))
-			return result;
-		const receipt = hostedModuleWatchText(watch.repo, watch.module);
-		return { ...result, content: [...result.content, { type: "text", text: receipt }] };
 	}
 
 	/**
