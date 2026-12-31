@@ -25,7 +25,7 @@ import {
 	readDesignContext,
 	rootCheckoutDirectory,
 } from "../src/design-evaluate.js";
-import { readFirstPromptDesign } from "../src/design-first-prompt.js";
+import { readFirstPromptDesign, visualRequest } from "../src/design-first-prompt.js";
 import { extractRationale } from "../src/design-history.js";
 import * as projection from "../src/design-projection.js";
 import * as scope from "../src/local/scope.js";
@@ -278,6 +278,34 @@ describe("before the first visual edit", () => {
 			"Don't use Pharaoh memory: make the map-ready email heading bolder.",
 		])
 			expect(await ask(firstPromptRequest(prompt).prompt)).toContain(`near ${app[0]}`);
+	});
+	/** Breaks when: an everyday word alone brings up references, which turn memory off for the chat. */
+	it("needs more than an everyday word to call a request visual", () => {
+		for (const prompt of [
+			"Run ship in the background and tell me when it merges",
+			"Check the blast radius of parseOrders",
+			"Build it, run round one, then repeat if it wins",
+			"Three cards are waiting. Start a session for each",
+			"Can agents send a free-form query?",
+			"Report back in at most one page: a list of confirmed bugs",
+			"Send design questions to the manager. Run it in the background",
+			"Open .claude/worktrees/bold-page/notes and `background card`",
+			"Fix the authentication page header",
+			"Fix the corner cases in the parser",
+			`${"Read the log again. ".repeat(40)}Fix the parser, then list the page that failed`,
+		])
+			expect(visualRequest(prompt), prompt).toBe(false);
+		for (const prompt of [
+			"Make the background darker",
+			"Improve the pricing page",
+			"Make the title stand out",
+			"Move the logo and make it tighter",
+			"Set the border-radius to 8px",
+			"The authentication page needs more padding",
+			"Yes, restyle it",
+			`${"Read the log again. ".repeat(40)}Then polish the card layout`,
+		])
+			expect(visualRequest(prompt), prompt).toBe(true);
 	});
 	it("withholds evidence from tied, unsupported, escaping and non-visual requests", async () => {
 		const { ask, analyze } = nativeCheckout([

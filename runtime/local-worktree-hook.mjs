@@ -2021,9 +2021,9 @@ const MEMORY_OPT_OUT =
 	/\b(?:skip|do not use|don['’]t use|without|disable) (?:pharaoh )?(?:project )?memory\b/gi;
 
 /** Text the client or another agent adds around the user's words: notifications, reminders, relayed
- * messages and a session brief's heading. A word inside them never asks for a design read. */
+ * messages, quoted replies and a session brief's heading. A word inside them never asks for a design read. */
 const HARNESS_TEXT =
-	/<(task-notification|system-reminder|side-sessions-event|ci-monitor-event|cross-session-message)\b[^>]*>[\s\S]*?<\/\1>|^Background \(from the session that started this one\):$/gm;
+	/<(task-notification|system-reminder|side-sessions-event|ci-monitor-event|cross-session-message)\b[^>]*>[\s\S]*?<\/\1>|^<!-- reply(?: \d+)? -->\n(?:>.*(?:\n|$))+|^Background \(from the session that started this one\):$/gm;
 /** visualRequest's own ceiling, applied before stripping so harness text never makes a prompt eligible. */
 const DESIGN_PROMPT_LIMIT = 16_384;
 

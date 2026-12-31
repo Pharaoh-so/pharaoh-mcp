@@ -2102,6 +2102,26 @@ describe.skipIf(process.platform === "win32")("first-prompt conversation marker"
 		expect(marked("harness")).toBe("clear");
 	});
 
+	it.each([
+		[
+			"a brief's shell job",
+			"Create a scratch file, start a background `sleep 60` and end your turn.",
+		],
+		[
+			"a quoted reply",
+			"<!-- reply 1 -->\n> Restyle the pricing cards?\n>\n> Use new colors.\n\nNot now",
+		],
+	])("reads no design for %s", async (name, prompt) => {
+		await run(prompt, "everyday");
+		expect(designReads, name).toEqual([]);
+		expect(marked("everyday")).toBe("clear");
+	});
+
+	it("reads a design request written under a quoted reply", async () => {
+		await run("<!-- reply 1 -->\n> Which first?\n\nRestyle the pricing cards", "under");
+		expect(designReads).toEqual(["Restyle the pricing cards"]);
+	});
+
 	it("marks the conversation when it shows the user's own design cue", async () => {
 		const result = await run("Make the pricing cards' padding roomier", "visual");
 		expect(designReads).toEqual(["Make the pricing cards' padding roomier"]);
