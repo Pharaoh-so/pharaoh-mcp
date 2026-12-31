@@ -589,5 +589,364 @@
       },
       "_meta": {}
     }
+  ],
+  "memoryTools": [
+    {
+      "name": "pharaoh_memory_recall",
+      "title": "Recall project memory",
+      "description": "Finds saved notes about a repo by topic. CALL THIS WHEN: Prior decisions or findings could change work on this repo. Provide the repo and a few topic terms. Keep routine memory activity out of the reply. RETURNS: Compact, dated records. Expand an exact ID and version for evidence. Before retrieval, optionally provide short diagnostics.taskSummary and diagnostics.intendedNextAction baselines. Follow a returned feedbackRequest once at a natural checkpoint.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "terms": {
+            "minItems": 1,
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            }
+          },
+          "repo": {
+            "type": "string",
+            "maxLength": 140,
+            "description": "Repository name"
+          },
+          "diagnostics": {
+            "type": "object",
+            "properties": {
+              "taskSummary": {
+                "type": "string"
+              },
+              "intendedNextAction": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "terms",
+          "repo"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "pharaoh_memory_expand",
+      "title": "Read a project memory version",
+      "description": "Opens one saved note with its reason and sources. CALL THIS WHEN: A recalled record's detail or source matters. Provide its repo, exact record ID and version. RETURNS: That record version and its separately attributed evidence.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "maxLength": 140,
+            "description": "Repository name"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "diagnostics": {
+            "type": "object",
+            "properties": {
+              "taskSummary": {
+                "type": "string"
+              },
+              "intendedNextAction": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "repo",
+          "id",
+          "version"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "pharaoh_memory_capture",
+      "title": "Save a project memory note",
+      "description": "Saves a short note about a repo. Anyone with access to the repo in Pharaoh can read it. CALL THIS WHEN: A supported finding or decision is worth retaining. Use your own recap and only supplied references. Omit secrets, transcripts and raw source. Save at most one note per task. When a repo's notes are full, saving one archives an older unapproved note, which an admin can restore once there's room. For a decision, set kind decision, give the reason in detail and cite its files. In recallWhen, give up to three short situations a later task might be described by, in words the summary lacks. An uncertain retry needs the same UUID and payload. RETURNS: The note's ID, version and status. It is usable immediately.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "observation",
+              "lesson",
+              "decision"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "verification": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "recallWhen": {
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 60
+            }
+          },
+          "refs": {
+            "maxItems": 6,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "maxLength": 180
+                },
+                "symbol": {
+                  "type": "string",
+                  "maxLength": 100,
+                  "pattern": "^[\\w$][\\w$.#:-]*$"
+                },
+                "pullRequest": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000000000
+                },
+                "commit": {
+                  "type": "string",
+                  "pattern": "^[a-f\\d]{40}$"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "gitRev": {
+            "type": "string",
+            "pattern": "^[a-f\\d]{40}$"
+          },
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repo": {
+            "type": "string",
+            "maxLength": 140,
+            "description": "Repository name"
+          },
+          "diagnostics": {
+            "type": "object",
+            "properties": {
+              "taskSummary": {
+                "type": "string"
+              },
+              "intendedNextAction": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "kind",
+          "summary",
+          "operationId",
+          "repo"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "pharaoh_memory_feedback",
+      "title": "Report sampled project memory feedback",
+      "description": "CALL THIS ONLY WHEN a recall response includes feedbackRequest, once at a natural checkpoint in the same active task or session. Report helpful, unhelpful, already_known, misleading or uncertain; exact returned record versions used/rejected/missing; the action supported or changed; brief evidence and one optional improvement. Include negative and missing-memory outcomes. This is agent-reported evidence. Do not ask the user, narrate feedback, invoke another model or continue a finished/interrupted task solely for this report.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "episodeId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "eventId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "recallId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "helpfulness": {
+            "type": "string",
+            "enum": [
+              "helpful",
+              "unhelpful",
+              "already_known",
+              "misleading",
+              "uncertain"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "abandoned",
+              "unknown"
+            ]
+          },
+          "records": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "version": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000000
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "candidate",
+                    "approved",
+                    "superseded",
+                    "retracted",
+                    "archived"
+                  ]
+                },
+                "rank": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100
+                },
+                "disposition": {
+                  "type": "string",
+                  "enum": [
+                    "used",
+                    "already_known",
+                    "irrelevant",
+                    "stale",
+                    "conflicting",
+                    "rejected",
+                    "missing"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "version"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "changedAction": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "explanation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "suggestion": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "evidenceIds": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "feedbackRequestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repo": {
+            "type": "string",
+            "maxLength": 140,
+            "description": "Repository name"
+          }
+        },
+        "required": [
+          "eventId",
+          "recallId",
+          "helpfulness",
+          "records",
+          "explanation",
+          "repo"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    }
   ]
 }
