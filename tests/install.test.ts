@@ -24,7 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { packagedMemoryBundle } from "../project-memory/bundle.mjs";
 import { readActiveMemoryClients } from "../project-memory/client-settings.mjs";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
-import { configureChangeReview, syncMemoryHooks } from "../project-memory/setup.mjs";
+import { syncMemoryHooks } from "../project-memory/setup.mjs";
 import { readFeedRegistration } from "../runtime/feed-identity.mjs";
 import * as releases from "../runtime/launcher-v1.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
@@ -1093,37 +1093,34 @@ describe("NPX developer install", () => {
 
 	it("counts Enter only once the wait has run its course, dropping keys typed before", async () => {
 		vi.useFakeTimers();
-		try {
-			const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn() });
-			const onListen = vi.fn();
-			const skip = abortOnEnter(2_000, onListen, input);
-			// A double-tapped Enter at "Restart it now?" waits unread in the terminal and reaches
-			// the drain, however long a blocking call held the event loop meanwhile.
-			await vi.advanceTimersByTimeAsync(2_000);
-			input.emit("data", "\r");
-			await vi.advanceTimersByTimeAsync(50);
-			expect(onListen).toHaveBeenCalledOnce();
-			expect(skip.signal.aborted).toBe(false);
-			input.emit("data", "x");
-			expect(skip.signal.aborted).toBe(false);
-			input.emit("data", "\r");
-			expect(skip.signal.aborted).toBe(true);
-			skip.stop();
-			expect(input.setRawMode).toHaveBeenLastCalledWith(false);
-			expect(input.listenerCount("data")).toBe(0);
-			// Stopped before Enter counts (Desktop quit at once): it never starts listening.
-			const early = vi.fn();
-			abortOnEnter(2_000, early, input).stop();
-			// Piped input has no person to press Enter.
-			const piped = vi.fn();
-			abortOnEnter(0, piped, new PassThrough());
-			await vi.advanceTimersByTimeAsync(2_050);
-			expect(early).not.toHaveBeenCalled();
-			expect(piped).not.toHaveBeenCalled();
-			expect(input.listenerCount("data")).toBe(0);
-		} finally {
-			vi.useRealTimers();
-		}
+		onTestFinished(() => vi.useRealTimers());
+		const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: vi.fn() });
+		const onListen = vi.fn();
+		const skip = abortOnEnter(2_000, onListen, input);
+		// A double-tapped Enter at "Restart it now?" waits unread in the terminal and reaches
+		// the drain, however long a blocking call held the event loop meanwhile.
+		await vi.advanceTimersByTimeAsync(2_000);
+		input.emit("data", "\r");
+		await vi.advanceTimersByTimeAsync(50);
+		expect(onListen).toHaveBeenCalledOnce();
+		expect(skip.signal.aborted).toBe(false);
+		input.emit("data", "x");
+		expect(skip.signal.aborted).toBe(false);
+		input.emit("data", "\r");
+		expect(skip.signal.aborted).toBe(true);
+		skip.stop();
+		expect(input.setRawMode).toHaveBeenLastCalledWith(false);
+		expect(input.listenerCount("data")).toBe(0);
+		// Stopped before Enter counts (Desktop quit at once): it never starts listening.
+		const early = vi.fn();
+		abortOnEnter(2_000, early, input).stop();
+		// Piped input has no person to press Enter.
+		const piped = vi.fn();
+		abortOnEnter(0, piped, new PassThrough());
+		await vi.advanceTimersByTimeAsync(2_050);
+		expect(early).not.toHaveBeenCalled();
+		expect(piped).not.toHaveBeenCalled();
+		expect(input.listenerCount("data")).toBe(0);
 	});
 
 	/** Breaks when: install stays silent about a feed hook Node too slow for the hook's 150 ms
@@ -1618,7 +1615,9 @@ describe("NPX developer install", () => {
 		}
 		const editOnly = mode.startsWith("edit only");
 		if (editOnly) {
-			expect(PostToolUse.shift().matcher).toContain("get_codebase_map");
+			// The change review's switch kept a removed map observer out.
+			expect(PostToolUse[0].matcher).toContain("get_codebase_map");
+			PostToolUse[0].matcher = "^(?:Edit|Write|MultiEdit)$";
 			if (mode === "edit only without observer") delete config.hooks.PreToolUse;
 		}
 		const disabled = mode.startsWith("disabled");
@@ -1627,10 +1626,6 @@ describe("NPX developer install", () => {
 		if (mode === "memory off")
 			writeHookPreferences({ "claude-code": { ...choice, memory: false } }, home);
 		writeJson(settings, config);
-		if (editOnly) {
-			expect(configureChangeReview(false, setup())).toEqual([]);
-			expect(readJson(settings).hooks.PostToolUse[0].matcher).toBe("^(?:Edit|Write|MultiEdit)$");
-		}
 		selected = second;
 		const next = packagedMemoryBundle(packageRoot()).sha256;
 		expect(next).not.toBe(old);

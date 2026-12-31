@@ -1169,34 +1169,12 @@ it("sees an edit made without an edit tool, and voids the proof when one follows
 	expect(decision).toBeUndefined();
 });
 
-it("defers memory to the review continuation and consumes fresh verifier evidence without a second block", () => {
-	const { input, options } = context("claude-code", "review-capture", "turn-review");
-	capture.beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, options);
-	const cue = capture.deferCaptureForReview(input, options);
-	expect(cue).toContain("After review and all tools finish");
-	// Review may end inconclusively: even a client omitting stop_hook_active cannot request a second continuation.
-	const inconclusive = { ...input, hook_event_name: "Stop", last_assistant_message: "No finding." };
-	expect(capture.stopDecision(inconclusive, options)?.decision).toBeUndefined();
-	const launch = vi.fn();
-	const verifiedCheck = {
-		paths: ["src/math.js"],
-		check: "vitest run tests/math.test.ts",
-		evidence: "1 behavioral test passed",
-	};
-	const final = { ...input, ...stop(note) };
-	const saved = capture.stopDecision(final, { ...options, launch, verifiedCheck });
-	expect(saved?.systemMessage).toContain("Pharaoh is saving");
-	expect(saved?.decision).toBeUndefined();
-	expect(launch).toHaveBeenCalledTimes(1);
-});
-
-it("never repeats an earlier memory cue and still observes review edits and checks", () => {
-	const { input, options } = context("claude-code", "review-after-cue", "same-turn");
+it("never repeats an earlier memory cue and still observes later edits and checks", () => {
+	const { input, options } = context("claude-code", "after-cue", "same-turn");
 	capture.beginTurn({ ...input, hook_event_name: "UserPromptSubmit" }, options);
 	const event = (tool: Event) => capture.recordToolEvent({ ...input, ...tool }, options);
 	event(edit("src/math.js"));
 	expect(event(bash("npm test"))).toContain("Pharaoh memory:");
-	expect(capture.deferCaptureForReview(input, options)).toBeUndefined();
 	event(edit("src/math.js"));
 	const launch = vi.fn();
 	fs.writeFileSync(join(root, "src/worker.js"), "export const worker = () => true;\n");

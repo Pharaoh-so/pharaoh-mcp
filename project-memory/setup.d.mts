@@ -68,8 +68,6 @@ export function syncMemoryHooks(
 		graphClients?: string[];
 		diagnosticClients?: string[];
 		enable?: boolean;
-		/** Preserve handler removals while toggling only the change-review feature. */
-		preserveHandlers?: boolean;
 	},
 ): string[];
 
@@ -122,5 +120,12 @@ export function repairInstalledMemoryRuntimes(
 	},
 ): Promise<string[]>;
 
-/** Enable or disable the selected existing Claude installation's automatic change review. */
-export function configureChangeReview(enabled: boolean, options?: MemoryHookSetup): string[];
+/**
+ * What takes the retired change review's hooks out of Claude Code's settings in one scope;
+ * undefined when none are there. Call it inside withMemoryInstallLock.
+ */
+export function retiredReviewHooks(
+	home: string,
+	env: NodeJS.ProcessEnv,
+	scope: MemoryInstallScope,
+): (() => void) | undefined;

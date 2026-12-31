@@ -23,11 +23,9 @@ export function writeHookPreferences(
 	expected?: HookPreferences,
 ): void;
 export function resetHookPreferences(disable: boolean, home?: string): void;
+/** Hold the lock every scope's setup shares, for synchronous work. Throws while another holds it. */
+export function withMemoryInstallLock<T>(home: string, update: () => T): T;
 export function setMemoryCapture(enabled: boolean, home?: string): void;
-/** The explicit opt-in of this installation, separate from all collection choices. */
-export function changeReviewEnabled(home?: string, scope?: MemoryInstallScope): boolean;
-/** Updates only the chosen installation's review opt-in. */
-export function setChangeReview(enabled: boolean, home?: string, scope?: MemoryInstallScope): void;
 export function nativeMemoryClient(
 	info: { name?: string } | undefined,
 ): MemoryHookClient | undefined;

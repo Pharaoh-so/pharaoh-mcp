@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { safeRecap } from "../project-memory/execute-turn.mjs";
 import type { DesignFact } from "../runtime/design-contract.mjs";
 import {
@@ -555,21 +555,18 @@ describe("before the first visual edit", () => {
 	});
 	it("aborts before doing I/O and never contacts a host for local guidance", async () => {
 		const fetch = vi.spyOn(globalThis, "fetch");
-		try {
-			expect(
-				await readFirstPromptDesign("/irrelevant", "Change button colors", AbortSignal.abort()),
-			).toBeUndefined();
-			expect(
-				await readFirstPromptDesign(
-					"/irrelevant",
-					"Update the SQL engine",
-					new AbortController().signal,
-				),
-			).toBeUndefined();
-			expect(fetch).not.toHaveBeenCalled();
-		} finally {
-			fetch.mockRestore();
-		}
+		onTestFinished(() => fetch.mockRestore());
+		expect(
+			await readFirstPromptDesign("/irrelevant", "Change button colors", AbortSignal.abort()),
+		).toBeUndefined();
+		expect(
+			await readFirstPromptDesign(
+				"/irrelevant",
+				"Update the SQL engine",
+				new AbortController().signal,
+			),
+		).toBeUndefined();
+		expect(fetch).not.toHaveBeenCalled();
 	});
 });
 
@@ -666,55 +663,52 @@ describe("native hook deadline and final verification", () => {
 	}, 4000);
 	it("allows a fast host after independent validation and rechecks any files changed while waiting", async () => {
 		vi.useFakeTimers();
-		try {
-			const target = "ui/App.tsx";
-			const { repo, bytes, list } = nativeCheckout([target]);
-			const ask = (delay: number) =>
-				readFirstPromptDesign(
-					repo.root,
-					"Restyle the app page",
-					new AbortController().signal,
-					performance.now() + 2400,
-					() => new Promise<string>((resolve) => setTimeout(() => resolve("history"), delay)),
-				);
-			const early = ask(400);
-			await vi.advanceTimersByTimeAsync(1);
-			expect(list).toHaveBeenCalledTimes(2);
-			await vi.advanceTimersByTimeAsync(399);
-			// Hosted history comes back only with a recheck that covered its arrival.
-			expect(await early).toMatchObject({ target, recall: "history" });
-			expect(list).toHaveBeenCalledTimes(3);
-			const stale = ask(300);
-			await vi.advanceTimersByTimeAsync(1);
-			bytes.mockResolvedValueOnce({ ...snap({ [target]: "changed" }), fingerprint: "new" });
-			await vi.advanceTimersByTimeAsync(299);
-			expect(await stale).toBeUndefined();
-			// Hosted recall that settles after the old 700 ms grace is still waited for.
-			let settled = false;
-			const late = readFirstPromptDesign(
+		onTestFinished(() => vi.useRealTimers());
+		const target = "ui/App.tsx";
+		const { repo, bytes, list } = nativeCheckout([target]);
+		const ask = (delay: number) =>
+			readFirstPromptDesign(
 				repo.root,
 				"Restyle the app page",
 				new AbortController().signal,
 				performance.now() + 2400,
-				() =>
-					new Promise<void>((resolve) =>
-						setTimeout(() => {
-							settled = true;
-							resolve();
-						}, 1200),
-					),
+				() => new Promise<string>((resolve) => setTimeout(() => resolve("history"), delay)),
 			);
-			const returned = late.then((result) => ({ target: result?.target, settled }));
-			await vi.advanceTimersByTimeAsync(1200);
-			// It returned only after the hosted read settled, so the hook can attach its history.
-			expect(await returned).toEqual({ target, settled: true });
-			// One that never settles is cut off with the recheck's reserve still left.
-			const slow = ask(5000);
-			await vi.advanceTimersByTimeAsync(1900);
-			expect((await slow)?.target).toBe(target);
-		} finally {
-			vi.useRealTimers();
-		}
+		const early = ask(400);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(list).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(399);
+		// Hosted history comes back only with a recheck that covered its arrival.
+		expect(await early).toMatchObject({ target, recall: "history" });
+		expect(list).toHaveBeenCalledTimes(3);
+		const stale = ask(300);
+		await vi.advanceTimersByTimeAsync(1);
+		bytes.mockResolvedValueOnce({ ...snap({ [target]: "changed" }), fingerprint: "new" });
+		await vi.advanceTimersByTimeAsync(299);
+		expect(await stale).toBeUndefined();
+		// Hosted recall that settles after the old 700 ms grace is still waited for.
+		let settled = false;
+		const late = readFirstPromptDesign(
+			repo.root,
+			"Restyle the app page",
+			new AbortController().signal,
+			performance.now() + 2400,
+			() =>
+				new Promise<void>((resolve) =>
+					setTimeout(() => {
+						settled = true;
+						resolve();
+					}, 1200),
+				),
+		);
+		const returned = late.then((result) => ({ target: result?.target, settled }));
+		await vi.advanceTimersByTimeAsync(1200);
+		// It returned only after the hosted read settled, so the hook can attach its history.
+		expect(await returned).toEqual({ target, settled: true });
+		// One that never settles is cut off with the recheck's reserve still left.
+		const slow = ask(5000);
+		await vi.advanceTimersByTimeAsync(1900);
+		expect((await slow)?.target).toBe(target);
 	});
 	it("keeps a late valid result inside the host deadline and discards changed or expired reads", async () => {
 		const target = "ui/App.tsx",

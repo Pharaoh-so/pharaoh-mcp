@@ -33,7 +33,7 @@ import {
 	portableUserHook,
 	repairUserHooks,
 } from "./hook-config.mjs";
-import { memoryInstallScope, memoryScopeKey, memorySettingsPath } from "./install-scope.mjs";
+import { memoryInstallScope, memorySettingsPath } from "./install-scope.mjs";
 import {
 	ANCHORED_MEMORY_FILE,
 	atomicWrite,
@@ -48,7 +48,7 @@ const FILE = "hook-preferences-v1.json";
 /** All scopes share preferences and bundles. Hold this lock only for synchronous work. */
 export function withMemoryInstallLock(home, update) {
 	const result = withLocalStateLock(memoryClientRoot(home), "installation", () => ({
-		value: update({ writeHookPreferences: savePreferences, setChangeReview: saveReview }),
+		value: update({ writeHookPreferences: savePreferences }),
 	}));
 	if (!result) throw new InstallationBusy("Project memory setup is busy. Retry the command.");
 	return result.value;
@@ -72,39 +72,6 @@ function savePreferences(clients, home, expected) {
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	privateMemoryPath(root, true);
 	atomicWrite(path, `${JSON.stringify({ version: 1, clients })}\n`);
-}
-
-/** Read the separate opt-in for the selected installation; other hook choices grant no review authority. */
-export function changeReviewEnabled(home = homedir(), scope = memoryInstallScope()) {
-	const root = memoryClientRoot(home);
-	const path = join(root, `change-review-${memoryScopeKey(scope) ?? "global"}.json`);
-	try {
-		privateMemoryPath(root, true);
-		if (privateMemoryPath(path, false).size > 128)
-			throw new Error("Change review choice is invalid.");
-		const choice = JSON.parse(readFileSync(path, "utf8"));
-		if (choice.version !== 1 || typeof choice.enabled !== "boolean")
-			throw new Error("Change review choice is invalid.");
-		return choice.enabled;
-	} catch {
-		// A malformed optional review choice disables review, never the established memory hooks.
-		return false;
-	}
-}
-
-/** Enable or disable review only for the chosen installation, without changing memory or diagnostics. */
-export function setChangeReview(enabled, home = homedir(), scope = memoryInstallScope()) {
-	return withMemoryInstallLock(home, () => saveReview(enabled, home, scope));
-}
-
-function saveReview(enabled, home, scope) {
-	const root = memoryClientRoot(home);
-	const path = join(root, `change-review-${memoryScopeKey(scope) ?? "global"}.json`);
-	mkdirSync(root, { recursive: true, mode: 0o700 });
-	privateMemoryPath(root, true);
-	if (existsSync(path)) privateMemoryPath(path, false);
-	if (enabled) atomicWrite(path, `${JSON.stringify({ version: 1, enabled: true })}\n`);
-	else rmSync(path, { force: true });
 }
 
 class InstallationBusy extends Error {}
@@ -392,16 +359,7 @@ function resetPreferences(disable, home) {
 	clearCaptureState(home, true);
 	const root = memoryClientRoot(home);
 	for (const name of existsSync(root) ? readdirSync(root) : [])
-		if (
-			ANCHORED_MEMORY_FILE.test(name) ||
-			/^change-review-(?:global|[a-f0-9]{64})\.json$/.test(name)
-		)
-			rmSync(join(root, name), { force: true });
-	const reviewDirectory = join(root, "change-review");
-	if (existsSync(reviewDirectory)) {
-		privateMemoryPath(reviewDirectory, true);
-		rmSync(reviewDirectory, { recursive: true, force: true });
-	}
+		if (ANCHORED_MEMORY_FILE.test(name)) rmSync(join(root, name), { force: true });
 	const choices = readHookPreferences(home);
 	for (const client of MEMORY_HOOK_CLIENTS) {
 		const choice = choices[client];

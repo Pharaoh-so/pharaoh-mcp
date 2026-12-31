@@ -564,8 +564,6 @@ function portableMemoryMatcher(home) {
 				true,
 				true,
 				{ kind: "global" },
-				true,
-				undefined,
 				{ home, portable: true },
 			).hooks,
 	);

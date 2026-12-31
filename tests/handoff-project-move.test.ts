@@ -76,15 +76,12 @@ it("refuses a readable-by-others project and checks permissions again after revi
 	writeFileSync(path, "fixture", { mode: 0o600 });
 	chmodSync(path, 0o644);
 	const input = selectMoveFile(path, root, true);
-	try {
-		expect(() => input.read()).toThrow();
-		chmodSync(path, 0o600);
-		expect(input.read().toString()).toBe("fixture");
-		chmodSync(path, 0o640);
-		expect(() => input.check()).toThrow();
-	} finally {
-		input.close();
-	}
+	onTestFinished(() => input.close());
+	expect(() => input.read()).toThrow();
+	chmodSync(path, 0o600);
+	expect(input.read().toString()).toBe("fixture");
+	chmodSync(path, 0o640);
+	expect(() => input.check()).toThrow();
 });
 
 function operatorFixture() {

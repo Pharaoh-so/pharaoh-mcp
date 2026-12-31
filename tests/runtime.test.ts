@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as launcher from "../runtime/launcher-v1.mjs";
 import * as workerHost from "../src/local/worker-host.js";
 import {
@@ -112,18 +112,15 @@ describe("managed exact-version runtime", () => {
 		write(path, "old");
 		writeJson(join(root, "current.json"), { version });
 		const verified = vi.spyOn(launcher, "stagedReleaseVerified").mockReturnValue(true);
-		try {
-			write(source, "mismatch");
-			expect(await recoveryLauncher(root)).toBeUndefined();
-			expect(readFileSync(path, "utf8")).toBe("old");
-			write(source, shipped);
-			expect(await recoveryLauncher(root)).toBe(path);
-			expect(readFileSync(path, "utf8")).toBe(shipped);
-			writeJson(join(root, "current.json"), { version: "99.0.0" });
-			expect(await recoveryLauncher(root)).toBeUndefined();
-		} finally {
-			verified.mockRestore();
-		}
+		onTestFinished(() => verified.mockRestore());
+		write(source, "mismatch");
+		expect(await recoveryLauncher(root)).toBeUndefined();
+		expect(readFileSync(path, "utf8")).toBe("old");
+		write(source, shipped);
+		expect(await recoveryLauncher(root)).toBe(path);
+		expect(readFileSync(path, "utf8")).toBe(shipped);
+		writeJson(join(root, "current.json"), { version: "99.0.0" });
+		expect(await recoveryLauncher(root)).toBeUndefined();
 	});
 	it.runIf(mlDsaKeys)(
 		"activates a signed recovery release only outside hooks and retries after activation elsewhere",
@@ -560,29 +557,26 @@ describe("managed exact-version runtime", () => {
 
 	it("installs from npm's cache first, then online when the cache can't satisfy this exact version", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
-		try {
-			const online: { args: readonly string[]; timeout?: number }[] = [];
-			options.run = (file, args, settings) => {
-				if (args[1] !== "install") return run(file, args, settings);
-				if (!args.includes("--prefer-offline")) {
-					online.push({ args, timeout: settings.timeout });
-					return run(file, args, settings);
-				}
-				installs++;
-				write(join(prefixFor(args), "node_modules", "partial", "package.json"));
-				vi.setSystemTime(Date.now() + 30_000);
-				throw new Error("ETARGET: the cached version list predates this release");
-			};
-			const launch = await ensureRuntime(options);
-			expect(installs).toBe(2);
-			expect(existsSync(launch.args[0])).toBe(true);
-			expect(existsSync(join(runtimes(home), VERSION, "node_modules", "partial"))).toBe(false);
-			// The online run rechecks cached version lists and gets only what's left of 120 s.
-			expect(online[0].args).toContain("--prefer-online");
-			expect(online[0].timeout).toBeLessThanOrEqual(90_000);
-		} finally {
-			vi.useRealTimers();
-		}
+		onTestFinished(() => vi.useRealTimers());
+		const online: { args: readonly string[]; timeout?: number }[] = [];
+		options.run = (file, args, settings) => {
+			if (args[1] !== "install") return run(file, args, settings);
+			if (!args.includes("--prefer-offline")) {
+				online.push({ args, timeout: settings.timeout });
+				return run(file, args, settings);
+			}
+			installs++;
+			write(join(prefixFor(args), "node_modules", "partial", "package.json"));
+			vi.setSystemTime(Date.now() + 30_000);
+			throw new Error("ETARGET: the cached version list predates this release");
+		};
+		const launch = await ensureRuntime(options);
+		expect(installs).toBe(2);
+		expect(existsSync(launch.args[0])).toBe(true);
+		expect(existsSync(join(runtimes(home), VERSION, "node_modules", "partial"))).toBe(false);
+		// The online run rechecks cached version lists and gets only what's left of 120 s.
+		expect(online[0].args).toContain("--prefer-online");
+		expect(online[0].timeout).toBeLessThanOrEqual(90_000);
 	});
 
 	it("drops a cache path it can't resolve, so npm uses its default cache", async () => {
@@ -612,17 +606,14 @@ describe("managed exact-version runtime", () => {
 
 	it("does not start the online install once the time budget is spent", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
-		try {
-			options.run = mockInstall(() => {
-				installs++;
-				vi.setSystemTime(Date.now() + 119_500);
-				throw new Error("npm timed out");
-			});
-			await expect(ensureRuntime(options)).rejects.toThrow(RuntimeSetupError);
-			expect(installs).toBe(1);
-		} finally {
-			vi.useRealTimers();
-		}
+		onTestFinished(() => vi.useRealTimers());
+		options.run = mockInstall(() => {
+			installs++;
+			vi.setSystemTime(Date.now() + 119_500);
+			throw new Error("npm timed out");
+		});
+		await expect(ensureRuntime(options)).rejects.toThrow(RuntimeSetupError);
+		expect(installs).toBe(1);
 	});
 
 	it.each([
@@ -673,27 +664,24 @@ describe("managed exact-version runtime", () => {
 				write(analyzerFile(packagePath(prefixFor(args))));
 			return output;
 		};
-		try {
-			const launch = await ensureRuntime(options);
-			write(launch.args[0], "Original hosted entry");
-			expect(await ensureRuntime(options)).toEqual(launch);
-			expect(readFileSync(launch.args[0], "utf8")).toBe("Original hosted entry");
-			fetchFails = true;
-			expect(await ensureRuntime(options)).toEqual(launch);
-			expect(readFileSync(launch.args[0], "utf8")).toBe("Original hosted entry");
-			expect(readdirSync(runtimes(home))).toEqual([VERSION]);
+		onTestFinished(() => probe.mockRestore());
+		const launch = await ensureRuntime(options);
+		write(launch.args[0], "Original hosted entry");
+		expect(await ensureRuntime(options)).toEqual(launch);
+		expect(readFileSync(launch.args[0], "utf8")).toBe("Original hosted entry");
+		fetchFails = true;
+		expect(await ensureRuntime(options)).toEqual(launch);
+		expect(readFileSync(launch.args[0], "utf8")).toBe("Original hosted entry");
+		expect(readdirSync(runtimes(home))).toEqual([VERSION]);
 
-			fetchFails = false;
-			includeAnalyzer = true;
-			expect(await ensureRuntime(options)).toEqual(launch);
-			expect(existsSync(analyzerFile(dirname(dirname(launch.args[0]))))).toBe(true);
-			// Each install that lacked the analyzer ran from the cache, then once online.
-			expect(installs).toBe(7);
-			expect(await ensureRuntime(options)).toEqual(launch);
-			expect(installs).toBe(7);
-		} finally {
-			probe.mockRestore();
-		}
+		fetchFails = false;
+		includeAnalyzer = true;
+		expect(await ensureRuntime(options)).toEqual(launch);
+		expect(existsSync(analyzerFile(dirname(dirname(launch.args[0]))))).toBe(true);
+		// Each install that lacked the analyzer ran from the cache, then once online.
+		expect(installs).toBe(7);
+		expect(await ensureRuntime(options)).toEqual(launch);
+		expect(installs).toBe(7);
 	});
 
 	it.each([

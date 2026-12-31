@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable, Writable } from "node:stream";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { conversationMemoryBinding } from "../project-memory/local.mjs";
 import {
 	advanceClaudeQuota,
@@ -57,75 +57,68 @@ it.each([
 	"memory timeout",
 ])("keeps the %s choice when reinstalling Claude hooks", (choice) => {
 	const home = fixture();
-	try {
-		const env = { CLAUDE_CONFIG_DIR: join(home, "shared") };
-		const path = join(env.CLAUDE_CONFIG_DIR, "settings.json");
-		const read = () => JSON.parse(readFileSync(path, "utf8"));
-		const save = (value: object) => writeFileSync(path, JSON.stringify(value));
-		const windows = process.platform === "win32";
-		const guard = !windows && !choice.startsWith("memory ");
-		const install = (home: string, portable = true) => {
-			mkdirSync(home, { recursive: true, mode: 0o700 });
-			const script = join(
-				home,
-				".pharaoh",
-				windows ? "local-worktree-hook.mjs" : "launcher-v1.mjs",
-			);
-			syncLocalWorktreeHooks("claude-code", script, { home, env, viaLauncher: !windows, portable });
-		};
-		const origin = join(home, "first");
-		if (windows) handoffFixtureAnalyzer();
-		if (guard) {
-			install(origin, false);
-			const old = read().hooks.Stop[0].hooks[0];
-			const peer = { ...old, command: old.command.replace(origin, join(home, "peer")) };
-			const user = { type: "command", command: "user-hook" };
-			save({ hooks: { Stop: [{ hooks: [old, user, peer] }] } });
-			install(join(home, "bridge"));
-		} else install(origin);
-		const expected = read();
-		const { Stop, SessionStart, PostToolUse } = expected.hooks;
-		if (guard) {
-			expect(Stop[0].hooks[0].command).toContain("[ -f ");
-			expect(Stop[0].hooks[2].command).toContain("[ -f ");
-		}
-		if (windows) {
-			const entry = Stop[0].hooks[0];
-			expect(entry.command).toBe(process.execPath);
-			expect(entry.args[0]).toBe(join(origin, ".pharaoh", "local-worktree-hook.mjs"));
-			entry.timeout = 3;
-			Stop.push({ hooks: [{ ...entry, args: [join(origin, "other-script.mjs")] }] });
-		}
-		if (choice === "removed") delete expected.hooks.SessionStart;
-		if (choice === "disabled") SessionStart[0].hooks[0].enabled = false;
-		if (choice === "customized") PostToolUse[0].hooks[0].timeout = 6;
-		if (choice.startsWith("memory ")) {
-			// Freeze the installed 0.3.113 group so a change to the factory cannot mask an upgrade bug.
-			const graph = {
-				matcher: "^(?:Edit|Write|MultiEdit)$",
-				hooks: [
-					{
-						type: "command",
-						command:
-							"[ -x \"$HOME/.pharaoh/bin/pharaoh-hook\" ] || exec cat >/dev/null; \"$HOME/.pharaoh/bin/pharaoh-hook\" 'memory' 'claude-code' '--graph' # pharaoh-project-memory:user-v1",
-						timeout: 3,
-					},
-				],
-			};
-			if (choice === "memory matcher") graph.matcher = "^Edit$";
-			else graph.hooks[0].timeout = 17;
-			PostToolUse.push(graph);
-		}
-		save(expected);
-		if (guard) Stop[0].hooks.shift();
-		if (windows) Stop[0].hooks[0].timeout = 9;
-		install(origin);
-		expect(read()).toEqual(expected);
-		install(origin);
-		expect(read()).toEqual(expected);
-	} finally {
-		rmSync(home, { force: true, recursive: true });
+	onTestFinished(() => rmSync(home, { force: true, recursive: true }));
+	const env = { CLAUDE_CONFIG_DIR: join(home, "shared") };
+	const path = join(env.CLAUDE_CONFIG_DIR, "settings.json");
+	const read = () => JSON.parse(readFileSync(path, "utf8"));
+	const save = (value: object) => writeFileSync(path, JSON.stringify(value));
+	const windows = process.platform === "win32";
+	const guard = !windows && !choice.startsWith("memory ");
+	const install = (home: string, portable = true) => {
+		mkdirSync(home, { recursive: true, mode: 0o700 });
+		const script = join(home, ".pharaoh", windows ? "local-worktree-hook.mjs" : "launcher-v1.mjs");
+		syncLocalWorktreeHooks("claude-code", script, { home, env, viaLauncher: !windows, portable });
+	};
+	const origin = join(home, "first");
+	if (windows) handoffFixtureAnalyzer();
+	if (guard) {
+		install(origin, false);
+		const old = read().hooks.Stop[0].hooks[0];
+		const peer = { ...old, command: old.command.replace(origin, join(home, "peer")) };
+		const user = { type: "command", command: "user-hook" };
+		save({ hooks: { Stop: [{ hooks: [old, user, peer] }] } });
+		install(join(home, "bridge"));
+	} else install(origin);
+	const expected = read();
+	const { Stop, SessionStart, PostToolUse } = expected.hooks;
+	if (guard) {
+		expect(Stop[0].hooks[0].command).toContain("[ -f ");
+		expect(Stop[0].hooks[2].command).toContain("[ -f ");
 	}
+	if (windows) {
+		const entry = Stop[0].hooks[0];
+		expect(entry.command).toBe(process.execPath);
+		expect(entry.args[0]).toBe(join(origin, ".pharaoh", "local-worktree-hook.mjs"));
+		entry.timeout = 3;
+		Stop.push({ hooks: [{ ...entry, args: [join(origin, "other-script.mjs")] }] });
+	}
+	if (choice === "removed") delete expected.hooks.SessionStart;
+	if (choice === "disabled") SessionStart[0].hooks[0].enabled = false;
+	if (choice === "customized") PostToolUse[0].hooks[0].timeout = 6;
+	if (choice.startsWith("memory ")) {
+		// Freeze the installed 0.3.113 group so a change to the factory cannot mask an upgrade bug.
+		const graph = {
+			matcher: "^(?:Edit|Write|MultiEdit)$",
+			hooks: [
+				{
+					type: "command",
+					command:
+						"[ -x \"$HOME/.pharaoh/bin/pharaoh-hook\" ] || exec cat >/dev/null; \"$HOME/.pharaoh/bin/pharaoh-hook\" 'memory' 'claude-code' '--graph' # pharaoh-project-memory:user-v1",
+					timeout: 3,
+				},
+			],
+		};
+		if (choice === "memory matcher") graph.matcher = "^Edit$";
+		else graph.hooks[0].timeout = 17;
+		PostToolUse.push(graph);
+	}
+	save(expected);
+	if (guard) Stop[0].hooks.shift();
+	if (windows) Stop[0].hooks[0].timeout = 9;
+	install(origin);
+	expect(read()).toEqual(expected);
+	install(origin);
+	expect(read()).toEqual(expected);
 });
 
 it.skipIf(process.platform === "win32")(
@@ -357,210 +350,192 @@ if (client === 'claude-code' && mode === QUOTA_MARKER) {
 
 it("leaves a higher-precedence Claude status line alone", () => {
 	const home = fixture();
-	try {
-		const projectRoot = join(home, "fixture-project");
-		const settings = join(home, ".claude", "settings.json");
-		const projectSettings = join(projectRoot, ".claude", "settings.local.json");
-		const incumbent = join(home, "incumbent.sh");
-		mkdirSync(join(home, ".claude"), { mode: 0o700 });
-		mkdirSync(join(projectRoot, ".claude"), { recursive: true, mode: 0o700 });
-		writeFileSync(incumbent, "#!/bin/sh\ncat\n", { mode: 0o700 });
-		const statusLine = { type: "command", command: incumbent };
-		const override = { statusLine: { type: "command", command: "printf 'local'" } };
-		writeFileSync(settings, JSON.stringify({ statusLine }));
-		writeFileSync(projectSettings, JSON.stringify(override));
-		syncLocalWorktreeHooks("claude-code", join(home, "local-worktree-hook.mjs"), {
-			home,
-			env: {},
-			projectRoot,
-		});
-		expect(JSON.parse(readFileSync(settings, "utf8")).statusLine).toEqual(statusLine);
-		expect(JSON.parse(readFileSync(projectSettings, "utf8"))).toEqual(override);
-	} finally {
-		rmSync(home, { force: true, recursive: true });
-	}
+	onTestFinished(() => rmSync(home, { force: true, recursive: true }));
+	const projectRoot = join(home, "fixture-project");
+	const settings = join(home, ".claude", "settings.json");
+	const projectSettings = join(projectRoot, ".claude", "settings.local.json");
+	const incumbent = join(home, "incumbent.sh");
+	mkdirSync(join(home, ".claude"), { mode: 0o700 });
+	mkdirSync(join(projectRoot, ".claude"), { recursive: true, mode: 0o700 });
+	writeFileSync(incumbent, "#!/bin/sh\ncat\n", { mode: 0o700 });
+	const statusLine = { type: "command", command: incumbent };
+	const override = { statusLine: { type: "command", command: "printf 'local'" } };
+	writeFileSync(settings, JSON.stringify({ statusLine }));
+	writeFileSync(projectSettings, JSON.stringify(override));
+	syncLocalWorktreeHooks("claude-code", join(home, "local-worktree-hook.mjs"), {
+		home,
+		env: {},
+		projectRoot,
+	});
+	expect(JSON.parse(readFileSync(settings, "utf8")).statusLine).toEqual(statusLine);
+	expect(JSON.parse(readFileSync(projectSettings, "utf8"))).toEqual(override);
 });
 
 it("honors Claude's primary directory and Git-root overrides after a Local quota install", () => {
 	const home = fixture();
-	try {
-		const root = join(home, "checkout");
-		const primaryCwd = join(root, "nested");
-		const settings = join(root, ".claude", "settings.local.json");
-		const incumbent = join(home, "incumbent.sh");
-		const hook = join(home, "launcher-v1.mjs");
-		mkdirSync(dirname(settings), { recursive: true, mode: 0o700 });
-		mkdirSync(join(primaryCwd, ".claude"), { recursive: true, mode: 0o700 });
-		execFileSync("git", ["init", "-q", root]);
-		writeFileSync(incumbent, "#!/bin/sh\ncat\n", { mode: 0o700 });
-		writeFileSync(
-			settings,
-			JSON.stringify({ statusLine: { type: "command", command: incumbent } }),
-		);
-		const options = {
-			home,
-			env: {},
-			scope: { kind: "local" as const, root },
-			projectRoot: root,
-			primaryCwd,
-			viaLauncher: true,
-		};
-		syncLocalWorktreeHooks("claude-code", hook, options);
-		const installed = readFileSync(settings, "utf8");
-		expect(claudeQuotaEntryOwned(hook, incumbent, options)).toBe(true);
-		const override = JSON.stringify({ statusLine: { type: "command", command: "printf 'local'" } });
-		for (const file of [
-			join(primaryCwd, ".claude", "settings.local.json"),
-			join(root, ".claude", "settings.json"),
-		]) {
-			writeFileSync(file, override);
-			expect(claudeQuotaEntryOwned(hook, incumbent, options)).toBe(false);
-			repairLocalWorktreeHooks("claude-code", hook, options);
-			expect(readFileSync(file, "utf8")).toBe(override);
-			expect(readFileSync(settings, "utf8")).toBe(installed);
-			rmSync(file);
-		}
-		const primarySettings = join(primaryCwd, ".claude", "settings.local.json");
-		writeFileSync(primarySettings, override);
-		syncLocalWorktreeHooks("claude-code", null, options);
-		syncLocalWorktreeHooks("claude-code", hook, options);
-		expect(JSON.parse(readFileSync(settings, "utf8")).statusLine.command).toBe(incumbent);
-	} finally {
-		rmSync(home, { force: true, recursive: true });
+	onTestFinished(() => rmSync(home, { force: true, recursive: true }));
+	const root = join(home, "checkout");
+	const primaryCwd = join(root, "nested");
+	const settings = join(root, ".claude", "settings.local.json");
+	const incumbent = join(home, "incumbent.sh");
+	const hook = join(home, "launcher-v1.mjs");
+	mkdirSync(dirname(settings), { recursive: true, mode: 0o700 });
+	mkdirSync(join(primaryCwd, ".claude"), { recursive: true, mode: 0o700 });
+	execFileSync("git", ["init", "-q", root]);
+	writeFileSync(incumbent, "#!/bin/sh\ncat\n", { mode: 0o700 });
+	writeFileSync(settings, JSON.stringify({ statusLine: { type: "command", command: incumbent } }));
+	const options = {
+		home,
+		env: {},
+		scope: { kind: "local" as const, root },
+		projectRoot: root,
+		primaryCwd,
+		viaLauncher: true,
+	};
+	syncLocalWorktreeHooks("claude-code", hook, options);
+	const installed = readFileSync(settings, "utf8");
+	expect(claudeQuotaEntryOwned(hook, incumbent, options)).toBe(true);
+	const override = JSON.stringify({ statusLine: { type: "command", command: "printf 'local'" } });
+	for (const file of [
+		join(primaryCwd, ".claude", "settings.local.json"),
+		join(root, ".claude", "settings.json"),
+	]) {
+		writeFileSync(file, override);
+		expect(claudeQuotaEntryOwned(hook, incumbent, options)).toBe(false);
+		repairLocalWorktreeHooks("claude-code", hook, options);
+		expect(readFileSync(file, "utf8")).toBe(override);
+		expect(readFileSync(settings, "utf8")).toBe(installed);
+		rmSync(file);
 	}
+	const primarySettings = join(primaryCwd, ".claude", "settings.local.json");
+	writeFileSync(primarySettings, override);
+	syncLocalWorktreeHooks("claude-code", null, options);
+	syncLocalWorktreeHooks("claude-code", hook, options);
+	expect(JSON.parse(readFileSync(settings, "utf8")).statusLine.command).toBe(incumbent);
 });
 
 it("wraps an executable status script and preserves the original bytes and Claude settings", async () => {
 	const home = fixture();
-	try {
-		const script = join(home, "incumbent.sh");
-		writeFileSync(script, "#!/bin/sh\ncat\nprintf '\\033[32moriginal\\033[0m\\n'\nexit 7\n", {
-			mode: 0o700,
-		});
-		const settings = {
-			type: "command",
-			command: "~/incumbent.sh",
-			padding: 4,
-			refreshInterval: 8,
-			hideVimModeIndicator: true,
-		};
-		const adapter = join(home, "quota.mjs");
-		const wrapper = composeClaudeQuotaStatusLine(settings, {
-			node: process.execPath,
-			adapter,
-			home,
-			scopeArgs: ["--global"],
-		});
-		expect(wrapper).toEqual({ ...settings, command: expect.stringContaining("--handoff-quota") });
-		expect(wrapper?.command).toContain(script);
-		expect(
-			composeClaudeQuotaStatusLine(
-				{ ...settings, command: "printf original" },
-				{ node: process.execPath, adapter, home },
-			),
-		).toBeUndefined();
-		const workspace = { project_dir: home };
-		const original = Buffer.from(
-			`  ${JSON.stringify({ ...usage(95), workspace, private_text: "made-up private text" })}\r\n`,
-		);
-		const chunks: Buffer[] = [];
-		const observe = vi.fn();
-		const output = new Writable({
-			write(chunk, _encoding, callback) {
-				chunks.push(chunk);
-				callback();
-			},
-		});
-		await expect(
-			runClaudeQuotaStatusLine(script, {
-				input: Readable.from([original.subarray(0, 7), original.subarray(7)]),
-				output,
-				observe,
-			}),
-		).resolves.toMatchObject({ code: 7 });
-		expect(Buffer.concat(chunks)).toEqual(
-			Buffer.concat([original, Buffer.from("\u001b[32moriginal\u001b[0m\n")]),
-		);
-		expect(observe).toHaveBeenCalledOnce();
-		expect(observe).toHaveBeenCalledWith({ ...usage(95), workspace });
-	} finally {
-		rmSync(home, { force: true, recursive: true });
-	}
+	onTestFinished(() => rmSync(home, { force: true, recursive: true }));
+	const script = join(home, "incumbent.sh");
+	writeFileSync(script, "#!/bin/sh\ncat\nprintf '\\033[32moriginal\\033[0m\\n'\nexit 7\n", {
+		mode: 0o700,
+	});
+	const settings = {
+		type: "command",
+		command: "~/incumbent.sh",
+		padding: 4,
+		refreshInterval: 8,
+		hideVimModeIndicator: true,
+	};
+	const adapter = join(home, "quota.mjs");
+	const wrapper = composeClaudeQuotaStatusLine(settings, {
+		node: process.execPath,
+		adapter,
+		home,
+		scopeArgs: ["--global"],
+	});
+	expect(wrapper).toEqual({ ...settings, command: expect.stringContaining("--handoff-quota") });
+	expect(wrapper?.command).toContain(script);
+	expect(
+		composeClaudeQuotaStatusLine(
+			{ ...settings, command: "printf original" },
+			{ node: process.execPath, adapter, home },
+		),
+	).toBeUndefined();
+	const workspace = { project_dir: home };
+	const original = Buffer.from(
+		`  ${JSON.stringify({ ...usage(95), workspace, private_text: "made-up private text" })}\r\n`,
+	);
+	const chunks: Buffer[] = [];
+	const observe = vi.fn();
+	const output = new Writable({
+		write(chunk, _encoding, callback) {
+			chunks.push(chunk);
+			callback();
+		},
+	});
+	await expect(
+		runClaudeQuotaStatusLine(script, {
+			input: Readable.from([original.subarray(0, 7), original.subarray(7)]),
+			output,
+			observe,
+		}),
+	).resolves.toMatchObject({ code: 7 });
+	expect(Buffer.concat(chunks)).toEqual(
+		Buffer.concat([original, Buffer.from("\u001b[32moriginal\u001b[0m\n")]),
+	);
+	expect(observe).toHaveBeenCalledOnce();
+	expect(observe).toHaveBeenCalledWith({ ...usage(95), workspace });
 });
 
 it("advances one verified low quota window and fences replay, stale or mismatched callbacks", async () => {
 	const home = fixture();
-	try {
-		const checkpoint = vi.fn(async () => true);
-		const options = { home, sessionRef, scopeRef: "a".repeat(64), now: () => NOW, checkpoint };
-		expect(freshClaudeQuota(usage(95), NOW)).toBe(true);
-		expect(freshClaudeQuota(usage(89), NOW)).toBe(false);
-		expect(freshClaudeQuota(usage(95, NOW / 1_000), NOW)).toBe(false);
-		expect(freshClaudeQuota({ ...usage(95), rate_limits: undefined }, NOW)).toBe(false);
-		await expect(advanceClaudeQuota(usage(89), options)).resolves.toBeUndefined();
-		await expect(
-			advanceClaudeQuota({ ...usage(95), session_id: "different-session" }, options),
-		).resolves.toBeUndefined();
-		await expect(advanceClaudeQuota(usage(95, NOW / 1000), options)).resolves.toBeUndefined();
-		expect(checkpoint).not.toHaveBeenCalled();
-		await expect(advanceClaudeQuota(usage(95), options)).resolves.toMatchObject({
-			window: "five_hour",
-			expiresAt: NOW + 60_000,
-		});
-		await advanceClaudeQuota(usage(97), options);
-		expect(checkpoint).toHaveBeenCalledOnce();
-		const replayCheckpoint = vi.fn(async () => true);
-		await advanceClaudeQuota(usage(98), {
-			...options,
-			now: () => NOW + 20_000,
-			checkpoint: replayCheckpoint,
-		});
-		expect(replayCheckpoint).not.toHaveBeenCalled();
-	} finally {
-		rmSync(home, { force: true, recursive: true });
-	}
+	onTestFinished(() => rmSync(home, { force: true, recursive: true }));
+	const checkpoint = vi.fn(async () => true);
+	const options = { home, sessionRef, scopeRef: "a".repeat(64), now: () => NOW, checkpoint };
+	expect(freshClaudeQuota(usage(95), NOW)).toBe(true);
+	expect(freshClaudeQuota(usage(89), NOW)).toBe(false);
+	expect(freshClaudeQuota(usage(95, NOW / 1_000), NOW)).toBe(false);
+	expect(freshClaudeQuota({ ...usage(95), rate_limits: undefined }, NOW)).toBe(false);
+	await expect(advanceClaudeQuota(usage(89), options)).resolves.toBeUndefined();
+	await expect(
+		advanceClaudeQuota({ ...usage(95), session_id: "different-session" }, options),
+	).resolves.toBeUndefined();
+	await expect(advanceClaudeQuota(usage(95, NOW / 1000), options)).resolves.toBeUndefined();
+	expect(checkpoint).not.toHaveBeenCalled();
+	await expect(advanceClaudeQuota(usage(95), options)).resolves.toMatchObject({
+		window: "five_hour",
+		expiresAt: NOW + 60_000,
+	});
+	await advanceClaudeQuota(usage(97), options);
+	expect(checkpoint).toHaveBeenCalledOnce();
+	const replayCheckpoint = vi.fn(async () => true);
+	await advanceClaudeQuota(usage(98), {
+		...options,
+		now: () => NOW + 20_000,
+		checkpoint: replayCheckpoint,
+	});
+	expect(replayCheckpoint).not.toHaveBeenCalled();
 });
 
 it("retries one failed capture with the same event ID only while the first observation is fresh", async () => {
 	const home = fixture();
-	try {
-		let clock = NOW;
-		const now = () => clock;
-		const checkpoint = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-		const options = { home, sessionRef, scopeRef: "b".repeat(64), now, checkpoint };
-		const hourReset = (NOW + 3_600_000) / 1000;
-		await expect(advanceClaudeQuota(usage(93, hourReset), options)).resolves.toBeUndefined();
-		clock += 30_000;
-		const unrelated = vi.fn(async () => true);
-		await expect(
-			advanceClaudeQuota(usage(94, hourReset), {
-				...options,
-				receiptId: "c".repeat(64),
-				checkpoint: unrelated,
-			}),
-		).resolves.toBeUndefined();
-		expect(unrelated).not.toHaveBeenCalled();
-		await expect(advanceClaudeQuota(usage(94, hourReset), options)).resolves.toMatchObject({
-			window: "five_hour",
-			observedAt: NOW,
-			expiresAt: NOW + 120_000,
-		});
-		expect(checkpoint.mock.calls[0][0]).toEqual(checkpoint.mock.calls[1][0]);
-		const weekly = {
-			session_id: session,
-			cwd: "/made-up-checkout",
-			rate_limits: { seven_day: { used_percentage: 99, resets_at: (NOW + 86_400_000) / 1000 } },
-		};
-		const failedWeekly = vi.fn(async () => false);
-		await advanceClaudeQuota(weekly, { ...options, checkpoint: failedWeekly });
-		clock += 120_000;
-		const expiredRetry = vi.fn(async () => true);
-		await expect(
-			advanceClaudeQuota(weekly, { ...options, checkpoint: expiredRetry }),
-		).resolves.toBeUndefined();
-		expect(failedWeekly).toHaveBeenCalledOnce();
-		expect(expiredRetry).not.toHaveBeenCalled();
-	} finally {
-		rmSync(home, { force: true, recursive: true });
-	}
+	onTestFinished(() => rmSync(home, { force: true, recursive: true }));
+	let clock = NOW;
+	const now = () => clock;
+	const checkpoint = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+	const options = { home, sessionRef, scopeRef: "b".repeat(64), now, checkpoint };
+	const hourReset = (NOW + 3_600_000) / 1000;
+	await expect(advanceClaudeQuota(usage(93, hourReset), options)).resolves.toBeUndefined();
+	clock += 30_000;
+	const unrelated = vi.fn(async () => true);
+	await expect(
+		advanceClaudeQuota(usage(94, hourReset), {
+			...options,
+			receiptId: "c".repeat(64),
+			checkpoint: unrelated,
+		}),
+	).resolves.toBeUndefined();
+	expect(unrelated).not.toHaveBeenCalled();
+	await expect(advanceClaudeQuota(usage(94, hourReset), options)).resolves.toMatchObject({
+		window: "five_hour",
+		observedAt: NOW,
+		expiresAt: NOW + 120_000,
+	});
+	expect(checkpoint.mock.calls[0][0]).toEqual(checkpoint.mock.calls[1][0]);
+	const weekly = {
+		session_id: session,
+		cwd: "/made-up-checkout",
+		rate_limits: { seven_day: { used_percentage: 99, resets_at: (NOW + 86_400_000) / 1000 } },
+	};
+	const failedWeekly = vi.fn(async () => false);
+	await advanceClaudeQuota(weekly, { ...options, checkpoint: failedWeekly });
+	clock += 120_000;
+	const expiredRetry = vi.fn(async () => true);
+	await expect(
+		advanceClaudeQuota(weekly, { ...options, checkpoint: expiredRetry }),
+	).resolves.toBeUndefined();
+	expect(failedWeekly).toHaveBeenCalledOnce();
+	expect(expiredRetry).not.toHaveBeenCalled();
 });
