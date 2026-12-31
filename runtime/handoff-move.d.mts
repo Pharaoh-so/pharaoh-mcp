@@ -51,6 +51,7 @@ export type MoveResult =
 				| "cancelled"
 				| "choose-client"
 				| "no-branch"
+				| "rebasing"
 				| "terminal-required"
 				| "invalid-brief"
 				| "file-unavailable"

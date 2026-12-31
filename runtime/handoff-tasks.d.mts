@@ -71,6 +71,8 @@ export interface HandoffTaskResult {
 	continuation?: string;
 	counts?: Record<HandoffTaskState, number>;
 	canOpen?: boolean;
+	/** The checkout has no branch. Tasks open here, but manager commands are refused. */
+	noBranch?: true;
 	tasks?: HandoffTaskSummary[];
 	confirmation?: string;
 	version?: string;
@@ -89,8 +91,10 @@ export interface HandoffCatalogSession {
 	reconcile(): Promise<boolean>;
 }
 
-/** Shown where someone asks for saved work in a checkout that has no branch. */
+/** Shown where someone moves saved work or starts workers in a checkout that has no branch. */
 export const NO_BRANCH: string;
+/** Shown where someone asks for saved work during a rebase. */
+export const REBASING: string;
 export function validHandoffTaskRequest(request: unknown): request is HandoffTaskRequest;
 export function parseHandoffTaskArgs(args: string[]): HandoffTaskRequest | undefined;
 export function runHandoffTasks(

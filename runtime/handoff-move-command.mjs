@@ -3,13 +3,13 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { projectHandoff } from "../project-memory/handoff-store.mjs";
+import { DETACHED_SCOPE, projectHandoff } from "../project-memory/handoff-store.mjs";
 import { sessionLocalSensitivity } from "../project-memory/local.mjs";
 import * as api from "../project-memory/memory-api.mjs";
 import { readHookPreferences } from "../project-memory/preferences.mjs";
 import { legacyMemoryHooksMayRun } from "../project-memory/user-target.mjs";
 import * as handoff from "./handoff.mjs";
-import { NO_BRANCH } from "./handoff-tasks.mjs";
+import { NO_BRANCH, REBASING } from "./handoff-tasks.mjs";
 import { LAUNCHER_NAME, readPointer, usableVersion } from "./launcher-v1.mjs";
 import { localWorktreeBinding, localWorktreeDiagnosticsReady } from "./local-worktree-hook.mjs";
 import { handoffHooksRegistered } from "./runtime-hooks.mjs";
@@ -147,6 +147,7 @@ function verifiedAccess(
 		version,
 		viaLauncher = false,
 		managedDestination = false,
+		needsBranch,
 		home = homedir(),
 		cwd = process.cwd(),
 		env = process.env,
@@ -161,6 +162,8 @@ function verifiedAccess(
 	},
 	catalog,
 ) {
+	// Files and workers carry work between checkouts by its branch.
+	const branchOnly = needsBranch ?? !catalog;
 	return async () => {
 		const analyzer = analysis.installedLocalAnalyzer();
 		if (!analyzer) unavailable();
@@ -219,13 +222,16 @@ function verifiedAccess(
 			!managedDestination &&
 			first?.branch === null &&
 			first.head &&
+			(branchOnly || first.rebasing) &&
 			localCurrent(true)
 		)
-			throw Object.assign(new MoveError(NO_BRANCH), { code: "no-branch" });
+			throw first.rebasing
+				? Object.assign(new MoveError(REBASING), { code: "rebasing" })
+				: Object.assign(new MoveError(NO_BRANCH), { code: "no-branch" });
 		if (
 			!authority ||
 			(!catalog && !authority.canOpen) ||
-			(!first?.branch && !(managedDestination && first?.branch === null && first.head)) ||
+			(!first?.branch && first?.branch !== null) ||
 			!first.head ||
 			!localCurrent(true)
 		)
@@ -236,7 +242,8 @@ function verifiedAccess(
 			return (
 				now?.worktreeId === checkout.worktreeId &&
 				now.branch === first.branch &&
-				now.head === first.head
+				now.head === first.head &&
+				now.rebasing === first.rebasing
 			);
 		};
 		const consentFor = catalog ? handoff.handoffCatalogConsent : handoff.handoffMoveConsent;
@@ -246,7 +253,7 @@ function verifiedAccess(
 			origin,
 			checkout,
 			authority,
-			branch: first.branch ?? `detached@${first.head}`,
+			branch: first.branch ?? (managedDestination ? `detached@${first.head}` : DETACHED_SCOPE),
 			current: atOriginalHead,
 		});
 		if (!consent) unavailable();
@@ -521,7 +528,11 @@ export async function runHandoffMoveCommand(args, deps) {
 		operator = await createMoveOperator();
 		const result = await runHandoffMove({
 			...command,
-			access: createHandoffMoveAccess({ ...deps, ...options }),
+			access: createHandoffMoveAccess({
+				...deps,
+				...options,
+				needsBranch: command.operation !== "recover",
+			}),
 			operator,
 		});
 		return ["exported", "imported", "cancelled", "challenge", "recovered"].includes(result?.status)
@@ -626,17 +637,27 @@ export async function runHandoffManagerCommand(args, deps) {
 	const { parseManagerArgs } = await import("./handoff-manager.mjs");
 	const parsed = catalogCommandArgs(args);
 	if (parsed && !parsed.command.length && process.stdin.isTTY && process.stdout.isTTY)
-		return chooseManagerTasks(createHandoffCatalogAccess({ ...deps, ...parsed.params }));
+		return chooseManagerTasks(
+			createHandoffCatalogAccess({ ...deps, ...parsed.params, needsBranch: true }),
+		);
 	const request = parsed && parseManagerArgs(parsed.command);
 	if (!request) {
 		process.stderr.write(help + "\n");
 		return 2;
 	}
-	const access = createHandoffCatalogAccess({ ...deps, ...parsed.params });
-	const result = await handoff.runAuthorizedHandoffManager(request, {
+	const verify = createHandoffCatalogAccess({ ...deps, ...parsed.params, needsBranch: true });
+	let refusal;
+	const access = () =>
+		verify().catch((error) => {
+			if (["no-branch", "rebasing"].includes(error?.code)) refusal = error.message;
+			throw error;
+		});
+	const managed = await handoff.runAuthorizedHandoffManager(request, {
 		access,
 		rootIntent: () => parseManagerArgs(parsed.command),
 	});
+	// The manager reports any failed check as "unavailable". Say which one it was.
+	const result = refusal ? { status: "unavailable", message: refusal } : managed;
 	process.stdout.write(
 		(process.stdout.isTTY && result.message ? result.message : JSON.stringify(result)) + "\n",
 	);

@@ -76,6 +76,12 @@ function opaqueId() {
 	return randomBytes(24).toString("base64url");
 }
 
+/**
+ * Files work saved in a checkout with no branch under one name, so a commit there doesn't lose it.
+ * Git forbids "~" in branch names, and a worker's own checkout uses "detached@<commit>" instead.
+ */
+export const DETACHED_SCOPE = "~detached";
+
 // The caller supplies authority and checkout identity after the managed checks. Neither the native
 // event nor mutable Git metadata is an authority source. Store only a hash of the scoped identity.
 function scopeKeys(scope) {
@@ -1785,7 +1791,7 @@ export function recoverHandoffWriter(
 			!baseline ||
 			baseline.version !== 1 ||
 			baseline.head !== head ||
-			baseline.branch !== scope.branch ||
+			(baseline.branch ?? DETACHED_SCOPE) !== scope.branch ||
 			baseline.worktreeId !== scope.checkout ||
 			!Array.isArray(baseline.dirty) ||
 			!Array.isArray(baseline.gaps) ||

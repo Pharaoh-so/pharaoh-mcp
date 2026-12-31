@@ -391,6 +391,26 @@ describe.skipIf(process.platform === "win32")("linked Claude launches", () => {
 		if (evidence.kind !== "checkout") throw new Error("Missing linked checkout");
 		return { reader, current, evidence, checkout: evidence.checkout };
 	}
+	it.each([
+		"--merge",
+		"--apply",
+	])("knows a stopped rebase from a checkout with no branch (%s)", (kind) => {
+		const { a, cwd, base } = linkedFixture(true);
+		git(a, "config", "user.name", "Fixture");
+		git(a, "config", "user.email", "test@example.invalid");
+		const upstream = commit(a, "upstream");
+		git(a, "switch", "-q", "-c", "topic", base);
+		commit(a, "topic");
+		const { reader, checkout } = verifiedLinkedCheckout(cwd);
+		const read = () => local.readHandoffGitHead(checkout, reader, performance.now() + 8000);
+		expect(read()).toMatchObject({ branch: "topic" });
+		expect(() => git(a, "rebase", kind, upstream)).toThrow();
+		expect(read()).toEqual({ branch: null, head: upstream, shallow: false, rebasing: true });
+		git(a, "rebase", "--abort");
+		expect(read()).not.toHaveProperty("rebasing");
+		git(a, "switch", "-q", "--detach");
+		expect(read()).not.toHaveProperty("rebasing");
+	});
 	it("reads the linked index, detached commit and separate main history from bare storage", () => {
 		const { a, cwd, base } = linkedFixture(true);
 		const head = commit(a, "linked");

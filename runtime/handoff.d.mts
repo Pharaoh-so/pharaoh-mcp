@@ -18,7 +18,7 @@ export function handoffSessionNotice(
 		origin: string;
 		credentials: object;
 		newChat: boolean;
-		readBranch(): string | null | undefined;
+		readCheckout(): { branch: string | null; rebasing?: true } | undefined;
 	},
 ): string | undefined;
 

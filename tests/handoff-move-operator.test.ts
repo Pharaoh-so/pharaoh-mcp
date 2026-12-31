@@ -18,6 +18,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
 	continueHandoff,
+	DETACHED_SCOPE,
 	openHandoff,
 	retireHandoff,
 	saveHandoff,
@@ -125,6 +126,7 @@ const unavailable = ["actor", "generation", "head", "consent", "offline"];
 const statuses = {
 	...Object.fromEntries(unavailable.map((name) => [name, "unavailable"])),
 	success: "recovered",
+	detached: "recovered",
 	cancel: "cancelled",
 	proof: "recovery-stale",
 	missing: "proof-unavailable",
@@ -132,14 +134,24 @@ const statuses = {
 	terminal: "terminal-required",
 };
 it.each(Object.entries(statuses))("reviews a stopped writer (%s)", async (test, expected) => {
-	const checkpoint = { baseline, automatic: true, authored: { task: "Private task detail" } };
+	const branch = test === "detached" ? null : baseline.branch;
+	const at = { ...scope, branch: branch ?? DETACHED_SCOPE };
+	Object.assign(session, {
+		taskScope: { ...at },
+		identity: () => ({ ...identity, branch, root }),
+	});
+	const checkpoint = {
+		baseline: { ...baseline, branch },
+		automatic: true,
+		authored: { task: "Private task detail" },
+	};
 	const input = { sessionRef: "2".repeat(64), cursor: 0, checkpoint };
-	const seed = saveHandoff(scope, input, { home });
+	const seed = saveHandoff(at, input, { home });
 	if (seed.status !== "saved") throw new Error("Fixture seed");
 	const holder = "f".repeat(64);
 
 	const claim = { sessionRef: holder, explicit: true, pin: seed.pin, turnRef: "e".repeat(64) };
-	const selected = continueHandoff(scope, claim, { home });
+	const selected = continueHandoff(at, claim, { home });
 	if (selected.status !== "continued") throw new Error("Fixture claim");
 	const edits = { digest: "d".repeat(64), paths: 2, changes: [] };
 	session.editProof = () => (test === "missing" ? undefined : edits);
@@ -152,14 +164,14 @@ it.each(Object.entries(statuses))("reviews a stopped writer (%s)", async (test, 
 		if (test === "consent") session.current = () => false;
 
 		if (test === "sibling") {
-			const other = { ...scope, checkout: "made-up-other" };
+			const other = { ...at, checkout: "made-up-other" };
 			expect(saveHandoff(other, input, { home }).status).toBe("saved");
 		}
 		return test !== "cancel";
 	});
 
 	const { pin, taskId } = seed;
-	const before = openHandoff(scope, { home, pin });
+	const before = openHandoff(at, { home, pin });
 	const terminal = { ...operator, approveRecovery, available: test !== "terminal" };
 	const result = await runHandoffMove({ operation: "recover", pin, operator: terminal, access });
 	const denied = ["terminal", "missing", "offline"].includes(test);
@@ -167,14 +179,14 @@ it.each(Object.entries(statuses))("reviews a stopped writer (%s)", async (test, 
 	const output = JSON.stringify([notice.mock.calls, approveRecovery.mock.calls]);
 	for (const hidden of [holder, selected.writerRef, "Private task detail", "Private diagnostic"])
 		expect(output).not.toContain(hidden);
-	if (test === "success") {
+	if (expected === "recovered") {
 		if (result.status !== "recovered") throw new Error("No recovery receipt");
 		expect(result.pin).not.toBe(pin);
 		expect(output).toContain(`Pharaoh handoff resume ${result.pin}`);
-		expect(openHandoff(scope, { home, pin: result.pin })).toMatchObject({ taskId });
+		expect(openHandoff(at, { home, pin: result.pin })).toMatchObject({ taskId });
 	} else {
 		expect(result.status).toBe(expected);
-		expect(openHandoff(scope, { home, pin })).toEqual(before);
+		expect(openHandoff(at, { home, pin })).toEqual(before);
 	}
 });
 

@@ -13,7 +13,12 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { saveHandoff } from "../project-memory/handoff-store.mjs";
-import { type HandoffTaskRequest, NO_BRANCH, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
+import {
+	type HandoffTaskRequest,
+	NO_BRANCH,
+	REBASING,
+	runHandoffTasks,
+} from "../runtime/handoff-tasks.mjs";
 import type { Backend } from "../src/backend.js";
 import type { Credentials } from "../src/credentials.js";
 import type { PickerQuery } from "../src/handoff-controller.js";
@@ -225,6 +230,13 @@ it("gives text hosts the same ten tasks and exact continuation commands for all,
 		expect(text).toContain("separate start command");
 		expect(text).not.toMatch(/manager (start|dispatch) /);
 		expect(run.mock.calls.at(-1)?.[0]).toEqual(req);
+		// With no branch, manager commands are refused, so none is suggested.
+		run.mockResolvedValueOnce({ ...snapshot, tasks: chosen, noBranch: true });
+		const detached = await call(req);
+		expect(detached.structuredContent).toMatchObject({ noBranch: true, tasks: chosen });
+		const plain = JSON.stringify(detached.content);
+		for (const { command } of chosen) expect(plain).toContain(command);
+		expect(plain).not.toMatch(/handoff manager|Choose one client/);
 	}
 	expect(forwarded).not.toHaveBeenCalled();
 });
@@ -253,7 +265,7 @@ it("rejects stale or mismatched selections before showing any command", async ()
 	}
 });
 
-it("names a missing branch and passes on no other refusal text", async () => {
+it("names a missing branch or a rebase, and passes on no other refusal text", async () => {
 	const { run, call } = await harness();
 	const refused = async (message: string) => {
 		run.mockResolvedValueOnce({ status: "unavailable", message });
@@ -261,7 +273,7 @@ it("names a missing branch and passes on no other refusal text", async () => {
 		expect(result.isError).toBe(true);
 		return result.structuredContent?.message;
 	};
-	expect(await refused(NO_BRANCH)).toBe(NO_BRANCH);
+	for (const known of [NO_BRANCH, REBASING]) expect(await refused(known)).toBe(known);
 	expect(await refused("private detail")).toMatch(/checkout and sign-in/);
 });
 

@@ -13,13 +13,14 @@ import {
 	savedWorkState,
 } from "../project-memory/handoff-portable.mjs";
 import {
+	DETACHED_SCOPE,
 	importHandoff,
 	openHandoff,
 	recoverHandoffWriter,
 	withHandoffMoveOwnership,
 } from "../project-memory/handoff-store.mjs";
 import { selectMoveFile } from "./handoff-move-file.mjs";
-import { NO_BRANCH } from "./handoff-tasks.mjs";
+import { NO_BRANCH, REBASING } from "./handoff-tasks.mjs";
 
 const fields = {
 	objective: "Objective",
@@ -51,6 +52,7 @@ const messages = {
 	stale: "The project changed after review. Start the move again.",
 	"choose-client": "Choose the client for this move with --client codex or --client claude-code.",
 	"no-branch": NO_BRANCH,
+	rebasing: REBASING,
 	"terminal-required": "Open a terminal to review the Handoff.",
 	"invalid-brief": "The brief failed its content or format checks.",
 	"file-unavailable":
@@ -143,7 +145,8 @@ function authorizedSteps(access) {
 		try {
 			session = await access();
 		} catch (error) {
-			fail(["choose-client", "no-branch"].includes(error?.code) ? error.code : "unavailable");
+			const named = ["choose-client", "no-branch", "rebasing"].includes(error?.code);
+			fail(named ? error.code : "unavailable");
 		}
 		requireCurrent(session?.current());
 		const guarded = session.withConsent(() => {
@@ -154,7 +157,7 @@ function authorizedSteps(access) {
 				requireCurrent(
 					identity?.worktreeId &&
 						identity.worktreeId === taskScope.checkout &&
-						identity.branch === taskScope.branch &&
+						(identity.branch ?? DETACHED_SCOPE) === taskScope.branch &&
 						identity.repo.toLowerCase() === taskScope.repo.toLowerCase() &&
 						identity.githubRepoId === taskScope.githubRepoId &&
 						generation &&
@@ -661,7 +664,7 @@ async function recoverWriter({ pin, step, operator }) {
 			review = result.review;
 			check();
 			const { repo, branch, head } = identity;
-			return operator.approveRecovery({ pin, repo, branch, head });
+			return operator.approveRecovery({ pin, repo, branch: branch ?? "none", head });
 		});
 		if (approved !== true) fail("cancelled");
 		const released = await step(transition);

@@ -49,6 +49,7 @@ interface MoveDependencies {
 	fetcher?: typeof fetch;
 	rateClock?(): number;
 	background?: boolean;
+	needsBranch?: boolean;
 	preflight?: object;
 }
 export function createHandoffMoveAccess(deps: MoveDependencies): () => Promise<MoveSession>;

@@ -9,6 +9,7 @@ import { setTimeout as delay, setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import {
+	DETACHED_SCOPE,
 	type HandoffManifest,
 	handoffManifest,
 	handoffRetirementPending,
@@ -29,9 +30,10 @@ import {
 	createHandoffCatalogAccess,
 	createHandoffMoveAccess,
 	runHandoffListCommand,
+	runHandoffManagerCommand,
 	runHandoffMoveCommand,
 } from "../runtime/handoff-move-command.mjs";
-import { NO_BRANCH, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
+import { NO_BRANCH, REBASING, runHandoffTasks } from "../runtime/handoff-tasks.mjs";
 import { supervisorInstallation } from "../runtime/handoff-workers.mjs";
 import * as scope from "../runtime/runtime-scope.mjs";
 import * as host from "../src/local-host.js";
@@ -148,23 +150,38 @@ it("never bumps or publishes changed membership after an older manifest conflict
 	expect(handoffRetirementPending(scope, { home })).toBe(true);
 });
 
-it("names a missing branch, but never in place of a refused sign-in", async () => {
+it("lists and recovers work with no branch, but moves none and pauses for a rebase", async () => {
 	const { transport } = mirrorFixture();
-	let branch: string | null = null;
-	const readHandoffCheckout = () => ({ ...transport.analysis.readHandoffCheckout(), branch });
+	let state: { branch: string | null; rebasing?: true } = { branch: null };
+	const readHandoffCheckout = () => ({ ...transport.analysis.readHandoffCheckout(), ...state });
 	const deps = { ...transport, analysis: { ...transport.analysis, readHandoffCheckout } };
 	const list = (options = {}) =>
 		runHandoffTasks(
 			{ action: "list" },
 			{ access: createHandoffCatalogAccess({ ...deps, ...options }) },
 		);
-	expect(await list()).toEqual({ status: "unavailable", message: NO_BRANCH });
+	expect(await list()).toMatchObject({ status: "ok" });
+	const recovery = await createHandoffMoveAccess({ ...deps, needsBranch: false })();
+	expect(recovery.taskScope.branch).toBe(DETACHED_SCOPE);
+	const worker = await createHandoffCatalogAccess({ ...deps, managedDestination: true })();
+	expect(worker.taskScope.branch).toBe(`detached@${"a".repeat(40)}`);
+	state = { branch: null, rebasing: true };
+	expect(await list()).toEqual({ status: "unavailable", message: REBASING });
 	for (const status of [401, 404]) {
 		const fetcher = async () => Response.json({ error: "no" }, { status });
 		expect((await list({ fetcher })).message).toMatch(/sign-in/);
 	}
+	await expect(createHandoffMoveAccess(deps)()).rejects.toMatchObject({ code: "rebasing" });
+	state = { branch: null };
 	await expect(createHandoffMoveAccess(deps)()).rejects.toMatchObject({ code: "no-branch" });
-	branch = "main";
+	const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+	const prepare = ["prepare", "codex", "v".repeat(32), "p".repeat(32)];
+	for (const args of [prepare, ["start", "00000000-0000-4000-8000-000000000001"], ["status"]])
+		expect(await runHandoffManagerCommand(args, deps)).toBe(1);
+	const refused = JSON.stringify({ status: "unavailable", message: NO_BRANCH });
+	expect(write.mock.calls.flat()).toEqual(Array(3).fill(`${refused}\n`));
+	write.mockRestore();
+	state = { branch: "main" };
 	expect(await list()).toMatchObject({ status: "ok" });
 });
 

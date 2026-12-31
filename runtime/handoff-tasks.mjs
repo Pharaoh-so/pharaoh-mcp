@@ -117,9 +117,12 @@ function visibleTasks(result) {
 	};
 }
 
-/** Saved work is filed by checkout and branch, so a checkout without a branch has nowhere to keep it. */
+/** Work saved without a branch opens in the same checkout. Moving it, or starting workers, needs a branch. */
 export const NO_BRANCH =
-	"Handoff saves work by branch, and this checkout isn't on one. Make a branch with git switch -c NAME, then try again.";
+	"Moving saved work or starting several tasks needs a branch, and this checkout isn't on one. To open a task saved here, send Pharaoh handoff resume.";
+/** A rebase leaves its branch for a while. Work saved then would be filed away from that branch. */
+export const REBASING =
+	"Handoff is paused while a rebase is in progress. Finish or abort the rebase, then try again.";
 
 const unavailable = () => ({
 	status: "unavailable",
@@ -166,6 +169,11 @@ export async function runHandoffTasks(
 						expectLegacy,
 					}),
 			);
+		// Starting several tasks needs a branch, so every reply says when there isn't one.
+		const visible = (value) => ({
+			...visibleTasks(value),
+			...(session.taskScope?.branch === store.DETACHED_SCOPE && { noBranch: true }),
+		});
 		const result = evaluate(request);
 		// A later failure can withhold details, but cannot roll back a committed change.
 		if (!readOnly && result?.status === "ok") committed = { status: "ok", message: result.message };
@@ -182,9 +190,9 @@ export async function runHandoffTasks(
 				{ ...request, version: result.version },
 				Boolean(result.continuation),
 			);
-			return latest && enabled() ? visibleTasks(latest) : unavailable();
+			return latest && enabled() ? visible(latest) : unavailable();
 		}
-		return visibleTasks(result);
+		return visible(result);
 	} catch (error) {
 		if (committed) return committed;
 		// The manager must distinguish a transient confirmation failure from
@@ -193,6 +201,7 @@ export async function runHandoffTasks(
 		if (error?.code === "choose-client")
 			return { status: "unavailable", message: "Choose --client codex or --client claude-code." };
 		if (error?.code === "no-branch") return { status: "unavailable", message: NO_BRANCH };
+		if (error?.code === "rebasing") return { status: "unavailable", message: REBASING };
 		return unavailable();
 	}
 }
