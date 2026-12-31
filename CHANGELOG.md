@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.150] - 2026-12-30 (prepared)
+
 ### Fixed
 - Handoff now saves a request that names one piece of code in backticks, like "Fix `parseCount` so blank input returns zero." Before, it asked your agent to restate the task.
 - Handoff now saves nothing when you say so in other words, like "Fix the parser without saving this chat" or "Leave this chat unsaved." Before, only wording like "Do not save this chat" worked.
@@ -14,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When Pharaoh can't be reached, Handoff no longer holds up your edits. Before, the first edit could wait about 14 seconds. Your agent still hears that the edits won't be saved.
 - Your terminal or chat now tells you when to compare the sign-in code in your browser and when to type it in.
 
-## [0.3.149] - 2026-12-30 (prepared)
+## [0.3.149] - 2026-12-30
 
 ### Fixed
 - On Windows, when Pharaoh can't add its hooks because an app's settings aren't private to your account, install now names the folder or file and says what to change. `--doctor` points it out too. Before, install only said the hooks could not be configured.
