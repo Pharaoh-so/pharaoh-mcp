@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "0b69bdcf0dc0eacec9e140a9dea32769c1bf8757",
-  "payloadSha256": "f73605ae1c0754f4f4ecb7ce017676564de61e1bb9ee59b907616209634889c2",
+  "commit": "150e6654b4c3bd41a72ed2c6e6253b5bd3dd2672",
+  "payloadSha256": "33fc17083f9b897aec988d6eef0db8857f5cd66506bbe930af948696230b481b",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "fd55da463c89e627e4706e90fc60c95e16e8f5885a6ed10fbe6a7ed06e8c0c01",
+      "sha256": "8717e297a3ce11c7c2cd0a3681dd6efad7c773d631172796db7d27a87c93aed8",
       "mode": "100644"
     },
     {
@@ -326,7 +326,7 @@
     },
     {
       "path": "runtime/feed-profiles.mjs",
-      "sha256": "78b8eacfec69361b149e6e69dd9441bee6df673e0bf17c6d0cb0c1d4eca1503d",
+      "sha256": "d0fe8aa62109cf33ce786fdf8ce97ea66e54f577bc37d6870a37c0f0e37b5db5",
       "mode": "100644"
     },
     {
@@ -476,7 +476,7 @@
     },
     {
       "path": "runtime/native-feed-hook.mjs",
-      "sha256": "ac216f5016d9b4cbbbd9a47cd4afbc43ca78b108ee5cd5be26abc32bfa1f7814",
+      "sha256": "3283ac77cbb090b7422125fe6bb755dc941815bbf33ec0b7b86f8fb350a9ae62",
       "mode": "100644"
     },
     {
@@ -996,7 +996,7 @@
     },
     {
       "path": "tests/fixtures/native-feed/README.md",
-      "sha256": "dd33516dcb77d00bbd38b934064464c2192660c1adb4eaac8a20541f1e85a632",
+      "sha256": "dce61665e54e36b31b34197c2a77e119e9b9bc1f58eaa1d4382117a539396555",
       "mode": "100644"
     },
     {
@@ -1087,6 +1087,31 @@
     {
       "path": "tests/fixtures/native-feed/claude-code-2.1.351.json",
       "sha256": "1af235e77443a33a5e717c65134495303c447a9bf0686431ee1f7b65d8bf704e",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.354.json",
+      "sha256": "3688a0df89dd0acc34ad2cfd8ffb54c248af7477aa8ae0b26f48b893362e2d30",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.355.json",
+      "sha256": "dcdab1cb067bf922d7a9080553ce547835877eb254c3058ee6ec6bc62caa1ec8",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.356.json",
+      "sha256": "b92976006c1f285cbfcae87670cb5df7f877c5876b360a049f0e48888a119b63",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.357.json",
+      "sha256": "c8f419b32d2916b4e38d3c6487ed835de8d5d0864e2b2edb7ab6ec122fe8e4bc",
+      "mode": "100644"
+    },
+    {
+      "path": "tests/fixtures/native-feed/claude-code-2.1.358.json",
+      "sha256": "7c052ec4445a9f070b1286ab33e1fa550dba51d14863621e9d2197d22050f96f",
       "mode": "100644"
     },
     {
@@ -1321,7 +1346,7 @@
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "b5854338fe744320c5b0f05fefa6d7f48d11d8194d65138815815b61b77a5e7a",
+      "sha256": "bd2aa79f55dc8d64369b8546d8f419deb32a3001a8a880bc1de7c0aefcf77973",
       "mode": "100644"
     },
     {
