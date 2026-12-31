@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.153] - 2026-12-31 (prepared)
+
 ### Changed
 - Pharaoh has now tested Claude Code 2.1.354, Claude Code 2.1.355, Claude Code 2.1.356, Claude Code 2.1.357, and Claude Code 2.1.358. Nothing changes for you.
 
-## [0.3.152] - 2026-12-31 (prepared)
+## [0.3.152] - 2026-12-31
 
 ### Removed
 - Two extras that were off unless you turned them on: the native context preview (`--enable-native-context-preview`) and the native delegation text (`install --native-delegation`). In our tests they didn't make agents better at their work. If you used one, this update deletes the settings it saved and takes its text back out of your instruction files. Text you edited stays. The old flags now say the extra is gone. Notices about changed files still work.
