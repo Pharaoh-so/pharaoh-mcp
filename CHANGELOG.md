@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.155] - 2026-12-31 (prepared)
+
 ### Fixed
 - Everyday words such as "background", "radius" or "page" no longer make Pharaoh treat a request as design work. Before, they could bring up design references you didn't ask for, and that turned project memory off for the rest of the chat. Words inside a quoted reply no longer count either.
 
-## [0.3.154] - 2026-12-31 (prepared)
+## [0.3.154] - 2026-12-31
 
 ### Fixed
 - Codex now gets Pharaoh's memory tools from the start of a chat. Before, Pharaoh told Codex to look up saved notes, but Codex never received the tools to do it.
