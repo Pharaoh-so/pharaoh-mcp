@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { type Credentials, writeCredentials } from "../src/credentials.js";
 import { createLocalAuthorization } from "../src/local/authorization.js";
 import { savedSignIn } from "../src/local-host.js";
@@ -120,18 +120,15 @@ it.each<[string, (typeof fetch)[], string | undefined, number]>([
 	["a denial after a lost reply", [lost, refuse(402)], "plan_wall:map_only", 2],
 ])("sends the first reservation again only after no answer came: %s", async (_case, replies, code, calls) => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	try {
-		const fetchReceipt = vi.fn<typeof fetch>(async () => reservation());
-		for (const reply of replies) fetchReceipt.mockImplementationOnce(reply);
-		const outcome = authorize(fetchReceipt).reserve("team/project");
-		if (code) await expect(outcome).rejects.toMatchObject({ code });
-		else await expect(outcome).resolves.toMatchObject({ permitId: PERMIT });
-		expect(fetchReceipt).toHaveBeenCalledTimes(calls);
-		// The same request ID is one permit, however often it is sent.
-		expect(new Set(fetchReceipt.mock.calls.map(([, options]) => options?.body)).size).toBe(1);
-	} finally {
-		vi.useRealTimers();
-	}
+	onTestFinished(() => vi.useRealTimers());
+	const fetchReceipt = vi.fn<typeof fetch>(async () => reservation());
+	for (const reply of replies) fetchReceipt.mockImplementationOnce(reply);
+	const outcome = authorize(fetchReceipt).reserve("team/project");
+	if (code) await expect(outcome).rejects.toMatchObject({ code });
+	else await expect(outcome).resolves.toMatchObject({ permitId: PERMIT });
+	expect(fetchReceipt).toHaveBeenCalledTimes(calls);
+	// The same request ID is one permit, however often it is sent.
+	expect(new Set(fetchReceipt.mock.calls.map(([, options]) => options?.body)).size).toBe(1);
 });
 
 it("never repeats a cancelled, renewed or confirming reservation", async () => {

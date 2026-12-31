@@ -12,7 +12,6 @@ import {
 	privateMemoryPath,
 	readBoundedFile,
 } from "./bundle.mjs";
-import { changeReviewPluginNeedsRepair, syncChangeReviewPlugin } from "./change-review-plugin.mjs";
 import {
 	assertMemoryActivationCompatible,
 	hasOtherActiveMemoryClient,
@@ -28,8 +27,8 @@ import {
 } from "./diagnostics-collector.mjs";
 import { listedOff, memoryOff } from "./graph-cues.mjs";
 import {
+	dropRetiredReview,
 	hasCaptureHook,
-	hasChangeReviewHooks,
 	hasCodexLauncherHooks,
 	hasCodexMemoryEntries,
 	hasLegacyHooks,
@@ -60,7 +59,6 @@ import {
 	requestMemoryReadiness,
 } from "./memory-api.mjs";
 import {
-	changeReviewEnabled,
 	MEMORY_HOOK_CLIENTS,
 	memoryHookStateForClient,
 	nativeMemoryClient,
@@ -214,8 +212,6 @@ function syncUserHooks(
 	diagnostics,
 	capture,
 	scope,
-	review,
-	preserveHandlers,
 	portable,
 	journal,
 	launch,
@@ -230,25 +226,6 @@ function syncUserHooks(
 				legacy &&
 				[settings.path, settings.resolved].includes(legacy) &&
 				hasLegacyHooks(settings.config, client, target.root);
-			const preserve = preserveHandlers
-				? {
-						diagnostics: ["PostToolUse", "Stop", "StopFailure", "Interrupt", "SessionEnd"].filter(
-							(event) => hasUserHookMode(settings.config, [event], "--diagnostics", scope),
-						),
-						graphPre: hasUserHookMode(settings.config, ["PreToolUse"], "--graph", scope),
-						graphMap: (settings.config.hooks?.PostToolUse ?? []).some(
-							(entry) =>
-								typeof entry.matcher === "string" &&
-								entry.matcher.includes("mcp__pharaoh__get_codebase_map") &&
-								hasUserHookMode(
-									{ hooks: { PostToolUse: [entry] } },
-									["PostToolUse"],
-									"--graph",
-									scope,
-								),
-						),
-					}
-				: undefined;
 			const next = updateUserHooks(
 				settings.config,
 				client,
@@ -258,8 +235,6 @@ function syncUserHooks(
 				diagnostics,
 				capture,
 				scope,
-				review,
-				preserve,
 				{ portable, home, launcher: launch?.launcher },
 			);
 			let staged;
@@ -363,10 +338,9 @@ function enrollmentInput(client, { resolved, config }) {
 function missingInstallation(client, home, env, scope) {
 	const settings = inspectSettings(userSettings(client, home, env, scope));
 	if (
-		(client === "codex"
+		client === "codex"
 			? hasCodexMemoryEntries(settings.config)
-			: hasUserHooks(settings.config, client, scope)) ||
-		(client === "claude-code" && changeReviewEnabled(home, scope))
+			: hasUserHooks(settings.config, client, scope)
 	)
 		return false;
 	const root = memoryClientRoot(home);
@@ -477,7 +451,14 @@ function prepareRepair(enrolled, receipts, preferences, options, maintain) {
 			next[client] = pin;
 			return bundledHook(join(root, pin));
 		};
-		return installedHooks(client, active[client], installation, destination, maintain);
+		const captureOff = preferences[client]?.capture === false;
+		return installedHooks(
+			client,
+			active[client],
+			{ ...installation, captureOff },
+			destination,
+			maintain,
+		);
 	});
 	const transition = target && { root: target.root, active };
 	const checkScope = () => assertMemoryActivationCompatible(home, scope, next, transition);
@@ -503,7 +484,7 @@ function prepareRepair(enrolled, receipts, preferences, options, maintain) {
 
 	// Caller holds the shared installation lock. Recheck the inputs and staged
 	// closure on both sides of the settings renames, publishing the receipt last.
-	function publish(authorize, beforeSettings, beforeActivation) {
+	function publish(authorize, beforeActivation) {
 		const check = (final = false) => {
 			verify();
 			for (const item of hooks) unchangedFile(item.settings);
@@ -543,7 +524,6 @@ function prepareRepair(enrolled, receipts, preferences, options, maintain) {
 		};
 		check();
 		verifyBundles(false);
-		beforeSettings?.();
 		for (const item of hooks) {
 			if (!item.changed) continue;
 			check();
@@ -644,20 +624,11 @@ export async function repairInstalledMemoryRuntimes(
 			target,
 		});
 		if (!enrolled.length) return settle(absent);
-		const { installation: options, repairing } = repair;
-		const review = () =>
-			enrolled.includes("claude-code") &&
-			reviewEligible("claude-code", preferences["claude-code"], home, scope);
-		const plugin = review();
-		const reconcile = plugin && changeReviewPluginNeedsRepair(options);
-		if (!repairing && !reconcile) return settle(absent);
+		const { repairing } = repair;
+		if (!repairing) return settle(absent);
 		const authorize = () => {
 			const verified = verifiedClients(target.root);
-			if (
-				enrolled.some((client) => !verified.includes(client)) ||
-				plugin !== review() ||
-				!authorized()
-			)
+			if (enrolled.some((client) => !verified.includes(client)) || !authorized())
 				throw new Error("Project memory repair superseded.");
 		};
 		const verify = () => {
@@ -673,7 +644,6 @@ export async function repairInstalledMemoryRuntimes(
 			// A plan refusal grants nothing. An already enrolled recorder needs its
 			// own live Handoff scope even though it cannot open a checkpoint.
 			if (
-				!repairing ||
 				enrolled.some((client) => !active[client]) ||
 				!enrolled.some((client) => preferences[client]?.capture !== false)
 			)
@@ -709,19 +679,10 @@ export async function repairInstalledMemoryRuntimes(
 			off || hasAcceptedCommit(target, revision, savedCredentials(), home, deadline);
 		if (!proven()) return [];
 		verify();
-		if (plugin && changeReviewPluginNeedsRepair(options) !== reconcile) return [];
 		withMemoryInstallLock(home, () => {
-			repair.publish(
-				authorize,
-				() => {
-					if (plugin && !captureOnly) syncChangeReviewPlugin({ ...options, repair: true, verify });
-				},
-				() => {
-					if (!proven()) throw new Error("Repair incomplete.");
-					if (plugin && !captureOnly && changeReviewPluginNeedsRepair(options))
-						throw new Error("Receipt plugin changed.");
-				},
-			);
+			repair.publish(authorize, () => {
+				if (!proven()) throw new Error("Repair incomplete.");
+			});
 		});
 		return settle(captureOnly ? [] : absent);
 	} catch {
@@ -1061,6 +1022,26 @@ export function applyMemoryHookChoices(decision, options = {}) {
 }
 
 /**
+ * What Claude Code's settings in one scope become without the retired change review's hooks.
+ * An interrupted update is left to its repair: its journal still counts them.
+ * @returns A function that writes the change, or undefined when there is nothing to take out
+ */
+export function retiredReviewHooks(home, env, scope) {
+	const client = "claude-code";
+	const journal = `${memoryActivePath(memoryClientRoot(home), scope)}.${client}.pending`;
+	if (lstatSync(journal, { throwIfNoEntry: false })) return;
+	const settings = inspectSettings(userSettings(client, home, env, scope));
+	const captureOff = readHookPreferences(home)[client]?.capture === false;
+	const next = dropRetiredReview(settings.config, scope, captureOff);
+	if (next === settings.config) return;
+	return () => {
+		ensureLocalPrivatePaths(scope, [settings.path]);
+		const local = scope.kind === "local";
+		writeSettings(settings, next, local ? { root: scope.root } : undefined, local, scope);
+	};
+}
+
+/**
  * At proxy start, give the identified Claude Code or Codex client the default
  * memory hooks without asking, as the installer would: the reminder and the
  * edit-time memory cue, added to installs from before the cue came with memory.
@@ -1162,22 +1143,10 @@ function ensureClientHooks(info, client, credentials, options, writeHookPreferen
 		if (
 			hasMemoryCueHook(config, scope) &&
 			(choice.capture === false || hasCaptureHook(config, scope)) &&
-			(!reviewEligible(client, choice, home, scope) || hasChangeReviewHooks(config, scope)) &&
 			current === digest &&
 			existsSync(bundledHook(join(memoryClientRoot(home), digest)))
-		) {
-			if (reviewEligible(client, choice, home, scope))
-				return syncReceiptDisplay({
-					home,
-					env,
-					scope,
-					node: options.node ?? stableNode(process.execPath, env.PATH ?? ""),
-					digest,
-					target: checkout(scope?.kind === "local" ? scope.root : (options.cwd ?? process.cwd())),
-					packageRoot: options.packageRoot,
-				});
+		)
 			return [];
-		}
 	}
 	// As at setup: a saved diagnostics choice never puts back handlers the user removed.
 	if (clearDiagnostics) {
@@ -1194,25 +1163,19 @@ function ensureClientHooks(info, client, credentials, options, writeHookPreferen
 		];
 	}
 	const graph = choice.graph === true && hasStructuralCueHooks(config, client, scope);
-	const receiptNotices = [];
-	syncHookInstallation(
-		{
-			...options,
-			credentials,
-			clients: [client],
-			graphClients: graph ? [client] : [],
-			diagnosticClients: missingDiagnostics ? [] : [client],
-			enable: true,
-			// Portable entries only once install has put this machine's entry in place; never written here.
-			portable: portableHookReady(home),
-		},
-		receiptNotices,
-	);
-	if (!fresh || memoryHookStateForClient(info, { home, env, scope }) !== "installed")
-		return receiptNotices;
+	syncInstallation({
+		...options,
+		credentials,
+		clients: [client],
+		graphClients: graph ? [client] : [],
+		diagnosticClients: missingDiagnostics ? [] : [client],
+		enable: true,
+		// Portable entries only once install has put this machine's entry in place; never written here.
+		portable: portableHookReady(home),
+	});
+	if (!fresh || memoryHookStateForClient(info, { home, env, scope }) !== "installed") return [];
 	const label = client === "codex" ? "Codex" : "Claude Code";
 	return [
-		...receiptNotices,
 		`Pharaoh turned on project memory reminders in ${label}: from your next conversation, the agent is reminded to check past decisions for this repo. To turn them off, run \`npx @pharaoh-so/mcp --disable-memory-hooks\`.`,
 		...(client === "codex"
 			? [
@@ -1222,23 +1185,6 @@ function ensureClientHooks(info, client, credentials, options, writeHookPreferen
 	];
 }
 
-/** Keep an optional receipt display failure separate from the installed review and capture hooks. */
-function syncReceiptDisplay({ digest, ...options }) {
-	try {
-		// Use the same physical bundle root as installMemoryBundle. Rewriting register.js
-		// through a different spelling of HOME makes Claude reload the worker mid-turn.
-		const hook = digest
-			? bundledHook(join(realpathSync(memoryClientRoot(options.home)), digest))
-			: undefined;
-		syncChangeReviewPlugin({ ...options, hook });
-		return [];
-	} catch (error) {
-		const scope = options.scope?.kind === "local" ? "this checkout" : "your Claude Code profile";
-		const operation = digest ? "install verified receipts" : "finish removing verified receipts";
-		return [`Pharaoh: could not ${operation} for ${scope}. ${error.message}`];
-	}
-}
-
 /** Run only during setup or explicit cleanup of the local memory hooks. */
 export function syncMemoryHooks(options = {}) {
 	if (typeof process.getuid !== "function")
@@ -1246,33 +1192,24 @@ export function syncMemoryHooks(options = {}) {
 	return withMemoryInstallLock(options.home, () => syncInstallation(options));
 }
 
-function syncInstallation(options) {
-	const receiptNotices = [];
-	return [...syncHookInstallation(options, receiptNotices), ...receiptNotices];
-}
-
-function syncHookInstallation(
-	{
-		credentials,
-		clients = MEMORY_HOOK_CLIENTS,
-		graphClients = [],
-		diagnosticClients,
-		enable = false,
-		home = homedir(),
-		env = process.env,
-		cwd = process.cwd(),
-		// A PATH Node, not the Cellar path a Homebrew upgrade deletes (QA of 0.3.100, F11).
-		node = stableNode(process.execPath, env.PATH ?? ""),
-		packageRoot,
-		scope = memoryInstallScope(),
-		preserveHandlers = false,
-		onlyIfAbsent,
-		codexLaunch,
-		// A caller that doesn't decide (change review, repair) keeps a ready entry's portable hooks.
-		portable = portableHookReady(home),
-	},
-	receiptNotices,
-) {
+function syncInstallation({
+	credentials,
+	clients = MEMORY_HOOK_CLIENTS,
+	graphClients = [],
+	diagnosticClients,
+	enable = false,
+	home = homedir(),
+	env = process.env,
+	cwd = process.cwd(),
+	// A PATH Node, not the Cellar path a Homebrew upgrade deletes (QA of 0.3.100, F11).
+	node = stableNode(process.execPath, env.PATH ?? ""),
+	packageRoot,
+	scope = memoryInstallScope(),
+	onlyIfAbsent,
+	codexLaunch,
+	// A caller that doesn't decide (repair) keeps a ready entry's portable hooks.
+	portable = portableHookReady(home),
+}) {
 	const root = memoryClientRoot(home);
 	const activePath = memoryActivePath(root, scope);
 	let active = readActiveMemoryClients(home, scope);
@@ -1308,19 +1245,6 @@ function syncHookInstallation(
 		)
 			clearDiagnosticQueue(client, home);
 		try {
-			const review = reviewEligible(client, preferences[client], home, scope);
-			if (client === "claude-code" && receiptNotices)
-				receiptNotices.push(
-					...syncReceiptDisplay({
-						home,
-						env,
-						scope,
-						node,
-						digest: enable && review ? digest : undefined,
-						target,
-						packageRoot,
-					}),
-				);
 			ensureLocalPrivatePaths(scope, [userSettings(client, home, env, scope)]);
 			const launch =
 				enable && client === "codex" && scope?.kind !== "local"
@@ -1364,8 +1288,6 @@ function syncHookInstallation(
 						(diagnosticClients === undefined || diagnosticClients.includes(client)),
 					preferences[client]?.capture !== false,
 					scope,
-					review,
-					preserveHandlers,
 					portable,
 					journal,
 					launch,
@@ -1418,101 +1340,4 @@ function syncHookInstallation(
 			migrateCheckout(client, target, notices);
 	}
 	return notices;
-}
-
-/**
- * Change review is an explicit local workflow, independent of capture and analytics.
- * It reuses an existing active Claude installation and never enables memory on its behalf.
- */
-export function configureChangeReview(enabled, options = {}) {
-	return withMemoryInstallLock(options.home, ({ setChangeReview }) =>
-		updateChangeReview(enabled, setChangeReview, options),
-	);
-}
-
-function updateChangeReview(
-	enabled,
-	setChangeReview,
-	{
-		credentials,
-		home = homedir(),
-		env = process.env,
-		cwd = process.cwd(),
-		scope = memoryInstallScope(),
-		packageRoot,
-	} = {},
-) {
-	const options = {
-		credentials,
-		home,
-		env,
-		cwd,
-		scope,
-		packageRoot,
-		clients: ["claude-code"],
-		enable: true,
-		preserveHandlers: true,
-	};
-	if (!enabled) {
-		setChangeReview(false, home, scope);
-		// Optional display cleanup needs neither a current grant nor a working hook bundle.
-		const removalNotices = syncReceiptDisplay({ home, env, scope });
-		if (memoryHookStateForClient({ name: "claude-code" }, { home, env, scope }) !== "installed")
-			return removalNotices;
-		const choice = readHookPreferences(home)["claude-code"];
-		return [
-			...syncHookInstallation({
-				...options,
-				graphClients: choice?.graph === true ? ["claude-code"] : [],
-			}),
-			...removalNotices,
-		];
-	}
-	const previous = changeReviewEnabled(home, scope);
-	const choice = readHookPreferences(home)["claude-code"];
-	const target = checkout(scope?.kind === "local" ? scope.root : cwd);
-	if (
-		choice?.memory === false ||
-		choice?.graph === false ||
-		!credentials?.access_token ||
-		!(Date.parse(credentials.expires_at) > Date.now()) ||
-		!target ||
-		!checkoutMemoryHint(target, credentials, home) ||
-		memoryHookStateForClient({ name: "claude-code" }, { home, env, scope }) !== "installed"
-	)
-		throw new Error(
-			"Run this in a mapped checkout with active, signed-in Claude Code memory hooks and structural hints enabled.",
-		);
-	setChangeReview(true, home, scope);
-	try {
-		const receiptNotices = [];
-		const notices = syncHookInstallation(
-			{
-				...options,
-				graphClients: choice?.graph === true ? ["claude-code"] : [],
-			},
-			receiptNotices,
-		);
-		const config = inspectSettings(userSettings("claude-code", home, env, scope)).config;
-		if (notices.length || !hasChangeReviewHooks(config, scope))
-			throw new Error(
-				"Could not install the change review hooks. Existing choices were preserved.",
-			);
-		return receiptNotices;
-	} catch (error) {
-		setChangeReview(previous, home, scope);
-		if (!previous)
-			syncInstallation({ ...options, graphClients: choice?.graph === true ? ["claude-code"] : [] });
-		throw error;
-	}
-}
-
-/** Use the same opt-in and decline rules for startup repair and actual hook registration. */
-function reviewEligible(client, choice, home, scope) {
-	return (
-		client === "claude-code" &&
-		choice?.memory !== false &&
-		choice?.graph !== false &&
-		changeReviewEnabled(home, scope)
-	);
 }

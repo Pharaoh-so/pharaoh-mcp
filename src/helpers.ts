@@ -629,8 +629,6 @@ export function printUsage(): void {
 		"  --memory-hooks    Re-enable eligible memory reminders and worktree cues, and offer diagnostics",
 		"  --disable-memory-hooks  Remove Pharaoh's memory hooks and remember the choice",
 		"  --disable-memory-capture  Stop saving fixes to project memory automatically",
-		"  --enable-change-review   Check completed Claude Code changes and show verified catches",
-		"  --disable-change-review  Stop automatic change review for this installation",
 		"  --undo-memory     Remove the last automatic project memory save",
 		"  --install-skills  Reinstall the Claude Code plugin and OpenClaw's MCP entry",
 		"  --migrate-legacy  Move plain pinned NPX connections to the managed runtime during install",

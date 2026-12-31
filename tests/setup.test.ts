@@ -576,12 +576,13 @@ it("native feed removal preserves unrelated malformed groups while removing its 
 	});
 });
 
-it("change-review flags stay local, fail closed without an eligible install, and support disabling", () => {
-	const missing = cli(["--enable-change-review"], { cwd: home });
-	expect(missing.status).toBe(1);
-	expect(missing.stderr).toContain("active, signed-in Claude Code memory hooks");
-	expect(cli(["--disable-change-review"], { cwd: home }).status).toBe(0);
-	const unsupported = cli(["--enable-change-review", "--client", "codex"], { cwd: home });
-	expect(unsupported.status).not.toBe(0);
-	expect(unsupported.stderr).toContain("supports Claude Code only");
+it.each([
+	["--enable-change-review", "change review was removed"],
+	["--disable-change-review", "change review was removed"],
+	["--enable-native-context-preview", "context preview was removed"],
+])("%s says in one line that it's gone, and succeeds", (flag, said) => {
+	const { status, stderr } = cli([flag, "--client", "codex"], { cwd: home });
+	expect(status).toBe(0);
+	expect(stderr.trim()).toContain(said);
+	expect(stderr.trim()).not.toContain("\n");
 });

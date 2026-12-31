@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "e9bde514cd68829eb13dbc5cc5e4dfd0d34634e5",
-  "payloadSha256": "004988f7b218d9d5e442c5d951cb82a995fbf15a95e927c3f2ebf071a15bb6f9",
+  "commit": "b6effbefce70a3683f7d31011edd918280258f6a",
+  "payloadSha256": "7afea0b28c8bae139e0a38216572483f64da64764a842f44d78270d86223b8b1",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,17 +26,12 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "0836f06f2171e47ab0e2be3185b29bb7c505c416ae731247e5b152fd9a6484a0",
+      "sha256": "423d091706045acc5be362b377ba423b13bbbc7ad1602af42223dfe2b40e7308",
       "mode": "100644"
     },
     {
       "path": "handoff-app.html",
       "sha256": "ae3dab757aac7a2d996d204744187424f6d3d227390ecb1fa7b4d88b0698e8df",
-      "mode": "100644"
-    },
-    {
-      "path": "hooks/change-review-completion.js",
-      "sha256": "9ce6eeb0dfedc831f58aa183a00c765c72910f05b2988d612035a092c579b029",
       "mode": "100644"
     },
     {
@@ -111,42 +106,17 @@
     },
     {
       "path": "project-memory/bundle.mjs",
-      "sha256": "dfdaa86fd97b69994546c8a8476b7fe7cec4e2f0ea261f8c463064bbc0ff5d11",
+      "sha256": "f4efa6337fa59004d073339932232170e69960e1b97fb5a94932b7123912cda7",
       "mode": "100644"
     },
     {
       "path": "project-memory/capture.d.mts",
-      "sha256": "24bff462bd8033b1fdd5efdad82fa00e0f67362cc94e6583fc62d39b71605c87",
+      "sha256": "129a431eea9d80fe390658efe7d9a7d5ace98d125eea265e6d524a9f008d5244",
       "mode": "100644"
     },
     {
       "path": "project-memory/capture.mjs",
-      "sha256": "2255c677e22ec5713e538f46bff81d16bb02c55d75ab38d5be2799947e613b65",
-      "mode": "100644"
-    },
-    {
-      "path": "project-memory/change-review-plugin.mjs",
-      "sha256": "358f1b2a7c9842df163fcab3fc591c8cad38bab7153c8e655c947460725720a9",
-      "mode": "100644"
-    },
-    {
-      "path": "project-memory/change-review-proof.d.mts",
-      "sha256": "cdac50b2352ca39f56edcf10ff22bded8fb1282bde89462a40e404fba536e5f2",
-      "mode": "100644"
-    },
-    {
-      "path": "project-memory/change-review-proof.mjs",
-      "sha256": "ed147dc5ca13dcc0d4879739aef7674e2d8f1af79e218f26e5961cf5b91febd4",
-      "mode": "100644"
-    },
-    {
-      "path": "project-memory/change-review.d.mts",
-      "sha256": "f0e7c5060e291bf47616fc21bfade5ee2b561bdbfe8868b042eaef0edb5a619a",
-      "mode": "100644"
-    },
-    {
-      "path": "project-memory/change-review.mjs",
-      "sha256": "42b1f818cfd7a5c45c99efd3645f82d1deb5f593e15923fe6f784d161ab81545",
+      "sha256": "00f07459fce621fa886e9110bb20b627ff5b5daf8eeaa2f1d5be108579c80765",
       "mode": "100644"
     },
     {
@@ -196,7 +166,7 @@
     },
     {
       "path": "project-memory/hook-config.mjs",
-      "sha256": "f8aab14c1f3dac270e129b2d3fd171624f4c582e18176b8e8be5866d4b688d4e",
+      "sha256": "43877fa5de2b64763c087a0e7931abb063f91a40b408578dc83f94cad3466c85",
       "mode": "100644"
     },
     {
@@ -236,7 +206,7 @@
     },
     {
       "path": "project-memory/pharaoh-memory-hook.mjs",
-      "sha256": "832eeaf864a8f5a41b45f786fbd13f8f02a1307e39861961d6b07d0d3a9df138",
+      "sha256": "1db85146c49821e38695486cd6af94f0f583a8b54c74b635d90932ef4f92dd56",
       "mode": "100644"
     },
     {
@@ -246,27 +216,27 @@
     },
     {
       "path": "project-memory/preferences.d.mts",
-      "sha256": "c6c06a6cf30508a9d43e95ad868583a5bcd839c61390d3649376f73132d2ef66",
+      "sha256": "4a7fcb82f77fa425cacdb9c9ad9684cf8610cfc6d2ae54362025e066395cd9b3",
       "mode": "100644"
     },
     {
       "path": "project-memory/preferences.mjs",
-      "sha256": "b2a5894c17e9a64e36cd0839ca5c29ca963c3576755af6d59dfac530c25da506",
+      "sha256": "fef48c50b36995835c8368fda30bf15f9fb6be0090e400e3c8fbb9d7a9a1d1fe",
       "mode": "100644"
     },
     {
       "path": "project-memory/setup.d.mts",
-      "sha256": "bc30fa934115c2505197140aca2c98c7543c5efba0fe1760db707a737270a928",
+      "sha256": "292b7361550e80ec84b7fac3d7e53e94d78f33fc8c6550cae076c7990ecd44db",
       "mode": "100644"
     },
     {
       "path": "project-memory/setup.mjs",
-      "sha256": "b037208bae5e49f6805ad7bd081f60e60227579b80baf398054c630a1e16eb82",
+      "sha256": "9c334b02dc44db9ed1598e3855c1c36aecc58af2315f0d0e4da64e3fdb48ac5b",
       "mode": "100644"
     },
     {
       "path": "project-memory/user-target.mjs",
-      "sha256": "d0a7330c049cfbc98c247213b2552c643e3e017ac4f5cbe50fe96d1ca1063d8c",
+      "sha256": "62a3008420054b585e16d34fcfbbee692bf40bb35380c85c7244aeb5d8f0d858",
       "mode": "100644"
     },
     {
@@ -586,7 +556,7 @@
     },
     {
       "path": "runtime/runtime-hooks.mjs",
-      "sha256": "2d96ffef65f11438086d1f9df89a92ad3b63b1980a19ead21d858d6ccb29b85a",
+      "sha256": "857e54d1c4f6d753073a18f5ec9bbf6c836ac41f718e7c1dad82a518e40cf5a6",
       "mode": "100644"
     },
     {
@@ -776,7 +746,7 @@
     },
     {
       "path": "src/helpers.ts",
-      "sha256": "d8bb2ead1becb44babe919bddfc9785845643d587a1c9121fab5319d942fc6ea",
+      "sha256": "e838113f9da326b1e5d50f22eda1a5cd5e7c355fbdb16cbb6e2b3a601d1eaa02",
       "mode": "100644"
     },
     {
@@ -786,7 +756,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "6a5e02c6b9d7ffb745d9f70b8b489970395f982295893643c0d6272410e52775",
+      "sha256": "df632c4eded12f8b2f99f00000586961b1a6215c81eab1306c3fe54d881b9010",
       "mode": "100644"
     },
     {
@@ -911,7 +881,7 @@
     },
     {
       "path": "src/retired-extras.ts",
-      "sha256": "57ea208c72427c37f307ec19579670fd2e7cccf9b8a1f3ee52addcdbf46f08c3",
+      "sha256": "f91d19a86eba9e34896ff28a710d8d2afd7661213da2e390cbd37ce3d73e4879",
       "mode": "100644"
     },
     {
@@ -956,17 +926,12 @@
     },
     {
       "path": "tests/backend-reconnect.test.ts",
-      "sha256": "0ebaf14a80852fcbbc24026de1eb0d806a90312677ddab4ae836b434d9eb4953",
+      "sha256": "b4cc40f8d6f3cef10c949226654acd4ec075822d2305cd0ba0f49a10d1cf8539",
       "mode": "100644"
     },
     {
       "path": "tests/backend.integration.test.ts",
       "sha256": "f8f652d5e424ed13f81263ab00a9be8e56fdecaae5dc4f335aeb3c26dabc9316",
-      "mode": "100644"
-    },
-    {
-      "path": "tests/change-review-proof.test.ts",
-      "sha256": "e8169d7891e6f759305533f43f5059e051136fb05d36a27bca5b1acf7b553c9f",
       "mode": "100644"
     },
     {
@@ -976,7 +941,7 @@
     },
     {
       "path": "tests/design-first-prompt.test.ts",
-      "sha256": "d7a01be559edc609080e6d842aacf5545610a077b39f6666fdc156a8470e4cef",
+      "sha256": "604a6ccdd58c83cb1f6a015c365d4fd5a12d8fea4785026986168f39030faa1e",
       "mode": "100644"
     },
     {
@@ -1206,7 +1171,7 @@
     },
     {
       "path": "tests/handoff-evidence.test.ts",
-      "sha256": "b4fc4fe21e95b5dedf0ea30073e34654c845f628e73c5e4d3e11cab0f72b1de5",
+      "sha256": "cd3c6a2cdae9506fcd4ef0774bd727bb5c67a6d28e40e780d8d22388a7d3f907",
       "mode": "100644"
     },
     {
@@ -1216,12 +1181,12 @@
     },
     {
       "path": "tests/handoff-machine-move.test.ts",
-      "sha256": "f184eb5fb695974572f15666865e1a541ab4226060aae8e38e7023806e7a0e0a",
+      "sha256": "16a41bc6d4cefcbb5118f4c6eb9483ec43a36a53ae2fd6b3aefe9d23ee8a84d0",
       "mode": "100644"
     },
     {
       "path": "tests/handoff-manager.test.ts",
-      "sha256": "2bac27190b71f3c2f9424184298fdbe2bd9652c26e2add70083348ec38f5b494",
+      "sha256": "adaf47496b80e177090cbcb36f13d9f90e0355baac5f0e73ff08c182d103238f",
       "mode": "100644"
     },
     {
@@ -1231,7 +1196,7 @@
     },
     {
       "path": "tests/handoff-move-operator.test.ts",
-      "sha256": "1c1bde27fa98bebc770be72d631ac1892075526a6c56f93872e900dd2889b7c3",
+      "sha256": "58870025548194cba7ada13855918ecf326bd42648350a0b22610800c37285bb",
       "mode": "100644"
     },
     {
@@ -1251,12 +1216,12 @@
     },
     {
       "path": "tests/handoff-project-move.test.ts",
-      "sha256": "56f1db1d592e626f5f80a6b62043617e221dd3c3c4d4b0eaf1f928a762c673a0",
+      "sha256": "81e6fb9a4b3df5d041d8f055418ab25a86583cc3841ba87945b3c099f1cd18ff",
       "mode": "100644"
     },
     {
       "path": "tests/handoff-quota.test.ts",
-      "sha256": "ad0931d6c304dd4e0ed76ef2252fc2bf2c11ab10c6f50d4b99ff6d7fefd2548b",
+      "sha256": "8d516249a72321dfb4ff680443179a10e2398851e6f5e40a217d4850c184e323",
       "mode": "100644"
     },
     {
@@ -1266,7 +1231,7 @@
     },
     {
       "path": "tests/handoff-runtime.test.ts",
-      "sha256": "8220ee7741541464e109e7c22877d2cfdd66850a31405c6b4d8cc6600739ba8f",
+      "sha256": "a5258c9d2269726669e2bb372054297436b188f970e39692a3b90a499c13d553",
       "mode": "100644"
     },
     {
@@ -1286,7 +1251,7 @@
     },
     {
       "path": "tests/handoff-workers.test.ts",
-      "sha256": "f609ed75d526c03320c3c28a4dfa8b2ac7cc9129a2069245ce0413a024c50883",
+      "sha256": "f870c3846aaaf453921275cd9595c2875d76809944a76582761337f3c582ef29",
       "mode": "100644"
     },
     {
@@ -1301,12 +1266,12 @@
     },
     {
       "path": "tests/install-skills.test.ts",
-      "sha256": "d9bdf1bb54c026f226289e8bf57d6f78183d840c87b7745d1d7dfd005ce16fbd",
+      "sha256": "1d75c5d9174341557ce221fda7a6a59ea7f57f143f5b1ca4e716fbbf3b34e34d",
       "mode": "100644"
     },
     {
       "path": "tests/install.test.ts",
-      "sha256": "7aa09d3007937ac0fdee72ee7f3901dcb3fefe955b1913c42d34989de10883f1",
+      "sha256": "2ae15f4edbf640375dc253b26972e842510c1e67b7dbe89f3bb04599218b6402",
       "mode": "100644"
     },
     {
@@ -1321,12 +1286,12 @@
     },
     {
       "path": "tests/local-authorization.test.ts",
-      "sha256": "1ff295813b5b319541f3c0e115cb25acd9fce8463513fc35ccbbc00b23d2ab52",
+      "sha256": "4d4bca11803bd009d2b65e05a1bf1a2e73390690c5f76c399afe385d1975ac0c",
       "mode": "100644"
     },
     {
       "path": "tests/local-dispatch.test.ts",
-      "sha256": "ed5a584ad1951e9a7233d15a53b5a15824936236c876d56bd73fbdc6351b74bd",
+      "sha256": "34177b9d429d506edb3b1d0b3a88f89bc81a6131923319bf58cc3ecd041bacaa",
       "mode": "100644"
     },
     {
@@ -1356,7 +1321,7 @@
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "865068db1768446e494479008dd61814d719b9714fe20902b8900c388a91b00e",
+      "sha256": "b5854338fe744320c5b0f05fefa6d7f48d11d8194d65138815815b61b77a5e7a",
       "mode": "100644"
     },
     {
@@ -1386,12 +1351,12 @@
     },
     {
       "path": "tests/project-memory-capture.test.ts",
-      "sha256": "cdcad237043a04ec03f3eb45ecb932f2090174009771711f004dc52617588bcf",
+      "sha256": "884716d9f7ce32e2162de903de9a4ae4f18337f529c49220da6da0b5f738b29f",
       "mode": "100644"
     },
     {
       "path": "tests/project-memory-install.test.ts",
-      "sha256": "eb9ee65def91caabdbdf6aceacbcba43eeb7068a509b3ccdabc01c8e3463eb8b",
+      "sha256": "41f84cfb3567c738223564930da92fc6420d2a8c18f227abda51cc6c57c435a3",
       "mode": "100644"
     },
     {
@@ -1401,12 +1366,12 @@
     },
     {
       "path": "tests/refresh.integration.test.ts",
-      "sha256": "bc251a8fb6e5ace6d71a81cc16639200d9a06ac4a109c1031d904671dd66bcd9",
+      "sha256": "cfae2ee5f0841f1fcf518b0c3d3a0978ad7fb4c7c55aed0432321075b1719b4d",
       "mode": "100644"
     },
     {
       "path": "tests/retired-extras.test.ts",
-      "sha256": "5e029f593e61b25cf30b5d2a46386823d8bfb083b279262918caf3eb82b3a3ee",
+      "sha256": "308d536cd0d0b4f235734b76285c0a1313315ad7d1080f968039271a69c3d148",
       "mode": "100644"
     },
     {
@@ -1426,12 +1391,12 @@
     },
     {
       "path": "tests/runtime.test.ts",
-      "sha256": "812f25400198494643cb5a51ed89792742544c8f97213237e271345ee74e39d2",
+      "sha256": "9b1f6e3cdf51ad413c2386eed43b0bca561c9d14a19d4cc3609cdbb49691636e",
       "mode": "100644"
     },
     {
       "path": "tests/setup.test.ts",
-      "sha256": "0e2d50e8dd6941fb5e91762bc07fbed9df45be22342b725585a247447fa00928",
+      "sha256": "b8ef0a70e9222fa9bb47378e4a0ea7e0631157bf915fb2b1c8b04498bd66ced7",
       "mode": "100644"
     },
     {

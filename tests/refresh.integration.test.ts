@@ -307,24 +307,18 @@ describe("loadAndRefresh", () => {
 
 	it("keeps origin-bound credentials away from other servers and redirect targets", async () => {
 		const destination = await startTestServer({ status: 500, body: {} });
-		try {
-			server = await startTestServer({ status: 307, body: {}, location: destination.url });
-			const refresh = originBoundRefresh(server.url, credsPath);
-			writeFileSync(credsPath, JSON.stringify(expiredAccessCreds()));
-			expect(await refresh.load()).toMatchObject({ ok: false, action: "transient" });
-			expect(server.lastRequestBody()).toBeNull();
+		onTestFinished(() => destination.close());
+		server = await startTestServer({ status: 307, body: {}, location: destination.url });
+		const refresh = originBoundRefresh(server.url, credsPath);
+		writeFileSync(credsPath, JSON.stringify(expiredAccessCreds()));
+		expect(await refresh.load()).toMatchObject({ ok: false, action: "transient" });
+		expect(server.lastRequestBody()).toBeNull();
 
-			writeFileSync(
-				credsPath,
-				JSON.stringify(expiredAccessCreds({ sse_url: `${server.url}/sse` })),
-			);
-			expect(await refresh.load()).toMatchObject({ ok: false, action: "preserve" });
-			expect(server.lastRequestBody()).toBe('{"refresh_token":"phrt_old"}');
-			expect(destination.lastRequestBody()).toBeNull();
-			expect(readCredentials(credsPath)?.refresh_token).toBe("phrt_old");
-		} finally {
-			await destination.close();
-		}
+		writeFileSync(credsPath, JSON.stringify(expiredAccessCreds({ sse_url: `${server.url}/sse` })));
+		expect(await refresh.load()).toMatchObject({ ok: false, action: "preserve" });
+		expect(server.lastRequestBody()).toBe('{"refresh_token":"phrt_old"}');
+		expect(destination.lastRequestBody()).toBeNull();
+		expect(readCredentials(credsPath)?.refresh_token).toBe("phrt_old");
 	});
 });
 

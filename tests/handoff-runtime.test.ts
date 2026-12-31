@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { assert, expect, it, vi } from "vitest";
+import { assert, expect, it, onTestFinished, vi } from "vitest";
 import { memoryClientRoot } from "../project-memory/client-settings.mjs";
 import {
 	encodePortableBrief,
@@ -653,16 +653,13 @@ it.each([
 	// A real change leaves the local shortcut for the path that needs access.
 	if (late) grant.disk = "b";
 	requests.mockClear().mockRejectedValue(new HandoffAuthorityRevoked());
-	try {
-		await (phase === "Pre" ? pre : post)(3);
-		expect(spy).toHaveBeenCalled();
-		if (late) expect(requests).toHaveBeenCalledTimes(1);
-		if (phase === "Pre") expect(managedEdit).toHaveBeenCalledWith(false);
-		expect(catalog().reservations).toEqual(before);
-		expect(catalog().tasks).toHaveLength(0);
-	} finally {
-		spy.mockRestore();
-	}
+	onTestFinished(() => spy.mockRestore());
+	await (phase === "Pre" ? pre : post)(3);
+	expect(spy).toHaveBeenCalled();
+	if (late) expect(requests).toHaveBeenCalledTimes(1);
+	if (phase === "Pre") expect(managedEdit).toHaveBeenCalledWith(false);
+	expect(catalog().reservations).toEqual(before);
+	expect(catalog().tasks).toHaveLength(0);
 });
 
 function takeover(options: ReturnType<typeof guardFixture>["options"]) {
@@ -2550,35 +2547,32 @@ it("uses an explicit checkpoint after the previous automatic grant expires", asy
 	const sessionRef = options.binding.sessionRef;
 	await turn(sessionRef, fixtureObjective);
 	vi.useFakeTimers({ toFake: ["Date"] });
-	try {
-		vi.setSystemTime(options.expiresAt + 1);
-		const analysis = { ...options.analysis, captureHandoffEvidence: async () => baseline };
-		const expired = await runHandoff(
-			{
-				hook_event_name: "PostToolUse",
-				tool_name: "apply_patch",
-				tool_use_id: "expired-call",
-				tool_response: { success: true },
-			},
-			{ ...options, analysis, automaticEdit: true, eligibleCheckpoint: true },
-		);
-		expect(expired).toBeUndefined();
-		const fresh = {
-			...options,
-			analysis,
-			turnRef: "new-turn",
-			nativeTurn: "new-turn",
-			epoch: "new-epoch",
-			expiresAt: Date.now() + 60_000,
-		};
-		const reply = await runHandoff(
-			{ hook_event_name: "UserPromptSubmit", prompt: "Pharaoh handoff " + checkpoint },
-			fresh,
-		);
-		expect(JSON.parse(reply ?? "null")).toMatchObject({ status: "saved" });
-	} finally {
-		vi.useRealTimers();
-	}
+	onTestFinished(() => vi.useRealTimers());
+	vi.setSystemTime(options.expiresAt + 1);
+	const analysis = { ...options.analysis, captureHandoffEvidence: async () => baseline };
+	const expired = await runHandoff(
+		{
+			hook_event_name: "PostToolUse",
+			tool_name: "apply_patch",
+			tool_use_id: "expired-call",
+			tool_response: { success: true },
+		},
+		{ ...options, analysis, automaticEdit: true, eligibleCheckpoint: true },
+	);
+	expect(expired).toBeUndefined();
+	const fresh = {
+		...options,
+		analysis,
+		turnRef: "new-turn",
+		nativeTurn: "new-turn",
+		epoch: "new-epoch",
+		expiresAt: Date.now() + 60_000,
+	};
+	const reply = await runHandoff(
+		{ hook_event_name: "UserPromptSubmit", prompt: "Pharaoh handoff " + checkpoint },
+		fresh,
+	);
+	expect(JSON.parse(reply ?? "null")).toMatchObject({ status: "saved" });
 });
 
 async function savedCatalogFixture(server = origin) {
@@ -2600,22 +2594,19 @@ it("omits only the exact migration pair from successful plain native lists", asy
 	const { ask } = await savedCatalogFixture();
 	const page = { status: "ok", canOpen: false, counts: { ...emptyCounts, ready: 1 } } as const;
 	const run = vi.spyOn(handoffTasks, "runHandoffTasks");
-	try {
-		for (const result of [
-			{ ...page, ...migration, status: "unavailable" },
-			{ ...page, ...migration, message: "Another compatibility warning." },
-			{ ...page, message: migration.message },
-		] as const) {
-			run.mockResolvedValueOnce(result);
-			expect(await ask("tasks")).toEqual(result);
-		}
-		const readable = { ...page, canOpen: true, nextCursor: "c".repeat(32), tasks: [] };
-		run.mockResolvedValueOnce({ ...readable, ...migration });
-		expect(await ask("tasks list")).toEqual(readable);
-		expect(run).toHaveBeenCalledTimes(4);
-	} finally {
-		run.mockRestore();
+	onTestFinished(() => run.mockRestore());
+	for (const result of [
+		{ ...page, ...migration, status: "unavailable" },
+		{ ...page, ...migration, message: "Another compatibility warning." },
+		{ ...page, message: migration.message },
+	] as const) {
+		run.mockResolvedValueOnce(result);
+		expect(await ask("tasks")).toEqual(result);
 	}
+	const readable = { ...page, canOpen: true, nextCursor: "c".repeat(32), tasks: [] };
+	run.mockResolvedValueOnce({ ...readable, ...migration });
+	expect(await ask("tasks list")).toEqual(readable);
+	expect(run).toHaveBeenCalledTimes(4);
 });
 
 it("makes archived withdrawal irreversible through the native prompt", async () => {

@@ -15,6 +15,9 @@ const GLOBAL_MARKER = "# pharaoh-project-memory:user-v1";
 const CODEX_DISPATCH = "'hook' 'memory' 'codex'";
 const LEGACY_MARKER = / # pharaoh-project-memory:[a-f0-9]{64}$/;
 const TOOL_EVENTS = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
+/** What the change review's observer matched, until the release that removed it. */
+const RETIRED_REVIEW_MATCHER =
+	"^mcp__.*__(?:get_codebase_map|get_module_context|search_functions|get_blast_radius|get_unused_code|pharaoh_recon|pharaoh_local_worktree_status)$";
 
 // Each machine writes its own entry; a machine without it drains the hook's input and exits 0.
 const PORTABLE_ENTRY = '"$HOME/.pharaoh/bin/pharaoh-hook"';
@@ -251,8 +254,6 @@ export function updateUserHooks(
 	diagnostics = false,
 	capture = true,
 	scope = memoryInstallScope(),
-	review = false,
-	preserve,
 	options,
 ) {
 	// Portable entries replace this machine's absolute ones and leave another machine's guarded.
@@ -276,26 +277,22 @@ export function updateUserHooks(
 		if (diagnostics) {
 			const diagnostic = command("--diagnostics");
 			for (const event of EVENTS[client])
-				if (event !== "UserPromptSubmit" && (!preserve || preserve.diagnostics.includes(event)))
-					additions[event] = group(diagnostic);
+				if (event !== "UserPromptSubmit") additions[event] = group(diagnostic);
 			const edit = client === "codex" ? "apply_patch" : "Edit|Write|MultiEdit";
-			if (!preserve || preserve.diagnostics.includes("PostToolUse"))
-				additions.PostToolUse = group(
-					diagnostic,
-					`^(?:${edit}|Bash|exec_command|functions\\.exec_command|mcp__.*__pharaoh_memory_(?:recall|expand|capture|feedback))$`,
-				);
+			additions.PostToolUse = group(
+				diagnostic,
+				`^(?:${edit}|Bash|exec_command|functions\\.exec_command|mcp__.*__pharaoh_memory_(?:recall|expand|capture|feedback))$`,
+			);
 		}
 		// The memory cue (records that cite an edited file) is part of project memory, so
 		// its edit hook comes with the reminder. The structural cues (a Pharaoh query for a
 		// code grep, a note after the map) are on by default but can be turned off: graphCues.
 		const graph = command("--graph");
 		const edit = client === "codex" ? "apply_patch" : "Edit|Write|MultiEdit";
-		if (graphCues && preserve?.graphPre !== false) additions.PreToolUse = group(graph, "^Bash$");
+		if (graphCues) additions.PreToolUse = group(graph, "^Bash$");
 		const graphGroup = group(
 			graph,
-			graphCues && preserve?.graphMap !== false
-				? `^(?:${edit}|mcp__pharaoh__get_codebase_map)$`
-				: `^(?:${edit})$`,
+			graphCues ? `^(?:${edit}|mcp__pharaoh__get_codebase_map)$` : `^(?:${edit})$`,
 		);
 		add("PostToolUse", graphGroup);
 		if (capture) {
@@ -305,17 +302,8 @@ export function updateUserHooks(
 			add("PostToolUse", group(recorder, `^(?:${edit}|${shell})$`, CAPTURE_HOOK_TIMEOUT));
 			if (client === "claude-code")
 				add("PostToolUseFailure", group(recorder, "^Bash$", CAPTURE_HOOK_TIMEOUT));
+			add("Stop", group(recorder, undefined, CAPTURE_HOOK_TIMEOUT));
 		}
-		if (review && client === "claude-code")
-			add(
-				"PostToolUse",
-				group(
-					command("--review"),
-					"^mcp__.*__(?:get_codebase_map|get_module_context|search_functions|get_blast_radius|get_unused_code|pharaoh_recon|pharaoh_local_worktree_status)$",
-				),
-			);
-		if (capture || (review && client === "claude-code"))
-			add("Stop", group(command("--capture"), undefined, CAPTURE_HOOK_TIMEOUT));
 	}
 	const toolEvents = TOOL_EVENTS.filter(
 		(event) =>
@@ -327,6 +315,40 @@ export function updateUserHooks(
 		(value) => matchesUserHook(value, scope),
 		additions,
 		home,
+	);
+}
+
+/** The change review's own command in this scope, whichever Node and pin it names. */
+function retiredReviewCommand(scope) {
+	const local = scope?.kind === "local";
+	const marker = local
+		? `# pharaoh-project-memory:local-v1:${memoryScopeKey(scope)}`
+		: GLOBAL_MARKER;
+	const words = ["claude-code", "--review", ...(local ? ["--install-root", scope.root] : [])];
+	const rest = ` ${words.map(shellWord).join(" ")} ${marker}`;
+	return (command) =>
+		(!local && command === portableUserHook("claude-code", "--review")) ||
+		(activeUserHook(scope)(command) &&
+			NODE_AND_SCRIPT.test(command) &&
+			command.replace(NODE_AND_SCRIPT, "") === rest);
+}
+
+/**
+ * Take the retired change review's observer out of Claude Code's settings. With automatic saving
+ * off, the review also added a Stop hook of its own: no recorder stands beside it, and it goes too.
+ * @returns The new settings object, or the same one when there was nothing to take out
+ */
+export function dropRetiredReview(config, scope, captureOff) {
+	const review = retiredReviewCommand(scope);
+	if (!hasHooks(config, ["PostToolUse"], review)) return config;
+	const next = replaceHooks(config, ["PostToolUse"], review, {});
+	if (!captureOff || hasUserHookMode(next, ["PostToolUse"], "--capture", scope)) return next;
+	const capture = shellWord("--capture");
+	return replaceHooks(
+		next,
+		["Stop"],
+		(command) => activeUserHook(scope)(command) && command.includes(capture),
+		{},
 	);
 }
 
@@ -401,13 +423,15 @@ function foreignClaudeHandler(entry, home) {
  * remaining marked handlers to their writer, including synced foreign copies. */
 export function verifyPortableClaudeHooks(config, { home, node, scope, hook }, choice) {
 	const profile = (graph) =>
-		updateUserHooks({}, "claude-code", hook, node, graph, true, true, scope, true, undefined, {
+		updateUserHooks({}, "claude-code", hook, node, graph, true, true, scope, {
 			portable: true,
 			home,
 		}).hooks;
 	const full = profile(true);
-	// The review writer preserves a removed map observer even with graph cues enabled.
+	// The change review's switch kept a removed map observer out even with graph cues enabled.
 	const editOnly = profile(false);
+	// Another machine on an earlier version may still sync its review hook here.
+	const review = group(portableUserHook("claude-code", "--review"), RETIRED_REVIEW_MATCHER);
 	const marked = (word) =>
 		typeof word === "string" &&
 		/pharaoh-project-memory:|pharaoh-memory-hook\.mjs|pharaoh-hook["']?\s+["']?memory\b/.test(word);
@@ -423,7 +447,8 @@ export function verifyPortableClaudeHooks(config, { home, node, scope, hook }, c
 					seen.has(entry.command) ||
 					!(
 						editOnly[event]?.some(matches) ||
-						((foreign || choice?.graph !== false) && full[event]?.some(matches))
+						((foreign || choice?.graph !== false) && full[event]?.some(matches)) ||
+						(foreign && event === "PostToolUse" && matches(review))
 					)
 				)
 					throw new Error("The retained Claude memory hook was customized.");
@@ -448,6 +473,27 @@ function codexDefinitions(config, expected, defaults) {
 				if (!factory || seen.has(command) || !matchesDefinition(factory, options, entry))
 					throw new Error("The Codex memory hook was customized.");
 				seen.add(command);
+				owned.push([event, options, entry]);
+			}
+		}
+	}
+	return owned;
+}
+
+/** Claude Code's handlers from setup, the retired review's included: a journal may cover it. */
+function claudeDefinitions(config, expected, scope) {
+	const owns = activeUserHook(scope);
+	const review = retiredReviewCommand(scope);
+	const owned = [];
+	for (const [event, groups] of Object.entries(expected)) {
+		const commands = new Set(groups.map((group) => group.hooks[0].command));
+		for (const { hooks, ...options } of config.hooks[event] ?? []) {
+			for (const entry of hooks) {
+				const command = hookCommand(entry);
+				if (!owns(command)) continue;
+				const retired = event === "PostToolUse" && review(command);
+				if ("args" in entry || !(retired || commands.has(command)))
+					throw new Error("The project memory hook command was customized.");
 				owned.push([event, options, entry]);
 			}
 		}
@@ -484,13 +530,14 @@ export function repairUserHooks(
 		enrollmentPath,
 		destination,
 		maintain,
+		captureOff,
 	},
 ) {
 	const validTransition = (item) => validHookTransition(item, dirname(dirname(to)), basename(to));
 	if (!Array.isArray(pending) || pending.length > 2 || !pending.every(validTransition))
 		throw new Error("The project memory update journal is invalid.");
 	const owns = activeUserHook(scope);
-	const next = structuredClone(config);
+	let next = structuredClone(config);
 	const reminders = next.hooks?.UserPromptSubmit?.flatMap(({ hooks, enabled }) =>
 		hooks.filter(
 			(entry) => enabled !== false && entry.enabled !== false && owns(hookCommand(entry)),
@@ -529,34 +576,16 @@ export function repairUserHooks(
 		}
 	}
 	const profile = (optional) =>
-		updateUserHooks(
-			{},
-			client,
-			script,
-			executable,
-			optional,
-			optional,
-			true,
-			scope,
-			optional,
-			undefined,
-			{ portable, home, launcher },
-		).hooks;
+		updateUserHooks({}, client, script, executable, optional, optional, true, scope, {
+			portable,
+			home,
+			launcher,
+		}).hooks;
 	const expected = profile(true);
 	const defaults = client === "codex" && profile(false);
-	let owned = defaults ? codexDefinitions(next, expected, defaults) : [];
-	if (!defaults)
-		for (const [event, groups] of Object.entries(expected)) {
-			const commands = new Set(groups.map((group) => group.hooks[0].command));
-			for (const { hooks, ...options } of next.hooks[event] ?? []) {
-				for (const entry of hooks) {
-					if (!owns(hookCommand(entry))) continue;
-					if ("args" in entry || !commands.has(entry.command))
-						throw new Error("The project memory hook command was customized.");
-					owned.push([event, options, entry]);
-				}
-			}
-		}
+	let owned = defaults
+		? codexDefinitions(next, expected, defaults)
+		: claudeDefinitions(next, expected, scope);
 	const definitions = () =>
 		createHash("sha256")
 			.update(JSON.stringify([client, memoryScopeKey(scope), owned]))
@@ -576,6 +605,11 @@ export function repairUserHooks(
 		if (!previous) throw new Error("The interrupted project memory update was edited.");
 	}
 	if (destination) to = destination(launcher, previous);
+	// Only now: the journal above still counted the retired review among the definitions.
+	if (!defaults) {
+		next = dropRetiredReview(next, scope, captureOff);
+		owned = claudeDefinitions(next, expected, scope);
+	}
 	let addsCue = false;
 	let addsCapture = false;
 	if (defaults && maintain && !previous) {
@@ -640,53 +674,6 @@ export function hasMemoryCueHook(config, scope) {
 /** Whether Pharaoh's automatic capture (a Stop `--capture` entry) is installed. */
 export function hasCaptureHook(config, scope) {
 	return hasUserHookMode(config, ["Stop"], "--capture", scope);
-}
-
-/** Whether review's graph observer and shared completion hook are both installed. */
-export function hasChangeReviewHooks(config, scope) {
-	return (
-		hasUserHookMode(config, ["PostToolUse"], "--review", scope) && hasCaptureHook(config, scope)
-	);
-}
-
-/** Require the same scoped native groups and pinned hook argv that setup installs. */
-export function hasPinnedLocalReviewHooks(config, scope, hookPath) {
-	if (config?.disableAllHooks === true) return false;
-	const expected = updateUserHooks(
-		{},
-		"claude-code",
-		hookPath,
-		"",
-		false,
-		false,
-		false,
-		scope,
-		true,
-	);
-	return [
-		["UserPromptSubmit", "--user"],
-		["PostToolUse", "--review"],
-		["Stop", "--capture"],
-	].every(([event, mode]) => {
-		const wanted = expected.hooks[event].find((group) =>
-			hookCommand(group.hooks[0]).includes(shellWord(mode)),
-		);
-		const suffix = hookCommand(wanted.hooks[0]).slice(shellWord("").length);
-		return config?.hooks?.[event]?.some(
-			(group) =>
-				group.matcher === wanted.matcher &&
-				group.hooks?.some((entry) => {
-					const command = hookCommand(entry);
-					if (!command.endsWith(suffix)) return false;
-					// Only a single quoted absolute executable may precede the managed argument vector.
-					const executable = command.slice(0, -suffix.length);
-					return (
-						executable.startsWith("'/") &&
-						shellWord(executable.slice(1, -1).split("'\\''").join("'")) === executable
-					);
-				}),
-		);
-	});
 }
 
 /** Whether a Pharaoh user hook in one mode (`--graph`, `--capture`, `--diagnostics`) runs on `events`. */

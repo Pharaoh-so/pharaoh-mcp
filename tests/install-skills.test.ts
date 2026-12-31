@@ -24,7 +24,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { configureClients, verifiedCodingClients } from "../src/client-install.js";
 import { askYesNo, parseArgs, pickOption, unknownTopLevelFlag } from "../src/helpers.js";
@@ -474,12 +474,9 @@ describe("runInstallSkills — Codex", () => {
 		rmSync(join(home, ".codex"), { recursive: true });
 		managedSkill(join(home, ".agents", "skills", "pharaoh"), "pharaoh");
 		vi.stubEnv("CODEX_HOME", configured);
-		try {
-			runInstallSkills(home, NO_CLI);
-			expect(existsSync(join(home, ".agents", "skills", "pharaoh"))).toBe(false);
-		} finally {
-			vi.unstubAllEnvs();
-		}
+		onTestFinished(() => vi.unstubAllEnvs());
+		runInstallSkills(home, NO_CLI);
+		expect(existsSync(join(home, ".agents", "skills", "pharaoh"))).toBe(false);
 	});
 
 	it("continues Codex cleanup when optional Claude Code setup fails", () => {

@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as projection from "../src/design-projection.js";
 import { selectBlastRoute } from "../src/local/dispatch.js";
 import { formatOneHopCallers } from "../src/local/format.js";
@@ -240,33 +240,33 @@ describe("saved-worktree routing", () => {
 
 	it("rejects invocation evidence outside captured saved lines", async () => {
 		const scratch = realpathSync(mkdtempSync(join(tmpdir(), "pharaoh-one-hop-worker-")));
-		try {
-			const entry = join(scratch, "fixture.mjs");
-			const target = {
-				uid: "example/work:src/local.ts:privateEdit",
-				name: "privateEdit",
-				file: "src/local.ts",
-				module: "src",
-			};
-			const result = {
-				status: "answered",
-				coverage: "complete",
-				depth: 1,
-				targets: [target],
-				callers: [
-					{
-						...target,
-						uid: "example/work:src/local.ts:caller",
-						name: "caller",
-						depth: 1,
-						line: 2,
-						callLines: [3],
-					},
-				],
-			};
-			writeFileSync(
-				entry,
-				`process.once("message", ({ input }) => {
+		onTestFinished(() => rmSync(scratch, { recursive: true, force: true }));
+		const entry = join(scratch, "fixture.mjs");
+		const target = {
+			uid: "example/work:src/local.ts:privateEdit",
+			name: "privateEdit",
+			file: "src/local.ts",
+			module: "src",
+		};
+		const result = {
+			status: "answered",
+			coverage: "complete",
+			depth: 1,
+			targets: [target],
+			callers: [
+				{
+					...target,
+					uid: "example/work:src/local.ts:caller",
+					name: "caller",
+					depth: 1,
+					line: 2,
+					callLines: [3],
+				},
+			],
+		};
+		writeFileSync(
+			entry,
+			`process.once("message", ({ input }) => {
 					const result = ${JSON.stringify(result)};
 					let bytes = 0;
 					for (const file of [...input.sources.values(), ...input.configFiles.values(), ...(input.omittedSources ?? [])])
@@ -280,112 +280,109 @@ describe("saved-worktree routing", () => {
 					}
 					process.send({ result }, () => process.disconnect());
 				});`,
-			);
-			const analyze = (source: string, gaps?: Partial<capture.LocalSnapshot>, partial = true) =>
-				runLocalAnalyzer(
-					{
-						root: scratch,
-						entry,
-						reader: entry,
-						oneHopCallersV1: true,
-						...(partial && { partialCallersV1: true as const }),
-					},
-					{
-						sources: new Map([[target.file, Buffer.from(source)]]),
-						configFiles: new Map(),
-						incomplete: false,
-						capturedAt: Date.now(),
-						fingerprint: "saved",
-						...gaps,
-					},
-					"example/work",
-					{ entity: query.entity, entityType: "function", depth: 1, oneHop: true },
-					new AbortController().signal,
-				);
-			await expect(analyze("target\ncaller\ncall site")).resolves.toEqual(result);
-			await expect(analyze("target\ncaller")).rejects.toThrow("Local analysis unavailable");
-
-			const lines = "target\ncaller\ncall site";
-			const incomplete = { status: "incomplete", coverage: "incomplete" };
-			for (const configReadRefused of [undefined, true] as const) {
-				const gaps = { incomplete: true, configReadRefused };
-				await expect(analyze(lines, gaps)).resolves.toEqual({
-					...result,
-					...incomplete,
-					targets: [{ ...target, module: `refused ${configReadRefused ?? false}` }],
-				});
-				// Partial rows meet the same line checks, and an older analyzer isn't sent the flag.
-				await expect(analyze("target\ncaller", gaps)).rejects.toThrow("Local analysis unavailable");
-				await expect(analyze(lines, gaps, false)).resolves.toMatchObject({
-					...incomplete,
-					callers: [],
-				});
-			}
-			const sources = new Map(
-				[target.file, "src/other.ts"].map((file) => [file, Buffer.from(lines)]),
-			);
-			await expect(analyze(lines, { incomplete: true, sources })).rejects.toThrow(
-				"Local analysis unavailable",
-			);
-
-			// The reader refuses every file past its budget. Their paths can overflow the worker's limit.
-			const omittedSources = ["src/refused.ts"];
-			const room = 32 * 1024 * 1024 - Buffer.byteLength(lines) - omittedSources[0].length;
-			for (const [spare, callers] of [
-				[0, result.callers],
-				[1, []],
-			] as const) {
-				const configFiles = new Map([["tsconfig.json", " ".repeat(room + spare)]]);
-				const full = { incomplete: true, omittedSources, configFiles };
-				await expect(analyze(lines, full)).resolves.toMatchObject({ ...incomplete, callers });
-			}
-			// Callback rows, cut counts and unread files meet the same checks as callers.
-			const gaps = { incomplete: true, configReadRefused: true } as const;
-			const callers = readFileSync(entry, "utf8");
-			const reply = async (extra: object, saved: Partial<capture.LocalSnapshot> = gaps) => {
-				writeFileSync(
+		);
+		const analyze = (source: string, gaps?: Partial<capture.LocalSnapshot>, partial = true) =>
+			runLocalAnalyzer(
+				{
+					root: scratch,
 					entry,
-					callers.replace("process.send(", `Object.assign(result, ${JSON.stringify(extra)}); $&`),
-				);
-				return analyze(lines, saved).then(
-					() => "shown",
-					() => "refused",
-				);
-			};
-			const [row] = result.callers;
-			for (const [extra, outcome] of [
-				[{ callbacks: [row], cut: { callers: 2 }, unread: 3 }, "shown"],
-				[{ callers: [], callbacks: [row] }, "shown"],
-				[{ cut: { callLines: 1 } }, "shown"],
-				[{ callbacks: [{ ...row, callLines: [4] }] }, "refused"],
-				[{ callbacks: [row, row] }, "refused"],
-				[{ callbacks: {} }, "refused"],
-				[{ cut: { files: 1 } }, "refused"],
-				[{ cut: { callers: 0 } }, "refused"],
-				[{ unread: -1 }, "refused"],
-			] as const)
-				expect([extra, await reply(extra)]).toEqual([extra, outcome]);
-			// A complete answer can hold none of them.
-			for (const extra of [
-				{ callbacks: [row] },
-				{ unread: 1 },
-				{ cut: { callers: 1 } },
-				{ cut: { callLines: 1 } },
-				{ cut: { callbacks: 1 } },
-			])
-				expect([extra, await reply(extra, {})]).toEqual([extra, "refused"]);
-			expect(await reply({ cut: { targets: 1 } }, {})).toBe("shown");
-			writeFileSync(entry, callers);
-
-			// An analyzer that doesn't claim partial rows can't have them shown.
-			const claims = readFileSync(entry, "utf8").replace("result.callers = [];", "{}");
-			writeFileSync(entry, claims);
-			await expect(analyze(lines, { incomplete: true }, false)).rejects.toThrow(
-				"Local analysis unavailable",
+					reader: entry,
+					oneHopCallersV1: true,
+					...(partial && { partialCallersV1: true as const }),
+				},
+				{
+					sources: new Map([[target.file, Buffer.from(source)]]),
+					configFiles: new Map(),
+					incomplete: false,
+					capturedAt: Date.now(),
+					fingerprint: "saved",
+					...gaps,
+				},
+				"example/work",
+				{ entity: query.entity, entityType: "function", depth: 1, oneHop: true },
+				new AbortController().signal,
 			);
-		} finally {
-			rmSync(scratch, { recursive: true, force: true });
+		await expect(analyze("target\ncaller\ncall site")).resolves.toEqual(result);
+		await expect(analyze("target\ncaller")).rejects.toThrow("Local analysis unavailable");
+
+		const lines = "target\ncaller\ncall site";
+		const incomplete = { status: "incomplete", coverage: "incomplete" };
+		for (const configReadRefused of [undefined, true] as const) {
+			const gaps = { incomplete: true, configReadRefused };
+			await expect(analyze(lines, gaps)).resolves.toEqual({
+				...result,
+				...incomplete,
+				targets: [{ ...target, module: `refused ${configReadRefused ?? false}` }],
+			});
+			// Partial rows meet the same line checks, and an older analyzer isn't sent the flag.
+			await expect(analyze("target\ncaller", gaps)).rejects.toThrow("Local analysis unavailable");
+			await expect(analyze(lines, gaps, false)).resolves.toMatchObject({
+				...incomplete,
+				callers: [],
+			});
 		}
+		const sources = new Map(
+			[target.file, "src/other.ts"].map((file) => [file, Buffer.from(lines)]),
+		);
+		await expect(analyze(lines, { incomplete: true, sources })).rejects.toThrow(
+			"Local analysis unavailable",
+		);
+
+		// The reader refuses every file past its budget. Their paths can overflow the worker's limit.
+		const omittedSources = ["src/refused.ts"];
+		const room = 32 * 1024 * 1024 - Buffer.byteLength(lines) - omittedSources[0].length;
+		for (const [spare, callers] of [
+			[0, result.callers],
+			[1, []],
+		] as const) {
+			const configFiles = new Map([["tsconfig.json", " ".repeat(room + spare)]]);
+			const full = { incomplete: true, omittedSources, configFiles };
+			await expect(analyze(lines, full)).resolves.toMatchObject({ ...incomplete, callers });
+		}
+		// Callback rows, cut counts and unread files meet the same checks as callers.
+		const gaps = { incomplete: true, configReadRefused: true } as const;
+		const callers = readFileSync(entry, "utf8");
+		const reply = async (extra: object, saved: Partial<capture.LocalSnapshot> = gaps) => {
+			writeFileSync(
+				entry,
+				callers.replace("process.send(", `Object.assign(result, ${JSON.stringify(extra)}); $&`),
+			);
+			return analyze(lines, saved).then(
+				() => "shown",
+				() => "refused",
+			);
+		};
+		const [row] = result.callers;
+		for (const [extra, outcome] of [
+			[{ callbacks: [row], cut: { callers: 2 }, unread: 3 }, "shown"],
+			[{ callers: [], callbacks: [row] }, "shown"],
+			[{ cut: { callLines: 1 } }, "shown"],
+			[{ callbacks: [{ ...row, callLines: [4] }] }, "refused"],
+			[{ callbacks: [row, row] }, "refused"],
+			[{ callbacks: {} }, "refused"],
+			[{ cut: { files: 1 } }, "refused"],
+			[{ cut: { callers: 0 } }, "refused"],
+			[{ unread: -1 }, "refused"],
+		] as const)
+			expect([extra, await reply(extra)]).toEqual([extra, outcome]);
+		// A complete answer can hold none of them.
+		for (const extra of [
+			{ callbacks: [row] },
+			{ unread: 1 },
+			{ cut: { callers: 1 } },
+			{ cut: { callLines: 1 } },
+			{ cut: { callbacks: 1 } },
+		])
+			expect([extra, await reply(extra, {})]).toEqual([extra, "refused"]);
+		expect(await reply({ cut: { targets: 1 } }, {})).toBe("shown");
+		writeFileSync(entry, callers);
+
+		// An analyzer that doesn't claim partial rows can't have them shown.
+		const claims = readFileSync(entry, "utf8").replace("result.callers = [];", "{}");
+		writeFileSync(entry, claims);
+		await expect(analyze(lines, { incomplete: true }, false)).rejects.toThrow(
+			"Local analysis unavailable",
+		);
 	});
 
 	it("preserves initial hosted access for a hosted client or a different full repo", () => {

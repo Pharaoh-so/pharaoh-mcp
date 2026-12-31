@@ -88,6 +88,8 @@ it.each([
 	[["install", "--scope", "global", "--native-delegation"], "delegation text was removed"],
 	[["--enable-native-context-preview"], "context preview was removed"],
 	[["--disable-native-context-preview", "--client", "codex"], "context preview was removed"],
+	[["--enable-change-review", "--scope", "local"], "change review was removed"],
+	[["--disable-change-review"], "change review was removed"],
 	[["install", "--native-delegation", "--help"], null],
 	[["install", "--scope", "global"], null],
 ])("answers %j in one line", (args, said) => {

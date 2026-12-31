@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 - Two extras that were off unless you turned them on: the native context preview (`--enable-native-context-preview`) and the native delegation text (`install --native-delegation`). In our tests they didn't make agents better at their work. If you used one, this update deletes the settings it saved and takes its text back out of your instruction files. Text you edited stays. The old flags now say the extra is gone. Notices about changed files still work.
+- The change review (`--enable-change-review`), also off unless you turned it on. It didn't help in our tests either. If you used it, this update deletes its settings, its hook and its Claude Code plugin, even if you're signed out. Files you edited stay. The old flags now say it's gone. Project memory works as before.
 
 ## [0.3.151] - 2026-12-31 (prepared)
 

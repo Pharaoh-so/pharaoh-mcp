@@ -53,6 +53,11 @@ export const MEMORY_RUNTIME_FILES = [
 	"preferences.mjs",
 	"route-grep.mjs",
 ];
+/**
+ * The change review was removed, but its two names stay in the list as one-line files. Releases up
+ * to 0.3.151 check a Codex pin against this exact list: without them, going back to one repairs nothing.
+ */
+const RETIRED_FILES = ["change-review.mjs", "change-review-proof.mjs"];
 
 function digest(files) {
 	return createHash("sha256").update(JSON.stringify(files)).digest("hex");
@@ -201,6 +206,7 @@ export function privateMemoryPath(path, directory) {
 export function packagedMemoryBundle(packageRoot = new URL("../", import.meta.url)) {
 	const files = readInventory(MEMORY_RUNTIME_FILES, (name, limit) => {
 		if (name === "runtime/package.json") return Buffer.from('{"type":"module"}\n');
+		if (RETIRED_FILES.includes(name)) return Buffer.from("// Removed. Older releases list it.\n");
 		const location = name.startsWith("runtime/")
 			? new URL(name.endsWith(".mjs") ? name : `dist/${name.slice(8)}`, packageRoot)
 			: new URL(`${name === "route-grep.mjs" ? "hooks" : "project-memory"}/${name}`, packageRoot);

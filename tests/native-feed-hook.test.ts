@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { nativeFeedRegistration, setNativeFeedEnabled } from "../runtime/feed-hooks.mjs";
 import {
 	deriveFeedCohortKey,
@@ -704,34 +704,31 @@ describe("observed native payload contracts", () => {
 		const credentials = readCredentials(ctx.options.credentialsPath);
 		if (!credentials) throw new Error("Missing fixture credentials");
 		const runtime = new NativeFeedRuntime({ ...ctx.options, cwd: ctx.checkout, credentials });
-		try {
-			runtime.start();
-			runtime.connect(ctx.fixture.clientInfo);
-			const report = {
-				kind: "reported",
-				summary: "Validator contract changed.",
-				references: [PATH],
-			};
-			expect(runtime.share(report).isError).toBe(true);
-			const pending = runtime.share({ ...report, recipientToken });
-			expect(pending.isError).not.toBe(true);
-			const reply = pending.content.find((block) => block.type === "text");
-			if (!reply || reply.type !== "text") throw new Error("Missing share receipt");
-			expect(JSON.parse(reply.text).state).toBe("awaiting_child_hook");
-			deliver(
-				{
-					...ctx.checkpoint,
-					tool_name: "mcp__pharaoh__pharaoh_share",
-					tool_response: client === "claude-code" ? pending.content : pending,
-				},
-				ctx.options,
-			);
-			interest(ctx, ctx.rootId, SIBLING);
-			const sibling = deliver({ ...ctx.checkpoint, agent_id: SIBLING }, ctx.options);
-			expect(text(sibling)).toContain("Validator contract changed.");
-		} finally {
-			runtime.close();
-		}
+		onTestFinished(() => runtime.close());
+		runtime.start();
+		runtime.connect(ctx.fixture.clientInfo);
+		const report = {
+			kind: "reported",
+			summary: "Validator contract changed.",
+			references: [PATH],
+		};
+		expect(runtime.share(report).isError).toBe(true);
+		const pending = runtime.share({ ...report, recipientToken });
+		expect(pending.isError).not.toBe(true);
+		const reply = pending.content.find((block) => block.type === "text");
+		if (!reply || reply.type !== "text") throw new Error("Missing share receipt");
+		expect(JSON.parse(reply.text).state).toBe("awaiting_child_hook");
+		deliver(
+			{
+				...ctx.checkpoint,
+				tool_name: "mcp__pharaoh__pharaoh_share",
+				tool_response: client === "claude-code" ? pending.content : pending,
+			},
+			ctx.options,
+		);
+		interest(ctx, ctx.rootId, SIBLING);
+		const sibling = deliver({ ...ctx.checkpoint, agent_id: SIBLING }, ctx.options);
+		expect(text(sibling)).toContain("Validator contract changed.");
 	});
 	it("names why a report was refused, and publishes the longest report the schema allows", async () => {
 		// Stage 1 (2026-12-04): 83 of 91 worker reports drew one message. 43 had braces; 40 more
@@ -825,28 +822,25 @@ describe("observed native payload contracts", () => {
 		shell(SIBLING, `cat ${PATH}; git status --short`);
 		shell(decoy, "head -n 5 src/other.ts | sed -n 1,2p");
 		const runtime = new NativeFeedRuntime({ ...ctx.options, cwd: ctx.checkout, credentials });
-		try {
-			runtime.start();
-			runtime.connect(ctx.fixture.clientInfo);
-			const pending = runtime.share({
-				recipientToken,
-				kind: "reported",
-				summary: "Validator contract changed.",
-				references: [PATH],
-			});
-			deliver(
-				{
-					...ctx.checkpoint,
-					tool_name: "mcp__pharaoh__pharaoh_share",
-					tool_response: pending.content,
-				},
-				ctx.options,
-			);
-			expect(text(shell(SIBLING, "pwd"))).toContain("Validator contract changed.");
-			expect(text(shell(decoy, "pwd"))).not.toContain("Validator contract changed.");
-		} finally {
-			runtime.close();
-		}
+		onTestFinished(() => runtime.close());
+		runtime.start();
+		runtime.connect(ctx.fixture.clientInfo);
+		const pending = runtime.share({
+			recipientToken,
+			kind: "reported",
+			summary: "Validator contract changed.",
+			references: [PATH],
+		});
+		deliver(
+			{
+				...ctx.checkpoint,
+				tool_name: "mcp__pharaoh__pharaoh_share",
+				tool_response: pending.content,
+			},
+			ctx.options,
+		);
+		expect(text(shell(SIBLING, "pwd"))).toContain("Validator contract changed.");
+		expect(text(shell(decoy, "pwd"))).not.toContain("Validator contract changed.");
 	});
 	it("withholds a prior repository after its Git configuration is retargeted", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");

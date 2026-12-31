@@ -1,25 +1,37 @@
 /**
  * Extras that were optional, never turned on by default, and are gone. An update takes back
- * what they left on this machine: their saved choices, and the text they added to the
- * person's own instruction files. A block someone edited is theirs and stays.
+ * what they left on this machine: their saved choices, the text they added to the person's own
+ * instruction files, and the change review's hook and Claude Code plugin. What someone edited is
+ * theirs and stays.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	constants,
+	existsSync,
 	fchmodSync,
 	fstatSync,
 	lstatSync,
 	openSync,
+	readdirSync,
+	readFileSync,
 	readSync,
+	realpathSync,
 	renameSync,
+	rmdirSync,
 	rmSync,
 	type Stats,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { ensureLocalPrivatePaths, memorySettingsPath } from "../project-memory/install-scope.mjs";
+import { withMemoryInstallLock } from "../project-memory/preferences.mjs";
+import { retiredReviewHooks } from "../project-memory/setup.mjs";
 import { feedLock, feedRoot, readFeedJSON, removeFeedFile } from "../runtime/feed-io.mjs";
+import { recordedLocalRoots } from "./client-install.js";
+import type { InstallScope } from "./install-types.js";
 import { PACKAGE_NAME } from "./version.js";
 
 type Client = "claude-code" | "codex";
@@ -44,6 +56,10 @@ const RETIRED_FLAGS: [flag: RegExp, notice: string][] = [
 	[
 		/^--(?:enable|disable)-native-context-preview$/,
 		"Pharaoh: the native context preview was removed because it didn't help in our tests. Notices about changed files still work.",
+	],
+	[
+		/^--(?:enable|disable)-change-review$/,
+		"Pharaoh: the change review was removed because it didn't help in our tests. Project memory still works.",
 	],
 ];
 
@@ -71,6 +87,116 @@ export function removeRetiredExtras(home = homedir()): void {
 			// ALLOWED-CATCH: nothing reads these any more; a copy that stays does nothing.
 		}
 	}
+	try {
+		removeChangeReview(home);
+	} catch {
+		// ALLOWED-CATCH: another setup holds the lock, so the next start cleans up.
+	}
+}
+
+/** The change review's saved choices, one per installation, and the folder of its runs. */
+const REVIEW_STATE = /^change-review(?:-(?:global|[a-f0-9]{64})\.json)?$/;
+const REVIEW_PLUGIN_FILES = ["hooks/register.js", "hooks/hooks.json", ".claude-plugin/plugin.json"];
+const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+/** Global, then every Local checkout on record. */
+function installScopes(home: string): InstallScope[] {
+	let roots: string[] = [];
+	try {
+		roots = recordedLocalRoots({ home });
+	} catch {
+		// ALLOWED-CATCH: an unreadable record never keeps the Global scope from being cleaned.
+	}
+	return [{ kind: "global" }, ...roots.map((root) => ({ kind: "local" as const, root }))];
+}
+
+/**
+ * Take out the change review's choices and runs, then its hook and Claude Code completion plugin in
+ * each scope. Without a choice, a hook that is still in place says nothing. The lock is taken only
+ * when something is left. Throws while another setup holds it.
+ */
+function removeChangeReview(home: string): void {
+	const root = join(home, ".pharaoh", "project-memory-client");
+	if (typeof process.getuid !== "function" || !existsSync(root)) return;
+	const steps = () => {
+		const found = readdirSync(root)
+			.filter((name) => REVIEW_STATE.test(name))
+			.map((name) => () => rmSync(join(root, name), { recursive: true, force: true }));
+		for (const scope of installScopes(home)) {
+			attempt(() => {
+				const hooks = retiredReviewHooks(home, process.env, scope);
+				if (hooks) found.push(hooks);
+			});
+			attempt(() => {
+				const directory = reviewPlugin(home, scope);
+				const ledger = join(root, `receipt-plugin-${digest(directory)}.json`);
+				if (existsSync(ledger)) found.push(() => removeReviewPlugin(directory, ledger, scope));
+			});
+		}
+		return found;
+	};
+	if (steps().length)
+		withMemoryInstallLock(home, () => {
+			for (const step of steps()) attempt(step);
+		});
+}
+
+function attempt(step: () => void): void {
+	try {
+		step();
+	} catch {
+		// ALLOWED-CATCH: one unreadable or edited place never keeps the others from being cleaned.
+	}
+}
+
+/** Where the completion plugin went in one scope. */
+function reviewPlugin(home: string, scope: InstallScope): string {
+	const config = dirname(memorySettingsPath("claude-code", home, process.env, scope));
+	return scope.kind === "local"
+		? join(config, "skills", "pharaoh-change-review-local")
+		: join(canonicalPath(config), "skills", "pharaoh-change-review");
+}
+
+function canonicalPath(path: string): string {
+	if (lstatSync(path, { throwIfNoEntry: false })) return realpathSync(path);
+	return join(canonicalPath(dirname(path)), basename(path));
+}
+
+/** Refuse a linked, shared or foreign path. A missing one is fine. */
+function assertOwned(path: string, folder: boolean): void {
+	const info = lstatSync(path, { throwIfNoEntry: false });
+	if (!info) return;
+	if (
+		(folder ? !info.isDirectory() : !info.isFile() || info.nlink !== 1) ||
+		info.uid !== process.getuid?.() ||
+		info.mode & 0o022
+	)
+		throw new Error("The Claude completion plugin is not owner-controlled.");
+}
+
+/** Delete the files that still hold the recorded bytes, the folders this empties, then the record. */
+function removeReviewPlugin(directory: string, ledger: string, scope: InstallScope): void {
+	const { files, pending } = readFeedJSON(ledger, 8192) as Record<
+		"files" | "pending",
+		Record<string, string | null> | undefined
+	>;
+	const skills = dirname(directory);
+	const folders = ["hooks", ".claude-plugin"].map((name) => join(directory, name));
+	for (const path of [dirname(skills), skills, directory, ...folders]) assertOwned(path, true);
+	for (const name of REVIEW_PLUGIN_FILES) {
+		const path = join(directory, name);
+		if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+		const found = digest(readFileSync(path));
+		if (found !== files?.[name] && found !== pending?.[name]) continue;
+		assertOwned(path, false);
+		ensureLocalPrivatePaths(scope, [path]);
+		unlinkSync(path);
+	}
+	for (const path of [...folders, directory]) {
+		// A folder that still holds the person's own file stays.
+		if (existsSync(path) && readdirSync(path).length === 0) rmdirSync(path);
+	}
+	unlinkSync(ledger);
 }
 
 const sameFile = (left: Stats | undefined, right: Stats | undefined) =>

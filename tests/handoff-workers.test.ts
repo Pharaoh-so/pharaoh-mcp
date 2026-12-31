@@ -760,47 +760,47 @@ descendant.unref();process.exitCode = 7;\n`,
 
 it("a detached supervisor completes after coordinator death and ignores a repeated wake", async () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "fictional-supervisor-")));
-	try {
-		const origin = join(root, "source");
-		const destination = join(root, "willow");
-		const head = linkedCheckout(origin, destination);
-		const assignment = {
-			origin,
-			destination,
-			pin,
-			provider: "codex",
-			baseline: await handoffCheckoutDigest(origin),
-			branch: "HEAD",
-			head,
-		};
-		const runtime = join(root, "runtime");
-		mkdirSync(runtime);
-		copyFileSync(
-			new URL("../runtime/handoff-workers.mjs", import.meta.url),
-			join(runtime, "handoff-workers.mjs"),
-		);
-		symlinkSync(
-			fileURLToPath(new URL("../project-memory", import.meta.url)),
-			join(root, "project-memory"),
-			"dir",
-		);
-		const marker = join(root, "exit.json");
-		const starts = join(root, "starts");
-		const handle = randomUUID();
-		const executable = join(root, "codex");
-		writeFileSync(
-			executable,
-			`#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(starts)},"started\\n");console.log(${JSON.stringify(startEvent)});\n`,
-			{ mode: 0o700 },
-		);
-		copyFileSync(
-			new URL("../runtime/runtime-scope.mjs", import.meta.url),
-			join(runtime, "runtime-scope.mjs"),
-		);
-		mkdirSync(join(root, "dist"));
-		writeFileSync(
-			join(root, "dist", "index.js"),
-			`
+	onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+	const origin = join(root, "source");
+	const destination = join(root, "willow");
+	const head = linkedCheckout(origin, destination);
+	const assignment = {
+		origin,
+		destination,
+		pin,
+		provider: "codex",
+		baseline: await handoffCheckoutDigest(origin),
+		branch: "HEAD",
+		head,
+	};
+	const runtime = join(root, "runtime");
+	mkdirSync(runtime);
+	copyFileSync(
+		new URL("../runtime/handoff-workers.mjs", import.meta.url),
+		join(runtime, "handoff-workers.mjs"),
+	);
+	symlinkSync(
+		fileURLToPath(new URL("../project-memory", import.meta.url)),
+		join(root, "project-memory"),
+		"dir",
+	);
+	const marker = join(root, "exit.json");
+	const starts = join(root, "starts");
+	const handle = randomUUID();
+	const executable = join(root, "codex");
+	writeFileSync(
+		executable,
+		`#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(starts)},"started\\n");console.log(${JSON.stringify(startEvent)});\n`,
+		{ mode: 0o700 },
+	);
+	copyFileSync(
+		new URL("../runtime/runtime-scope.mjs", import.meta.url),
+		join(runtime, "runtime-scope.mjs"),
+	);
+	mkdirSync(join(root, "dist"));
+	writeFileSync(
+		join(root, "dist", "index.js"),
+		`
 			import {writeFileSync,renameSync} from "node:fs";
 			import {monitorHandoffWorker} from "../runtime/handoff-workers.mjs";
 			const [, , command, mode, id] = process.argv;
@@ -825,22 +825,19 @@ it("a detached supervisor completes after coordinator death and ignores a repeat
 				};
 			}
 		`,
-		);
-		const entry = pathToFileURL(join(runtime, "handoff-workers.mjs")).href;
-		const coordinator = `import {wakeHandoffSupervisor as wake} from ${JSON.stringify(entry)};await wake("run",${JSON.stringify(handle)});`;
-		const lost = spawnSync(
-			process.execPath,
-			["--input-type=module", "-e", `${coordinator}process.kill(process.pid,"SIGKILL");`],
-			{ cwd: root },
-		);
-		expect(lost.signal).toBe("SIGKILL");
-		execFileSync(process.execPath, ["--input-type=module", "-e", coordinator], { cwd: root });
-		for (let i = 0; i < 200 && !existsSync(marker); i++) await delay(10);
-		expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual({ code: 0, exitSignal: null });
-		expect(readFileSync(starts, "utf8")).toBe("started\n");
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
+	);
+	const entry = pathToFileURL(join(runtime, "handoff-workers.mjs")).href;
+	const coordinator = `import {wakeHandoffSupervisor as wake} from ${JSON.stringify(entry)};await wake("run",${JSON.stringify(handle)});`;
+	const lost = spawnSync(
+		process.execPath,
+		["--input-type=module", "-e", `${coordinator}process.kill(process.pid,"SIGKILL");`],
+		{ cwd: root },
+	);
+	expect(lost.signal).toBe("SIGKILL");
+	execFileSync(process.execPath, ["--input-type=module", "-e", coordinator], { cwd: root });
+	for (let i = 0; i < 200 && !existsSync(marker); i++) await delay(10);
+	expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual({ code: 0, exitSignal: null });
+	expect(readFileSync(starts, "utf8")).toBe("started\n");
 });
 
 it.each(["codex", "claude-code"] as const)(

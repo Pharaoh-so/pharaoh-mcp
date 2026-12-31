@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import {
 	admitHandoffSpawn,
 	claimHandoffWorker,
@@ -646,16 +646,13 @@ it("waits out a pending supervisor before replaying a lost wake", async () => {
 	const { grant, starts, deps } = fixture();
 	const batch = { ...grant, batch: { input: { op: "start" } } };
 	const clock = vi.spyOn(Date, "now").mockReturnValue(100);
-	try {
-		await runHandoffManager(batch, { ...deps, wake: async () => {} });
-		const wait = { ...batch, action: "recover" };
-		await runHandoffManager(wait, deps);
-		expect(starts).toHaveLength(0);
-		clock.mockReturnValue(66_000);
-		await runHandoffManager(wait, deps);
-		await runHandoffManager(wait, deps);
-		expect(starts).toHaveLength(1);
-	} finally {
-		clock.mockRestore();
-	}
+	onTestFinished(() => clock.mockRestore());
+	await runHandoffManager(batch, { ...deps, wake: async () => {} });
+	const wait = { ...batch, action: "recover" };
+	await runHandoffManager(wait, deps);
+	expect(starts).toHaveLength(0);
+	clock.mockReturnValue(66_000);
+	await runHandoffManager(wait, deps);
+	await runHandoffManager(wait, deps);
+	expect(starts).toHaveLength(1);
 });

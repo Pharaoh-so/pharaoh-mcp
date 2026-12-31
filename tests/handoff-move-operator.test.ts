@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import {
 	continueHandoff,
 	DETACHED_SCOPE,
@@ -285,12 +285,9 @@ it("rechecks authority and expiry after verification and before saving", async (
 			vi.spyOn(Date, "now").mockReturnValue(expiresAt + 1);
 			return { expiresAt, mac };
 		});
-	try {
-		expect(await move("import")).toEqual({ status: "expired" });
-		expect(saveImport).not.toHaveBeenCalled();
-	} finally {
-		vi.restoreAllMocks();
-	}
+	onTestFinished(() => vi.restoreAllMocks());
+	expect(await move("import")).toEqual({ status: "expired" });
+	expect(saveImport).not.toHaveBeenCalled();
 });
 
 it.each([

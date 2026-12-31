@@ -19,7 +19,6 @@ import {
 	applyMemoryHookChoices,
 	type CodexMemoryLaunch,
 	chooseMemoryHooks,
-	configureChangeReview,
 	syncMemoryHooks,
 } from "../project-memory/setup.mjs";
 import { logUpdate } from "../runtime/launcher-v1.mjs";
@@ -76,6 +75,7 @@ function reportMemorySetup(options?: Parameters<typeof syncMemoryHooks>[0]): boo
 }
 
 function clearMemoryHookChoices(disable: boolean): boolean {
+	removeRetiredExtras();
 	try {
 		resetHookPreferences(disable);
 		return true;
@@ -205,6 +205,7 @@ async function cleanupInstallScope(scope: InstallScope, client: ClientId): Promi
 	const { cleanupManagedClients } = await import("./setup.js");
 	if (client === "claude-desktop" || client === "cursor")
 		return cleanupRegistrationOnly(scope, client, cleanupManagedClients);
+	removeRetiredExtras();
 	const { cleanupInstallExtras } = await import("./install-skills.js");
 	const { detachRuntimeTarget } = await import("../runtime/runtime-client.mjs");
 	const { syncNativeFeedHooks } = await import("../runtime/feed-hooks.mjs");
@@ -543,11 +544,6 @@ const FLAG_COMMANDS: FlagCommand[] = [
 			runInstallSkills();
 		},
 	},
-	{
-		applies: (args) =>
-			args.includes("--enable-change-review") || args.includes("--disable-change-review"),
-		run: runChangeReview,
-	},
 	{ applies: (args) => args.includes("--disable-memory-capture"), run: disableMemoryCapture },
 	{ applies: (args) => args.includes("--undo-memory"), run: undoMemory },
 	{
@@ -612,55 +608,6 @@ async function runRuntime(args: string[]): Promise<void> {
 		);
 		process.exitCode = 1;
 	}
-}
-
-/** --enable-change-review / --disable-change-review, for Claude Code in a Global or Local scope. */
-async function runChangeReview(args: string[]): Promise<void> {
-	const refusal = changeReviewRefusal(args);
-	if (refusal) {
-		printLines(refusal);
-		process.exitCode = 2;
-		return;
-	}
-	const scope = changeReviewScope(args);
-	setMemoryInstallScope(scope);
-	const enabled = args.includes("--enable-change-review");
-	try {
-		const notices = configureChangeReview(enabled, {
-			credentials: readCredentials() ?? undefined,
-			scope,
-		});
-		printLines(
-			enabled
-				? "Pharaoh: automatic change review is on for this Claude Code installation. Restart Claude Code to load its hooks."
-				: "Pharaoh: automatic change review is off for this installation.",
-			...notices,
-		);
-	} catch (error) {
-		printLines(
-			`Pharaoh: ${error instanceof Error ? error.message : "Could not update change review."}`,
-		);
-		process.exitCode = 1;
-	}
-}
-
-/** Why a change review command can't run: both switches, or a client other than Claude Code. */
-function changeReviewRefusal(args: string[]): string | null {
-	if (args.includes("--enable-change-review") && args.includes("--disable-change-review"))
-		return "Pharaoh: choose enable or disable change review, not both.";
-	const clientIndex = args.indexOf("--client");
-	if (clientIndex >= 0 && args[clientIndex + 1] !== "claude-code")
-		return "Pharaoh: change review currently supports Claude Code only.";
-	return null;
-}
-
-/** The scope a change review command applies to; a Local one needs a Git checkout. */
-function changeReviewScope(args: string[]): InstallScope {
-	const selected = installScopeArguments(args);
-	if (selected.kind !== "local") return { kind: "global" };
-	const root = gitWorktreeRoot(selected.path ?? process.cwd());
-	if (!root) throw new Error("Local review needs a Git checkout.");
-	return { kind: "local", root };
 }
 
 /** --disable-memory-capture: turn automatic project memory saving off. */

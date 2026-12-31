@@ -29,7 +29,7 @@ import {
 	type JSONRPCRequest,
 	LATEST_PROTOCOL_VERSION,
 } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { SseProxyBackend } from "../src/backend.js";
 import { TenantSuspendedError, TokenExpiredError } from "../src/proxy.js";
 
@@ -299,21 +299,18 @@ describe("SseProxyBackend reconnect loop", () => {
 	// No timer runs: stop() itself ends the wait, or this times out.
 	it("does not reconnect if stopped during backoff", async () => {
 		vi.useFakeTimers();
-		try {
-			const backend = new SseProxyBackend("http://fake.local/sse", "fake-token");
-			const connect = vi
-				.spyOn(backend as unknown as { connectOnce(): Promise<void> }, "connectOnce")
-				.mockResolvedValue();
-			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-			const pending = (
-				backend as unknown as { reconnectAfter(n: number): Promise<void> }
-			).reconnectAfter(5);
-			await backend.stop();
-			await pending;
-			expect(connect).not.toHaveBeenCalled();
-		} finally {
-			vi.useRealTimers();
-		}
+		onTestFinished(() => vi.useRealTimers());
+		const backend = new SseProxyBackend("http://fake.local/sse", "fake-token");
+		const connect = vi
+			.spyOn(backend as unknown as { connectOnce(): Promise<void> }, "connectOnce")
+			.mockResolvedValue();
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		const pending = (
+			backend as unknown as { reconnectAfter(n: number): Promise<void> }
+		).reconnectAfter(5);
+		await backend.stop();
+		await pending;
+		expect(connect).not.toHaveBeenCalled();
 	});
 
 	// Typed auth failures must settle waiting requests and reach the supervisor

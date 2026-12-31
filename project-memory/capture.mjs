@@ -46,9 +46,6 @@ import {
 	readPrivateMemoryCredentials,
 } from "./user-target.mjs";
 
-// Only the local change-review runtime can add this property to a native JSON event.
-export const RECOVERED_CAPTURE_START = Symbol("recovered capture start");
-
 const TURN_TTL = 12 * 60 * 60 * 1000;
 const MAX_EVENTS = 24;
 const MAX_PATHS = 6;
@@ -647,72 +644,6 @@ function sameOwner(state, { target, memorySession, installRoot }) {
 	);
 }
 
-// A cold Claude bind can commit its review baseline and then lose its reply. Keep
-// one separate, expiring entry per conversation, swept with the other turn files.
-function bindName(input, { client, installRoot, target }) {
-	return stateName(JSON.stringify(["bind", client, installRoot, target.root, target.repo]), input);
-}
-
-const NONCE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-
-export function reserveCapture(input, options) {
-	const { directory, target, memorySession, installRoot } = options;
-	const { completion_turn_id: native, retry_token: retry } = input;
-	const name = bindName(input, options);
-	if (
-		!name ||
-		!memorySession ||
-		input.previous_review_turn !== null ||
-		![native, retry].every((id) => typeof id === "string" && NONCE.test(id))
-	)
-		return;
-	const startedAt = Date.now();
-	updateLocalState(directory, name, (prior) => {
-		if (prior?.retry === retry) return;
-		return {
-			state: {
-				root: target.root,
-				repo: target.repo,
-				memorySession,
-				installRoot,
-				native,
-				retry,
-				startedAt,
-				expires: startedAt + TURN_TTL,
-			},
-		};
-	});
-}
-
-function recoveredStart(input, options, now) {
-	const start = options.bound ? now : input[RECOVERED_CAPTURE_START];
-	if (input.turn_id || !Number.isFinite(start) || start > now || now - start >= TURN_TTL) return;
-	return updateLocalState(
-		options.directory,
-		bindName(input, options),
-		(marker) => {
-			if (
-				!sameOwner(marker, options) ||
-				!Number.isFinite(marker.startedAt) ||
-				marker.expires !== marker.startedAt + TURN_TTL ||
-				marker.startedAt > now ||
-				marker.expires <= now ||
-				!NONCE.test(marker.native) ||
-				!NONCE.test(marker.retry)
-			)
-				return;
-			const matched = options.bound
-				? marker.native === input.completion_turn_id && marker.retry === input.retry_token
-				: options.rebind(marker.native, marker.retry)?.reviewTurn === input.prompt_id;
-			return {
-				state: { retry: marker.retry, expires: marker.expires },
-				context: matched ? Math.max(start, marker.startedAt) : undefined,
-			};
-		},
-		now,
-	);
-}
-
 /**
  * Source files the worktree changed after `since` by any means, including a shell edit
  * (sed, a script) no edit hook sees. Git decides what changed; the modification time
@@ -780,8 +711,7 @@ export function beginTurn(input, options) {
 		name,
 		(previous) => {
 			if (previous?.turn === turn && previous.expires > now) return;
-			const start = options.rebind || options.bound ? recoveredStart(input, options, now) : now;
-			if (start !== undefined) return { state: freshState(options, turn, start) };
+			return { state: freshState(options, turn, now) };
 		},
 		now,
 	);
@@ -882,45 +812,12 @@ export function turnProof(events) {
 	return { paths, check: final.check, evidence: final.evidence };
 }
 
-/** Defer the optional memory summary until review finishes; it must never add a second Stop block. */
-export function deferCaptureForReview(input, options) {
-	const { client, target, directory, memorySession, binding, now = Date.now() } = options;
-	if (
-		!memorySession ||
-		memoryEgressDecision(binding, "capture", { home: options.home }) !== "normal"
-	)
-		return;
-	const name = stateName(client, input);
-	const turn = turnId(input);
-	if (!name || !turn) return;
-	const needsPrompt = updateLocalState(
-		directory,
-		name,
-		(state) => {
-			if (!sameOwner(state, options) || state.turn !== turn || state.expires <= now) return;
-			return {
-				state: { ...state, asked: true, deferred: true },
-				context: !state.cued && !state.asked,
-			};
-		},
-		now,
-	);
-	if (!needsPrompt) return;
-	return `After review and all tools finish, include the optional memory summary for ${target.repo}. ${memoryNoteInstruction()}`;
-}
-
-function memoryNoteInstruction() {
-	return [
-		'Pharaoh memory: <the decision or fix, naming the function or file, in one sentence; start a decision with "Decision:">',
-		"Why: <its reason: the root cause or constraint behind it, specific enough to act on later; not just that a test failed>",
-		'If nothing here is worth remembering, write "Pharaoh memory: none". No code, secrets or personal details.',
-	].join("\n");
-}
-
 function askAgent(proof, repo, atStop) {
 	return [
 		`Pharaoh project memory: this turn changed ${proof.paths.join(", ")} and ${proof.check ? `\`${proof.check}\`` : "a test run"} then passed. ${atStop ? "End your reply" : "When you finish, end your final reply"} with these two lines so later work in ${repo} remembers it:`,
-		memoryNoteInstruction(),
+		'Pharaoh memory: <the decision or fix, naming the function or file, in one sentence; start a decision with "Decision:">',
+		"Why: <its reason: the root cause or constraint behind it, specific enough to act on later; not just that a test failed>",
+		'If nothing here is worth remembering, write "Pharaoh memory: none". No code, secrets or personal details.',
 		"Run no tools for this.",
 	].join("\n");
 }
@@ -1041,7 +938,6 @@ function finishTurn(input, options) {
 		binding,
 		now = Date.now(),
 		launch = launchSender,
-		verifiedCheck,
 	} = options;
 	const name = stateName(client, input);
 	const turn = turnId(input);
@@ -1053,29 +949,7 @@ function finishTurn(input, options) {
 		(state) => {
 			if (!sameOwner(state, options) || state.turn !== turn || state.expires <= now) return;
 			// An edit after the last check, by any means, leaves the turn unproven.
-			let events = withWorktreeEdits(state, null, now).events;
-			// Only the local review verifier can supply this after revalidating the final tree.
-			if (
-				verifiedCheck &&
-				state.deferred === true &&
-				Array.isArray(verifiedCheck.paths) &&
-				verifiedCheck.paths.length &&
-				verifiedCheck.paths.length <= MAX_PATHS &&
-				verifiedCheck.paths.every((path) => typeof path === "string") &&
-				typeof verifiedCheck.check === "string" &&
-				typeof verifiedCheck.evidence === "string"
-			) {
-				events = [
-					...events,
-					{ edit: verifiedCheck.paths },
-					{
-						type: "check",
-						check: verifiedCheck.check,
-						status: "pass",
-						evidence: verifiedCheck.evidence,
-					},
-				];
-			}
+			const { events } = withWorktreeEdits(state, null, now);
 			const proof = turnProof(events);
 			if (!proof) return { state: { ...state, events: [] } };
 			const message = input.last_assistant_message;
@@ -1103,7 +977,7 @@ function finishTurn(input, options) {
 				})),
 			};
 			return {
-				state: { ...state, events: [], asked: true, deferred: false },
+				state: { ...state, events: [], asked: true },
 				context: {
 					systemMessage: `Pharaoh is saving this to project memory for ${target.repo}: ${note.summary} Undo: ${UNDO_COMMAND}. Stop automatic saving: ${OFF_COMMAND}.`,
 				},
