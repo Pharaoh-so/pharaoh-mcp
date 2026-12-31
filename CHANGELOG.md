@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Everyday words such as "background", "radius" or "page" no longer make Pharaoh treat a request as design work. Before, they could bring up design references you didn't ask for, and that turned project memory off for the rest of the chat. Words inside a quoted reply no longer count either.
+
 ## [0.3.154] - 2026-12-31 (prepared)
 
 ### Fixed

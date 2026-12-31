@@ -41,21 +41,51 @@ type Rendered = Map<string, boolean>;
 const palette = /(?:styles?|tokens?|theme|palette|globals?)/i;
 const styleFile =
 	/(?:styles?|tokens?|theme|palette|globals?|layout|components?|shared|pages?|screens?|views?)/i;
-const surface =
-	/\b(?:ui|ux|css|themes?|layouts?|responsive|mobile|buttons?|ctas?|call[- ]to[- ]action|modals?|dialogs?|forms?|cards?|screens?|pages?|dashboard|navigation|sidebar|header|footer|toolbar|dropdown|avatars?|badges?|icons?|animations?|dark mode|light mode|look and feel)\b/i;
 const operational =
 	/\b(?:query|database|sql|authorization|authentication|backend|migration|telemetry|indexing|unit tests?|deploy|billing API)\b/i;
 const treatment =
 	/\b(?:visual(?:ly)?|styles?|styling|restyl(?:e|ing)|redesign|design|appearance|colou?rs?|contrast|layouts?|align(?:ment)?|spac(?:e|ing)|padding|margins?|typography|fonts?|backgrounds?|foregrounds?|borders?|shadows?|corners?|radius|round(?:ed|ing)?|cramped|cluttered|crowded|compact|spacious|prominen(?:t|ce)|emphasi[sz]e|emphasis|readab(?:le|ility)|legib(?:le|ility)|easier to (?:read|scan)|breathing room|stand out|white ?space|hierarchy|polish(?:ed)?|lighten|brighten|darken|bold(?:er)?|muted|scale|widen|enlarge|animate|animation)\b/i;
 
-/** A bounded, local intent screen shared by target selection and the native I/O fast path. */
+/** Words that name a visual change or a UI part by themselves. */
+const visualWord =
+	/(?<!-)\b(?:visual(?:ly)?|styling|restyl(?:e|ing)|redesign|appearance|colou?rs?|spacing|padding|typography|fonts?|rounded|cramped|cluttered|squished|readability|legib(?:le|ility)|easier to (?:read|scan)|breathing room|white ?space|lighten|brighten|darken|bolder|animate|animations?|(?:left|right|cent(?:er|re))[- ]align(?:ed)?|css|ui|themes?|responsive|buttons?|ctas?|call[- ]to[- ]action|modals?|dialogs?|sidebar|toolbar|dropdown|avatars?|dark mode|light mode|look and feel|(?:background|border|font|text)-(?:colou?r|radius|size|weight|width))\b(?!-\w)/i;
+/** Everyday words with a visual sense ("background task", "blast radius", "task card"): two in one sentence count. */
+const everydayWord =
+	/(?<!-)\b(?:styles?|design|contrast|layouts?|align(?:ment)?|space|margins?|backgrounds?|foregrounds?|borders?|shadows?|corners?|radius|round(?:ing)?|crowded|compact|spacious|prominen(?:t|ce)|emphasi[sz]e|emphasis|readable|stand out|hierarchy|polish(?:ed)?|bold|muted|scale|widen|enlarge|ux|mobile|forms?|cards?|screens?|pages?|dashboard|navigation|header|footer|badges?|icons?|logo|darker|lighter|softer|brighter|tighter|gradient|transparent|opacity|hover|hero|headings?)\b(?!-\w)/gi;
+/** Everyday words that also count in a short request to change something ("make the checkout more compact"). */
+const changeable =
+	/(?<!-)\b(?:mobile|forms?|cards?|screens?|pages?|dashboard|navigation|header|footer|badges?|icons?|layouts?|contrast|borders|shadows?|corners|crowded|compact|spacious|prominen(?:t|ce)|emphasis|stand out|hierarchy|bold|muted|widen|enlarge)\b(?!-\w)/i;
+const change =
+	/\b(?:add|adjust|build|change|clean up|create|fix|improve|make|move|redo|rework|simplify|tidy|tighten|update)\b/i;
+/** A longer request names pages and cards in passing, so a change verb beside one proves nothing. */
+const SHORT_REQUEST = 600;
+/** Code spans, URLs and paths: their words describe files, not a look. */
+const codeOrToken = /`[^`\n]*`|[^\s`]+/g;
+const path = /\/[^/]*\//;
+
+/**
+ * A bounded, local intent screen shared by target selection and the native I/O fast path. A shown
+ * cue turns hosted memory off for the whole chat, so an everyday word alone never asks for one.
+ */
 export function visualRequest(prompt: string) {
 	if (!prompt || prompt.length > 16_384) return false;
-	const styled = treatment.test(prompt);
-	return (
-		(styled || surface.test(prompt) || /\.(?:tsx|jsx|css)\b/i.test(prompt)) &&
-		(!operational.test(prompt) || styled)
-	);
+	const technical = operational.test(prompt);
+	if (!technical && /\.(?:tsx|jsx|css)\b/i.test(prompt)) return true;
+	return prompt
+		.replace(codeOrToken, (token) => (token[0] === "`" || path.test(token) ? "`" : token))
+		.split(/[.!?;:](?=\s|$)|\n/)
+		.some((sentence) => {
+			if (technical && !treatment.test(sentence)) return false;
+			if (visualWord.test(sentence)) return true;
+			const everyday = sentence.toLowerCase().match(everydayWord) ?? [];
+			if (new Set(everyday.map(singular)).size > 1) return true;
+			return (
+				!technical &&
+				prompt.length < SHORT_REQUEST &&
+				changeable.test(sentence) &&
+				change.test(sentence)
+			);
+		});
 }
 const stop = new Set(
 	"add adjust all and as at be change file fix for from give in it make my new of on or our page please screen set show style styles the this to ui update use using visual with a an are less more easier scan cramped section sections view views readability compact corners".split(
