@@ -21,6 +21,8 @@ export interface BundledCatalog {
 	instructions: string;
 	/** Every tool the server lists, with descriptions, schemas and `_meta`. */
 	tools: Tool[];
+	/** The project memory tools, which the server lists only for a signed-in account. */
+	memoryTools: Tool[];
 }
 
 let cached: BundledCatalog | null = null;
@@ -36,9 +38,10 @@ export function loadBundledCatalog(): BundledCatalog {
 	// From the module URL: an old Node, which has no dirname shortcut, runs this to serve its refusal.
 	const path = join(dirname(fileURLToPath(import.meta.url)), "..", "inspect-tools.json");
 	const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<BundledCatalog>;
-	if (typeof parsed.instructions !== "string" || !Array.isArray(parsed.tools)) {
+	const { instructions, tools, memoryTools } = parsed;
+	if (typeof instructions !== "string" || !Array.isArray(tools) || !Array.isArray(memoryTools)) {
 		throw new Error(`${path} has no instructions or tools — rebuild the package`);
 	}
-	cached = { instructions: parsed.instructions, tools: parsed.tools };
+	cached = { instructions, tools, memoryTools };
 	return cached;
 }

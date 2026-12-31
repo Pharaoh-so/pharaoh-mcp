@@ -577,6 +577,11 @@ function withoutMemoryFeedback(result: CallToolResult): CallToolResult {
 	return { ...result, content, _meta: metadata };
 }
 
+/** Whether this sign-in has a repo with project memory, the condition the prompt hook also uses. */
+function hasMemoryHint(signIn: Credentials): boolean {
+	return !!signIn.project_memory?.length || !!firstMemoryIndexHint(CREDENTIALS_PATH, signIn);
+}
+
 const deferredBackends = new WeakSet<Backend>();
 // Native clients can abandon discovery after 30s and keep an empty tool picker.
 const CATALOG_DISCOVERY_MS = 5_000;
@@ -692,6 +697,7 @@ async function listWithinDeadline(
 function createCatalogDiscovery(
 	list: (signal: AbortSignal) => Promise<Tool[]>,
 	notify: () => Promise<void>,
+	hasMemory: () => boolean,
 ) {
 	let generation = 0;
 	let sequence = 0;
@@ -719,7 +725,7 @@ function createCatalogDiscovery(
 			? undefined
 			: await listWithinDeadline(list, signal, CATALOG_DISCOVERY_MS);
 		signal.throwIfAborted();
-		const bundled = loadBundledCatalog().tools;
+		const { tools: bundled, memoryTools } = loadBundledCatalog();
 		if (tools && tools !== bundled) return tools;
 		if (!refresh && !recovered && owner === generation) {
 			const id = ++sequence;
@@ -728,7 +734,9 @@ function createCatalogDiscovery(
 			);
 			void refreshCatalog(id);
 		}
-		return bundled;
+		// Codex reads the list once and ignores the notice that follows, so the stand-in needs the
+		// memory tools its prompt hook names.
+		return hasMemory() ? [...bundled, ...memoryTools] : bundled;
 	}
 
 	async function refreshCatalog(id: number): Promise<void> {
@@ -842,6 +850,10 @@ export class ProxyServer {
 			return this.hostedList.list(() => this.backend.listTools({ signal }));
 		},
 		() => this.server.sendToolListChanged(),
+		() => {
+			const signIn = this.memoryCredentials ?? this.startup?.credentials;
+			return !!signIn && hasMemoryHint(signIn);
+		},
 	);
 	private localDeliveries = new Map<RequestId, { settle: LocalDelivery; detach: () => void }>();
 	private deliverySettlements = new Set<Promise<void>>();
@@ -1387,8 +1399,7 @@ export class ProxyServer {
 				client &&
 				(state === "absent" || state === "installed") &&
 				!this.memoryMigrationNoticed &&
-				(this.memoryCredentials.project_memory?.length ||
-					firstMemoryIndexHint(CREDENTIALS_PATH, this.memoryCredentials))
+				hasMemoryHint(this.memoryCredentials)
 			) {
 				this.memoryMigrationNoticed = true;
 				const notice =

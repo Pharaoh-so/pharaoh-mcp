@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Codex now gets Pharaoh's memory tools from the start of a chat. Before, Pharaoh told Codex to look up saved notes, but Codex never received the tools to do it.
+
 ## [0.3.153] - 2026-12-31 (prepared)
 
 ### Changed

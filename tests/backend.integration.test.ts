@@ -333,7 +333,8 @@ describe("hosted tool discovery over MCP", () => {
 		const { home, checkout: root, credentialsPath, store, cohort } = await nativeInstallation();
 		vi.stubEnv("HOME", home);
 		vi.spyOn(process, "cwd").mockReturnValue(root);
-		const credentials = fixtureCredentials();
+		const hint = mode === "pending" && { project_memory: [{ repo: "owner/repo", revision: null }] };
+		const credentials = { ...fixtureCredentials(), ...hint };
 		const client = new Client({ name: "codex-mcp-client", version: "0.166.0" });
 		const input = new PassThrough(),
 			output = new PassThrough();
@@ -383,7 +384,11 @@ describe("hosted tool discovery over MCP", () => {
 			expect(access).not.toHaveBeenCalled();
 			const probe = first.find(({ name }) => name === status);
 			if (mode === "peer") return expect(probe).toBeUndefined();
-			const bundled = loadBundledCatalog().tools;
+			// Codex never reads the list again, so the first one carries memory for a sign-in that has it.
+			const catalog = loadBundledCatalog();
+			const bundled =
+				mode === "pending" ? [...catalog.tools, ...catalog.memoryTools] : catalog.tools;
+			expect(first.some(({ name }) => name === "pharaoh_memory_recall")).toBe(mode === "pending");
 			expect(probe?.inputSchema.required).toEqual(["challenge"]);
 			expect(first.find(({ name }) => name === blast)?.inputSchema.properties).toHaveProperty(
 				"local_context",
