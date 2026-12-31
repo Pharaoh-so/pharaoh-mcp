@@ -87,6 +87,20 @@ it("selects exactly 2, 5 and 8 in the terminal and the same dash-leading pins in
 	expect(t.input.listenerCount("keypress")).toBe(0);
 });
 
+it("suggests worker commands for a selection only in a checkout with a branch", async () => {
+	const picked = [tasks[1], tasks[4]].map((task) => ({
+		...task,
+		command: `Pharaoh handoff resume ${task.pin}`,
+	}));
+	for (const noBranch of [undefined, true] as const) {
+		const t = terminal();
+		const args = ["select", "--version", version, "--", pin(2), pin(5)];
+		await runHandoffPicker(args, async () => ({ ...page, tasks: picked, noBranch }), t);
+		for (const { command } of picked) expect(t.text()).toContain(command);
+		expect(t.text().includes("handoff manager")).toBe(!noBranch);
+	}
+});
+
 const priorKeys = ["none", "x", "space"];
 it.each(priorKeys)("selects only available pins with All ready after %s", async (prior) => {
 	const busy = {

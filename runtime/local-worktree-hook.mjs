@@ -2914,13 +2914,13 @@ export async function runHook(
 						checkout: evidence.checkout,
 						credentials,
 						newChat: !["resume", "compact"].includes(input.source),
-						readBranch: () =>
+						readCheckout: () =>
 							analysis.readHandoffCheckout?.(
 								evidence.checkout,
 								analyzer,
 								new AbortController().signal,
 								deadline,
-							)?.branch,
+							),
 					});
 					if (systemMessage) return { ...result, systemMessage };
 				}

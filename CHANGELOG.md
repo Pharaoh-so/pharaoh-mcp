@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Handoff now saves your work in a checkout that has no branch, which some worktrees start as. The task reopens in that folder from Claude Code or Codex, even after you commit there. Before, it saved nothing and asked you to make a branch.
+
 ## [0.3.150] - 2026-12-30 (prepared)
 
 ### Fixed

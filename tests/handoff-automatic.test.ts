@@ -30,6 +30,7 @@ import { pickHandoffTasks } from "../runtime/handoff-picker.mjs";
 import {
 	type HandoffTaskSummary,
 	NO_BRANCH,
+	REBASING,
 	rememberHandoffPlan,
 	runHandoffTasks,
 } from "../runtime/handoff-tasks.mjs";
@@ -724,7 +725,12 @@ function longTurn(client: string) {
 		plan = "premium",
 		session_id = "long-turn",
 		hostedMode?: string,
-	) => session({ session_id, ...turnId(client, turn) }, { client, plan, later, hostedMode })(input);
+		host = client,
+	) =>
+		session(
+			{ session_id, ...turnId(host, turn) },
+			{ client: host, plan, later, hostedMode },
+		)(input);
 	const begin = (later = 0, plan?: string) => {
 		const value = ++n;
 		const id = `long-edit-${value}`;
@@ -745,21 +751,84 @@ function longTurn(client: string) {
 }
 
 native.each(["codex", "claude-code"])(
-	"says a checkout has no branch when someone asks for saved work (%s)",
+	"saves and reopens work in a checkout with no branch, apart from any branch's (%s)",
 	(client) => {
-		const { edit, git, revisions, send } = longTurn(client);
+		const { edit, git, revisions, send, catalog, cwd, codex, editFile, write } = longTurn(client);
+		const other = codex ? "claude-code" : "codex";
+		const command = (text: string, turn: number, host = client, plan = "premium") =>
+			reply(
+				hookSession(`ask-${host}-${turn}`, turn, host, plan)(submission(`Pharaoh handoff ${text}`)),
+			);
+		const hookSession =
+			(session_id: string, turn: number, host = client, plan = "premium") =>
+			(input: object) =>
+				send(input, 0, turn, plan, session_id, undefined, host);
 		edit();
-		expect(revisions()).toBe(1);
+		const onMain = catalog().tasks[0].id;
+		// A message that began on a branch never moves to the checkout's other saved work.
 		git("switch", "-q", "--detach");
 		edit();
 		expect(revisions()).toBe(1);
-		const ask = (turn: number, command = "resume", plan = "premium") =>
-			reply(send(submission(`Pharaoh handoff ${command}`), 0, turn, plan, `ask-${turn}`));
-		expect(ask(2)).toEqual({ status: "unavailable", message: NO_BRANCH });
-		expect(ask(3, "tasks")).toEqual({ status: "unavailable", message: NO_BRANCH });
-		expect(ask(4, "resume", "rejected").message).toMatch(/sign-in|sign in/i);
+		expect(command("resume", 2).status).toBe("missing");
+		expect(command("resume", 3, client, "rejected").message).toMatch(/sign-in|sign in/i);
+
+		let n = 40;
+		const change = (chat: string, turn: number) => {
+			const value = ++n;
+			const call = codex ? patchCall(`edit-${value}`) : editFile(`edit-${value}`, "target.ts");
+			const chatSends = hookSession(chat, turn);
+			chatSends(beforeEdit(call));
+			write("target.ts", `export function target() { return ${value}; }\n`);
+			const response = codex ? success : { filePath: join(cwd, "target.ts") };
+			return chatSends(afterEdit(call, response));
+		};
+		hookSession("detached", 1)(submission("Fix the made-up lexer."));
+		expect(reply(change("detached", 1)).status).toBe("saved");
+		const saved = catalog().tasks.find((task: { id: string }) => task.id !== onMain);
+		expect(catalog().tasks).toHaveLength(2);
+		git("commit", "-qam", "Commit with no branch");
+		expect(reply(change("detached", 1)).status).toBe("saved");
+		expect(catalog().tasks).toHaveLength(2);
+		git("commit", "-qam", "Commit once more");
+
+		const list = command("tasks", 5);
+		expect(list.tasks).toHaveLength(1);
+		const { pin, title } = list.tasks[0];
+		expect(command(`tasks select --version ${list.version} -- ${pin}`, 6)).toMatchObject({
+			status: "ok",
+			noBranch: true,
+			tasks: [{ title, command: `Pharaoh handoff resume ${pin}` }],
+		});
+		const opened = command("resume", 4, other);
+		expect(opened).toMatchObject({ status: "opened", task: "Fix the made-up lexer." });
+		const prepare = `manager prepare codex ${list.version} ${list.tasks[0].pin}`;
+		expect(command(prepare, 9).message).toBe(NO_BRANCH);
+		if (codex) {
+			const start = submission("Pick up all my Claude chats and finish them");
+			expect(reply(hookSession("start-all", 6)(start)).message).toBe(NO_BRANCH);
+		}
+
+		// A rebase borrows the checkout. Nothing is saved or opened until it ends.
+		const state = git("rev-parse", "--absolute-git-dir");
+		mkdirSync(join(state, "rebase-merge"));
+		const before = JSON.stringify(catalog().tasks);
+		hookSession("rebase", 1)(submission("Fix the made-up printer."));
+		expect(change("rebase", 1).context).toBe("");
+		expect(command("resume", 7).message).toBe(REBASING);
+		expect(command("tasks", 8).message).toBe(REBASING);
+		if (codex) {
+			const start = submission("Pick up all my Claude chats and finish them");
+			expect(reply(hookSession("start-rebasing", 6)(start)).message).toBe(REBASING);
+		}
+		expect(JSON.stringify(catalog().tasks)).toBe(before);
+		rmSync(join(state, "rebase-merge"), { recursive: true });
+
+		git("checkout", "-q", "--", "target.ts");
 		git("switch", "-q", "main");
-		expect(ask(5).status).toBe("opened");
+		expect(command("resume", 9)).toMatchObject({ task: "Fix the made-up parser." });
+		git("switch", "-q", "--detach");
+		expect(command("resume", 10, other).task).toBe("Fix the made-up lexer.");
+		expect(catalog().tasks.map((task: { id: string }) => task.id)).toContain(saved.id);
 	},
 	60_000,
 );

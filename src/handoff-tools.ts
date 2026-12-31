@@ -14,6 +14,7 @@ import {
 	handoffResultSummary,
 	handoffVerification,
 	NO_BRANCH,
+	REBASING,
 	type HandoffTaskRequest as Request,
 	type HandoffTaskResult as Result,
 	type HandoffTaskSummary as Task,
@@ -351,7 +352,7 @@ function projection(result: Result, request: Request, client?: MemoryHookClient)
 				"This selection can't start. Review its checkout and dependencies.",
 				"blocked",
 			);
-		return refusal(result.message === NO_BRANCH ? NO_BRANCH : undefined);
+		return refusal([NO_BRANCH, REBASING].find((message) => message === result.message));
 	}
 	const { counts, version, nextCursor, canOpen } = result;
 	const data: Record<string, unknown> = { status: "ok", canOpen: canOpen === true };
@@ -399,7 +400,8 @@ function projection(result: Result, request: Request, client?: MemoryHookClient)
 		const display = presentTasks(tasks.map(row), action !== "select");
 		data.tasks = display.ordered;
 		lines.push(...display.lines);
-		if (action === "select") {
+		if (result.noBranch) data.noBranch = true;
+		if (action === "select" && !result.noBranch) {
 			const pins = display.ordered.map((t) => t.pin).join(" ");
 			if (client)
 				lines.push(

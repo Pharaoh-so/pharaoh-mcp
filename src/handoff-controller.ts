@@ -13,6 +13,7 @@ type Snapshot = {
 	version: string;
 	counts: Record<State, number>;
 	canOpen: boolean;
+	noBranch?: boolean;
 	nextCursor?: string;
 	migrationRequired?: boolean;
 };
@@ -523,7 +524,8 @@ function show(tasks: Task[], kind: "detail" | "select", copy?: Intent) {
 		);
 		select.id = "select-request";
 		actions.append(select);
-	} else if (kind === "select" && snapshot) managerPanel(tasks, snapshot.version);
+	} else if (kind === "select" && snapshot && !snapshot.noBranch)
+		managerPanel(tasks, snapshot.version);
 	for (const t of tasks) {
 		const block = el("div", "detail");
 		block.append(el("h2", "", t.title), el("small", "", `${when(t.updatedAt)} · ${badge(t)}`));
@@ -575,7 +577,7 @@ function show(tasks: Task[], kind: "detail" | "select", copy?: Intent) {
 		: kind === "select"
 			? tasks.some(blocked)
 				? "Review dependencies before resuming."
-				: "Nothing started. Choose a client or resume one task."
+				: `Nothing started. ${snapshot?.noBranch ? "Resume" : "Choose a client or resume"} one task.`
 			: "Viewing a saved task.";
 	tabs.querySelector("button")?.focus();
 }
@@ -797,6 +799,7 @@ function response(m: HostMessage) {
 		version: reply.version,
 		counts: reply.counts,
 		canOpen: true,
+		noBranch: reply.noBranch === true,
 		migrationRequired: reply.migrationRequired === true,
 		nextCursor: reply.nextCursor,
 	};
@@ -818,6 +821,7 @@ function response(m: HostMessage) {
 			snapshot = current;
 			state = tasks[0].state;
 		}
+		snapshot.noBranch = current.noBranch;
 		show(tasks, q.action, intent);
 	}
 	armExpiry();

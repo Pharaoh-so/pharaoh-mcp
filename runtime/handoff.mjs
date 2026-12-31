@@ -16,6 +16,7 @@ import {
 	advanceConflictingHandoffManifest,
 	committedHandoffEdit,
 	continueHandoff,
+	DETACHED_SCOPE,
 	describeHandoff,
 	discardHandoffReservations,
 	finishHandoff,
@@ -66,6 +67,7 @@ import {
 	lockedHandoffPlan,
 	NO_BRANCH,
 	parseHandoffTaskArgs,
+	REBASING,
 	runHandoffTasks,
 } from "./handoff-tasks.mjs";
 import {
@@ -681,7 +683,7 @@ function choiceAt(home, localInstallation, checkout) {
  * requested. An account that can't open its saved tasks here gets their count, once a week.
  */
 export function handoffSessionNotice(options) {
-	const { client, home, scope, entry, origin, checkout, credentials, newChat, readBranch } =
+	const { client, home, scope, entry, origin, checkout, credentials, newChat, readCheckout } =
 		options;
 	if (!memoryAllowed(home, client)) return;
 	const localInstallation = installationFor(entry, origin, scope);
@@ -691,7 +693,7 @@ export function handoffSessionNotice(options) {
 	if (account && saved.owner === consentOwner(account) && !memoryOff(credentials, home)) {
 		// Only a chat that can show the line spends time reading Git.
 		if (!newChat || !due) return;
-		const branch = readBranch();
+		const branch = scopeBranch(readCheckout());
 		const { count } = branch
 			? describeHandoff(scopeFor(account, localInstallation, checkout, branch), { home })
 			: { count: 0 };
@@ -702,6 +704,11 @@ export function handoffSessionNotice(options) {
 		}
 	}
 	return "If this account has access to Handoff in this checkout, Pharaoh can save progress on this device after verified edits. To reopen a saved task with Pro or an active trial, send Pharaoh handoff resume. Send Pharaoh handoff tasks to choose saved work.";
+}
+
+// An ordinary checkout's name for its saved work. A rebase only borrows the checkout, so it has none.
+function scopeBranch(at) {
+	return at?.branch ?? (at && !at.rebasing ? DETACHED_SCOPE : undefined);
 }
 
 function scopeFor(authority, localInstallation, checkout, branch) {
@@ -1102,14 +1109,17 @@ export async function runHandoff(input, options) {
 		// A commit on this branch does not end a prompt. Keep the turn readable for
 		// ordinary admission, and bind local comparisons to their exact HEAD separately.
 		const sourceFor = (at) =>
-			originalGrant && at?.branch && FULL_HEAD.test(at.head)
-				? digest([originalGrant, at.branch, at.worktreeId])
+			originalGrant && scopeBranch(at) && FULL_HEAD.test(at.head)
+				? digest([originalGrant, scopeBranch(at), at.worktreeId])
 				: undefined;
 		const liveGrant = (at) => {
 			if (!originalGrant || options.globalGrant() !== originalGrant) return false;
 			const now = analysis.readHandoffCheckout(checkout, analyzer, signal);
 			return (
-				now?.worktreeId === checkout.worktreeId && now.branch === at.branch && now.head === at.head
+				now?.worktreeId === checkout.worktreeId &&
+				now.branch === at.branch &&
+				now.head === at.head &&
+				now.rebasing === at.rebasing
 			);
 		};
 		const editId = (origin, call) => digest([binding.sessionRef, turnRef, origin, call]);
@@ -1176,7 +1186,7 @@ export async function runHandoff(input, options) {
 			const at = analysis.readHandoffCheckout(checkout, analyzer, signal);
 			const source = sourceFor(at);
 			if (!source) return;
-			const taskScope = scopeFor(locator, localInstallation, checkout, at.branch);
+			const taskScope = scopeFor(locator, localInstallation, checkout, scopeBranch(at));
 			const valid = () =>
 				!signal.aborted &&
 				current() &&
@@ -1258,7 +1268,8 @@ export async function runHandoff(input, options) {
 			intent?.kind === "manage"
 				? await analysis.readHandoffCheckout(checkout, analyzer, signal)
 				: grantOrigin;
-		if (original?.branch === null && FULL_HEAD.test(original.head)) failure = NO_BRANCH;
+		if (intent?.kind === "manage" && original?.branch === null)
+			failure = original.rebasing ? REBASING : NO_BRANCH;
 		if (
 			intent?.kind === "manage" &&
 			(!runtimeUuid(input.session_id) ||
@@ -1531,19 +1542,25 @@ export async function runHandoff(input, options) {
 			signal.aborted
 		)
 			return unavailable();
-		const branchScope = live.branch ?? `detached@${live.head}`;
-		const taskScope = scopeFor(authority, localInstallation, checkout, branchScope);
-		if (
-			!live.branch &&
-			!nativeManagerRoute({ ...taskScope, localInstallation: lookup }, routeOptions)
-		) {
+		// A worker's checkout keeps its own scope. Everyone else's work without a branch shares one.
+		const workerBranch = `detached@${live.head}`;
+		const workerScope = scopeFor(authority, lookup, checkout, workerBranch);
+		const managedHead = !live.branch && Boolean(nativeManagerRoute(workerScope, routeOptions));
+		const branchScope = managedHead ? workerBranch : scopeBranch(live);
+		if (!branchScope) {
+			failure = REBASING;
+			return unavailable();
+		}
+		if (operation === "manager" && branchScope === DETACHED_SCOPE) {
 			failure = NO_BRANCH;
 			return unavailable();
 		}
+		const taskScope = scopeFor(authority, localInstallation, checkout, branchScope);
 
 		const matchesCheckout = (identity, expectedHead) =>
 			identity?.worktreeId === checkout.worktreeId &&
 			identity.branch === live.branch &&
+			(managedHead || !identity.rebasing) &&
 			(!recovered || sameOrigin(identity)) &&
 			(expectedHead === undefined || identity.head === expectedHead);
 		const sameCheckout = (expectedHead) =>
@@ -2067,7 +2084,7 @@ export async function runHandoff(input, options) {
 				cardCursor,
 			});
 		const admissionCursor = () => (client === "claude-code" ? readTranscript().cursor : undefined);
-		const source = sourceFor(live);
+		const source = managedHead ? undefined : sourceFor(live);
 		const pendingTurn = (startSource = source) =>
 			pendingHandoffTurn({
 				...draftOptions,

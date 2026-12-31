@@ -43,6 +43,7 @@ interface CheckoutAtCapture {
 	readonly head: string | null;
 	readonly worktreeId: string;
 	readonly gaps: readonly Gap[];
+	readonly rebasing?: true;
 }
 
 interface DirtySource {
@@ -102,11 +103,11 @@ export function readHandoffCheckout(
 	const budget = performance.now() + GIT_READ_MS;
 	const identity = readHandoffGitHead(checkout, analyzer.reader, budget, until);
 	if (!identity) return;
-	const { branch, head, shallow } = identity;
+	const { branch, head, shallow, rebasing } = identity;
 	const gaps: Gap[] = [];
 	if (!head) gaps.push("unborn-head");
 	if (shallow) gaps.push("shallow-history");
-	return { branch, head, worktreeId: checkout.worktreeId, gaps };
+	return { branch, head, worktreeId: checkout.worktreeId, gaps, ...(rebasing && { rebasing }) };
 }
 
 function sameGitHead(before: CheckoutAtCapture, after: CheckoutAtCapture | undefined) {
@@ -114,7 +115,8 @@ function sameGitHead(before: CheckoutAtCapture, after: CheckoutAtCapture | undef
 		after &&
 		before.worktreeId === after.worktreeId &&
 		before.branch === after.branch &&
-		before.head === after.head
+		before.head === after.head &&
+		before.rebasing === after.rebasing
 	);
 }
 

@@ -75,7 +75,7 @@ function print(result, output) {
 		}
 	}
 	if (result.version) lines.push("Version " + result.version);
-	if (result.tasks?.some((task) => task.command)) {
+	if (!result.noBranch && result.tasks?.some((task) => task.command)) {
 		lines.push(
 			...["codex", "claude-code"].map(
 				(provider) =>

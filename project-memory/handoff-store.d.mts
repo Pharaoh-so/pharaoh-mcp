@@ -6,6 +6,9 @@ import type {
 	ProjectEditProof,
 } from "./handoff-portable.mjs";
 
+/** The scope's branch for ordinary work saved in a checkout that has none. */
+export const DETACHED_SCOPE: string;
+
 /** Stable locally verified installation and current server-authorized repository identity. */
 export interface HandoffScope {
 	localInstallation: string;

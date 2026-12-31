@@ -1288,6 +1288,8 @@ export interface HandoffGitHead {
 	readonly branch: string | null;
 	readonly head: string | null;
 	readonly shallow: boolean;
+	/** HEAD has no branch because a rebase is under way, so its work belongs to that branch. */
+	readonly rebasing?: true;
 }
 
 function readPackedRefs(contents: string): ReadonlyMap<string, string> {
@@ -1315,9 +1317,10 @@ export function readHandoffGitHead(
 				? windowsLayout(checkout.root, reader, deadline)
 				: posixLayout(checkout.root, reader, deadline);
 		if (!layout || worktreeIdentity(layout) !== checkout.worktreeId) return;
-		const marker = gitMarker(
-			confinedMetadata(reader, layout.gitDir, layout.gitIdentity, ["HEAD"], deadline)?.get("HEAD"),
-		);
+		const rebase = ["rebase-merge", "rebase-apply"];
+		const own = ["HEAD", ...rebase];
+		const state = confinedMetadata(reader, layout.gitDir, layout.gitIdentity, own, deadline);
+		const marker = gitMarker(state?.get("HEAD"));
 		if (!marker) return;
 		const detached = OBJECT_NAME.exec(marker)?.[1];
 		const ref = /^ref: (refs\/heads\/.+)$/.exec(marker)?.[1];
@@ -1332,7 +1335,11 @@ export function readHandoffGitHead(
 		);
 		if (!entries || [...entries.values()].some(({ status }) => status > 1)) return;
 		const shallow = entries.get("shallow")?.status === 0;
-		if (!ref) return { branch: null, head: detached ?? null, shallow };
+		if (!ref) {
+			// Status 1 means absent. Anything else is a rebase, or a state that can't rule one out.
+			const rebasing = rebase.some((path) => state?.get(path)?.status !== 1);
+			return { branch: null, head: detached ?? null, shallow, ...(rebasing && { rebasing }) };
+		}
 		const loose = entries.get(ref);
 		const packed = entries.get("packed-refs");
 		if (!loose || !packed) return;
