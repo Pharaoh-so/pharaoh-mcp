@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.154] - 2026-12-31 (prepared)
+
 ### Fixed
 - Codex now gets Pharaoh's memory tools from the start of a chat. Before, Pharaoh told Codex to look up saved notes, but Codex never received the tools to do it.
 
-## [0.3.153] - 2026-12-31 (prepared)
+## [0.3.153] - 2026-12-31
 
 ### Changed
 - Pharaoh has now tested Claude Code 2.1.354, Claude Code 2.1.355, Claude Code 2.1.356, Claude Code 2.1.357, and Claude Code 2.1.358. Nothing changes for you.
