@@ -53,3 +53,13 @@ The daily release check qualified Codex 0.178.0 with the release harness.
 The daily release check qualified Codex 0.179.0 with the release harness.
 
 The daily release check qualified Codex 0.180.0 with the release harness.
+
+The daily release check qualified Claude Code 2.1.354 with the release harness.
+
+The daily release check qualified Claude Code 2.1.355 with the release harness.
+
+The daily release check qualified Claude Code 2.1.356 with the release harness.
+
+The daily release check qualified Claude Code 2.1.357 with the release harness.
+
+The daily release check qualified Claude Code 2.1.358 with the release harness.

@@ -88,6 +88,11 @@ const profiles = [
 	{ client: "claude-code" as Client, file: "claude-code-2.1.349.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.350.json" },
 	{ client: "claude-code" as Client, file: "claude-code-2.1.351.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.354.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.355.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.356.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.357.json" },
+	{ client: "claude-code" as Client, file: "claude-code-2.1.358.json" },
 ];
 const homes: string[] = [];
 
@@ -582,6 +587,11 @@ describe("observed native payload contracts", () => {
 			"claude-code@2.1.349",
 			"claude-code@2.1.350",
 			"claude-code@2.1.351",
+			"claude-code@2.1.354",
+			"claude-code@2.1.355",
+			"claude-code@2.1.356",
+			"claude-code@2.1.357",
+			"claude-code@2.1.358",
 		]);
 		expect(profiles.map(({ file }) => file).sort()).toEqual(
 			TESTED_FEED_PROFILES.map(({ client, version }) =>

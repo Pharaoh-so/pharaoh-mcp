@@ -215,6 +215,41 @@ export const TESTED_FEED_PROFILES = Object.freeze([
 		contract: "additional-context-v1",
 		events: EVENTS,
 	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.354",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.355",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.356",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.357",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
+	Object.freeze({
+		client: "claude-code",
+		name: "claude-code",
+		version: "2.1.358",
+		contract: "additional-context-v1",
+		events: EVENTS,
+	}),
 ]);
 /** Claude Code builds that failed the release harness: never admitted, not even as untested. */
 export const DENIED_FEED_VERSIONS = Object.freeze([]);

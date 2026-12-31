@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Pharaoh has now tested Claude Code 2.1.354, Claude Code 2.1.355, Claude Code 2.1.356, Claude Code 2.1.357, and Claude Code 2.1.358. Nothing changes for you.
+
 ## [0.3.152] - 2026-12-31 (prepared)
 
 ### Removed
