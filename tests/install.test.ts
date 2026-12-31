@@ -25,7 +25,6 @@ import { packagedMemoryBundle } from "../project-memory/bundle.mjs";
 import { readActiveMemoryClients } from "../project-memory/client-settings.mjs";
 import { writeHookPreferences } from "../project-memory/preferences.mjs";
 import { configureChangeReview, syncMemoryHooks } from "../project-memory/setup.mjs";
-import { setNativeFeedEnabled, syncNativeFeedHooks } from "../runtime/feed-hooks.mjs";
 import { readFeedRegistration } from "../runtime/feed-identity.mjs";
 import * as releases from "../runtime/launcher-v1.mjs";
 import type { RuntimeDeviceApproval, RuntimeEnrollmentIntent } from "../runtime/runtime-client.mjs";
@@ -63,7 +62,6 @@ import {
 	installUpdateNotice,
 	runInstall,
 	startAgent,
-	validateInstallArguments,
 } from "../src/install.js";
 import { gitWorktreeRoot, resolveInstallScope } from "../src/install-scope.js";
 import { allowReadTools, installReadTools } from "../src/install-skills.js";
@@ -81,7 +79,6 @@ import { SETUP_TOOL_PROMPT } from "../src/setup-prompt.generated.js";
 import { getPackageVersion, PACKAGE_NAME } from "../src/version.js";
 import { memoryRelease, runtimePackage } from "./fixtures/memory-release.js";
 import { releaseSigner } from "./fixtures/release-signer.js";
-import { claudeReleases } from "./native-feed-test-support.js";
 
 // These tests answer for Pharaoh with a stubbed global fetch: send its transport there.
 vi.mock("../runtime/pharaoh-tls.mjs", async (load) => ({
@@ -781,61 +778,6 @@ describe("NPX developer install", () => {
 			}
 		},
 		30_000,
-	);
-
-	it("requires an explicit Global install for the delegation pilot", () => {
-		expect(validateInstallArguments(["--native-delegation"])).toContain("--scope global");
-		expect(validateInstallArguments(["--scope", "local", "--native-delegation"])).toContain(
-			"--scope global",
-		);
-		expect(validateInstallArguments(["--scope", "global", "--native-delegation"])).toBeNull();
-	});
-
-	it.skipIf(typeof process.getuid !== "function")(
-		"offers delegation only for enabled managed hooks on a qualified or later-patch CLI build",
-		async () => {
-			const offer = vi.fn<NonNullable<InstallOptions["offerNativeDelegation"]>>(async () => null);
-			const hooks = vi.fn(syncNativeFeedHooks);
-			const codexConfig = join(home, ".codex", "config.toml");
-			const targets: ClientTarget[] = [
-				{ client: "codex", path: codexConfig, cli: "codex", version: "0.166.0" },
-				{ ...claudeTarget(), cli: "claude", version: "2.1.329" },
-			];
-			const install = options({
-				offerNativeDelegation: offer,
-				dependencies: {
-					discover: () => targets,
-					verifiedRuntimeClients: () => ["codex", "claude-code"],
-					nativeFeedHooks: hooks,
-				},
-			});
-			expect(await runInstall(install)).toBe(0);
-			expect(hooks).toHaveBeenCalled();
-			expect(offer.mock.calls).toEqual([["codex", "0.166.0", expect.any(Function)]]);
-			const eligible = offer.mock.calls[0][2];
-			expect(eligible()).toBe(true);
-			writeFileSync(codexConfig, "\n[features]\nhooks = false\n", { flag: "a" });
-			expect(eligible()).toBe(false);
-			offer.mockClear();
-			expect(await runInstall(install)).toBe(0);
-			expect(offer).not.toHaveBeenCalled();
-
-			writeFileSync(
-				codexConfig,
-				readFileSync(codexConfig, "utf8").replace("hooks = false", "hooks = true"),
-			);
-			setNativeFeedEnabled("codex", false, { home });
-			offer.mockClear();
-			expect(await runInstall(install)).toBe(0);
-			expect(offer).not.toHaveBeenCalled();
-
-			// 2.1.329 is an older build nobody qualified; a later patch of the newest qualified
-			// line is offered, as untested-version, through the same classifier the feed uses.
-			const { untested } = claudeReleases();
-			targets[1].version = untested;
-			expect(await runInstall(install)).toBe(0);
-			expect(offer.mock.calls).toEqual([["claude-code", untested, expect.any(Function)]]);
-		},
 	);
 
 	async function configuredClients(overrides: Partial<InstallOptions> = {}) {

@@ -10,10 +10,8 @@ import { type CodexMemoryLaunch, refreshInstalledClaudeMemory } from "../project
 import {
 	nativeFeedDependencyState,
 	nativeFeedHookNode,
-	nativeFeedHooksReady,
 	syncNativeFeedHooks,
 } from "../runtime/feed-hooks.mjs";
-import { classifyFeedProfile } from "../runtime/feed-profiles.mjs";
 import { LAUNCHER_NAME, selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
 import {
 	automaticRuntimeIntent,
@@ -44,7 +42,6 @@ import {
 import { heldVersionNote } from "./auto-update.js";
 import {
 	CLIENT_LABELS,
-	codexHooksAllowed,
 	desktopRestartable,
 	listClients,
 	restartDesktop,
@@ -473,12 +470,7 @@ const VALUED_OPTIONS = new Map<
 ]);
 
 /** Install options that take no value. */
-const FLAG_OPTIONS = [
-	"--migrate-legacy",
-	"--memory-hooks",
-	"--skip-runtime",
-	"--native-delegation",
-];
+const FLAG_OPTIONS = ["--migrate-legacy", "--memory-hooks", "--skip-runtime"];
 
 /** Reject a mistyped explicit install command before it can authorize or change settings. */
 export function validateInstallArguments(args: readonly string[]): string | null {
@@ -492,8 +484,6 @@ export function validateInstallArguments(args: readonly string[]): string | null
 			return "Unknown install option. Run pharaoh-mcp install --help.";
 		}
 	}
-	if (args.includes("--native-delegation") && args[args.indexOf("--scope") + 1] !== "global")
-		return "--native-delegation requires --scope global.";
 	return null;
 }
 
@@ -725,12 +715,6 @@ export interface InstallOptions {
 		portable: boolean,
 		codexLaunch?: CodexMemoryLaunch,
 	) => Promise<void>;
-	/** Optional, separately consented guidance for a managed Global pilot connection. */
-	offerNativeDelegation?: (
-		client: "codex" | "claude-code",
-		version: string,
-		eligible: () => boolean,
-	) => Promise<string | null>;
 	/** Isolated process/filesystem fixtures use the same orchestration without real user writes. */
 	dependencies?: Partial<InstallDependencies>;
 }
@@ -1438,7 +1422,7 @@ async function runAfterConfigure(
 
 /**
  * The update notice, saved-worktree hooks and native feed hooks of the
- * connected coding clients, then the optional pilot delegation guidance.
+ * connected coding clients.
  */
 async function installHooks(run: ConnectedInstall): Promise<void> {
 	const { options, dependencies, scope, configuredLaunch, codingClients } = run;
@@ -1455,8 +1439,7 @@ async function installHooks(run: ConnectedInstall): Promise<void> {
 	if (analyzer) syncWorktreeHooks(run, managedProxyRoot);
 	// The feed is independent of analyzer, memory, and runtime-analytics enrollment.
 	if (process.platform === "win32" && codingClients.length) dependencies.write(WINDOWS_UNAVAILABLE);
-	const delegationTargets = await installFeedHooks(run, managedProxyRoot);
-	if (options.offerNativeDelegation) await offerDelegation(run, delegationTargets);
+	await installFeedHooks(run, managedProxyRoot);
 }
 
 /** Why a client got no hooks and what to do: for paths Windows refused, the change its check needs. */
@@ -1535,23 +1518,11 @@ function reportDeadHooks({
 	}
 }
 
-/** A coding client eligible for the pilot native delegation guidance. */
-interface DelegationTarget {
-	client: "codex" | "claude-code";
-	version: string;
-	/** Rechecked right before the offer. */
-	eligible: () => boolean;
-}
-
 /**
  * Native feed hooks for each verified coding client with a feed registration.
  * A client whose hooks fail keeps hosted queries.
- * @returns The clients eligible for the pilot delegation guidance.
  */
-async function installFeedHooks(
-	run: ConnectedInstall,
-	managedProxyRoot: string,
-): Promise<DelegationTarget[]> {
+async function installFeedHooks(run: ConnectedInstall, managedProxyRoot: string): Promise<void> {
 	const { dependencies, scope, configuredLaunch, codingClients } = run;
 	const feedClients = dependencies.verifiedRuntimeClients({
 		scope,
@@ -1559,7 +1530,6 @@ async function installFeedHooks(
 		rejectProjectOverrides: true,
 	});
 	const bootstrapped = new Set<string>();
-	const delegationTargets: DelegationTarget[] = [];
 	for (const outcome of run.outcomes) {
 		const feed = outcome.nativeFeed;
 		if (
@@ -1570,27 +1540,18 @@ async function installFeedHooks(
 		)
 			continue;
 		try {
-			const target = await installFeedHook(
-				run,
-				outcome.client,
-				feed,
-				managedProxyRoot,
-				bootstrapped,
-			);
-			if (target) delegationTargets.push(target);
+			await installFeedHook(run, outcome.client, feed, managedProxyRoot, bootstrapped);
 		} catch {
 			dependencies.write(
 				`${CLIENT_LABELS[outcome.client]}: native context hooks could not be configured. Hosted queries remain available.`,
 			);
 		}
 	}
-	return delegationTargets;
 }
 
 /**
  * One coding client's native feed hook, after carrying a reused sign-in into
  * its feed credentials. Throws when either can't be written.
- * @returns The client, when it's eligible for the pilot delegation guidance.
  */
 async function installFeedHook(
 	run: ConnectedInstall,
@@ -1598,7 +1559,7 @@ async function installFeedHook(
 	feed: NonNullable<ClientOutcome["nativeFeed"]>,
 	managedProxyRoot: string,
 	bootstrapped: Set<string>,
-): Promise<DelegationTarget | undefined> {
+): Promise<void> {
 	const { options, dependencies, scope, launcher, configuredLaunch } = run;
 	const credentialsPath = join(feed.home, ".pharaoh", "credentials.json");
 	if (run.reused && !run.credentials.native_feed_generation && !bootstrapped.has(credentialsPath)) {
@@ -1618,45 +1579,6 @@ async function installFeedHook(
 		portable: run.portable,
 	};
 	dependencies.nativeFeedHooks(client, hookPath, hookOptions);
-	if (!options.offerNativeDelegation || scope.kind !== "global") return undefined;
-	const target = run.targets.find((target) => target.client === client && target.cli);
-	const name = client === "codex" ? "codex-mcp-client" : "claude-code";
-	if (
-		!target?.version ||
-		classifyFeedProfile(name, target.version, "PostToolUse")?.client !== client
-	)
-		return undefined;
-	const eligible = () =>
-		dependencies
-			.verifiedRuntimeClients({
-				scope,
-				runningLaunch: configuredLaunch,
-				requiredFeedRegistration: feed.registration,
-				rejectProjectOverrides: true,
-			})
-			.includes(client) &&
-		(client !== "codex" || codexHooksAllowed(target.path)) &&
-		nativeFeedHooksReady(client, hookPath, hookOptions);
-	return eligible() ? { client, version: target.version, eligible } : undefined;
-}
-
-/** Offer the pilot native delegation guidance to each client still eligible; its notes go in the summary. */
-async function offerDelegation(
-	{ options, notes }: ConnectedInstall,
-	delegationTargets: DelegationTarget[],
-): Promise<void> {
-	if (delegationTargets.length === 0)
-		notes.push("Pilot native delegation guidance requires an eligible managed Global CLI setup.");
-	for (const { client, version, eligible } of delegationTargets) {
-		try {
-			if (!eligible()) continue;
-			const note = await options.offerNativeDelegation?.(client, version, eligible);
-			if (note) notes.push(note);
-		} catch {
-			// ALLOWED-CATCH: pilot consent cannot interrupt hosted or native feed setup.
-			notes.push(`${CLIENT_LABELS[client]}: could not offer pilot native delegation guidance.`);
-		}
-	}
 }
 
 /** Whether a client's verified registration runs this proxy version against this server. */

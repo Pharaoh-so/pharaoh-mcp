@@ -21,7 +21,6 @@ import {
 	nativeFeedDependencyMode,
 	nativeFeedDependencyState,
 	nativeFeedHookNode,
-	nativeFeedHooksReady,
 	nativeFeedRegistration,
 	recordNativeClientBuild,
 	refreshNativeFeedHooks,
@@ -497,7 +496,6 @@ describe("managed native feed registration", () => {
 			setNativeFeedDependencyMode("claude-code", mode, { home });
 			expect(nativeFeedDependencyMode("claude-code", { home })).toBe(expected);
 			syncNativeFeedHooks("claude-code", join(home, "hook.mjs"), options);
-			expect(nativeFeedHooksReady("claude-code", join(home, "hook.mjs"), options)).toBe(true);
 			const { hooks } = JSON.parse(readFileSync(path, "utf8"));
 			expect(Boolean(hooks.PostToolUseFailure)).toBe(on);
 			const handler = hooks.PostToolUse.at(-1);
@@ -569,7 +567,6 @@ describe("managed native feed registration", () => {
 
 		writeFileSync(path, legacy);
 		expect(refresh()).toBe(true);
-		expect(nativeFeedHooksReady("claude-code", hookPath, installed)).toBe(true);
 		const { hooks } = JSON.parse(readFileSync(path, "utf8"));
 		expect(hooks.PostToolUse[0]).toEqual(user);
 		expect(hooks.PostToolUseFailure).toHaveLength(1);
@@ -631,7 +628,6 @@ describe("managed native feed registration", () => {
 					`[ -x "$HOME/.pharaoh/bin/pharaoh-hook" ] || exec cat >/dev/null; PHARAOH_DEPENDENCY_HOOKS=1 "$HOME/.pharaoh/bin/pharaoh-hook" 'native-feed' '--client' 'claude-code' --pharaoh-native-feed-v1`,
 				]),
 			);
-			expect(nativeFeedHooksReady("claude-code", hookPath, installed)).toBe(true);
 			expect(nativeFeedDependencyState("claude-code", { home, settingsPath: path })).toBe("on");
 			// The startup refresh keeps the portable form, with and without the dependency signal.
 			const refresh = () =>

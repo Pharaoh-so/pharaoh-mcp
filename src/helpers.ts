@@ -517,7 +517,6 @@ const TOP_LEVEL_FLAGS = new Set([
 	"--migrate-legacy",
 	"--memory-hooks",
 	"--skip-runtime",
-	"--native-delegation",
 ]);
 
 /**
@@ -638,12 +637,9 @@ export function printUsage(): void {
 		"  --scope <scope>   Install globally (recommended) or in one local Git checkout",
 		"  --path <path>     Select the checkout for --scope local (default: current checkout)",
 		"  --skip-runtime    Turn off runtime analytics during install and remember the choice",
-		"  install --scope global --native-delegation  Offer optional pilot guidance for eligible native CLIs",
 		"  --native-context-status  Inspect local delivery counts and observed session activity",
 		"  --disable-native-context [--client <name>]  Stop automatic design guidance and native subagent context updates",
 		"  --enable-native-context [--client <name>]   Enable native context updates on the next install",
-		"  --enable-native-context-preview [--client <name>]   Opt into new native context notices",
-		"  --disable-native-context-preview [--client <name>]  Leave the native context preview",
 		"  --doctor          Report bounded local setup markers offline; changes nothing",
 		"  --client <name>   With --doctor, select claude-code to inspect project markers",
 		"  --inspect         Print the bundled tool catalog as JSON and exit",

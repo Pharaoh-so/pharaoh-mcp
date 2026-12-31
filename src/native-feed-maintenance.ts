@@ -1,14 +1,12 @@
 /** Bounded background preparation for native context; no source bytes leave this process. */
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
 	deriveFeedCohortKey,
 	feedCheckoutIdentity,
 	feedServerOrigin,
-	nativeFeedPreviewEnabled,
 	readFeedSignInGeneration,
 	resolveFeedCheckout,
 	resolveFeedProfile,
@@ -28,51 +26,26 @@ import {
 	type FeedObservation,
 	feedPayloadBytes,
 	formatFeedEvent,
-	type HostedFeedPublication,
-	safeFeedText,
 } from "../runtime/feed-store.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
 import { readCredentials } from "./credentials.js";
 import type { VerifiedCheckout } from "./local/dispatch.js";
 import { fingerprintLocalSources, resolveLocalCheckout } from "./local/scope.js";
-import { isLocalSourcePath } from "./local/snapshot.js";
-import {
-	installedLocalAnalyzer,
-	LOCAL_EXPORT_LIMITS,
-	type LocalExportInput,
-	type LocalExportResult,
-	type LocalExportSymbol,
-	runLocalExportInventory,
-	validLocalExportResult,
-} from "./local/worker-host.js";
+import { installedLocalAnalyzer } from "./local/worker-host.js";
 
 const hasControl = (value: string) => [...value].some((character) => character.charCodeAt(0) < 32);
 const MAX_JOB_BYTES = 16_384;
 const LEASE_MS = 5_000;
 const RUN_MS = 4_600;
-const PERSIST_RESERVE_MS = 400;
 // Native hooks hold a cohort's state lock for milliseconds; a busy lock is not a scope change.
 const LOCK_RETRIES = 10;
 const LOCK_RETRY_MS = 5;
-// A worker must leave time for one confined rehash and the two fixed Git reads.
-const REHASH_RESERVE_MS = 300;
-const PROVENANCE_RESERVE_MS = 300;
-const CONSENT_POLL_MS = 100;
 const REFRESH_MS = 30_000;
 const PROOF_MS = 60_000;
 const RESPONSE_BYTES = 1_024;
-const PUBLICATION_BYTES = 16_384;
-const PUBLICATION_INTERVAL_MS = 60_000;
-const PUBLICATION_WAITER_TTL_MS = PUBLICATION_INTERVAL_MS + 30_000;
-const PUBLICATION_BUDGET_BYTES = 32_768;
-const MAX_PUBLICATION_IDENTITIES = 128;
-const MAX_PUBLICATION_WAITERS = 64;
 const MAX_WATCHED = 32;
 const PRODUCER_PART_BYTES = 24 * 1024;
 const BATCH_SIZE = 4;
-const INVENTORY_LIMIT = 8;
-const INVENTORY_BYTES = 12 * 1024;
-const INVENTORY_TTL_MS = 30 * 60_000;
 const SLUG = /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i;
 
 /** Trusted installed hook inputs. Local paths are never serialized in an HTTP request. */
@@ -111,18 +84,12 @@ export interface FeedMaintenanceOptions {
 	deadline?: number;
 	/** Verified checkout resolver; production uses the pinned local reader. */
 	resolveCheckout?: (cwd: string) => VerifiedCheckout | null;
-	/** Hash a confined capture, optionally visiting the exact transient bytes hashed. */
+	/** Hash a confined capture. */
 	fingerprint?: (
 		checkout: VerifiedCheckout,
 		paths: string[],
 		deadline: number,
-		visit?: (path: string, bytes: Buffer, sha256: string) => void,
 	) => Map<string, string | null> | undefined;
-	/** Optional verified export worker; injectable without loading real native assets in tests. */
-	exportInventory?: (
-		files: LocalExportInput[],
-		signal: AbortSignal,
-	) => Promise<LocalExportResult[] | undefined>;
 	/** Fixed Git metadata only; absence or changes suppress this snapshot. */
 	provenance?: (checkout: VerifiedCheckout, deadline: number) => FeedProvenance | undefined;
 	/** Real private store with optional failure injection in source-clean tests. */
@@ -150,15 +117,6 @@ interface WatchedPath {
 	rootId: string;
 	hash?: string | null;
 	sampledAt: number;
-	inventory?: SavedExportReceipt;
-}
-
-interface SavedExportReceipt {
-	version: 1;
-	authorizationIdentity: string;
-	head: string;
-	capturedAt: number;
-	result: LocalExportResult;
 }
 
 interface PendingTransition {
@@ -169,14 +127,12 @@ interface PendingTransition {
 	hash: string | null;
 	head: string;
 	branch: string | null;
-	fact?: string;
 }
 
 function transitionFinding(
 	transition: PendingTransition,
 	cohort: string,
 	authorizationIdentity: string,
-	fact?: string,
 ): FeedFinding {
 	return {
 		cohort,
@@ -184,9 +140,8 @@ function transitionFinding(
 		rootId: transition.rootId,
 		// Sampling establishes the bytes on disk, including when restoring an older queue.
 		agentId: "unknown",
-		kind: fact ? "fact" : "invalidation",
-		...(fact ? { previewOnly: true as const } : {}),
-		summary: fact ?? "Saved file changed. Author unknown.",
+		kind: "invalidation",
+		summary: "Saved file changed. Author unknown.",
 		references: [transition.path],
 		provenance: {
 			head: transition.head,
@@ -294,7 +249,7 @@ function ownsRun(root: string, owned: Admission, now: number): boolean {
 	);
 }
 
-async function boundedResponse(response: Response, limit = RESPONSE_BYTES): Promise<unknown> {
+async function boundedResponse(response: Response): Promise<unknown> {
 	const reader = response.body?.getReader();
 	if (!reader) return null;
 	const chunks: Uint8Array[] = [];
@@ -304,7 +259,7 @@ async function boundedResponse(response: Response, limit = RESPONSE_BYTES): Prom
 			const next = await reader.read();
 			if (next.done) break;
 			bytes += next.value.byteLength;
-			if (bytes > limit) return null;
+			if (bytes > RESPONSE_BYTES) return null;
 			chunks.push(next.value);
 		}
 		return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
@@ -314,239 +269,8 @@ async function boundedResponse(response: Response, limit = RESPONSE_BYTES): Prom
 	}
 }
 
-interface PublicationWaiter {
-	cohort: string;
-	seenAt: number;
-}
-
-interface PublicationBudget {
-	identity: string;
-	at: number | null;
-	waiters: PublicationWaiter[];
-}
-
-function reservePublicationAttempt(
-	root: string,
-	proof: FeedAccessProof,
-	cohort: string,
-	now: number,
-) {
-	const identity = feedHash(
-		JSON.stringify([proof.issuer, proof.repo, proof.owner, proof.actor, proof.epoch, proof.signIn]),
-	);
-	const name = "publication-attempts.json";
-	return feedLock(
-		root,
-		() => {
-			const saved = readFeedJSON(join(root, name), PUBLICATION_BUDGET_BYTES) as {
-				version?: unknown;
-				clock?: unknown;
-				entries?: unknown;
-			} | null;
-			if (!saved && existsSync(join(root, name))) return false;
-			if (
-				saved &&
-				(saved.version !== 1 ||
-					!Array.isArray(saved.entries) ||
-					saved.entries.length > MAX_PUBLICATION_IDENTITIES ||
-					(saved.clock !== undefined &&
-						(typeof saved.clock !== "number" ||
-							!Number.isSafeInteger(saved.clock) ||
-							saved.clock > now)))
-			)
-				return false;
-			const records = (saved?.entries ?? []) as PublicationBudget[];
-			const entries: PublicationBudget[] = [];
-			for (const record of records) {
-				if (typeof record?.identity !== "string" || !/^[a-f0-9]{64}$/.test(record.identity))
-					continue;
-				const at =
-					typeof record.at === "number" &&
-					Number.isSafeInteger(record.at) &&
-					record.at > now - PUBLICATION_INTERVAL_MS
-						? record.at
-						: null;
-				// V1 rows written before scheduling had an attempt timestamp but no waiters.
-				if (at !== null && at > now) return false;
-				const waiters = Array.isArray(record.waiters)
-					? record.waiters.filter(
-							(waiter) =>
-								typeof waiter?.cohort === "string" &&
-								/^[a-f0-9]{64}$/.test(waiter.cohort) &&
-								Number.isSafeInteger(waiter.seenAt) &&
-								waiter.seenAt <= now &&
-								waiter.seenAt > now - PUBLICATION_WAITER_TTL_MS,
-						)
-					: [];
-				if (at !== null || waiters.length) entries.push({ identity: record.identity, at, waiters });
-			}
-			let budget = entries.find((entry) => entry.identity === identity);
-			if (!budget) {
-				if (entries.length >= MAX_PUBLICATION_IDENTITIES) return false;
-				budget = { identity, at: null, waiters: [] };
-				entries.push(budget);
-			}
-			const waiting = budget.waiters.find((waiter) => waiter.cohort === cohort);
-			if (waiting) waiting.seenAt = now;
-			else {
-				const waiterCount = entries.reduce((total, entry) => total + entry.waiters.length, 0);
-				if (waiterCount >= MAX_PUBLICATION_WAITERS) return false;
-				budget.waiters.push({ cohort, seenAt: now });
-			}
-			// Every eligible poll clocks in. Only the oldest still-live waiter may take the next turn.
-			const granted = budget.at === null && budget.waiters[0]?.cohort === cohort;
-			if (granted) {
-				budget.waiters.shift();
-				budget.at = now;
-			}
-			// A rollback cannot reclaim a slot whose earlier history was already pruned.
-			writeFeedJSON(root, name, { version: 1, clock: now, entries }, PUBLICATION_BUDGET_BYTES);
-			return granted;
-		},
-		"maintenance.lock",
-		now,
-	);
-}
-
-function publicationResponse(
-	value: unknown,
-	proof: FeedAccessProof,
-	modules: string[],
-): HostedFeedPublication | "scope-changed" | null | undefined {
-	if (!isRecord(value) || !Object.hasOwn(value, "publication")) return undefined;
-	const { publication, ...scope } = value as Record<string, unknown> & {
-		publication?: HostedFeedPublication | null;
-	};
-	const access = parseAccess(scope, proof.repo);
-	if (!access || access.actor !== proof.actor || access.repo !== proof.repo) return undefined;
-	if (access.owner !== proof.owner || access.epoch !== proof.epoch) return "scope-changed";
-	if (publication === null) return null;
-	return coversModules(publication, modules) ? publication : undefined;
-}
-
-function coversModules(publication: HostedFeedPublication | undefined, modules: string[]): boolean {
-	const rows = publication?.modules;
-	return (
-		Array.isArray(rows) &&
-		rows.length === modules.length &&
-		modules.every((module) => rows.some((row) => row?.module === module))
-	);
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-interface PublicationRefresh {
-	job: FeedMaintenanceJob;
-	root: string;
-	credentialsPath: string;
-	proof: FeedAccessProof;
-	authorizationIdentity: string;
-	store: ReturnType<typeof createFeedStore>;
-	deadline: number;
-	current: () => boolean;
-	now: () => number;
-	options: FeedMaintenanceOptions;
-}
-
-async function refreshWatchedPublication(refresh: PublicationRefresh) {
-	const { job, credentialsPath, proof, store, deadline, current, now, options } = refresh;
-	const scope = { cohort: job.cohort, authorizationIdentity: refresh.authorizationIdentity };
-	const eligible = () =>
-		current() &&
-		nativeFeedPreviewEnabled(job.client, job) &&
-		resolveFeedProfile({ ...job, credentialsPath, event: "PostToolUse", now: now() }).admit;
-	let disposeRequest: (() => void) | undefined;
-	try {
-		const ready = publicationPreflight(refresh, scope, eligible);
-		if (!ready) return;
-		const request = requestSignal(options.signal, ready.timeout);
-		disposeRequest = request.dispose;
-		const response = await (options.fetch ?? pharaohFetch)(
-			new URL("/api/local/v1/feed-publication", proof.issuer),
-			{
-				method: "POST",
-				headers: {
-					Authorization: `Bearer ${ready.credentials.access_token}`,
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify({ version: 1, repoSlug: proof.repo, modules: ready.modules }),
-				redirect: "error",
-				cache: "no-store",
-				signal: request.signal,
-			},
-		);
-		const stale = () => request.signal.aborted || performance.now() >= deadline || !current();
-		if (stale()) {
-			void response.body?.cancel().catch(() => {});
-			return;
-		}
-		if (response.status !== 200) {
-			refusePublication(response, store, scope, eligible);
-			return;
-		}
-		const publication = publicationResponse(
-			await boundedResponse(response, PUBLICATION_BYTES),
-			proof,
-			ready.modules,
-		);
-		if (stale()) return;
-		settlePublication(publication, store, scope, eligible);
-	} catch {
-		// Optional publication requests leave ordinary worktree handling operational.
-		return;
-	} finally {
-		disposeRequest?.();
-	}
-}
-
-/** The watched modules, credentials and request timeout once a publication request may go out. */
-function publicationPreflight(
-	{ job, root, credentialsPath, proof, store, deadline, current, now }: PublicationRefresh,
-	scope: { cohort: string; authorizationIdentity: string },
-	eligible: () => boolean,
-) {
-	if (!nativeFeedPreviewEnabled(job.client, job) || !current()) return;
-	const modules = store.readHostedModuleWatches(scope);
-	if (!modules.length || !eligible()) return;
-	const credentials = readCredentials(credentialsPath);
-	if (
-		!credentials ||
-		deadline - performance.now() < 150 ||
-		!reservePublicationAttempt(root, proof, job.cohort, now()) ||
-		!eligible()
-	)
-		return;
-	const timeout = Math.min(2_000, Math.floor(deadline - performance.now() - 50));
-	if (timeout < 100) return;
-	return { modules, credentials, timeout };
-}
-
-function refusePublication(
-	response: Response,
-	store: ReturnType<typeof createFeedStore>,
-	scope: { cohort: string; authorizationIdentity: string },
-	eligible: () => boolean,
-) {
-	void response.body?.cancel().catch(() => {});
-	if ([401, 402, 403].includes(response.status)) store.clearFeedScope(scope);
-	else if (response.status === 409 && eligible()) store.retireHostedModuleNotices(scope);
-}
-
-function settlePublication(
-	publication: ReturnType<typeof publicationResponse>,
-	store: ReturnType<typeof createFeedStore>,
-	scope: { cohort: string; authorizationIdentity: string },
-	eligible: () => boolean,
-) {
-	if (publication === "scope-changed") {
-		store.clearFeedScope(scope);
-		return;
-	}
-	if (!eligible()) return;
-	if (publication === null) store.retireHostedModuleNotices(scope);
-	else if (publication) store.applyHostedModulePublication({ ...scope, publication });
 }
 
 function requestSignal(parent: AbortSignal | undefined, timeoutMs: number) {
@@ -622,61 +346,7 @@ function watchers(value: unknown): WatchedPath[] {
 			),
 		)
 		.slice(-MAX_WATCHED)
-		.map(({ path, rootId, hash, sampledAt, inventory }) => ({
-			path,
-			rootId,
-			hash,
-			sampledAt,
-			inventory,
-		}));
-}
-
-function exportReceipt(
-	entry: WatchedPath,
-	authorizationIdentity: string,
-	head: string,
-	now: number,
-): SavedExportReceipt | undefined {
-	const value = entry.inventory;
-	if (
-		!value ||
-		Object.keys(value).sort().join() !== "authorizationIdentity,capturedAt,head,result,version" ||
-		value.version !== 1 ||
-		value.authorizationIdentity !== authorizationIdentity ||
-		value.head !== head ||
-		staleCapture(value.capturedAt, now) ||
-		!matchesWatch(value.result, entry)
-	)
-		return;
-	return value;
-}
-
-function staleCapture(capturedAt: number, now: number): boolean {
-	return !Number.isFinite(capturedAt) || capturedAt > now || capturedAt <= now - INVENTORY_TTL_MS;
-}
-
-function matchesWatch(result: unknown, entry: WatchedPath): boolean {
-	return (
-		validLocalExportResult(result) && result.sha256 === entry.hash && result.path === entry.path
-	);
-}
-
-/** The receipt cap must never displace an existing fingerprint-only watch. */
-function trimInventories(watches: WatchedPath[]): void {
-	const receipts = watches
-		.filter((entry) => entry.inventory !== undefined)
-		.sort((a, b) => (a.inventory?.capturedAt ?? 0) - (b.inventory?.capturedAt ?? 0));
-	let bytes = receipts.reduce((sum, entry) => sum + receiptBytes(entry), 0);
-	while (receipts.length > INVENTORY_LIMIT || bytes > INVENTORY_BYTES) {
-		const entry = receipts.shift();
-		if (!entry) break;
-		bytes -= receiptBytes(entry);
-		delete entry.inventory;
-	}
-}
-
-function receiptBytes(entry: WatchedPath): number {
-	return feedPayloadBytes(JSON.stringify({ inventory: entry.inventory }));
+		.map(({ path, rootId, hash, sampledAt }) => ({ path, rootId, hash, sampledAt }));
 }
 
 function watchBytes(watches: WatchedPath[]): number {
@@ -684,188 +354,9 @@ function watchBytes(watches: WatchedPath[]): number {
 }
 
 function trimWatches(watches: WatchedPath[]): boolean {
-	trimInventories(watches);
 	if (watchBytes(watches) <= PRODUCER_PART_BYTES) return false;
-	const oldest = watches
-		.filter((entry) => entry.inventory !== undefined)
-		.sort((a, b) => (a.inventory?.capturedAt ?? 0) - (b.inventory?.capturedAt ?? 0));
-	for (const entry of oldest) {
-		delete entry.inventory;
-		if (watchBytes(watches) <= PRODUCER_PART_BYTES) return false;
-	}
 	while (watchBytes(watches) > PRODUCER_PART_BYTES) watches.shift();
 	return true;
-}
-
-function exportChanges(
-	before: LocalExportSymbol[],
-	after: LocalExportSymbol[],
-): string | undefined {
-	const prior = new Map(before.map(({ name, kind }) => [name, kind]));
-	const next = new Map(after.map(({ name, kind }) => [name, kind]));
-	const changes: string[] = [];
-	for (const name of [...new Set([...prior.keys(), ...next.keys()])].sort()) {
-		const oldKind = prior.get(name);
-		const newKind = next.get(name);
-		if (oldKind === newKind) continue;
-		if (!oldKind) changes.push(`added ${name} (${newKind})`);
-		else if (!newKind) changes.push(`removed ${name} (${oldKind})`);
-		else changes.push(`changed ${name} (${oldKind} to ${newKind})`);
-	}
-	return changes.length ? `Saved exports ${changes.join(", ")}.` : undefined;
-}
-
-interface WatchedCapture {
-	checkout: VerifiedCheckout;
-	paths: string[];
-	watches: WatchedPath[];
-	fingerprint: NonNullable<FeedMaintenanceOptions["fingerprint"]>;
-	exportInventory?: FeedMaintenanceOptions["exportInventory"];
-	current: () => boolean;
-	previewCurrent: () => boolean;
-	deadline: number;
-	signal?: AbortSignal;
-}
-
-/** Capture bytes when selected by the existing sampler and rehash after an asynchronous parse. */
-async function captureWatchedExportInventories(input: WatchedCapture): Promise<
-	| {
-			hashes: Map<string, string | null>;
-			inventories: Map<string, LocalExportResult>;
-			raced: Set<string>;
-			provenanceDeadline?: number;
-	  }
-	| undefined
-> {
-	const { exportInventory, current, previewCurrent, deadline } = input;
-	const inventories = new Map<string, LocalExportResult>();
-	const raced = new Set<string>();
-	const files: LocalExportInput[] = [];
-	const provenanceDeadline = deadline - PERSIST_RESERVE_MS;
-	const rehashDeadline = provenanceDeadline - PROVENANCE_RESERVE_MS;
-	const latestWorkerStart = rehashDeadline - REHASH_RESERVE_MS - LOCAL_EXPORT_LIMITS.runMs;
-	const hashes = sampledHashes(input, captureVisitor(input, latestWorkerStart, files));
-	if (!hashes || !current() || performance.now() >= deadline) return;
-	const due = files.filter((file) => hashes.get(file.path) === file.sha256);
-	const started = performance.now();
-	if (!exportInventory || !due.length || started >= latestWorkerStart || !previewCurrent())
-		return { hashes, inventories, raced };
-	await collectInventories(input, exportInventory, due, started, inventories);
-	if (!current() || performance.now() >= deadline) return;
-	dropRacedHashes(input, rehashDeadline, hashes, inventories, raced);
-	return { hashes, inventories, raced, provenanceDeadline };
-}
-
-function sampledHashes(
-	{ checkout, paths, fingerprint, deadline }: WatchedCapture,
-	visit: ((path: string, bytes: Buffer, sha256: string) => void) | undefined,
-) {
-	return paths.length
-		? fingerprint(checkout, paths, deadline, visit)
-		: new Map<string, string | null>();
-}
-
-/** Keep the exact bytes of a selected TypeScript source while it is hashed, within the batch caps. */
-function captureVisitor(
-	{ exportInventory, previewCurrent, watches }: WatchedCapture,
-	latestWorkerStart: number,
-	files: LocalExportInput[],
-) {
-	if (!(exportInventory && performance.now() < latestWorkerStart && previewCurrent())) return;
-	let bytesHeld = 0;
-	return (path: string, bytes: Buffer, sha256: string) => {
-		if (skipCapture(path, bytes, sha256, watches, bytesHeld)) return;
-		// Do not serialize a Buffer view whose backing allocation also held other captured files.
-		files.push({ path, sha256, bytes: Uint8Array.from(bytes) });
-		bytesHeld += bytes.byteLength;
-	};
-}
-
-function skipCapture(
-	path: string,
-	bytes: Buffer,
-	sha256: string,
-	watches: WatchedPath[],
-	bytesHeld: number,
-): boolean {
-	return (
-		!isLocalSourcePath(path) ||
-		!/\.(?:ts|tsx|mts)$/.test(path) ||
-		Buffer.byteLength(path) > 240 ||
-		/[:\p{Cc}]/u.test(path) ||
-		!safeFeedText(path) ||
-		!watches.some((watch) => watch.path === path && watch.inventory?.result.sha256 !== sha256) ||
-		bytes.byteLength > LOCAL_EXPORT_LIMITS.fileBytes ||
-		bytesHeld + bytes.byteLength > LOCAL_EXPORT_LIMITS.batchBytes
-	);
-}
-
-async function collectInventories(
-	{ signal, current, previewCurrent }: WatchedCapture,
-	exportInventory: NonNullable<WatchedCapture["exportInventory"]>,
-	due: LocalExportInput[],
-	started: number,
-	inventories: Map<string, LocalExportResult>,
-) {
-	const workerDeadline = started + LOCAL_EXPORT_LIMITS.runMs;
-	const request = requestSignal(signal, LOCAL_EXPORT_LIMITS.runMs);
-	const consentTimer = setInterval(() => {
-		try {
-			if (previewCurrent() && current()) return;
-		} catch {
-			// Unavailable consent or authorization also stops optional work.
-		}
-		request.abort();
-	}, CONSENT_POLL_MS);
-	try {
-		const result = await exportInventory(due, request.signal);
-		if (
-			!request.signal.aborted &&
-			performance.now() < workerDeadline &&
-			previewCurrent() &&
-			current()
-		)
-			keepVerified(result, due, inventories);
-	} catch {
-		// Analyzer failure has no semantic evidence; a verified hash can still invalidate.
-	} finally {
-		clearInterval(consentTimer);
-		request.dispose();
-	}
-}
-
-function keepVerified(
-	result: LocalExportResult[] | undefined,
-	due: LocalExportInput[],
-	inventories: Map<string, LocalExportResult>,
-) {
-	for (const item of result ?? []) {
-		if (
-			validLocalExportResult(item) &&
-			due.some((file) => file.path === item.path && file.sha256 === item.sha256)
-		)
-			inventories.set(item.path, item);
-	}
-}
-
-/** Rehash the sample; a path whose bytes changed during the parse is raced and keeps no evidence. */
-function dropRacedHashes(
-	{ checkout, paths, fingerprint }: WatchedCapture,
-	rehashDeadline: number,
-	hashes: Map<string, string | null>,
-	inventories: Map<string, LocalExportResult>,
-	raced: Set<string>,
-) {
-	const sampled =
-		performance.now() < rehashDeadline ? fingerprint(checkout, paths, rehashDeadline) : undefined;
-	const checked = performance.now() < rehashDeadline ? sampled : undefined;
-	for (const [path, oldHash] of hashes) {
-		if (checked?.get(path) !== oldHash) {
-			hashes.delete(path);
-			inventories.delete(path);
-			raced.add(path);
-		}
-	}
 }
 
 function readProvenance(checkout: VerifiedCheckout, deadline: number): FeedProvenance | undefined {
@@ -914,57 +405,6 @@ function branchName(branch: SpawnSyncReturns<string> | undefined): string | null
 	return name;
 }
 
-function deriveOverlapNotices(
-	watched: readonly WatchedPath[],
-	paths: readonly string[],
-	hashes: ReadonlyMap<string, string | null>,
-	raced: ReadonlySet<string>,
-	observations: readonly FeedObservation[],
-	publish: (read: FeedObservation, path: string, hash: string) => boolean,
-) {
-	const sample = {
-		active: new Set(watched.map(({ rootId, path }) => `${rootId}\0${path}`)),
-		paths,
-		hashes,
-		raced,
-		publish,
-		attempts: 0,
-	};
-	const settled = new Set<string>();
-	for (const read of observations)
-		if (read.kind === "read" && readCovered(read, sample)) settled.add(read.id);
-	return settled;
-}
-
-/** Whether every eligible path of one read reached a terminal overlap outcome. */
-function readCovered(
-	read: FeedObservation,
-	sample: {
-		active: Set<string>;
-		paths: readonly string[];
-		hashes: ReadonlyMap<string, string | null>;
-		raced: ReadonlySet<string>;
-		publish: (read: FeedObservation, path: string, hash: string) => boolean;
-		attempts: number;
-	},
-): boolean {
-	let complete = true;
-	for (const path of read.paths) {
-		// Ineligible or evicted paths cannot be covered by this bounded producer.
-		if (!sample.active.has(`${read.rootId}\0${path}`) || !isLocalSourcePath(path)) continue;
-		// A failed rehash invalidates this sample, but is not evidence that the path is ineligible.
-		if (!sample.paths.includes(path) || sample.raced.has(path)) {
-			complete = false;
-			continue;
-		}
-		const hash = sample.hashes.get(path);
-		if (typeof hash !== "string") continue;
-		if (sample.attempts >= BATCH_SIZE || !sample.publish(read, path, hash)) complete = false;
-		sample.attempts++;
-	}
-	return complete;
-}
-
 /** One producer pass over a checkout's watches, shared by its steps. */
 interface ProducerPass {
 	cohort: string;
@@ -973,19 +413,17 @@ interface ProducerPass {
 	store: ReturnType<typeof createFeedStore>;
 	revision: FeedProvenance;
 	current: () => boolean;
-	previewCurrent: () => boolean;
 	deadline: number;
 	selected: WatchedPath[];
 	pending: PendingTransition[];
 	observations: FeedObservation[];
 	pendingEdit: (entry: WatchedPath) => FeedObservation | undefined;
-	paths: string[];
 	cursor: number;
 	sampledAt: number;
 	gap: boolean;
 }
 
-async function prepareUpdates(
+function prepareUpdates(
 	cohort: string,
 	signIn: string,
 	authorizationIdentity: string,
@@ -996,8 +434,6 @@ async function prepareUpdates(
 	now: () => number,
 	current: () => boolean,
 	deadline: number,
-	previewCurrent: () => boolean,
-	analysis: Pick<WatchedCapture, "exportInventory" | "signal">,
 ) {
 	if (!current()) return;
 	const before = store.readProducerState({ cohort });
@@ -1007,9 +443,9 @@ async function prepareUpdates(
 		store.clearFeedScope({ cohort, authorizationIdentity });
 		return;
 	}
-	const watched = restoredWatches(before, analysis, authorizationIdentity, revision.head, now);
+	const watched = watchers(before?.watched);
 	let gap = before?.publicationGap === true;
-	const pending = restoredTransitions(before?.pendingTransitions, analysis.exportInventory);
+	const pending = restoredTransitions(before?.pendingTransitions);
 	const observations = store.readObservations({ cohort });
 	addObservedWatches(watched, observations);
 	const selected = watched.slice(-MAX_WATCHED);
@@ -1019,17 +455,10 @@ async function prepareUpdates(
 	const paths = samplePaths(selected, pendingEdit, cursor);
 	if (performance.now() >= deadline) return;
 	const sampledAt = now();
-	const capture = await captureWatchedExportInventories({
-		checkout,
-		paths,
-		watches: selected,
-		fingerprint,
-		current,
-		previewCurrent,
-		deadline,
-		...analysis,
-	});
-	if (!capture || !current() || performance.now() >= deadline) return;
+	const hashes = paths.length
+		? fingerprint(checkout, paths, deadline)
+		: new Map<string, string | null>();
+	if (!hashes || !current() || performance.now() >= deadline) return;
 	const pass: ProducerPass = {
 		cohort,
 		signIn,
@@ -1037,22 +466,16 @@ async function prepareUpdates(
 		store,
 		revision,
 		current,
-		previewCurrent,
 		deadline,
 		selected,
 		pending,
 		observations,
 		pendingEdit,
-		paths,
 		cursor,
 		sampledAt,
 		gap,
 	};
-	applySample(
-		pass,
-		capture,
-		recheckRevision(provenance, checkout, pass, capture.provenanceDeadline),
-	);
+	applySample(pass, hashes, recheckRevision(provenance, checkout, pass));
 }
 
 function branchMoved(
@@ -1062,36 +485,13 @@ function branchMoved(
 	return Object.hasOwn(before ?? {}, "branch") && before?.branch !== revision.branch;
 }
 
-/** Saved watches, keeping an export receipt only while it still matches this head and sign-in. */
-function restoredWatches(
-	before: ReturnType<ReturnType<typeof createFeedStore>["readProducerState"]>,
-	analysis: Pick<WatchedCapture, "exportInventory">,
-	authorizationIdentity: string,
-	head: string,
-	now: () => number,
-): WatchedPath[] {
-	const watched = watchers(before?.watched);
-	const baselineTime = now();
-	for (const entry of watched) {
-		if (
-			!analysis.exportInventory ||
-			!exportReceipt(entry, authorizationIdentity, head, baselineTime)
-		)
-			delete entry.inventory;
-	}
-	return watched;
-}
-
-/** Saved transitions that still parse; a preview fact survives only with an export analyzer. */
-function restoredTransitions(
-	value: unknown,
-	exportInventory: WatchedCapture["exportInventory"],
-): PendingTransition[] {
+/** Saved transitions that still parse. */
+function restoredTransitions(value: unknown): PendingTransition[] {
 	if (!Array.isArray(value)) return [];
 	return value
 		.filter(isPendingTransition)
 		.slice(0, MAX_WATCHED)
-		.map(({ id, rootId, agentId, path, hash, head, branch, fact }) => ({
+		.map(({ id, rootId, agentId, path, hash, head, branch }) => ({
 			id,
 			rootId,
 			agentId,
@@ -1099,12 +499,6 @@ function restoredTransitions(
 			hash,
 			head,
 			branch,
-			...(exportInventory &&
-			safeFeedText(fact) &&
-			feedPayloadBytes(fact) <= FEED_EVENT_BYTES &&
-			fact.startsWith("Saved exports ")
-				? { fact }
-				: {}),
 		}));
 }
 
@@ -1181,14 +575,10 @@ function recheckRevision(
 	provenance: NonNullable<FeedMaintenanceOptions["provenance"]>,
 	checkout: VerifiedCheckout,
 	{ revision, current, deadline }: ProducerPass,
-	provenanceDeadline: number | undefined,
 ): "same" | "moved" | undefined {
-	const recheckUntil = provenanceDeadline ?? deadline;
-	if (performance.now() >= recheckUntil) return;
-	const afterRevision = provenance(checkout, recheckUntil);
-	if (!current() || performance.now() >= recheckUntil) return;
-	// A bounded post-parse check can time out. Only a valid mismatch clears scope.
-	if (!afterRevision && provenanceDeadline !== undefined) return;
+	if (performance.now() >= deadline) return;
+	const afterRevision = provenance(checkout, deadline);
+	if (!current() || performance.now() >= deadline) return;
 	if (
 		!afterRevision ||
 		afterRevision.branch !== revision.branch ||
@@ -1201,7 +591,7 @@ function recheckRevision(
 /** Record the sample's transitions and baselines, persist them, publish, then acknowledge reads. */
 function applySample(
 	pass: ProducerPass,
-	capture: NonNullable<Awaited<ReturnType<typeof captureWatchedExportInventories>>>,
+	hashes: Map<string, string | null>,
 	recheck: "same" | "moved" | undefined,
 ) {
 	if (!recheck) return;
@@ -1212,48 +602,25 @@ function applySample(
 		});
 		return;
 	}
-	const { hashes, inventories, raced } = capture;
-	const discardPreview = () => {
-		for (const entry of pass.selected) delete entry.inventory;
-		for (const transition of pass.pending) delete transition.fact;
-	};
-	if (!pass.previewCurrent()) {
-		inventories.clear();
-		discardPreview();
-	}
-	recordTransitions(pass, hashes, inventories);
+	recordTransitions(pass, hashes);
 	pass.gap = trimWatches(pass.selected) || pass.gap;
-	const persist = () => persistProducerState(pass, discardPreview);
+	const persist = () => persistProducerState(pass);
 	if (!persist() || !publishTransitions(pass, persist)) return;
-	acknowledgeSettled(pass, hashes, raced);
+	acknowledgeSettled(pass);
 }
 
 /** Queue a transition for each changed watch and move its baseline to this sample. */
-function recordTransitions(
-	pass: ProducerPass,
-	hashes: Map<string, string | null>,
-	inventories: Map<string, LocalExportResult>,
-) {
+function recordTransitions(pass: ProducerPass, hashes: Map<string, string | null>) {
 	for (const entry of pass.selected) {
 		if (!hashes.has(entry.path)) continue;
 		const hash = hashes.get(entry.path);
 		if (hash === undefined) continue;
 		const edit = pass.pendingEdit(entry);
-		const next = inventories.get(entry.path);
 		if (entry.hash !== undefined ? entry.hash !== hash : Boolean(edit)) {
-			const queued = queueTransition(pass, entry, hash, next);
+			const queued = queueTransition(pass, entry, hash);
 			if (queued !== "queued") pass.gap = true;
 			if (queued === "deferred") continue;
 		}
-		if (hash !== entry.hash) delete entry.inventory;
-		if (next)
-			entry.inventory = {
-				version: 1,
-				authorizationIdentity: pass.authorizationIdentity,
-				head: pass.revision.head,
-				capturedAt: pass.sampledAt,
-				result: next,
-			};
 		entry.hash = hash;
 		entry.sampledAt = pass.sampledAt;
 	}
@@ -1264,7 +631,6 @@ function queueTransition(
 	pass: ProducerPass,
 	entry: WatchedPath,
 	hash: string | null,
-	next: LocalExportResult | undefined,
 ): "queued" | "gap" | "deferred" {
 	if (pass.pending.length >= MAX_WATCHED) return "deferred";
 	const transition: PendingTransition = {
@@ -1276,13 +642,6 @@ function queueTransition(
 		head: pass.revision.head,
 		branch: pass.revision.branch,
 	};
-	const fact = exportFact(entry.inventory?.result, next);
-	if (fact) transition.fact = fact;
-	if (
-		transition.fact &&
-		!fitsTransition(transition, pass.cohort, pass.authorizationIdentity, transition.fact)
-	)
-		delete transition.fact;
 	// An impossible packet is a coverage gap, not a perpetually retrying item.
 	if (!fitsTransition(transition, pass.cohort, pass.authorizationIdentity)) return "gap";
 	if (
@@ -1293,20 +652,10 @@ function queueTransition(
 	return "queued";
 }
 
-function exportFact(
-	previous: LocalExportResult | undefined,
-	next: LocalExportResult | undefined,
-): string | undefined {
-	if (previous?.status !== "complete" || next?.status !== "complete") return;
-	const fact = exportChanges(previous.exports, next.exports);
-	return fact && safeFeedText(fact) ? fact : undefined;
-}
-
 // A transition and its new baseline persist together before publication. Its
 // stable attempt ID survives failure, but a later recurrence gets a new ID.
-function persistProducerState(pass: ProducerPass, discardPreview: () => void) {
+function persistProducerState(pass: ProducerPass) {
 	if (!pass.current() || performance.now() >= pass.deadline) return false;
-	if (!pass.previewCurrent()) discardPreview();
 	return pass.store.updateProducerState({
 		cohort: pass.cohort,
 		signIn: pass.signIn,
@@ -1327,56 +676,29 @@ function persistProducerState(pass: ProducerPass, discardPreview: () => void) {
 function publishTransitions(pass: ProducerPass, persist: () => boolean): boolean {
 	for (const transition of [...pass.pending]) {
 		if (!pass.current() || performance.now() >= pass.deadline) return false;
-		const published = publishTransition(pass, transition);
-		if (published === "stop") return false;
-		if (!published) continue;
+		const finding = transitionFinding(transition, pass.cohort, pass.authorizationIdentity);
+		if (!pass.store.publishFinding(finding)) continue;
 		pass.pending = pass.pending.filter((entry) => entry.id !== transition.id);
 		if (!persist()) return false;
 	}
 	return true;
 }
 
-/** The invalidation, then its preview fact. True once both that apply are published. */
-function publishTransition(pass: ProducerPass, transition: PendingTransition): boolean | "stop" {
-	const { cohort, authorizationIdentity } = pass;
-	if (!pass.store.publishFinding(transitionFinding(transition, cohort, authorizationIdentity)))
-		return false;
-	if (!transition.fact || !pass.previewCurrent()) return true;
-	if (!pass.current() || performance.now() >= pass.deadline) return "stop";
-	return Boolean(
-		pass.store.publishFinding(
-			transitionFinding(transition, cohort, authorizationIdentity, transition.fact),
-		),
-	);
-}
-
-function acknowledgeSettled(
-	pass: ProducerPass,
-	hashes: Map<string, string | null>,
-	raced: Set<string>,
-) {
+/** Base reads only register interests; an edit needs a sample taken since. */
+function acknowledgeSettled(pass: ProducerPass) {
 	const { selected, observations } = pass;
-	const settledReads = pass.previewCurrent()
-		? deriveOverlapNotices(selected, pass.paths, hashes, raced, observations, (read, path, hash) =>
-				publishOverlap(pass, read, path, hash),
-			)
-		: null;
 	if (!pass.current()) return;
-	// Base reads only register bounded interests. Preview reads also need a terminal
-	// overlap outcome, while an edit needs evidence from a non-raced sample.
-	const completed = observations.filter((observation) =>
-		observation.kind === "read"
-			? settledReads === null || settledReads.has(observation.id)
-			: observation.paths.every(
-					(path) =>
-						!raced.has(path) &&
-						selected.some(
-							(entry) =>
-								entry.rootId === observation.rootId &&
-								entry.path === path &&
-								entry.sampledAt >= observation.createdAt,
-						),
+	const completed = observations.filter(
+		(observation) =>
+			observation.kind === "read" ||
+			observation.paths.every((path) =>
+				selected.some(
+					(entry) =>
+						entry.rootId === observation.rootId &&
+						entry.path === path &&
+						entry.sampledAt >= observation.createdAt,
 				),
+			),
 	);
 	pass.store.acknowledgeObservations({
 		cohort: pass.cohort,
@@ -1385,40 +707,15 @@ function acknowledgeSettled(
 	});
 }
 
-function publishOverlap(
-	pass: ProducerPass,
-	read: FeedObservation,
-	path: string,
-	hash: string,
-): boolean {
-	if (!pass.current() || !pass.previewCurrent() || performance.now() >= pass.deadline) return false;
-	return (
-		pass.store.publishOverlap({
-			cohort: pass.cohort,
-			rootId: read.rootId,
-			agentId: read.agentId,
-			observationId: read.id,
-			path,
-			provenance: {
-				head: pass.revision.head,
-				branch: pass.revision.branch ?? undefined,
-				fingerprint: hash,
-			},
-			authorizationIdentity: pass.authorizationIdentity,
-		}) !== "retry"
-	);
-}
-
 function fitsTransition(
 	transition: PendingTransition,
 	cohort: string,
 	authorizationIdentity: string,
-	fact?: string,
 ): boolean {
 	return (
 		feedPayloadBytes(
 			formatFeedEvent({
-				...transitionFinding(transition, cohort, authorizationIdentity, fact),
+				...transitionFinding(transition, cohort, authorizationIdentity),
 				id: transition.id,
 				sequence: 0,
 				createdAt: 0,
@@ -1472,7 +769,7 @@ export async function runFeedMaintenance(
 		if (!admission) return false;
 		const owned = admission.entry;
 		const leaseCurrent = () => root !== undefined && ownsRun(root, owned, now());
-		await maintainCheckout(run, store, prior, admission.refresh, leaseCurrent, request, root);
+		await maintainCheckout(run, store, prior, admission.refresh, leaseCurrent, request);
 		return true;
 	} catch {
 		return false;
@@ -1591,7 +888,6 @@ async function maintainCheckout(
 	refresh: boolean,
 	leaseCurrent: () => boolean,
 	request: { dispose?: () => void },
-	root: string,
 ) {
 	const analyzer =
 		run.options.resolveCheckout && run.options.fingerprint ? undefined : installedLocalAnalyzer();
@@ -1599,9 +895,9 @@ async function maintainCheckout(
 	if (!checkout || !run.current()) return;
 	if (priorRepoMoved(run, store, prior, checkout)) return;
 	if (refresh && !(await refreshAccess(run, store, checkout, leaseCurrent, request))) return;
-	const access = currentProof(run, store, checkout);
-	if (!access) return;
-	await produce(run, store, checkout, analyzer, access, leaseCurrent, root);
+	const authorizationIdentity = currentAuthorization(run, store, checkout);
+	if (authorizationIdentity)
+		produce(run, store, checkout, analyzer, authorizationIdentity, leaseCurrent);
 }
 
 function verifiedCheckout(run: MaintenanceRun, analyzer: Analyzer) {
@@ -1745,8 +1041,8 @@ async function publishAccess(
 	return Boolean(await whenUnlocked(saved, run.deadline));
 }
 
-/** The proof and authorization this run produces under, or null when either no longer holds. */
-function currentProof(
+/** The authorization this run produces under, or null when its proof no longer holds. */
+function currentAuthorization(
 	{ cohort, current, checkoutIdentity }: MaintenanceRun,
 	store: ReturnType<typeof createFeedStore>,
 	checkout: VerifiedCheckout,
@@ -1761,38 +1057,28 @@ function currentProof(
 		!authorizationIdentity
 	)
 		return null;
-	return { proof, authorizationIdentity };
+	return authorizationIdentity;
 }
 
-/** Prepare saved-file updates, then refresh watched hosted publications. */
-async function produce(
+/** Prepare saved-file updates. */
+function produce(
 	run: MaintenanceRun,
 	store: ReturnType<typeof createFeedStore>,
 	checkout: VerifiedCheckout,
 	analyzer: Analyzer,
-	{ proof, authorizationIdentity }: NonNullable<ReturnType<typeof currentProof>>,
+	authorizationIdentity: string,
 	leaseCurrent: () => boolean,
-	root: string,
 ) {
-	const { job, options, cohort, now, deadline } = run;
+	const { options, cohort, now, deadline } = run;
 	const currentScope = () =>
 		run.current() &&
 		leaseCurrent() &&
 		store.currentAuthorizationIdentity({ cohort }) === authorizationIdentity;
 	const fingerprint: NonNullable<FeedMaintenanceOptions["fingerprint"]> =
 		options.fingerprint ??
-		((verified, paths, until, visit) =>
-			analyzer
-				? fingerprintLocalSources(verified, analyzer.reader, paths, until, visit)
-				: undefined);
-	const previewCurrent = () => nativeFeedPreviewEnabled(job.client, run.scopeOptions);
-	const exportInventory =
-		options.exportInventory ??
-		(analyzer?.savedExportInventoryV1
-			? (files: LocalExportInput[], signal: AbortSignal) =>
-					runLocalExportInventory(analyzer, files, signal)
-			: undefined);
-	await prepareUpdates(
+		((verified, paths, until) =>
+			analyzer ? fingerprintLocalSources(verified, analyzer.reader, paths, until) : undefined);
+	prepareUpdates(
 		cohort,
 		run.signIn,
 		authorizationIdentity,
@@ -1803,19 +1089,5 @@ async function produce(
 		now,
 		currentScope,
 		deadline,
-		previewCurrent,
-		{ exportInventory, signal: options.signal },
 	);
-	await refreshWatchedPublication({
-		job,
-		root,
-		credentialsPath: run.credentialsPath,
-		proof,
-		authorizationIdentity,
-		store,
-		deadline,
-		current: currentScope,
-		now,
-		options,
-	});
 }

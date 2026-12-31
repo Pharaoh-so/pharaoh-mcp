@@ -19,7 +19,6 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
 	nativeFeedDependencyMode,
 	setNativeFeedEnabled,
-	setNativeFeedPreviewEnabled,
 	syncNativeFeedHooks,
 } from "../runtime/feed-hooks.mjs";
 import {
@@ -316,7 +315,6 @@ describe.skipIf(process.platform === "win32")("on native Windows", () => {
 		expect((await prompt(client)).text).toContain("Reuse ui/Card.tsx.");
 		// The other notices this switch covers elsewhere stay off on Windows.
 		expect(nativeFeedDependencyMode("claude-code", { home })).toBeNull();
-		expect(() => setNativeFeedPreviewEnabled(client, true, { home })).toThrow("unavailable");
 		expect(() => syncNativeFeedHooks(client, helper, { home })).toThrow("unavailable");
 	});
 

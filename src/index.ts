@@ -35,7 +35,6 @@ import {
 import { type Credentials, readCredentials, takeCredentialsForLogout } from "./credentials.js";
 import { createGateway } from "./gateway.js";
 import {
-	askYesNo,
 	askYesNoInTerminal,
 	DEFAULT_SERVER,
 	formatTtl,
@@ -49,7 +48,6 @@ import {
 	describeAgentInstructionOutcome,
 	installReadTools,
 	offerAgentInstructionLines,
-	offerNativeDelegationGuidance,
 	runInstallSkills,
 } from "./install-skills.js";
 import type { ClientId, InstallScope } from "./install-types.js";
@@ -62,6 +60,7 @@ import {
 	startInAuthRequiredMode,
 	startInSseMode,
 } from "./proxy-server.js";
+import { removeRetiredExtras, retiredFlagNotice } from "./retired-extras.js";
 import { loadStartupSignIn, markedProfileDirectory, withProtectedProfile } from "./runtime.js";
 import { getPackageVersion, launcherInfo, runningEntry } from "./version.js";
 
@@ -374,6 +373,9 @@ async function main(): Promise<void> {
 		process.argv.splice(2, args.length, ...scoped);
 		return runProxy(scoped, parseArgs(scoped), true);
 	}
+	const subcommand = args[0] !== "install" && args[0] && !args[0].startsWith("-");
+	const retired = subcommand ? null : retiredFlagNotice(args);
+	if (retired) return printLines(retired);
 	// Everything else reaches Pharaoh, or installs something that will: a runtime that
 	// can't make post-quantum connections stops here, before any request or install step.
 	const refusal = runtimeRefusal();
@@ -693,20 +695,17 @@ async function undoMemory(): Promise<void> {
 	}
 }
 
-/** The native context switches among the arguments (--enable-/--disable-native-context, optionally -preview). */
+/** The native context switches among the arguments (--enable-/--disable-native-context). */
 function nativeContextSwitches(args: string[]): string[] {
-	return args.filter((arg) => /^--(?:enable|disable)-native-context(?:-preview)?$/.test(arg));
+	return args.filter((arg) => /^--(?:enable|disable)-native-context$/.test(arg));
 }
 
 /** One native context switch, for both coding clients or the one --client names. */
 async function runNativeContextSwitch(args: string[]): Promise<void> {
 	const contextChoice = nativeContextSwitches(args);
 	if (contextChoice.length !== 1) throw new Error("Choose one native context switch.");
-	const { setNativeFeedEnabled, setNativeFeedPreviewEnabled, syncNativeFeedHooks } = await import(
-		"../runtime/feed-hooks.mjs"
-	);
+	const { setNativeFeedEnabled, syncNativeFeedHooks } = await import("../runtime/feed-hooks.mjs");
 	const enabled = contextChoice[0].startsWith("--enable-");
-	const preview = contextChoice[0].endsWith("-preview");
 	const clientIndex = args.indexOf("--client");
 	const selected = clientIndex < 0 ? ["codex", "claude-code"] : [args[clientIndex + 1]];
 	if (selected.some((client) => client !== "codex" && client !== "claude-code"))
@@ -714,18 +713,13 @@ async function runNativeContextSwitch(args: string[]): Promise<void> {
 	await loadWindowsReader();
 	for (const client of selected) {
 		const adapter = client as "codex" | "claude-code";
-		if (preview) setNativeFeedPreviewEnabled(adapter, enabled);
-		else {
-			setNativeFeedEnabled(adapter, enabled);
-			if (!enabled) syncNativeFeedHooks(adapter, null);
-		}
+		setNativeFeedEnabled(adapter, enabled);
+		if (!enabled) syncNativeFeedHooks(adapter, null);
 	}
 	printLines(
-		preview
-			? `Pharaoh: native context preview ${enabled ? "enabled" : "disabled"}.`
-			: enabled
-				? `Pharaoh: native context enabled.${process.platform === "win32" ? "" : " Run the install command to restore its hooks."}`
-				: "Pharaoh: native context disabled.",
+		enabled
+			? `Pharaoh: native context enabled.${process.platform === "win32" ? "" : " Run the install command to restore its hooks."}`
+			: "Pharaoh: native context disabled.",
 	);
 }
 
@@ -833,6 +827,7 @@ async function runInteractiveInstall(
 		return;
 	}
 	const selectedScope = installScopeArguments(args);
+	removeRetiredExtras();
 	process.exitCode = await runInstall({
 		branded: true,
 		explicitInstall,
@@ -843,8 +838,6 @@ async function runInteractiveInstall(
 		preflightScope: preflightExtras,
 		migrateLegacy: args.includes("--migrate-legacy"),
 		skipRuntime: args.includes("--skip-runtime"),
-		...(explicitInstall &&
-			args.includes("--native-delegation") && { offerNativeDelegation: offerDelegationGuidance }),
 		// Questions print as they're asked; the outcomes wait for the install summary.
 		afterConfigure: (credentials, clients, note, scope, portable, codexLaunch) =>
 			configureExtras(args, credentials, clients, note, scope, portable, codexLaunch),
@@ -862,22 +855,6 @@ async function preflightExtras(
 		target.client === "claude-code" || target.client === "codex" ? [target.client] : [],
 	);
 	return preflightInstallExtras(scope, clients, undefined, recordedLocalRoots());
-}
-
-/** --native-delegation: offer the pilot guidance; its note names the detected CLI build. */
-async function offerDelegationGuidance(
-	client: "codex" | "claude-code",
-	version: string,
-	eligible: () => boolean,
-): Promise<string | null> {
-	const result = await offerNativeDelegationGuidance(
-		client,
-		(question) => askYesNo(question, undefined, undefined, false),
-		Boolean(process.stdin.isTTY && process.stderr.isTTY),
-		eligible,
-	);
-	const note = result && describeAgentInstructionOutcome(result);
-	return note ? `${note} Detected CLI build ${version}.` : null;
 }
 
 /**
@@ -902,7 +879,7 @@ async function configureExtras(
 	let extraFailures = false;
 	if (clients.length && !installExtraSkills(codingClients, scope, note)) extraFailures = true;
 	if (clients.includes("claude-code")) installReadTools(scope, note, note.detail ?? note);
-	if (!(await offerInstructionLines(codingClients, scope, note))) extraFailures = true;
+	if (!offerInstructionLines(codingClients, scope, note)) extraFailures = true;
 	await setupMemoryHooks(
 		credentials,
 		clients,
@@ -931,20 +908,13 @@ function installExtraSkills(
 	return errors.length === 0;
 }
 
-/** Offer the agent instruction lines (Global installs only). False when one failed. */
-async function offerInstructionLines(
+/** Add the agent instruction lines (Global installs only). False when one failed. */
+function offerInstructionLines(
 	codingClients: ("claude-code" | "codex")[],
 	scope: InstallScope,
 	note: (...lines: string[]) => void,
-): Promise<boolean> {
-	const instructions =
-		scope?.kind === "local"
-			? []
-			: await offerAgentInstructionLines(
-					codingClients,
-					(question) => askYesNo(question),
-					Boolean(process.stdin.isTTY && process.stderr.isTTY),
-				);
+): boolean {
+	const instructions = scope?.kind === "local" ? [] : offerAgentInstructionLines(codingClients);
 	for (const instruction of instructions) {
 		const message = describeAgentInstructionOutcome(instruction);
 		if (message) note(message);
@@ -979,6 +949,7 @@ async function runProxy(
 	armAutomaticUpdates();
 	const scope = await proxyScope(args, claudeDispatch);
 	setMemoryInstallScope(scope);
+	removeRetiredExtras();
 	const outcome = await loadStartupSignIn(server);
 	// A changed sign-in or failed refresh must stop startup before optional setup writes.
 	if (outcome && !outcome.ok && outcome.action !== "reauth") {
