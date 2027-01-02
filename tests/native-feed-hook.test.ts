@@ -203,6 +203,14 @@ function singleRecap(ctx: Context) {
 	return runs[0];
 }
 
+/** The files a recorded payload's worker hears reports about. */
+function interests(ctx: Context): string[] {
+	const state = join(feedRoot({ home: ctx.home }), "state", `${ctx.cohort}.json`);
+	const { recipients } = JSON.parse(readFileSync(state, "utf8"));
+	return recipients.find((row: { agentId: string }) => row.agentId === ctx.checkpoint.agent_id)
+		.interests;
+}
+
 describe("native session recap boundaries", () => {
 	it("separates attributed calls, unkeyed shell boundaries and unknown actors without retaining raw tool data", async () => {
 		const ctx = await context("codex", "codex-0.166.0.json");
@@ -235,7 +243,6 @@ describe("native session recap boundaries", () => {
 		expect(recap.unkeyedToolBoundaries.worker.shell).toBe(1);
 		expect(recap.toolCalls.parent.pharaoh_recon).toBe(1);
 		expect(recap.toolCalls.unknown.pharaoh_recon).toBe(1);
-		expect(ctx.store.readObservations({ cohort: ctx.cohort })).toEqual([]);
 		const saved = readFileSync(
 			join(feedRoot({ home: ctx.home }), "state", `${ctx.cohort}.json`),
 			"utf8",
@@ -349,10 +356,8 @@ describe("native session recap boundaries", () => {
 		const recap = singleRecap(ctx);
 		expect(recap.toolCalls.worker.apply_patch).toBe(rows.length);
 		expect(recap.followups.edit).toBe(0);
-		// Existing interest and producer behavior still sees accepted patches.
-		expect(
-			ctx.store.readObservations({ cohort: ctx.cohort }).filter((e) => e.kind === "edit"),
-		).toHaveLength(rows.length);
+		// The worker still hears reports about the files an accepted patch named.
+		expect(interests(ctx)).toContain(changed);
 	});
 });
 
@@ -705,7 +710,7 @@ describe("observed native payload contracts", () => {
 		seedChild(ctx);
 		publish(ctx);
 		expect(deliver(ctx.checkpoint, ctx.options)).toBeNull();
-		expect(ctx.store.readObservations({ cohort: ctx.cohort })).toEqual([]);
+		expect(interests(ctx)).toEqual([]);
 		const structured = {
 			...ctx.checkpoint,
 			tool_name: "mcp__pharaoh__get_blast_radius",
@@ -716,32 +721,27 @@ describe("observed native payload contracts", () => {
 		expect(looksUp({ repo: "another/repo" })).toBeNull();
 		expect(looksUp({ entity_type: "function" })).toBeNull();
 		expect(text(looksUp({ repo: "native-feed" }))).toContain(PRIVATE_DELTA);
-		// A patch counts once Codex confirms it, as an edit of the files it names.
-		const observed = () =>
-			ctx.store
-				.readObservations({ cohort: ctx.cohort })
-				.map((entry: { kind: string; paths: string[] }) => [entry.kind, entry.paths]);
 		// The readiness tool selects a file only when it carries the lookup itself.
+		const looked = { ...structured.tool_input, entity: "src/looked-up.ts" };
 		const lookup = { ...structured, tool_name: "mcp__pharaoh__pharaoh_local_worktree_status" };
-		const reads = observed();
-		deliver(lookup, ctx.options);
-		expect(observed()).toEqual(reads);
-		const tool_input = { ...structured.tool_input, local_context: "a".repeat(43) };
-		deliver({ ...lookup, tool_input }, ctx.options);
-		expect(observed()).toEqual([...reads, ["read", [PATH]]]);
-		const earlier = observed();
+		deliver({ ...lookup, tool_input: looked }, ctx.options);
+		expect(interests(ctx)).not.toContain("src/looked-up.ts");
+		deliver({ ...lookup, tool_input: { ...looked, local_context: "a".repeat(43) } }, ctx.options);
+		expect(interests(ctx)).toContain("src/looked-up.ts");
+		// A patch counts once Codex confirms it, for the files it names.
+		const file = "src/patched.ts";
 		const patch = {
 			...ctx.checkpoint,
 			tool_name: "apply_patch",
-			tool_input: { command: `*** Begin Patch\n*** Update File: ${PATH}\n*** End Patch\n` },
+			tool_input: { command: `*** Begin Patch\n*** Update File: ${file}\n*** End Patch\n` },
 		};
 		deliver({ ...patch, tool_response: "Failed to apply patch" }, ctx.options);
-		expect(observed()).toEqual(earlier);
+		expect(interests(ctx)).not.toContain(file);
 		deliver(
-			{ ...patch, tool_response: `Success. Updated the following files:\nM ${PATH}` },
+			{ ...patch, tool_response: `Success. Updated the following files:\nM ${file}` },
 			ctx.options,
 		);
-		expect(observed()).toEqual([...earlier, ["edit", [PATH]]]);
+		expect(interests(ctx)).toContain(file);
 	});
 
 	it("keeps a late seed handoff pending, and seeds setup through a worker stall", async () => {

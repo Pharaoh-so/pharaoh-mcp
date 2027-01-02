@@ -70,7 +70,11 @@ import {
 import { createFeedStore } from "../runtime/feed-store.mjs";
 import { selectVersion, stagedReleaseVerified } from "../runtime/launcher-v1.mjs";
 import { pharaohFetch } from "../runtime/pharaoh-tls.mjs";
-import { recordRuntimeReceipt, runtimeRequestMetadata } from "../runtime/runtime-client.mjs";
+import {
+	recordRunningBuilds,
+	recordRuntimeReceipt,
+	runtimeRequestMetadata,
+} from "../runtime/runtime-client.mjs";
 import { RUNTIME_TOOL_NAMES, sanitizeRuntimeResult } from "../runtime/runtime-native.mjs";
 import { ensurePrivateDirectory, privatePath } from "../runtime/runtime-storage.mjs";
 import {
@@ -910,6 +914,7 @@ export class ProxyServer {
 			if (this.memoryRepair) this.memoryCredentials = this.memoryRepair.credentials;
 			const info = this.server.getClientVersion();
 			this.ensureHooks(info);
+			this.labelRunningBuilds(info);
 			if (!this.startup && this.managedHookClients)
 				this.nativeFeed?.refreshHooks(info, this.managedHookClients, this.installScope);
 			const downstream: DownstreamClient = {
@@ -1382,6 +1387,23 @@ export class ProxyServer {
 				this.installSettled = true;
 				this.retryLateRepair();
 			});
+	}
+
+	/** Usage data names the versions in use, not those at sign-up. A hook may hold the lock as a chat starts. */
+	private labelRunningBuilds(
+		info: { name?: string; version?: string } | undefined,
+		tries = 5,
+	): void {
+		try {
+			const builds = { clientBuild: info?.version, proxyBuild: getPackageVersion() };
+			if (recordRunningBuilds(info?.name, builds, { scope: this.installScope }) || tries <= 1)
+				return;
+		} catch {
+			return; // Optional labels never affect the connection.
+		}
+		setTimeout(() => {
+			if (!this.stopping) this.labelRunningBuilds(info, tries - 1);
+		}, 1_000).unref();
 	}
 
 	/** Never prompts and never writes to stdout, which carries MCP. */

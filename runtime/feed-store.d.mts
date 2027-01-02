@@ -65,8 +65,6 @@ export interface FeedScope {
 	/** Actual native child identity. */ agentId: string;
 }
 export interface FeedFinding extends FeedScope {
-	/** Stable hash identifying one producer transition retry. */
-	dedupeKey?: string;
 	/** Whether this is a worker assertion or a verified structural observation. */
 	kind: "reported" | "proposed" | "invalidation";
 	/** Bounded data-only sentence, without source or credential shapes. */
@@ -91,12 +89,6 @@ export interface FeedEvent extends FeedFinding {
 	/** Event UUID used by deduplicated claims. */ id: string;
 	/** Monotonic sequence within this cohort. */ sequence: number;
 	/** Creation time in milliseconds. */ createdAt: number;
-}
-export interface FeedObservation extends FeedScope {
-	/** Observation UUID for producer acknowledgements. */ id: string;
-	/** Structured repository-relative paths, never command text. */ paths: string[];
-	/** Read or edit boundary. */ kind: string;
-	/** Observation time in milliseconds. */ createdAt: number;
 }
 export interface FeedStore {
 	recordFeedConnection(connection: FeedConnection): boolean;
@@ -157,12 +149,6 @@ export interface FeedStore {
 		expectedRevision?: string;
 	}): boolean;
 	readAccessProof(input: { cohort: string }): FeedAccessProof | null;
-	readObservations(input: { cohort: string }): FeedObservation[];
-	acknowledgeObservations(input: {
-		cohort: string;
-		ids: string[];
-		authorizationIdentity?: string;
-	}): boolean;
 	readProducerState(input: { cohort: string }): Record<string, unknown> | null;
 	/** The current authorization identity and producer state from one proof-checked read. */
 	currentScope(input: {

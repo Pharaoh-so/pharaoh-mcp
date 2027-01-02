@@ -169,6 +169,7 @@ const blank = (cohort) => ({
 	eviction: 0,
 	events: [],
 	recipients: [],
+	// Always empty: earlier versions queued reads here, and refuse a state without the field.
 	observations: [],
 	receipts: [],
 	producer: {},
@@ -303,9 +304,7 @@ export function createFeedStore(options = {}) {
 		state.events = state.events.filter(retainedEvent).slice(-MAX_EVENTS);
 		if (state.events.length < count) state.eviction = (state.eviction ?? 0) + 1;
 		state.recipients = state.recipients.filter((entry) => entry.lastSeen > now() - TTL);
-		state.observations = state.observations
-			.filter((entry) => entry.createdAt > now() - TTL)
-			.slice(-MAX_EVENTS);
+		state.observations = [];
 		state.receipts = state.receipts.filter((entry) => entry.expiresAt > now()).slice(-64);
 		// Older builds may have left disposable correlation on operational recipient rows.
 		for (const recipient of state.recipients)
@@ -319,10 +318,7 @@ export function createFeedStore(options = {}) {
 		let text = JSON.stringify(state);
 		for (; feedPayloadBytes(text) > STATE_LIMIT; text = JSON.stringify(state)) {
 			if (trimFeedRecap(state, now())) continue;
-			if (state.observations.length) {
-				state.observations.shift();
-				state.eviction = (state.eviction ?? 0) + 1;
-			} else if (state.events.length) {
+			if (state.events.length) {
 				state.events.shift();
 				state.eviction = (state.eviction ?? 0) + 1;
 			} else if (state.receipts.length) state.receipts.shift();
@@ -453,15 +449,8 @@ export function createFeedStore(options = {}) {
 		return safeId(input.agentId) && rootRecord(input, verified);
 	}
 	function append(state, input) {
-		if (input.dedupeKey !== undefined && !COHORT.test(input.dedupeKey)) return null;
 		if (containsCapability(state, { summary: input.summary, references: input.references }))
 			return null;
-		if (input.dedupeKey) {
-			const existing = state.events.find(
-				(event) => event.rootId === input.rootId && event.dedupeKey === input.dedupeKey,
-			);
-			if (existing) return existing;
-		}
 		if (
 			!["reported", "proposed", "invalidation"].includes(input.kind) ||
 			!safePaths(input.references) ||
@@ -479,7 +468,6 @@ export function createFeedStore(options = {}) {
 				provenance[key] = input.provenance[key];
 		const event = {
 			id: randomUUID(),
-			...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
 			sequence: state.sequence + 1,
 			cohort: input.cohort,
 			rootId: input.rootId,
@@ -794,16 +782,6 @@ export function createFeedStore(options = {}) {
 					entry.interests = boundedInterests([...entry.interests, ...input.paths]);
 					noteFeedObservation(state, input);
 					entry.lastSeen = now();
-					state.observations.push({
-						id: randomUUID(),
-						cohort: input.cohort,
-						rootId: input.rootId,
-						agentId: input.agentId,
-						paths: [...new Set(input.paths)],
-						kind: input.kind === "edit" ? "edit" : "read",
-						createdAt: now(),
-					});
-					state.observations = state.observations.slice(-MAX_EVENTS);
 					return true;
 				},
 				{ root: input },
@@ -941,7 +919,6 @@ export function createFeedStore(options = {}) {
 					if (state.proofIdentity !== identity) {
 						state.events = [];
 						delete state.recap;
-						state.observations = [];
 						state.receipts = [];
 						state.producer = {};
 						state.revision = randomUUID();
@@ -972,23 +949,6 @@ export function createFeedStore(options = {}) {
 		},
 		readAccessProof({ cohort }) {
 			return proof(cohort);
-		},
-		readObservations({ cohort }) {
-			const access = proof(cohort);
-			const state = access && load(cohort);
-			return state && state.proofIdentity === proofKey(access) ? state.observations : [];
-		},
-		acknowledgeObservations({ cohort, ids, authorizationIdentity: expectedIdentity }) {
-			if (!proof(cohort) || !Array.isArray(ids)) return false;
-			const completed = new Set(ids);
-			return mutate(
-				cohort,
-				(state) => {
-					state.observations = state.observations.filter((entry) => !completed.has(entry.id));
-					return true;
-				},
-				{ authorizationIdentity: expectedIdentity },
-			);
 		},
 		readProducerState({ cohort }) {
 			if (!COHORT.test(cohort ?? "")) return null;
