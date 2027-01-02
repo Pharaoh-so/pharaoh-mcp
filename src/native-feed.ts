@@ -14,7 +14,6 @@ import {
 	resolveFeedCheckout,
 	resolveFeedProfile,
 } from "../runtime/feed-identity.mjs";
-import { nativeSaveHostInstance } from "../runtime/feed-native-host.mjs";
 import { readFeedSignIn } from "../runtime/feed-signin.mjs";
 import {
 	createFeedStore,
@@ -138,7 +137,6 @@ function shareRefusal(refusal: ShareRefusal): CallToolResult {
 export class NativeFeedRuntime {
 	private readonly store;
 	private readonly id = randomUUID();
-	private readonly hostInstance: string | null;
 	private readonly launchCheckout: string | null;
 	private checkout: string | null;
 	private retryRoots: (() => void) | undefined;
@@ -153,7 +151,6 @@ export class NativeFeedRuntime {
 
 	constructor(private readonly options: NativeFeedOptions) {
 		this.store = createFeedStore(options);
-		this.hostInstance = nativeSaveHostInstance(options.client);
 		this.credentialsPath =
 			options.credentialsPath ?? join(options.home ?? homedir(), ".pharaoh", "credentials.json");
 		this.launchCheckout = resolveFeedCheckout(options.cwd ?? process.cwd());
@@ -269,7 +266,6 @@ export class NativeFeedRuntime {
 				this.store.removeFeedConnection(this.id);
 			this.connection = {
 				id: this.id,
-				...(this.hostInstance && { hostInstance: this.hostInstance }),
 				cohort,
 				client: this.options.client,
 				signIn,

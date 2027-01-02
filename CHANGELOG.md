@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- In Claude Code on macOS and Linux, your lead agent now gets a one-line notice when a helper changes lines it read or a file it edited. A single helper working with the lead gets them too. Before, only helpers running beside other helpers did. It's on by default on the trial and Pro. To turn it off, run `npx @pharaoh-so/mcp@latest --disable-native-context --client claude-code`.
+
+### Changed
+- An agent that just ran its own shell command can now still hear about a file another agent saved with its edit tools. Before, Pharaoh skipped that change.
+
+### Removed
+- The sibling save pilot (`PHARAOH_NATIVE_SIBLING_SAVES=1`), which was off unless you turned it on. The notices above replace it, and the variable now does nothing.
+
 ## [0.3.155] - 2026-12-31 (prepared)
 
 ### Fixed

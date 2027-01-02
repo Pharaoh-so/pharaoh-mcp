@@ -372,14 +372,6 @@ export function resolveFeedProfile(options) {
 		admit: true,
 		basis: exact ? "exact" : "cohort",
 		exactVersion: exact?.clientVersion ?? "unknown",
-		// An unrepresented session must never borrow another process's negotiated version.
-		pilotHostVersion:
-			typeof options.hostInstance === "string" &&
-			/^[a-f0-9]{64}$/.test(options.hostInstance) &&
-			live.some((entry) => entry.hostInstance === options.hostInstance) &&
-			live.every((entry) => entry.clientVersion === live[0].clientVersion)
-				? live[0].clientVersion
-				: null,
 		contract: "additional-context-v1",
 		reason: "compatible",
 	};

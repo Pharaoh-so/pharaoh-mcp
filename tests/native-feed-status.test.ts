@@ -170,10 +170,9 @@ describe("native feed status", () => {
 		expect(store.putAccessProof({ cohort, proof: proof() })).toBe(true);
 		publish();
 		startSession();
-		store.registerRecipient({ ...worker("reader"), savePilot: true, saveStart: true });
+		store.registerRecipient(worker("reader"));
 		const before = inspect().cohorts[0];
 		expect(before.sessionRecap.runs).toHaveLength(1);
-		expect(before.siblingSaves?.runs).toHaveLength(1);
 		const read = recap.liveRecapRevision;
 		let n = 0;
 		const at = next.startsWith("ref:") ? 1 : previous.startsWith("ref:") ? 2 : 3;
@@ -183,7 +182,6 @@ describe("native feed status", () => {
 		});
 		const after = inspect().cohorts[0];
 		change.mockRestore();
-		expect(after.siblingSaves).toBeUndefined();
 		expect(after).toMatchObject({
 			queuedEvents: 1,
 			recipients: 2,
@@ -302,36 +300,23 @@ describe("native feed status", () => {
 	}, 20_000);
 
 	it("labels each live Claude Code build qualified or untested-version", async () => {
-		const claude = await nativeInstallation(
-			Date.now,
-			"fixture/repo",
-			"fixture-access",
-			"claude-code",
-		);
+		const now = Date.now;
+		const claude = await nativeInstallation(now, "fixture/repo", "fixture-access", "claude-code");
+		const { generation, checkout, cohort, store } = claude;
 		try {
-			writeFileSync(join(claude.checkout, ".git", "HEAD"), "ref: refs/heads/main\n");
+			writeFileSync(join(checkout, ".git", "HEAD"), "ref: refs/heads/main\n");
 			// Two windows on different patches of one line share the cohort.
 			const release = claudeReleases();
-			for (const clientVersion of [release.untested, release.qualified])
-				expect(
-					claude.store.recordFeedConnection(
-						fixtureConnection(claude.cohort, claude.generation, claude.checkout, {
-							client: "claude-code",
-							name: "claude-code",
-							clientVersion,
-						}),
-					),
-				).toBe(true);
-			const access = fixtureProof(claude.generation, claude.checkout, Date.now(), {
-				owner: 456,
-				repo: "fixture/repo",
-				epoch: 1,
-			});
-			expect(claude.store.putAccessProof({ cohort: claude.cohort, proof: access })).toBe(true);
-			const status = nativeFeedStatus({
-				home: claude.home,
-				credentialsPath: claude.credentialsPath,
-			});
+			const build = { client: "claude-code", name: "claude-code" } as const;
+			for (const clientVersion of [release.untested, release.qualified]) {
+				const live = { ...build, clientVersion };
+				const window = fixtureConnection(cohort, generation, checkout, live);
+				expect(store.recordFeedConnection(window)).toBe(true);
+			}
+			const repo = { owner: 456, repo: "fixture/repo", epoch: 1 };
+			const access = fixtureProof(generation, checkout, now(), repo);
+			expect(store.putAccessProof({ cohort, proof: access })).toBe(true);
+			const status = nativeFeedStatus(claude);
 			expect(status.cohorts[0]).toMatchObject({
 				compatibility: "eligible",
 				observedProfiles: [

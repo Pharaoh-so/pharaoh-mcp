@@ -10,8 +10,6 @@ export function runNativeFeedHook(
 		credentialsPath?: string;
 		now?: () => number;
 		startedAt?: number;
-		/** Trusted caller override used for isolated tests, never parsed from a hook payload. */
-		hostInstance?: string;
 		/** Trusted override of PHARAOH_NATIVE_DEPENDENCY_FEED: "1" delivers, "shadow" never emits. */
 		dependencyFeed?: string | null;
 		/** The registered command set PHARAOH_DEPENDENCY_HOOKS=1: the default may deliver. */
@@ -70,5 +68,5 @@ export function summarizeDependencyFeed(options?: { home?: string; credentialsPa
 /** Confirm a successful output handoff once, without claiming model consumption. */
 export function confirmNativeFeedEmission(output: object): boolean;
 
-/** Revalidate a pilot save claim immediately before writing its packet. */
+/** Revalidate proof and a notice's claim immediately before writing its packet. */
 export function prepareNativeFeedOutput(output: object): boolean;

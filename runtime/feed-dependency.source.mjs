@@ -1,9 +1,10 @@
 /**
  * Recipient-only dependency notices, bundled into the native hook only.
  *
- * A native worker that verifiably read a file in this checkout learns, at a later
- * boundary of its own, that the file changed on disk. Nobody else is told. The writer
- * is never asserted, and a change the worker may have made itself stays quiet.
+ * An agent (a helper, or the lead that started them) that verifiably read a file in this
+ * checkout learns, at a later boundary of its own, that the file changed on disk. Nobody else
+ * is told. The writer is never asserted. A change the agent may have made itself stays quiet,
+ * unless the file is exactly what a sibling's verified save left there.
  * See docs/parallel-agent-feed/PROGRESS.md for the design and its evidence gates.
  */
 import { createHash, randomUUID } from "node:crypto";
@@ -35,6 +36,8 @@ import { FEED_COUNT_MAX, FEED_WORKERS_MAX } from "./runtime-contract.mjs";
 import { runtimeTargetId } from "./runtime-scope.mjs";
 import { queueRuntimeFeedCounts, runtimeFeedCountsTarget } from "./runtime-storage.mjs";
 
+/** The lead's reserved recipient: no agent id can hold an "@". */
+export const LEAD = "@lead";
 const DIRECTORY = "dependency-v1";
 const HEX = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -55,6 +58,9 @@ const MAX_MARKS = 64;
 // One unconsumed mark already makes the next window ambiguous; more only bound a race.
 const MARKS_PER_RECIPIENT = 8;
 const MAX_SEEN = 32;
+// An agent's own latest verified saves, and how many siblings' are read to recognise one.
+const MAX_SAVES = 8;
+const MAX_SAVERS = 8;
 const MAX_NOTICE_BYTES = 200;
 // File reads per boundary: two ordinary checks, more to pin down an ambiguous window.
 const CHECKS = 2;
@@ -548,6 +554,7 @@ function lines(text) {
 	if (parts[parts.length - 1] === "") parts.pop();
 	return parts.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
 }
+const fingerprint = (bytes) => createHash("sha256").update(bytes).digest("hex").slice(0, 32);
 const digest = (list) => createHash("sha256").update(list.join("\n")).digest("hex").slice(0, 32);
 const identity = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 // Sentinels for a path that is gone or no longer a regular file.
@@ -595,7 +602,12 @@ function sampleFile(checkout, path) {
 			identity(again) !== identity(opened)
 		)
 			return undefined;
-		return { id: identity(opened), lines: lines(bytes.subarray(0, length).toString("utf8")) };
+		const content = bytes.subarray(0, length);
+		return {
+			id: identity(opened),
+			raw: fingerprint(content),
+			lines: lines(content.toString("utf8")),
+		};
 	} catch (error) {
 		if (error?.code === "ENOENT") return { sentinel: MISSING };
 		return error?.code === "ELOOP" ? { sentinel: REPLACED } : undefined;
@@ -687,6 +699,17 @@ function validPending(entry) {
 	);
 }
 
+function validSave(entry) {
+	return (
+		record(entry) &&
+		safePath(entry.p) &&
+		/^[a-f0-9]{32}$/.test(entry.h ?? "") &&
+		typeof entry.id === "string" &&
+		entry.id.length <= 128 &&
+		Number.isSafeInteger(entry.at)
+	);
+}
+
 function blankState(authorization, now) {
 	return {
 		version: 1,
@@ -700,6 +723,8 @@ function blankState(authorization, now) {
 		claim: null,
 		delivered: [],
 		seen: [],
+		saves: [],
+		modes: [],
 		counts: counters(),
 	};
 }
@@ -736,6 +761,11 @@ function loadState(file, authorization, now) {
 		seen: Array.isArray(value.seen)
 			? value.seen.filter((id) => typeof id === "string" && id.length <= 128).slice(-MAX_SEEN)
 			: [],
+		saves: Array.isArray(value.saves)
+			? value.saves.filter((entry) => validSave(entry) && entry.at > now - TTL).slice(-MAX_SAVES)
+			: [],
+		// State from before modes were recorded can't say what it ran under, so it is never counted.
+		modes: Array.isArray(value.modes) ? value.modes.slice(0, 3) : ["legacy"],
 		counts: counters(value.counts),
 	};
 }
@@ -826,7 +856,7 @@ function prune(dirs, now, report, late = () => false) {
 	const summarize = (rootDir) => () => {
 		if (reports >= MAX_REPORTS) return null;
 		reports++;
-		return rootSummary(rootDir, FEED_WORKERS_MAX);
+		return rootSummary(rootDir, FEED_WORKERS_MAX + 1);
 	};
 	for (const cohort of boundedEntries(dirs.base, 32)) {
 		if (!HEX.test(cohort)) continue;
@@ -987,6 +1017,12 @@ function applyWrite(state, candidate, checkout, budget, ambiguous, now) {
 		state.counts.ownWritesQuarantined++;
 		return Boolean(prior);
 	}
+	// Only the exact bytes the receipt names: line endings and a final newline count here.
+	if (sample.raw === fingerprint(candidate.post))
+		state.saves = [
+			...state.saves.filter((entry) => entry.p !== candidate.path),
+			{ p: candidate.path, h: sample.raw, id: sample.id, at: now },
+		].slice(-MAX_SAVES);
 	// An earlier change still pending keeps its own notice against the old baseline.
 	recordBaseline(state, {
 		p: candidate.path,
@@ -1004,8 +1040,29 @@ function applyWrite(state, candidate, checkout, budget, ambiguous, now) {
 	return true;
 }
 
-/** Every changed baseline in an ambiguous window: block that exact delta, or quarantine. */
-function pinAmbiguous(state, checkout, budget, late, now, skip) {
+/**
+ * Whether a sibling's verified save left exactly this file: same path, bytes and file identity.
+ * It proves what is on disk, not who wrote last. The siblings are read at most once a boundary.
+ */
+function siblingSaves({ rootDir, name }, authorization, now) {
+	let saves;
+	return (path, sample) => {
+		saves ??= boundedEntries(rootDir, 256)
+			.filter((file) => /^[a-f0-9]{64}\.json$/.test(file) && file !== `${name}.json`)
+			.slice(0, MAX_SAVERS)
+			.map((file) => readFeedJSON(join(rootDir, file), STATE_BYTES))
+			.filter((sibling) => sibling?.version === 1 && sibling.auth === authorization)
+			.flatMap((sibling) => (Array.isArray(sibling.saves) ? sibling.saves : []))
+			.filter((save) => validSave(save) && save.at > now - TTL);
+		return saves.some((save) => save.p === path && save.h === sample.raw && save.id === sample.id);
+	};
+}
+
+/**
+ * Every changed baseline in an ambiguous window: block that exact delta, or quarantine. A
+ * sibling's known save is the exception: that change is announced as usual.
+ */
+function pinAmbiguous(state, checkout, budget, late, now, skip, savedBySibling) {
 	for (const baseline of state.baselines) {
 		if (baseline.q || baseline.p === skip) continue;
 		const stat = statFile(checkout, baseline.p);
@@ -1015,13 +1072,18 @@ function pinAmbiguous(state, checkout, budget, late, now, skip) {
 			continue;
 		}
 		let change = null;
+		let sample;
 		if (stat && budget.reads > 0 && !late()) {
 			budget.reads--;
 			state.counts.fileChecks++;
-			change = changeFor(baseline, sampleFile(checkout, baseline.p));
+			sample = sampleFile(checkout, baseline.p);
+			change = changeFor(baseline, sample);
 		}
-		if (change) evaluate(state, baseline, change, true, now);
-		else {
+		if (change) {
+			const saved =
+				Boolean(sample.raw) && change.h !== baseline.h && savedBySibling(baseline.p, sample);
+			evaluate(state, baseline, change, !saved, now);
+		} else {
 			// The change cannot be pinned to exact bytes: stay quiet until a verified reread.
 			baseline.q = true;
 			state.counts.quarantined++;
@@ -1128,9 +1190,27 @@ function liveSibling(rootDir, own, authorization, now) {
 	return false;
 }
 
+/**
+ * A lead working alone hears nothing, now or later: what it finds then is most often the user's
+ * own edit, old news by the time a helper starts. Only that exact version is blocked, so a
+ * helper's next save is still announced against what the lead read.
+ */
+function dropLoneChanges(state) {
+	for (const item of state.pending) {
+		const baseline = state.baselines.find((entry) => entry.p === item.p && entry.h === item.from);
+		if (baseline) baseline.b = [...baseline.b, item.to].slice(-MAX_BLOCKED);
+		state.counts.noSibling++;
+	}
+	state.pending = [];
+}
+
 function deliver(state, context, now) {
 	if (!state.pending.length || state.claim) return [];
 	if (!liveSibling(context.rootDir, context.name, state.auth, now)) {
+		if (state.role === "lead") {
+			dropLoneChanges(state);
+			return [];
+		}
 		for (const item of state.pending)
 			if (!item.ns) {
 				item.ns = true;
@@ -1167,8 +1247,8 @@ function deliver(state, context, now) {
 }
 
 /**
- * Apply one boundary for one recipient and claim the notices that fit.
- * Called only after the legacy feed validated proof, branch and capability.
+ * Apply one boundary for one recipient and claim the notices that fit. Called only after the
+ * hook validated proof and branch, and a helper's capability.
  * @returns fragments to append and a claim to recheck and settle, or null when skipped.
  */
 export function advanceDependencyFeed(input) {
@@ -1184,8 +1264,12 @@ export function advanceDependencyFeed(input) {
 		const result = retryFeedLock(
 			dirs.rootDir,
 			() => {
+				// The lock may have been waited for: file checks never start past the cutoff.
+				if (late()) return null;
 				const time = now();
 				const state = loadState(join(dirs.rootDir, `${name}.json`), authorization, time);
+				if (agentId === LEAD) state.role = "lead";
+				if (!state.modes.includes(mode)) state.modes.push(mode);
 				// What this root's feed_counts event needs locally: the client and profile whose runtime
 				// enrollment must cover it, and the native session its envelope references. The
 				// profile is a target hash, never a path; none of these is sent as text.
@@ -1222,13 +1306,19 @@ export function advanceDependencyFeed(input) {
 					applied = applyWrite(state, candidate, checkout, budget, ambiguous, time);
 				// Only a path this boundary just settled skips the check below.
 				const skip = applied ? candidate.path : undefined;
-				if (ambiguous) pinAmbiguous(state, checkout, budget, late, time, skip);
+				const own = { rootDir: dirs.rootDir, name };
+				if (ambiguous)
+					pinAmbiguous(
+						state,
+						checkout,
+						budget,
+						late,
+						time,
+						skip,
+						siblingSaves(own, authorization, time),
+					);
 				else checkBaselines(state, checkout, budget, late, time, skip);
-				const fragments = deliver(
-					state,
-					{ rootDir: dirs.rootDir, name, mode, maxBytes: Math.max(0, maxBytes) },
-					time,
-				);
+				const fragments = deliver(state, { ...own, mode, maxBytes: Math.max(0, maxBytes) }, time);
 				if (!saveState(dirs.rootDir, `${name}.json`, state)) return false;
 				for (const mark of marks) removeFeedFile(join(dirs.rootDir, mark));
 				pruneDue = state.seq % 32 === 1;
@@ -1312,24 +1402,41 @@ function profileTarget(options) {
 }
 
 /**
- * One root's recipients: worker count, summed counters, its client, native session and
- * profile target (null unless every recipient agrees), and when its feed state began.
+ * One root's recipients: helper count, summed counters (the lead's included), its client, native
+ * session and profile target (null unless every recipient agrees), and when its feed state began.
+ * `countable` is a job this summary covers whole: a lead and a helper, each only ever delivering.
  */
 function rootSummary(directory, limit) {
 	const total = counters();
 	const targets = new Set();
+	let read = 0;
+	let whole = true;
+	let lead = false;
 	let workers = 0;
 	let consumers = 0;
 	let client = null;
 	let session = null;
 	let firstSeen = null;
-	for (const name of boundedEntries(directory, 256)) {
-		if (workers >= limit) break;
+	const entries = boundedEntries(directory, 257);
+	if (entries.length > 256) whole = false;
+	for (const name of entries.slice(0, 256)) {
 		if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+		if (read >= limit) {
+			whole = false;
+			break;
+		}
+		read++;
 		const state = readFeedJSON(join(directory, name), STATE_BYTES);
-		if (!record(state) || state.version !== 1) continue;
-		workers++;
-		if (Array.isArray(state.baselines) && state.baselines.length) consumers++;
+		if (!record(state) || state.version !== 1) {
+			whole = false;
+			continue;
+		}
+		if (state.modes?.length !== 1 || state.modes[0] !== "deliver") whole = false;
+		if (state.role === "lead") lead = true;
+		else {
+			workers++;
+			if (Array.isArray(state.baselines) && state.baselines.length) consumers++;
+		}
 		const counts = counters(state.counts);
 		for (const key of COUNTERS) total[key] += counts[key];
 		if (state.client === "claude-code" || state.client === "codex") client ??= state.client;
@@ -1339,7 +1446,8 @@ function rootSummary(directory, limit) {
 			firstSeen = firstSeen === null ? state.firstSeen : Math.min(firstSeen, state.firstSeen);
 	}
 	const target = targets.size === 1 ? [...targets][0] : null;
-	return { workers, consumers, counts: total, client, session, target, firstSeen };
+	const countable = whole && lead && workers > 0;
+	return { workers, consumers, counts: total, client, session, target, firstSeen, countable };
 }
 
 const capped = (value, max = FEED_COUNT_MAX) => Math.min(value, max);
@@ -1360,8 +1468,10 @@ function feedCounts({ workers, counts }) {
 }
 
 /**
- * Offer an expired root to the runtime spool, only when the feed delivered a notice there:
- * shadow sessions and sessions with nothing to tell send nothing. Only a root that ran under
+ * Offer an expired root to the runtime spool once a lead and a helper both used the feed there,
+ * told of a change or not: a job with nothing to tell is what notices are measured against.
+ * Solo and shadow sessions, and any state that can't be read whole, send nothing. A helper that
+ * never finished one check left no state and isn't counted. Only a root that ran under
  * this process's enrolled client and profile is offered; another profile's or client's root
  * expires unreported, and so does every root when this process is enrolled for neither client.
  * The spool then checks that the enrollment was active when the session began.
@@ -1382,7 +1492,7 @@ function feedCountsReporter(options) {
 		const summary = summarize();
 		if (!summary) return "later";
 		if (
-			!(summary.counts.handoffs > 0) ||
+			!summary.countable ||
 			!summary.session ||
 			!summary.target ||
 			summary.target !== enrolled[summary.client]

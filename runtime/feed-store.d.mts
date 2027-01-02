@@ -14,8 +14,6 @@ export interface FeedOptions {
 	late?: () => boolean;
 }
 export interface FeedConnection {
-	/** Optional OS process instance owning this locally negotiated connection. */
-	hostInstance?: string;
 	/** Opaque unique record identity. */
 	id: string;
 	/** Hash of the exact local installation and checkout scope. */
@@ -100,28 +98,6 @@ export interface FeedObservation extends FeedScope {
 	/** Read or edit boundary. */ kind: string;
 	/** Observation time in milliseconds. */ createdAt: number;
 }
-interface NativeSaveScope extends FeedScope {
-	authorizationIdentity: string;
-	revision: string;
-}
-interface NativeSaveClaim extends NativeSaveScope {
-	claimId: string;
-}
-export interface NativeSaveRun {
-	runRef: string;
-	captured: number;
-	paths: number;
-	opportunities: number;
-	claimed: number;
-	emitted: number;
-	coalesced: number;
-	expired: number;
-	capacityMisses: number;
-	deadlineMisses: number;
-	noAudience: number;
-	followupReads: number;
-	followupEdits: number;
-}
 export interface FeedStore {
 	recordFeedConnection(connection: FeedConnection): boolean;
 	renewFeedConnection(id: string): boolean;
@@ -141,34 +117,14 @@ export interface FeedStore {
 			checkout: string;
 			interests?: string[];
 			recapBoundary?: FeedRecapBoundary;
-			savePilot?: boolean;
-			/** True only on a trusted native child start in this scope. */
-			saveStart?: boolean;
-			/** Fresh process-local token for the first authenticated post-tool boundary. */
-			saveAttempt?: string;
 		},
 	): boolean;
 	recipientCapability(input: FeedScope): string | null;
-	recordNativeSave(
-		input: NativeSaveScope & { paths: string[]; toolUseId: string; saveAttempt: string },
-	): boolean;
-	recordNativeSaveMiss(
-		input: NativeSaveScope & { reason: "deadline"; toolUseId: string; saveAttempt: string },
-	): boolean;
-	drainNativeSaves(input: NativeSaveScope & { maxBytes: number }): {
-		claimId: string;
-		paths: string[];
-		overflow: number;
-	} | null;
-	isNativeSaveClaimCurrent(input: NativeSaveClaim): boolean;
-	releaseNativeSaveClaim(input: NativeSaveClaim): boolean;
-	markNativeSaveEmitted(input: NativeSaveClaim): boolean;
 	recordObservation(
 		input: FeedScope & {
 			paths: string[];
 			kind?: string;
 			qualified?: boolean;
-			savePilot?: boolean;
 			toolUseId?: string;
 		},
 	): boolean;
@@ -238,15 +194,6 @@ export function createFeedStore(options?: FeedOptions): FeedStore;
 /** Canonical stable proof scope shared by inspection and delivery. */
 export function feedProofIdentity(proof: FeedAccessProof): string;
 export function feedAuthorizationIdentity(proof: FeedAccessProof | null): string | null;
-export function formatNativeSave(path: string): string;
-export function summarizeNativeSaves(
-	state: unknown,
-	now: number,
-	liveRevision: string | null,
-): {
-	coverage: "partial";
-	runs: NativeSaveRun[];
-} | null;
 /** Render only useful event data using the same representation as byte admission. */
 export function formatFeedEvent(event: FeedEvent): string;
 /** Maximum encoded native packet size. */
