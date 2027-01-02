@@ -15,7 +15,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	attachRuntimeTarget,
 	automaticRuntimeIntent,
@@ -28,6 +30,7 @@ import {
 	type RuntimeClient,
 	type RuntimeOAuthCredentials,
 	type RuntimeOptions,
+	recordRunningBuilds,
 	recordRuntimeHook,
 	recordRuntimeReceipt,
 	refreshRuntimeBuildEvidence,
@@ -41,6 +44,8 @@ import {
 import { RUNTIME_POLICY_VERSION, type RuntimeEvent } from "../runtime/runtime-contract.mjs";
 import { EVENT_TTL_MS, RUNTIME_META } from "../runtime/runtime-native.mjs";
 import { runtimeTargetId } from "../runtime/runtime-scope.mjs";
+import { ProxyServer } from "../src/proxy-server.js";
+import { getPackageVersion } from "../src/version.js";
 
 const SERVER = "https://mcp.example.test";
 const NOW = Date.parse("2026-11-05T18:00:00.000Z");
@@ -298,6 +303,114 @@ describe.skipIf(typeof process.getuid !== "function")(
 				clientBuild: "2.1.318",
 				capability: "unsupported",
 			});
+		});
+
+		// Breaks when events keep the versions saved at sign-up after Pharaoh or the client updates.
+		it("labels events with the running versions without changing what the hooks were chosen for", async () => {
+			metadataVersion = 2;
+			const pinned = join(home, "pinned", "hook.mjs");
+			expect(recordRunningBuilds("claude-code", { proxyBuild: "0.3.157" }, options)).toBe(true);
+			expect(await enable("claude-code")).toBe(true);
+			const path = join(home, ".pharaoh", "runtime-observations", "claude-code", "state.json");
+			const state = () => JSON.parse(readFileSync(path, "utf8"));
+			const signedUp = state();
+			const running = { clientBuild: "2.1.358", proxyBuild: "0.3.157" };
+			// An unreadable version, or a client that isn't enrolled, leaves the labels alone.
+			recordRunningBuilds("claude-code", { ...running, clientBuild: "next/build" }, options);
+			recordRunningBuilds("codex", running, options);
+			recordRunningBuilds("claude-ai", running, options);
+			expect(state()).toEqual(signedUp);
+
+			expect(recordRunningBuilds("claude-code", running, options)).toBe(true);
+			expect(state().nativeRegistration).toEqual(signedUp.nativeRegistration);
+			hook("claude-code", "UserPromptSubmit", { prompt_id: TURN });
+			await flush("claude-code");
+			expect(batches.at(-1)?.events.at(-1)).toMatchObject(running);
+
+			// Reinstalling for the running version still registers it, and starts from its labels.
+			const registration = state().nativeRegistration.id;
+			expect(await attachRuntimeTarget("claude-code", pinned, { ...options, ...running })).toBe(
+				true,
+			);
+			expect(state()).toMatchObject({ ...running, nativeRegistration: running });
+			expect(state().nativeRegistration.id).not.toBe(registration);
+			expect(state().registered).toBeUndefined();
+		});
+
+		it.each<[RuntimeClient, string, string, string]>([
+			["claude-code", "2.1.317", "2.1.358", "UserPromptExpansion"],
+			["codex", "0.163.0", "0.177.3", "PostModelRequest"],
+		])("keeps %s's controlled hooks on the version they were chosen for", async (client, signedUp, clientBuild, added) => {
+			const hookPath = join(home, "pinned", "hook.mjs");
+			const at = (build: string) => ({ ...options, clientBuild: build });
+			expect(await enableRuntime(client, SERVER, hookPath, at(signedUp))).toBe(true);
+			const before = configuredRuntimeHooks(client, options);
+			recordRunningBuilds(client, { clientBuild, proxyBuild: "0.3.157" }, options);
+			expect(configuredRuntimeHooks(client, options)).toEqual(before);
+			expect(JSON.stringify(before)).not.toContain(added);
+			expect(await attachRuntimeTarget(client, hookPath, at(clientBuild))).toBe(true);
+			expect(JSON.stringify(configuredRuntimeHooks(client, options))).toContain(added);
+		});
+
+		it.each<[string, () => RuntimeOptions, string[]]>([
+			["one update", () => options, ["2.1.358"]],
+			["two updates of a Local install", () => localTarget("re-enabled"), ["2.1.340", "2.1.358"]],
+		])("keeps the registration and sessions when reattached after a re-enable, following %s", async (_name, scope, updates) => {
+			const target = scope();
+			const hookPath = join(home, "pinned", "hook.mjs");
+			expect(await enableRuntime("claude-code", SERVER, hookPath, target)).toBe(true);
+			for (const clientBuild of updates)
+				recordRunningBuilds("claude-code", { clientBuild, proxyBuild: "0.3.157" }, target);
+			const running = { ...target, clientBuild: "2.1.358", proxyBuild: "0.3.157" };
+			expect(await enableRuntime("claude-code", SERVER, hookPath, running)).toBe(true);
+			hook("claude-code", "UserPromptSubmit", { cwd: target.cwd ?? home }, target);
+			const directory = join(home, ".pharaoh", "runtime-observations", "claude-code");
+			const name = target.scope ? `target-${runtimeTargetId("claude-code", target)}` : "state";
+			const kept = () => {
+				const state = JSON.parse(readFileSync(join(directory, `${name}.json`), "utf8"));
+				return [state.nativeRegistration.id, state.sessions];
+			};
+			const before = kept();
+			expect(Object.keys(before[1])).toHaveLength(1);
+			expect(await attachRuntimeTarget("claude-code", hookPath, running)).toBe(true);
+			expect(kept()).toEqual(before);
+		});
+
+		it("labels events when a chat starts on an older sign-up, even while a hook holds the lock", async () => {
+			expect(await enable("claude-code")).toBe(true);
+			const directory = join(home, ".pharaoh", "runtime-observations", "claude-code");
+			writeFileSync(join(home, ".pharaoh", "credentials.json"), JSON.stringify(signIn), {
+				mode: 0o600,
+			});
+			vi.stubEnv("HOME", home);
+			mkdirSync(join(directory, "observer.lock"), { mode: 0o700 });
+			const labels = () => JSON.parse(readFileSync(join(directory, "state.json"), "utf8"));
+			const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+			const proxy = new ProxyServer({
+				name: "sse",
+				listTools: async () => [],
+				callTool: async () => ({ content: [] }),
+			});
+			const client = new Client({ name: "claude-code", version: "2.1.358" });
+			try {
+				await proxy.startWithTransport(serverTransport);
+				await client.connect(clientTransport);
+				await client.listTools();
+				expect(labels().clientBuild).toBe("2.1.318");
+				rmSync(join(directory, "observer.lock"), { recursive: true });
+				await vi.waitFor(
+					() =>
+						expect(labels()).toMatchObject({
+							clientBuild: "2.1.358",
+							proxyBuild: getPackageVersion(),
+						}),
+					{ timeout: 4_000 },
+				);
+			} finally {
+				await client.close();
+				await proxy.stop();
+				vi.unstubAllEnvs();
+			}
 		});
 
 		it("delivers an idle switch after local expiry and retains its invalidation until accepted ACK", async () => {

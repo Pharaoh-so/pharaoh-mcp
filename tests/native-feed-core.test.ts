@@ -305,12 +305,10 @@ describe("native feed authorization and sibling claims", () => {
 			kind: "reported" as const,
 			references: ["src/shared.ts"],
 			summary: "x".repeat(400),
-			dedupeKey: "a".repeat(64),
 		};
 		expect(store.publishFinding(finding)).toBeNull();
 		const short = { ...finding, summary: "Saved file changed." };
-		const first = store.publishFinding(short)!;
-		expect(store.publishFinding(short)?.id).toBe(first.id);
+		expect(store.publishFinding(short)).not.toBeNull();
 		const seed = store.drainRecipient({ ...scope("worker-b"), maxChars: 160, seedChars: 150 })!;
 		expect(seed.events).toHaveLength(0);
 		expect(

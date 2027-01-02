@@ -106,6 +106,9 @@ function scopedOptions(state, options) {
 	return { ...options, scope: state.scope ?? { kind: "global" }, targetId: state.targetId };
 }
 
+/** The versions the hooks were chosen for; the state's own labels follow the running versions. */
+const registeredBuilds = (state) => state.registered ?? state;
+
 function observesHere(state, options, input) {
 	return runtimeScopeMatches(state.scope, { cwd: options.cwd, inputCwd: input?.cwd });
 }
@@ -183,8 +186,8 @@ export async function attachRuntimeTarget(client, hookPath, options = {}) {
 						const unchanged =
 							previous?.hookPath === hookPath &&
 							previous.node === (options.node ?? process.execPath) &&
-							previous.clientBuild === runtimeBuild(options.clientBuild) &&
-							previous.proxyBuild === runtimeBuild(options.proxyBuild);
+							registeredBuilds(previous).clientBuild === runtimeBuild(options.clientBuild) &&
+							registeredBuilds(previous).proxyBuild === runtimeBuild(options.proxyBuild);
 						const target = {
 							...(previous ?? {}),
 							installationId: current.installationId,
@@ -202,6 +205,7 @@ export async function attachRuntimeTarget(client, hookPath, options = {}) {
 							node: options.node ?? process.execPath,
 							clientBuild: runtimeBuild(options.clientBuild),
 							proxyBuild: runtimeBuild(options.proxyBuild),
+							registered: undefined,
 							...(unchanged
 								? {}
 								: {
@@ -691,6 +695,46 @@ export function refreshRuntimeBuildEvidence(clientName, discover, options = {}) 
 	);
 }
 
+/** Label later events with the versions now running. The hook script is pinned at sign-up, so the
+ * versions saved then would otherwise label every event after an update.
+ * @param clientName - Negotiated local client label.
+ * @param builds - Version the client reported and this package's own.
+ * @param options - Private enrollment location and clock.
+ * @returns False only when another observer held the lock, so the caller may try again.
+ */
+export function recordRunningBuilds(clientName, builds, options = {}) {
+	const client = runtimeClient(clientName);
+	const running = {
+		clientBuild: runtimeBuild(builds.clientBuild),
+		proxyBuild: runtimeBuild(builds.proxyBuild),
+	};
+	if (!client || Object.values(running).includes("unknown")) return true;
+	const stale = (state) =>
+		state &&
+		observesHere(state, options) &&
+		(state.clientBuild !== running.clientBuild || state.proxyBuild !== running.proxyBuild);
+	if (!stale(readState(client, options))) return true;
+	const directory = clientDirectory(client, options);
+	return (
+		runtimeLock(
+			directory,
+			() => {
+				const state = readState(client, options);
+				if (stale(state)) {
+					const { clientBuild, proxyBuild } = registeredBuilds(state);
+					writeState(directory, {
+						...state,
+						...running,
+						registered: { clientBuild, proxyBuild },
+					});
+				}
+				return true;
+			},
+			time(options),
+		) === true
+	);
+}
+
 /** Redeem a device grant or obtain a manual approval before installing native hooks. */
 export async function enableRuntime(client, server, hookPath, options = {}) {
 	if (!validClient(client) || !serverOrigin(server) || typeof hookPath !== "string") return false;
@@ -741,6 +785,7 @@ export async function enableRuntime(client, server, hookPath, options = {}) {
 								writeState(directory, {
 									...state,
 									...launch,
+									registered: undefined,
 									nativeRegistration: nativeRegistration(
 										client,
 										launch.clientBuild,
@@ -1155,7 +1200,7 @@ export function configuredRuntimeHooks(client, options = {}) {
 		client,
 		state.hookPath,
 		state.node,
-		state.clientBuild,
+		registeredBuilds(state).clientBuild,
 		state.generation,
 		selectionId,
 		state.metadataVersion,
@@ -1576,8 +1621,10 @@ export async function flushRuntimeQueue(client, leaseId, options = {}) {
 							const changed = metadataVersion !== (current.metadataVersion ?? 1);
 							if (changed) {
 								try {
-									const clientBuild = registration?.clientBuild ?? current.clientBuild;
-									const proxyBuild = registration?.proxyBuild ?? current.proxyBuild;
+									const clientBuild =
+										registration?.clientBuild ?? registeredBuilds(current).clientBuild;
+									const proxyBuild =
+										registration?.proxyBuild ?? registeredBuilds(current).proxyBuild;
 									syncRuntimeHooks(client, current.hookPath, {
 										...options,
 										settingsPath: current.settingsPath,

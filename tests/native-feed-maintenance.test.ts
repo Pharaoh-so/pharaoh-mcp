@@ -50,7 +50,6 @@ const options = () => {
 	return {
 		now: () => time,
 		resolveCheckout: () => checkout,
-		fingerprint: () => new Map<string, string | null>(),
 		provenance: () => ({ head: "d".repeat(40), branch: "main" }),
 	};
 };
@@ -265,137 +264,41 @@ it.each([402, 403])("withdraws queued context on definitive HTTP %i denial", asy
 	expect(store.drainRecipient(scope("worker-b"))).toBeNull();
 });
 
-/** Sample the same file across revisions using the real persistence and publication path. */
-function sampledFile() {
+it("never tells a helper about a saved file, while another helper's report still arrives", async () => {
 	authorize();
-	const path = "src/shared.ts";
-	observe(path, "worker-b", "read");
-	let hash = "a".repeat(64);
-	return async (version?: string, changes: FeedMaintenanceOptions = {}) => {
-		if (version) hash = version.repeat(64);
-		return maintain({ store, fingerprint: () => new Map([[path, hash]]), ...changes });
-	};
-}
-it("establishes a baseline, relays repeat edits, and labels sampled authors as unknown", async () => {
-	const sample = sampledFile(),
-		reader = scope("worker-b");
-	await sample();
-	expect(store.drainRecipient(reader)?.events).toEqual([]);
-	// The first sample follows a typed edit and the second has no attributed edit.
-	for (const version of ["b", "c"]) {
+	const reader = scope("worker-b");
+	mkdirSync(join(job.checkout, "src"), { recursive: true });
+	for (const text of ["one", "two"]) {
+		writeFileSync(join(job.checkout, "src", "shared.ts"), text);
+		for (const agentId of ["worker-a", "worker-b"]) observe("src/shared.ts", agentId, "edit");
+		await maintain({});
+		expect(store.drainRecipient(reader)?.events).toEqual([]);
 		time += 5_001;
-		if (version === "b") observe("src/shared.ts", "worker-a", "edit");
-		await sample(version);
-		const batch = store.drainRecipient(reader)!;
-		expect(batch.events).toMatchObject([
-			{
-				kind: "invalidation",
-				agentId: "unknown",
-				references: ["src/shared.ts"],
-				provenance: { fingerprint: version.repeat(64) },
-			},
-		]);
-		expect(store.markEmitted({ ...reader, claimId: batch.claimId! })).toBe(true);
 	}
-	time += 5_001;
-	await sample();
-	expect(store.drainRecipient(reader)?.events).toEqual([]);
-});
-
-it("retries a persisted invalidation after publication fails without losing its transition", async () => {
-	const sample = sampledFile();
-	await sample();
-	const publish = vi.spyOn(store, "publishFinding").mockReturnValueOnce(null);
-	time += 5_001;
-	await sample("b");
-	const pending = store.readProducerState({ cohort })?.pendingTransitions as Array<{ id: string }>;
-	expect(pending).toHaveLength(1);
-	expect(store.drainRecipient(scope("worker-b"))?.events).toEqual([]);
-	time += 5_001;
-	const update = store.updateProducerState.bind(store);
-	vi.spyOn(store, "updateProducerState").mockImplementationOnce(update).mockReturnValueOnce(false);
-	await sample();
-	expect(publish).toHaveBeenCalledTimes(2);
-	expect(store.readProducerState({ cohort })?.pendingTransitions).toHaveLength(1);
-	time += 5_001;
-	await sample();
-	expect(publish).toHaveBeenCalledTimes(3);
-	expect(store.readProducerState({ cohort })?.pendingTransitions).toEqual([]);
-	expect(store.drainRecipient(scope("worker-b"))?.events).toHaveLength(1);
-});
-
-it("keeps recurring A to B transitions distinct from retry deduplication", async () => {
-	const sample = sampledFile();
-	await sample();
-	const ids: string[] = [];
-	for (const next of ["b", "a", "b"]) {
-		time += 5_001;
-		await sample(next);
-		const claimed = store.drainRecipient(scope("worker-b"))!;
-		expect(claimed.events).toHaveLength(1);
-		ids.push(claimed.events[0].id);
-		store.markEmitted({ ...scope("worker-b"), claimId: claimed.claimId! });
-	}
-	expect(new Set(ids).size).toBe(3);
-});
-
-it("withdraws old context on a branch switch or a commit during a fingerprint batch", async () => {
-	authorize();
-	observe("src/shared.ts", "worker-b", "read");
-	const fingerprint = () => new Map([["src/shared.ts", "a".repeat(64)]]);
-	await maintain({ fingerprint });
-	time += 5_001;
-	await maintain({ fingerprint, provenance: () => ({ head: "e".repeat(40), branch: "feature" }) });
-	expect(store.readAccessProof({ cohort })).toBeNull();
-	authorize();
-	observe("src/shared.ts", "worker-a", "edit");
-	time += 5_001;
-	let reads = 0;
-	await maintain({
-		fingerprint,
-		provenance: () => ({ head: (++reads === 1 ? "a" : "b").repeat(40), branch: "main" }),
+	store.publishFinding({
+		...scope("worker-a"),
+		kind: "reported",
+		references: ["src/shared.ts"],
+		summary: "Renamed the export.",
 	});
+	expect(store.drainRecipient(reader)?.events).toMatchObject([
+		{ kind: "reported", summary: "Renamed the export." },
+	]);
+});
+
+it("withdraws old context on a branch switch, not on a commit", async () => {
+	authorize();
+	const at = (head: string, branch: string) =>
+		maintain({ provenance: () => ({ head: head.repeat(40), branch }) });
+	await at("d", "main");
+	time += 5_001;
+	await at("e", "main");
+	expect(store.readProducerState({ cohort })).toMatchObject({ head: "e".repeat(40) });
+	expect(store.readAccessProof({ cohort })).not.toBeNull();
+	time += 5_001;
+	await at("e", "feature");
 	expect(store.readAccessProof({ cohort })).toBeNull();
 	expect(store.drainRecipient(scope("worker-b"))).toBeNull();
-});
-
-it("keeps the 32 newest watches and takes every read it saw off the list", async () => {
-	authorize();
-	const unreadable = "src/unreadable.ts";
-	for (let index = 0; index < 36; index++)
-		expect(observe(`src/requested${index}.ts`, "worker-b", "read")).toBe(true);
-	expect(observe(unreadable, "worker-b", "read")).toBe(true);
-	const run = () =>
-		maintain({
-			fingerprint: (_checkout, paths) =>
-				new Map(paths.filter((path) => path !== unreadable).map((path) => [path, "a".repeat(64)])),
-		});
-	const watched = () =>
-		(store.readProducerState({ cohort })?.watched as { path: string }[]).map(({ path }) => path);
-	await run();
-	const first = watched();
-	expect(first).toHaveLength(32);
-	expect(first).toContain(unreadable);
-	expect(first).not.toContain("src/requested0.ts");
-	expect(store.readObservations({ cohort })).toEqual([]);
-	time += 5_001;
-	await run();
-	expect(watched()).toEqual(first);
-});
-
-it("reports a change across a commit on the same branch once", async () => {
-	const sample = sampledFile();
-	await sample();
-	for (const [head, kinds] of [
-		["d", ["invalidation"]],
-		["e", []],
-	] as const) {
-		time += 5_001;
-		await sample("b", { provenance: () => ({ head: head.repeat(40), branch: "main" }) });
-		const batch = store.drainRecipient(scope("worker-b"))!;
-		expect(batch.events.map(({ kind }) => kind)).toEqual(kinds);
-		if (batch.claimId) store.markEmitted({ ...scope("worker-b"), claimId: batch.claimId });
-	}
 });
 
 it.each([
@@ -403,13 +306,11 @@ it.each([
 	"registration",
 	"connection",
 	"deadline",
-] as const)("saves nothing when the %s ends while files are being read", async (withdrawn) => {
-	const sample = sampledFile();
-	await sample();
+] as const)("saves nothing when the %s ends while the branch is being read", async (withdrawn) => {
+	authorize();
+	await maintain({});
 	const before = store.readProducerState({ cohort });
 	time += 5_001;
-	observe("src/shared.ts", "worker-a", "edit");
-	const pending = store.readObservations({ cohort });
 	const withdraw = {
 		feed: () => setNativeFeedEnabled("codex", false, { home }),
 		registration: () =>
@@ -422,18 +323,16 @@ it.each([
 		deadline: () => vi.spyOn(performance, "now").mockReturnValue(Number.MAX_SAFE_INTEGER),
 	}[withdrawn];
 	try {
-		await sample("b", {
-			fingerprint: () => {
+		await maintain({
+			provenance: () => {
 				withdraw();
-				return new Map([["src/shared.ts", "b".repeat(64)]]);
+				return { head: "e".repeat(40), branch: "main" };
 			},
 		});
 	} finally {
 		vi.restoreAllMocks();
 	}
 	expect(store.readProducerState({ cohort })).toEqual(before);
-	expect(store.readObservations({ cohort })).toEqual(pending);
-	expect(store.drainRecipient(scope("worker-b"))?.events).toEqual([]);
 });
 
 /** Breaks when: accepting the desktop app's core.hooksPath lets a repository hook run on a read. */

@@ -95,6 +95,12 @@ export function refreshRuntimeBuildEvidence(
 	discover: (client: RuntimeClient) => { clientBuild: string; proxyBuild: string },
 	options?: RuntimeOptions,
 ): boolean;
+/** Label later events with the running versions; false only when the lock was busy. */
+export function recordRunningBuilds(
+	clientName: string | undefined,
+	builds: { clientBuild?: string; proxyBuild: string },
+	options?: RuntimeOptions,
+): boolean;
 export function enableRuntime(
 	client: RuntimeClient,
 	server: string,

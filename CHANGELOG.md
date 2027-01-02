@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.156] - 2027-01-01 (prepared)
+## [0.3.157] - 2027-01-02 (prepared)
+
+### Fixed
+- If you share usage data, it now names the Pharaoh and client versions you're running. Before, it kept naming the versions you had when you signed up, even after an update. Nothing else about the data changes.
+
+### Removed
+- Helpers no longer get the older notice "Saved file changed. Author unknown." It named no author, and could reach the helper that had just saved the file. In Claude Code, the notices added in 0.3.156 cover this and say which lines changed. In Codex, helpers no longer get a notice when a file changes. Reports that helpers send each other work as before.
+
+## [0.3.156] - 2027-01-02
 
 ### Added
 - In Claude Code on macOS and Linux, your lead agent now gets a one-line notice when a helper changes lines it read or a file it edited. A single helper working with the lead gets them too. Before, only helpers running beside other helpers did. It's on by default on the trial and Pro. To turn it off, run `npx @pharaoh-so/mcp@latest --disable-native-context --client claude-code`.
