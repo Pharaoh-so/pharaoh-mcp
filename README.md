@@ -103,15 +103,11 @@ The command prints JSON from your local installation. Each authorized checkout i
 
 Retained counts have partial coverage because native hooks can be missed and a resumed session can include earlier work. If the checkout branch or detached revision changes, the old recap no longer appears. Missing coverage is unknown. Tool calls with a retained invocation ID are deduplicated. Callbacks with no usable ID or with a new ID after the tracking limit are counted separately and can include repeats. Two observed workers may have worked at different times. The command preserves authorized checkout delivery counters first when it reaches its output limit. Session summaries stay on your machine.
 
-### Sibling save pilot
+### File change notices
 
-On macOS, start a supported CLI with `PHARAOH_NATIVE_SIBLING_SAVES=1` and the installed native context feed enabled and trusted. No extra task prompt is needed. The pilot is off by default.
+On macOS and Linux, with a supported Claude Code version, Pharaoh tells the lead agent or a helper when lines it read, or a file it edited, change while another agent in the same session is active. This is on by default on the trial and Pro. The one-line notice usually arrives at that agent's next tool call.
 
-In Claude Code 2.1.328, when a worker successfully uses a supported local Edit or Write tool, other recently registered workers in that job can see a short notice such as `Sibling saved "src/provider.mjs"` at their next supported tool call. This works even if they have never opened the file. The notice identifies the saved path. It contains no diff, file contents or instructions. A verified worker start and a matching native process are required. Enrollment lasts up to 30 minutes. Already-finished workers can still appear in the audience count until expiry and will receive no further tool-boundary notice. Coordinators, late joiners and other checkouts are excluded. Busy hooks and bounded queues can miss saves.
-
-Codex CLI 0.166.0 cannot send or receive this pilot’s notices. Its shell and patch callbacks cannot establish a local writer, and native jobs are scoped by client. Codex can still receive existing Pharaoh context updates.
-
-`--native-context-status` can include `siblingSaves.runs` with local counts for captured saves, eligible recipients per file, notices handed off, capacity and deadline misses, and qualifying later file callbacks. Missing coverage is unknown. These counts do not establish that a notice caused a correction.
+Some changes are missed, for example on a busy machine or when the agent's own shell command may have written files. In rare cases, a notice is about a change the agent made itself.
 
 ### HTTPS connections
 
