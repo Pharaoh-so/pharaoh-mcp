@@ -18,7 +18,6 @@ import {
 	createFeedStore,
 	type FeedAccessProof,
 	feedProofIdentity,
-	summarizeNativeSaves,
 } from "../runtime/feed-store.mjs";
 
 const MAX_COHORTS = 32;
@@ -70,8 +69,6 @@ export interface NativeFeedStatusCohort extends FeedCompatibility {
 	/** Claims whose output handoff has not been acknowledged. */ pendingClaims: number;
 	/** Counts per observed native session, kept apart from cohort-wide transport counters. */
 	sessionRecap: FeedRunRecaps;
-	/** Optional pilot counts under the current authorization and checkout revision. */
-	siblingSaves?: NonNullable<ReturnType<typeof summarizeNativeSaves>>;
 	/** Recent bounded event references without report contents. */ events: NativeFeedStatusEvent[];
 	/** Additional event references were omitted from this view. */ detailsTruncated: boolean;
 }
@@ -214,9 +211,7 @@ function viewState(
 		emittedPackets += Number(entry.emitted ?? 0);
 		pendingClaims += new Set(entry.pendingClaims).size;
 	}
-	const siblingSaves = summarizeNativeSaves(value, now, liveRevision);
 	return {
-		...(siblingSaves ? { siblingSaves } : {}),
 		cohort,
 		repo: proof.repo,
 		compatibility: "unknown",
@@ -315,7 +310,6 @@ function budgetCohorts(result: NativeFeedStatus, candidates: NativeFeedStatusCoh
 			detailsTruncated: original.detailsTruncated || original.events.length > 0,
 			sessionRecap: { coverage: original.sessionRecap.coverage, runs: [] },
 		};
-		delete view.siblingSaves;
 		result.cohorts.push(view);
 		if (!fits()) {
 			result.cohorts.pop();
@@ -355,24 +349,6 @@ function budgetCohorts(result: NativeFeedStatus, candidates: NativeFeedStatusCoh
 			}
 		}
 	}
-	// Pilot details can use only the space left after the established views.
-	for (const { view, original } of retained) {
-		if (!original.siblingSaves) continue;
-		view.siblingSaves = { coverage: "partial", runs: [] };
-		if (!fits()) {
-			delete view.siblingSaves;
-			result.truncated = true;
-			continue;
-		}
-		for (const run of original.siblingSaves.runs) {
-			view.siblingSaves.runs.push(run);
-			if (!fits()) {
-				view.siblingSaves.runs.pop();
-				result.truncated = true;
-				break;
-			}
-		}
-	}
 }
 
 function recheckRevision(
@@ -380,13 +356,8 @@ function recheckRevision(
 	proof: FeedAccessProof,
 	revision: string | null,
 ) {
-	if (
-		(view.sessionRecap.runs.length || view.siblingSaves) &&
-		liveRecapRevision(proof) !== revision
-	) {
+	if (view.sessionRecap.runs.length && liveRecapRevision(proof) !== revision)
 		view.sessionRecap = { coverage: "unknown", runs: [] };
-		delete view.siblingSaves;
-	}
 }
 
 /** Read bounded local delivery counts for the current sign-in; never creates files or uploads data. */

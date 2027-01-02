@@ -35,21 +35,6 @@ import {
 	replaceFeedClaim,
 	trimFeedRecap,
 } from "./feed-recap.mjs";
-import {
-	appendNativeSave,
-	cleanNativeSaves,
-	currentSaveClaim,
-	drainSavePaths,
-	noteSaveDeadline,
-	noteSaveFollowup,
-	registerSaveMember,
-	settleSaveClaim,
-	trimNativeSaves,
-	withdrawSaveMember,
-} from "./feed-saves.mjs";
-
-export { formatNativeSave, summarizeNativeSaves } from "./feed-saves.mjs";
-
 import { readFeedSignIn } from "./feed-signin.mjs";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -168,8 +153,6 @@ export function feedAuthorizationIdentity(value) {
 		? scopeKey(proofKey(value), value.scopeRevision)
 		: null;
 }
-const safeSavePath = (path) =>
-	safePaths([path]) && path.split("/").every((part) => part && part !== ".");
 const attempt = (operation, fallback = false) => {
 	try {
 		return operation();
@@ -190,8 +173,9 @@ const blank = (cohort) => ({
 	receipts: [],
 	producer: {},
 });
-// Earlier versions kept the retired preview notices in these fields; a load drops them.
+// Earlier versions kept retired notices in these fields; a load drops them.
 const RETIRED_STATE = [
+	"nativeSaves",
 	"previewEviction",
 	"previewEvents",
 	"previewScope",
@@ -208,10 +192,6 @@ const RETIRED_RECIPIENT = [
 	"emittedHostedNoticeIds",
 ];
 const recipientKey = ({ rootId, agentId }) => keyHash(JSON.stringify([rootId, agentId]));
-const watchRecipient = (state, watch) =>
-	state.recipients.some(
-		(entry) => entry.key === recipientKey(watch) && entry.proofIdentity === state.proofIdentity,
-	);
 /** An agent-authored event names its author by the last characters of its agent ID. */
 const AUTHOR_CHARS = 8;
 /** Render only useful event data; private routing IDs and timestamps do not consume context. */
@@ -331,17 +311,13 @@ export function createFeedStore(options = {}) {
 		for (const recipient of state.recipients)
 			for (const field of ["recapClaim", ...RETIRED_RECIPIENT]) delete recipient[field];
 		cleanFeedRecap(state, now());
-		cleanNativeSaves(state, now(), safeSavePath);
 		return state;
 	}
 	function writeState(state, touch = true) {
 		if (touch) state.updatedAt = now();
 		// Count limits alone are insufficient for long paths or many concurrent workers.
-		while (state.nativeSaves && feedPayloadBytes(JSON.stringify(state.nativeSaves)) > 32_768)
-			trimNativeSaves(state);
 		let text = JSON.stringify(state);
 		for (; feedPayloadBytes(text) > STATE_LIMIT; text = JSON.stringify(state)) {
-			if (trimNativeSaves(state)) continue;
 			if (trimFeedRecap(state, now())) continue;
 			if (state.observations.length) {
 				state.observations.shift();
@@ -429,16 +405,9 @@ export function createFeedStore(options = {}) {
 						// Check the caller's root against this lock's proof rather than a separate earlier read.
 						if (guard.root && !(identity && authorized(guard.root, access))) return false;
 						// Operational transport can continue when the independent checkout scope for recap is gone.
-						const needsHead =
-							requiresAuthorization &&
-							Boolean(guard.capture || guard.saveRevision || state.recap || state.nativeSaves);
+						const needsHead = requiresAuthorization && Boolean(guard.capture || state.recap);
 						const revision = needsHead ? liveRecapRevision(access) : null;
-						if (needsHead) {
-							dropOtherRecapRevision(state, revision);
-							if (state.nativeSaves && state.nativeSaves.revision !== revision)
-								delete state.nativeSaves;
-						}
-						if (guard.saveRevision && guard.saveRevision !== revision) return false;
+						if (needsHead) dropOtherRecapRevision(state, revision);
 						const result = operation(state, revision, access, identity);
 						if (result === false || result === null) return result;
 						const after = requiresAuthorization ? proof(cohort, state) : null;
@@ -448,12 +417,7 @@ export function createFeedStore(options = {}) {
 						)
 							return false;
 						const stableHead = !needsHead || (revision && liveRecapRevision(after) === revision);
-						if (!stableHead) {
-							dropOtherRecapRevision(state, null);
-							delete state.nativeSaves;
-							if (guard.saveRevision) return false;
-						}
-						if (guard.readOnly) return result;
+						if (!stableHead) dropOtherRecapRevision(state, null);
 						if (result === "irrelevant") return result;
 						if (!writeState(state)) return false;
 						return guard.captureOnly && !stableHead ? false : result;
@@ -616,7 +580,6 @@ export function createFeedStore(options = {}) {
 						const state = load(cohort);
 						const proofFile = join(directory("proofs"), `${cohort}.json`);
 						const rawProof = readFeedJSON(proofFile, 4096);
-						const scopedProof = matchesProofScope(state, rawProof);
 						const expired = rawProof?.expiresAt <= now();
 
 						const roots = join(directory("roots"), cohort);
@@ -636,7 +599,6 @@ export function createFeedStore(options = {}) {
 							attempt(() => rmdirSync(roots));
 							removed++;
 						} else {
-							if (!scopedProof) delete state.nativeSaves;
 							if (writeState(state, false) && expired && rawProof) {
 								removeFeedFile(proofFile);
 								removed++;
@@ -657,19 +619,6 @@ export function createFeedStore(options = {}) {
 		}, 0);
 	}
 
-	function saveMutation(input, operation, readOnly = false) {
-		if (
-			!COHORT.test(input.authorizationIdentity ?? "") ||
-			!COHORT.test(input.revision ?? "") ||
-			!authorized(input)
-		)
-			return false;
-		return mutate(input.cohort, (state) => watchRecipient(state, input) && operation(state), {
-			authorizationIdentity: input.authorizationIdentity,
-			saveRevision: input.revision,
-			readOnly,
-		});
-	}
 	function registry(operation) {
 		return attempt(() => lock(ensureFeedRoot(options), operation, "registry.lock") ?? false);
 	}
@@ -698,8 +647,6 @@ export function createFeedStore(options = {}) {
 				const record = {
 					version: 1,
 					id: connection.id,
-					...(typeof connection.hostInstance === "string" &&
-						COHORT.test(connection.hostInstance) && { hostInstance: connection.hostInstance }),
 					cohort: connection.cohort,
 					client: connection.client,
 					signIn: connection.signIn,
@@ -819,9 +766,6 @@ export function createFeedStore(options = {}) {
 					}
 					entry.proofIdentity = state.proofIdentity;
 					entry.interests = boundedInterests([...entry.interests, ...(input.interests ?? [])]);
-					// Unproven host identity on this boundary preserves prior membership without new authority.
-					if (input.savePilot === true) registerSaveMember(state, input, now(), revision);
-					else if (input.savePilot === false) withdrawSaveMember(state, input);
 					if (input.recapBoundary)
 						noteFeedBoundary(
 							state,
@@ -837,40 +781,8 @@ export function createFeedStore(options = {}) {
 					entry.lastSeen = now();
 					return true;
 				},
-				{ capture: Boolean(input.recapBoundary || input.savePilot === true), root: input },
+				{ capture: Boolean(input.recapBoundary), root: input },
 			);
-		},
-		recordNativeSave(input) {
-			if (
-				!Array.isArray(input.paths) ||
-				!input.paths.length ||
-				input.paths.length > 20 ||
-				!input.paths.every(safeSavePath)
-			)
-				return false;
-			return (
-				saveMutation(
-					input,
-					(s) =>
-						!containsCapability(s, input.paths) && appendNativeSave(s, input, now(), STATE_LIMIT),
-				) === "stored"
-			);
-		},
-		recordNativeSaveMiss(input) {
-			return saveMutation(input, (s) => noteSaveDeadline(s, input));
-		},
-		drainNativeSaves(input) {
-			const batch = saveMutation(input, (s) => drainSavePaths(s, input, STATE_LIMIT));
-			return batch && typeof batch === "object" ? batch : null;
-		},
-		isNativeSaveClaimCurrent(input) {
-			return saveMutation(input, (s) => currentSaveClaim(s, input), true);
-		},
-		releaseNativeSaveClaim(input) {
-			return saveMutation(input, (s) => settleSaveClaim(s, input, false, now()));
-		},
-		markNativeSaveEmitted(input) {
-			return saveMutation(input, (s) => settleSaveClaim(s, input, true, now()));
 		},
 		recordObservation(input) {
 			if (!safeId(input.agentId) || !safePaths(input.paths) || !input.paths.length) return false;
@@ -881,7 +793,6 @@ export function createFeedStore(options = {}) {
 					if (!entry) return false;
 					entry.interests = boundedInterests([...entry.interests, ...input.paths]);
 					noteFeedObservation(state, input);
-					if (input.savePilot === true) noteSaveFollowup(state, input, now(), STATE_LIMIT);
 					entry.lastSeen = now();
 					state.observations.push({
 						id: randomUUID(),
@@ -1030,7 +941,6 @@ export function createFeedStore(options = {}) {
 					if (state.proofIdentity !== identity) {
 						state.events = [];
 						delete state.recap;
-						delete state.nativeSaves;
 						state.observations = [];
 						state.receipts = [];
 						state.producer = {};
@@ -1050,8 +960,6 @@ export function createFeedStore(options = {}) {
 						scopeRevision: state.revision,
 						recapRevision: readFeedHeadIdentity(value.checkout),
 					};
-					if (state.nativeSaves && state.nativeSaves.revision !== stored.recapRevision)
-						delete state.nativeSaves;
 					writeFeedJSON(directory("proofs", true), `${cohort}.json`, stored, 4096);
 					if (!proof(cohort, state)) {
 						removeFeedFile(join(directory("proofs"), `${cohort}.json`));

@@ -1,10 +1,10 @@
 /** Proxy lifecycle tests exercise real feed records with an isolated home and controlled clock. */
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
+
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	lastNativeClientBuild,
@@ -16,7 +16,7 @@ import {
 } from "../runtime/feed-hooks.mjs";
 import { deriveFeedCohortKey, readFeedSignInGeneration } from "../runtime/feed-identity.mjs";
 import { feedRoot } from "../runtime/feed-io.mjs";
-import { createFeedStore, type FeedConnection } from "../runtime/feed-store.mjs";
+import type { createFeedStore, FeedConnection } from "../runtime/feed-store.mjs";
 import {
 	type Credentials,
 	readCredentials,
@@ -25,25 +25,18 @@ import {
 } from "../src/credentials.js";
 import { NativeFeedRuntime } from "../src/native-feed.js";
 import { ProxyServer } from "../src/proxy-server.js";
+import {
+	fixtureCredentials,
+	nativeInstallation,
+	registration,
+	server,
+} from "./native-feed-test-support.js";
 
-const SERVER = "https://mcp.pharaoh.so";
 const CLIENT = { name: "codex-mcp-client", version: "0.166.0" };
-const CREDENTIALS: Credentials = {
-	version: 2,
-	access_token: "fixture-initial",
-	refresh_token: "fixture-initial-refresh",
-	expires_in: 604800,
-	expires_at: "2999-01-01T00:00:00Z",
-	refresh_expires_at: "2999-02-01T00:00:00Z",
-	sse_url: `${SERVER}/sse/fixture`,
-	github_login: "fixture",
-	tenant_name: "fixture",
-	repos: ["fixture/repo"],
-};
+const CREDENTIALS: Credentials = fixtureCredentials("fixture/repo", "fixture-initial");
 let home: string;
 let credentialsPath: string;
 let checkout: string;
-let registration: string;
 let store: ReturnType<typeof createFeedStore>;
 const runtimes: NativeFeedRuntime[] = [];
 const scope = () => ({
@@ -51,7 +44,7 @@ const scope = () => ({
 	credentialsPath,
 	client: "codex" as const,
 	registration,
-	server: SERVER,
+	server,
 	serverArgv: [],
 	cwd: checkout,
 });
@@ -68,18 +61,21 @@ function runtime(credentials: Credentials | undefined = CREDENTIALS) {
 	runtimes.push(value);
 	return value;
 }
+function connected() {
+	const value = runtime();
+	value.start();
+	value.connect(CLIENT);
+	return value;
+}
 
 beforeEach(async () => {
 	vi.useFakeTimers();
 	vi.setSystemTime(new Date("2026-11-19T00:00:00Z"));
-	home = mkdtempSync(join(tmpdir(), "pharaoh-feed-runtime-"));
-	mkdirSync(join(home, ".pharaoh"), { mode: 0o700 });
-	mkdirSync(join(home, "repo", ".git"), { recursive: true });
-	checkout = realpathSync(join(home, "repo"));
-	credentialsPath = join(home, ".pharaoh", "credentials.json");
-	await saveAuthorizedCredentials(CREDENTIALS, credentialsPath);
-	registration = nativeFeedRegistration("codex", { home });
-	store = createFeedStore({ home, credentialsPath });
+	({ home, checkout, credentialsPath, store } = await nativeInstallation(
+		Date.now,
+		"fixture/repo",
+		"fixture-initial",
+	));
 });
 afterEach(() => {
 	for (const value of runtimes.splice(0)) value.close();
@@ -151,9 +147,7 @@ describe("native feed proxy lifecycle", () => {
 		const directory = feedRoot({ home, credentialsPath });
 		const lock = join(directory, "registry.lock");
 		mkdirSync(lock, { mode: 0o700 });
-		const value = runtime();
-		value.start();
-		value.connect(CLIENT);
+		const value = connected();
 		expect(value.available()).toBe(false);
 		rmSync(lock, { recursive: true });
 		vi.advanceTimersByTime(10_000);
@@ -180,9 +174,7 @@ describe("native feed proxy lifecycle", () => {
 	});
 
 	it("keeps the generation and connection stable across ordinary token refresh", () => {
-		const value = runtime();
-		value.start();
-		value.connect(CLIENT);
+		const value = connected();
 		const generation = readFeedSignInGeneration({ home, credentialsPath });
 		const id = records()[0].id;
 		const refreshed = {
@@ -199,9 +191,7 @@ describe("native feed proxy lifecycle", () => {
 	});
 
 	it("withdraws after explicit sign-in replacement until the new backend snapshot is adopted", async () => {
-		const value = runtime();
-		value.start();
-		value.connect(CLIENT);
+		const value = connected();
 		const previous = cohort();
 		const next = {
 			...CREDENTIALS,
@@ -221,9 +211,7 @@ describe("native feed proxy lifecycle", () => {
 	});
 
 	it("honors opt-out, unknown profiles and unrelated client metadata before exposing the tool", () => {
-		const value = runtime();
-		value.start();
-		value.connect(CLIENT);
+		const value = connected();
 		expect(value.available()).toBe(true);
 		setNativeFeedEnabled("codex", false, { home });
 		expect(value.available()).toBe(false);
@@ -242,9 +230,7 @@ describe("native feed proxy lifecycle", () => {
 	});
 
 	it("keeps repository authorization independent of native profile availability", () => {
-		const value = runtime();
-		value.start();
-		value.connect(CLIENT);
+		const value = connected();
 		expect(value.available()).toBe(true);
 		const reply = value.share({
 			kind: "reported",
@@ -255,9 +241,7 @@ describe("native feed proxy lifecycle", () => {
 	});
 
 	it("cannot resurrect a closed connection through timers, connect or credential adoption", () => {
-		const value = runtime();
-		value.start();
-		value.connect(CLIENT);
+		const value = connected();
 		value.close();
 		vi.advanceTimersByTime(60_000);
 		value.connect(CLIENT);

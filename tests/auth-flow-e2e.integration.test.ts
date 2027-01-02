@@ -513,6 +513,13 @@ function spawnProxy(opts: {
 	};
 }
 
+/** Calls `get_codebase_map` as request `id` and waits for its answer. */
+function callMap(harness: ProxyHarness, id: number, timeoutMs?: number) {
+	const params = { name: "get_codebase_map", arguments: {} };
+	harness.writeMessage({ jsonrpc: "2.0", id, method: "tools/call", params });
+	return harness.waitForResponse(id, timeoutMs);
+}
+
 /**
  * Initialize the MCP session with the proxy (required before any tool call).
  * Returns the initialize result (serverInfo, capabilities, instructions).
@@ -1025,13 +1032,7 @@ describe("auth-flow E2E", () => {
 		});
 
 		// First tool call: proxy is in auth-required mode, returns the auth URL.
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const authResponse = await harness.waitForResponse(1);
+		const authResponse = await callMap(harness, 1);
 		// Shape assertion: isError true, auth_url present in _meta.
 		const result = authResponse.result as Record<string, unknown>;
 		expect(result.isError).toBe(true);
@@ -1048,13 +1049,7 @@ describe("auth-flow E2E", () => {
 		// Second tool call triggers the next poll; gateway sees "authorized",
 		// onAuthorized callback fires → proxy.setBackend(SSE), and the proxy
 		// answers this same call from the real server — no "call it again".
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 2,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const authorizedResponse = await harness.waitForResponse(2);
+		const authorizedResponse = await callMap(harness, 2);
 		const authorizedResult = authorizedResponse.result as Record<string, unknown>;
 		expect(authorizedResult.isError).toBe(false);
 		const authorizedContent = authorizedResult.content as Array<{ text: string }>;
@@ -1212,13 +1207,7 @@ describe("auth-flow E2E", () => {
 		// Duplicate initialized notifications must not fan out upstream sessions
 		// while the first negotiated connection is still being established.
 		harness.writeMessage({ jsonrpc: "2.0", method: "notifications/initialized" });
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const result = (await harness.waitForResponse(1)).result as Record<string, unknown>;
+		const result = (await callMap(harness, 1)).result as Record<string, unknown>;
 		const firstContent = [{ type: "text", text: "mock pharaoh: tool=get_codebase_map" }];
 		expect(result.content, harness.stderr.join("")).toEqual(
 			automaticMemory
@@ -1358,13 +1347,7 @@ describe("auth-flow E2E", () => {
 		harness = spawnProxy({ serverUrl: mockServer.url, homeDir });
 		await initializeProxy(harness);
 
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const authResponse = await harness.waitForResponse(1);
+		const authResponse = await callMap(harness, 1);
 		const result = authResponse.result as Record<string, unknown>;
 		expect(result.isError).toBe(true);
 		const meta = result._meta as Record<string, unknown>;
@@ -1374,22 +1357,10 @@ describe("auth-flow E2E", () => {
 		mockServer.state.authorizeOnPoll = true;
 		// Wait past the poll interval (1s) to avoid gateway rate-limiting.
 		await new Promise((r) => setTimeout(r, 1200));
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 2,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const authorizedResponse = await harness.waitForResponse(2);
+		const authorizedResponse = await callMap(harness, 2);
 		expect((authorizedResponse.result as Record<string, unknown>).isError).toBe(false);
 
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 3,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const sseResponse = await harness.waitForResponse(3);
+		const sseResponse = await callMap(harness, 3);
 		const sseContent = (sseResponse.result as { content: Array<{ text: string }> }).content;
 		expect(sseContent[0].text).toContain("mock pharaoh");
 	}, 30_000);
@@ -1405,13 +1376,7 @@ describe("auth-flow E2E", () => {
 		await expect
 			.poll(() => harness?.stderr.join(""), { timeout: 5000 })
 			.toContain("re-authentication required");
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const result = (await harness.waitForResponse(1)).result as Record<string, unknown>;
+		const result = (await callMap(harness, 1)).result as Record<string, unknown>;
 		expect((result._meta as Record<string, unknown>).auth_url).toContain("/activate");
 		expect(mockServer.state.sseGetCount).toBe(2);
 	});
@@ -1428,13 +1393,7 @@ describe("auth-flow E2E", () => {
 		expect(((await harness.waitForResponse(1)).result as { tools: unknown[] }).tools).toHaveLength(
 			1,
 		);
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 2,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const result = (await harness.waitForResponse(2)).result as Record<string, unknown>;
+		const result = (await callMap(harness, 2)).result as Record<string, unknown>;
 		expect(result.content).toEqual([{ type: "text", text: "mock pharaoh: tool=get_codebase_map" }]);
 		expect(result._meta).toBeUndefined();
 		expect(harness.stderr.join("")).toContain("continuing with text responses");
@@ -1467,13 +1426,7 @@ describe("auth-flow E2E", () => {
 		await initializeProxy(harness);
 		await new Promise((resolve) => setTimeout(resolve, 5000));
 		expect(mockServer.state.sseGetCount).toBe(2);
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const result = (await harness.waitForResponse(1)).result as Record<string, unknown>;
+		const result = (await callMap(harness, 1)).result as Record<string, unknown>;
 		expect(result.content).toEqual([{ type: "text", text: "mock pharaoh: tool=get_codebase_map" }]);
 	}, 30_000);
 
@@ -1509,13 +1462,7 @@ describe("auth-flow E2E", () => {
 		});
 
 		// First call goes through real SSE.
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const sseOk = await harness.waitForResponse(1, 15_000);
+		const sseOk = await callMap(harness, 1, 15_000);
 		const sseOkContent = (sseOk.result as { content: Array<{ text: string }> }).content;
 		expect(sseOkContent[0].text).toContain("mock pharaoh");
 		expect((sseOk.result as Record<string, unknown>)._meta).toEqual({
@@ -1535,13 +1482,7 @@ describe("auth-flow E2E", () => {
 		// swap backends, and the next tool call reach AuthRequiredBackend.
 		let authPromptSeen = false;
 		for (let attempt = 2; attempt <= 10; attempt++) {
-			harness.writeMessage({
-				jsonrpc: "2.0",
-				id: attempt,
-				method: "tools/call",
-				params: { name: "get_codebase_map", arguments: {} },
-			});
-			const response = await harness.waitForResponse(attempt, 10_000);
+			const response = await callMap(harness, attempt, 10_000);
 			const r = response.result as Record<string, unknown> | undefined;
 			const meta = r?._meta as Record<string, unknown> | undefined;
 			if (meta && typeof meta.auth_url === "string" && meta.auth_url.includes("/activate")) {
@@ -1572,13 +1513,7 @@ describe("auth-flow E2E", () => {
 		// Next tool call triggers the poll that returns authorized → swap, and
 		// is answered by the new SSE backend.
 		const postAuthId = 100;
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: postAuthId,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const swapResponse = await harness.waitForResponse(postAuthId, 10_000);
+		const swapResponse = await callMap(harness, postAuthId, 10_000);
 		const swapResult = swapResponse.result as Record<string, unknown>;
 		expect(swapResult.isError).toBe(false);
 		const swapContent = swapResult.content as Array<{ text: string }>;
@@ -1586,13 +1521,7 @@ describe("auth-flow E2E", () => {
 
 		// Tool call AFTER re-auth should now reach the mock SSE server again.
 		const finalId = 101;
-		harness.writeMessage({
-			jsonrpc: "2.0",
-			id: finalId,
-			method: "tools/call",
-			params: { name: "get_codebase_map", arguments: {} },
-		});
-		const finalResponse = await harness.waitForResponse(finalId, 10_000);
+		const finalResponse = await callMap(harness, finalId, 10_000);
 		const finalResult = finalResponse.result as Record<string, unknown>;
 		const finalContent = finalResult.content as Array<{ text: string }>;
 		expect(finalContent[0].text).toContain("mock pharaoh: tool=get_codebase_map");

@@ -1,7 +1,7 @@
 /**
- * Dependency feed gate: a native worker that verifiably read a file hears, at its next
- * boundary, that the file changed on disk. Nobody else does. Real installed hook bundle,
- * real files and feed state; workers and their tool results are simulated.
+ * Dependency feed gate: an agent (helper or lead) that verifiably read a file hears, at its
+ * next boundary, that the file changed on disk. Nobody else does. Real installed hook bundle,
+ * real files and feed state; agents and their tool results are simulated.
  * Breaks when: a decoy, the writer or a self-writing reader is told; a change is missed at
  * the first eligible boundary; a stale or unknown handoff replays; the feed leaks when off.
  */
@@ -43,6 +43,7 @@ import {
 } from "../runtime/runtime-client.mjs";
 import {
 	claudeReleases,
+	coldHook,
 	fixtureConnection,
 	fixtureProof,
 	nativeInstallation,
@@ -63,6 +64,8 @@ const [A, B, C, D] = [
 	"a3333333333333333",
 	"a4444444444444444",
 ];
+// Claude Code names no agent on the lead's own calls.
+const LEAD = "";
 const homes: string[] = [];
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -164,8 +167,8 @@ async function feed(
 		writeFileSync(file(path), value);
 	};
 	const base = (agent: string) => ({
-		...{ hook_event_name: "PostToolUse", session_id: ROOT, agent_id: agent },
-		...{ agent_type: "general-purpose", cwd: checkout },
+		...{ hook_event_name: "PostToolUse", session_id: ROOT, cwd: checkout },
+		...(agent && { agent_id: agent, agent_type: "general-purpose" }),
 	});
 	const tool = (agent: string, tool_name: string, tool_input: object, tool_response: unknown) => ({
 		...base(agent),
@@ -217,12 +220,19 @@ async function feed(
 	const start = (...agents: string[]) => {
 		for (const agent of agents) hook({ ...base(agent), hook_event_name: "SubagentStart" });
 	};
+	/** Helpers A and B are live, and the file `reader` just read has changed on disk. */
+	const stale = (path: string, reader = A) => {
+		put(path, "1\n");
+		start(A, B);
+		hook(read(reader, path));
+		put(path, "2\n");
+	};
 	const counts = () => summarizeDependencyFeed({ home, credentialsPath }).roots[0]?.counts;
 	const advance = (ms: number) => (clock += ms);
 	const stateDir = (base = join(feedRoot({ home }), "dependency-v1")) =>
 		join(base, readdirSync(base)[0], readdirSync(join(base, readdirSync(base)[0]))[0]);
 	const files = { home, options, file, text, put, read, shell, bash, edit, write };
-	return { ...files, base, hook, start, counts, prove, tool, advance, stateDir, now };
+	return { ...files, base, hook, start, stale, counts, prove, tool, advance, stateDir, now };
 }
 
 type Feed = Awaited<ReturnType<typeof feed>>;
@@ -344,6 +354,113 @@ describe("dependency feed delivery", () => {
 		f.put("src/x.ts", "export const x = 3;\n");
 		expect(f.hook(f.read(A, "src/y.ts")).notices).toHaveLength(1);
 		expect(f.counts()).toMatchObject({ blocked: 1, handoffs: 1 });
+	});
+
+	it("tells the lead and its one helper about each other's changes, and gives the lead nothing else", async () => {
+		const f = await feed();
+		f.put("src/a.ts", "1\n");
+		f.put("src/b.ts", "1\n");
+		f.hook(f.read(LEAD, "src/a.ts"));
+		f.start(B);
+		f.hook(f.read(B, "src/b.ts"));
+		expect(f.hook(f.edit(B, "src/a.ts", "1", "2")).notices).toEqual([]);
+		const told = f.hook(f.edit(LEAD, "src/b.ts", "1", "2"));
+		const changed = (path: string) =>
+			`Pharaoh: ${path} changed on disk after you read it (1 line, writer unknown).`;
+		// No helper's share token and no findings: the lead's whole packet is the notice.
+		expect(told.output?.hookSpecificOutput.additionalContext).toBe(changed("src/a.ts"));
+		expect(f.hook(f.bash(B, "ls")).notices).toEqual([changed("src/b.ts")]);
+		expect(f.hook(f.bash(LEAD, "ls")).output).toBeNull();
+	});
+
+	it("never tells a lead what changed while it worked alone, but does tell it a helper's next save", async () => {
+		const f = await feed();
+		f.put("src/x.ts", "1\n");
+		f.hook(f.read(LEAD, "src/x.ts"));
+		f.put("src/x.ts", "2\n");
+		expect(f.hook(f.bash(LEAD, "ls")).notices).toEqual([]);
+		expect(f.hook(f.bash(LEAD, "ls")).notices).toEqual([]);
+		f.start(B);
+		expect(f.hook(f.bash(LEAD, "ls")).notices).toEqual([]);
+		f.hook(f.edit(B, "src/x.ts", "2", "3"));
+		expect(f.hook(f.bash(LEAD, "ls")).notices).toHaveLength(1);
+		expect(f.counts()).toMatchObject({ noSibling: 1, blocked: 0, handoffs: 1 });
+	});
+
+	it.each([
+		["an agent type without an id", { agent_type: "general-purpose" }],
+		["a malformed agent id", { agent_id: "not an id", agent_type: "general-purpose" }],
+		["an empty agent id", { agent_id: "" }],
+	])("never treats %s as the lead", async (_, identity) => {
+		const f = await feed();
+		f.put("src/x.ts", "1\n");
+		f.start(B);
+		const reads = f.counts()?.reads;
+		expect(f.hook({ ...f.read(LEAD, "src/x.ts"), ...identity }).output).toBeNull();
+		f.hook(f.edit(B, "src/x.ts", "1", "2"));
+		expect(f.hook({ ...f.bash(LEAD, "ls"), ...identity }).output).toBeNull();
+		expect(f.counts()?.reads).toBe(reads);
+	});
+
+	// The reader's own test command could have written the file. Only bytes, path and file
+	// identity that match a sibling's own save receipt settle that it did not.
+	it.each<[string, number, (f: Feed) => void]>([
+		["is exactly what a sibling saved", 1, (f) => f.hook(f.edit(B, "src/x.ts", "1", "2"))],
+		[
+			"was reformatted after the sibling's save",
+			0,
+			(f) => {
+				const saved = f.edit(B, "src/x.ts", "1", "2");
+				f.put("src/x.ts", "2;\n");
+				f.hook(saved);
+			},
+		],
+		[
+			"lost only its final newline after the sibling's save",
+			0,
+			(f) => {
+				const saved = f.edit(B, "src/x.ts", "1", "2");
+				f.put("src/x.ts", "2");
+				f.hook(saved);
+			},
+		],
+		[
+			"holds the same text the sibling saved, but was written again",
+			0,
+			(f) => {
+				f.hook(f.edit(B, "src/x.ts", "1", "2"));
+				unlinkSync(f.file("src/x.ts"));
+				f.put("src/x.ts", "2\n");
+			},
+		],
+	])("after the reader's own test command, a file that %s gives %i notice", async (_, told, change) => {
+		for (const reader of [A, LEAD]) {
+			const f = await feed();
+			f.put("src/x.ts", "1\n");
+			f.start(A, B);
+			f.hook(f.read(reader, "src/x.ts"));
+			change(f);
+			expect(f.hook(f.bash(reader, "npm test")).notices).toHaveLength(told);
+			expect(f.hook(f.bash(reader, "ls")).notices).toEqual([]);
+			expect(f.counts()).toMatchObject({ blocked: 1 - told });
+		}
+	});
+
+	it("withholds a notice when the branch changes between assembly and stdout", async () => {
+		const f = await feed();
+		f.put(".git/HEAD", "ref: refs/heads/main\n");
+		expect(f.prove()).toBe(true);
+		f.put("src/x.ts", "1\n");
+		f.start(B);
+		for (const reader of [B, LEAD]) f.hook(f.read(reader, "src/x.ts"));
+		f.put("src/x.ts", "2\n");
+		const outputs = [B, LEAD].map((reader) => f.hook(f.bash(reader, "ls"), false));
+		for (const { notices } of outputs) expect(notices).toHaveLength(1);
+		f.put(".git/HEAD", "ref: refs/heads/another\n");
+		for (const { output } of outputs) {
+			expect(prepareNativeFeedOutput(output!)).toBe(false);
+			expect(output?.hookSpecificOutput.additionalContext).toBe("");
+		}
 	});
 
 	it("treats a possibly-writing boundary that never finished as ambiguous", async () => {
@@ -575,10 +692,7 @@ describe("dependency feed boundaries", () => {
 		// The install's enrollment chooses the arm when no session override is set.
 		Reflect.deleteProperty(f.options, "dependencyFeed");
 		setNativeFeedDependencyMode("claude-code", "shadow", { home: f.home });
-		f.put("src/h.ts", "1\n");
-		f.start(A, B);
-		f.hook(f.read(A, "src/h.ts"));
-		f.put("src/h.ts", "2\n");
+		f.stale("src/h.ts");
 		expect(f.hook(f.bash(A, "pwd")).notices).toEqual([]);
 		f.hook(f.read(A, "src/h.ts"));
 		expect(f.counts()).toMatchObject({
@@ -595,10 +709,7 @@ describe("dependency feed boundaries", () => {
 			const f = await feed(null);
 			f.options.dependencyHooks = true;
 			choose(f);
-			f.put("src/o.ts", "1\n");
-			f.start(A, B);
-			f.hook(f.read(A, "src/o.ts"));
-			f.put("src/o.ts", "2\n");
+			f.stale("src/o.ts");
 			return f.hook(f.bash(A, "pwd")).notices.length;
 		};
 		const saved = (f: Feed, text: string, mode: number) => {
@@ -616,17 +727,11 @@ describe("dependency feed boundaries", () => {
 		expect(await notices((f) => saved(f, deliver, 0o666))).toBe(0);
 		// Hooks that predate the signal, and no choice: nothing runs.
 		const off = await feed(null);
-		off.put("src/o.ts", "1\n");
-		off.start(A, B);
-		off.hook(off.read(A, "src/o.ts"));
-		off.put("src/o.ts", "2\n");
+		off.stale("src/o.ts");
 		expect(off.hook(off.bash(A, "npm test")).notices).toEqual([]);
 		expect(existsSync(join(feedRoot({ home: off.home }), "dependency-v1"))).toBe(false);
 		const f = await feed();
-		f.put("src/o.ts", "1\n");
-		f.start(A, B);
-		f.hook(f.read(A, "src/o.ts"));
-		f.put("src/o.ts", "2\n");
+		f.stale("src/o.ts");
 		rmSync(join(f.home, ".pharaoh", "credentials.json"));
 		expect(f.hook(f.bash(A, "pwd")).output).toBeNull();
 	});
@@ -760,16 +865,10 @@ describe("dependency feed latency", () => {
 		f.hook(f.read(A, "src/l.ts"));
 		f.put("src/l.ts", `export const l = ${randomUUID()};\n`);
 		f.prove();
-		const module = pathToFileURL(join(import.meta.dirname, "../runtime/native-feed-hook.mjs")).href;
-		const driver = `import {readFileSync} from 'node:fs';import {runNativeFeedHook,prepareNativeFeedOutput,confirmNativeFeedEmission} from ${JSON.stringify(module)};const {payload,options}=JSON.parse(readFileSync(0,'utf8'));const output=runNativeFeedHook(payload,{...options,startedAt:performance.now()-process.uptime()*1000,launch:()=>{}});if(output&&prepareNativeFeedOutput(output)){process.stdout.write(JSON.stringify(output));confirmNativeFeedEmission(output);}`;
 		const options = { ...f.options, now: undefined, dependencyFeed: undefined };
 		const fire = (on: boolean) => {
-			const child = spawnSync(process.execPath, ["--input-type=module", "-e", driver], {
-				input: JSON.stringify({ payload: f.bash(A, "pwd"), options }),
-				env: { ...process.env, PHARAOH_NATIVE_DEPENDENCY_FEED: on ? "1" : "0" },
-				encoding: "utf8",
-				timeout: 2_000,
-			});
+			const env = { PHARAOH_NATIVE_DEPENDENCY_FEED: on ? "1" : "0" };
+			const child = coldHook(f.bash(A, "pwd"), options, true, env);
 			expect(child.status, child.stderr).toBe(0);
 			return child.stdout;
 		};
@@ -781,8 +880,10 @@ describe("dependency feed latency", () => {
 	});
 });
 
-/** A real runtime analytics enrollment in the fixture home; the fake server keeps uploads. */
-/** Enrolls the default profile, activated at the feed's clock unless told otherwise. */
+/**
+ * A real runtime analytics enrollment in the fixture home; the fake server keeps uploads.
+ * Enrolls the default profile, activated at the feed's clock unless told otherwise.
+ */
 async function runtimeAnalytics(f: Feed, activated = f.now()) {
 	let activatedAt = new Date(activated).toISOString();
 	const signIn = {
@@ -804,29 +905,18 @@ async function runtimeAnalytics(f: Feed, activated = f.now()) {
 		fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
 			const path = new URL(String(input)).pathname;
 			const body = JSON.parse(String(init?.body));
-			if (path.endsWith("/approvals"))
-				return Response.json(
-					{
-						approvalId,
-						verificationUrl: `${server}/setup/runtime-approval?code=${approvalId}`,
-						expiresAt: new Date(Date.now() + 120_000).toISOString(),
-					},
-					{ status: 201 },
-				);
-			const answer = { installationId: body.installationId, generation: body.generation };
-			if (path.endsWith("/installations"))
-				return Response.json(
-					body.enabled
-						? {
-								...answer,
-								credential: "fixture-runtime-credential-0123456789abcdef",
-								policyVersion: body.policyVersion,
-								metadataVersion: 1,
-								activatedAt,
-								expiresAt: null,
-							}
-						: { ...answer, revoked: true, policyVersion: body.policyVersion },
-				);
+			if (path.endsWith("/approvals")) {
+				const verificationUrl = `${server}/setup/runtime-approval?code=${approvalId}`;
+				const expiresAt = new Date(Date.now() + 120_000).toISOString();
+				return Response.json({ approvalId, verificationUrl, expiresAt }, { status: 201 });
+			}
+			if (path.endsWith("/installations")) {
+				const { installationId, generation, policyVersion } = body;
+				const answer = { installationId, generation, policyVersion };
+				const credential = "fixture-runtime-credential-0123456789abcdef";
+				const granted = { credential, metadataVersion: 1, activatedAt, expiresAt: null };
+				return Response.json({ ...answer, ...(body.enabled ? granted : { revoked: true }) });
+			}
 			batches.push(body);
 			const ids = body.events.map((event: { eventId: string }) => event.eventId);
 			return Response.json({ acceptedEventIds: ids, rejectedEventIds: [], pendingEventIds: [] });
@@ -856,10 +946,11 @@ async function runtimeAnalytics(f: Feed, activated = f.now()) {
 	};
 }
 
-/** Two workers: a read, a sibling's edit, one notice and the reader's reread. */
+/** A lead and two helpers: a read, a sibling's edit, one notice and the reader's reread. */
 function session(f: Feed) {
 	f.put("src/api.ts", "export type Order = { id: string };\n");
 	f.put("src/other.ts", "export const other = 1;\n");
+	f.hook(f.bash(LEAD, "ls"));
 	f.start(A, B);
 	f.hook(f.read(A, "src/api.ts"));
 	f.hook(f.read(B, "src/api.ts"));
@@ -898,15 +989,8 @@ describe("dependency feed counts upload", () => {
 			].sort(),
 		);
 		const counts = {
-			workers: 2,
-			reads: 4,
-			deltas: 1,
-			blocked: 0,
-			budgetMissed: 0,
-			noSibling: 0,
-			notices: 1,
-			followupReads: 1,
-			followupEdits: 0,
+			...{ workers: 2, reads: 4, deltas: 1, blocked: 0, budgetMissed: 0, noSibling: 0 },
+			...{ notices: 1, followupReads: 1, followupEdits: 0 },
 		};
 		expect(event).toMatchObject({ ...counts, kind: "feed_counts", ancestry: "root" });
 		for (const field of Object.keys(counts)) {
@@ -926,14 +1010,49 @@ describe("dependency feed counts upload", () => {
 		expect((await runtime.upload()).filter((sent) => sent.kind === "feed_counts")).toHaveLength(1);
 	});
 
-	it("queues nothing for a shadow session, which delivers no notices", async () => {
-		const f = await feed("shadow");
+	it("queues one event of zero notices for a lead and helper whose files never changed", async () => {
+		const f = await feed();
+		const runtime = await runtimeAnalytics(f);
+		f.put("src/other.ts", "1\n");
+		f.start(B);
+		for (const agent of [LEAD, B, LEAD, B]) f.hook(f.read(agent, "src/other.ts"));
+		expire(f);
+		prune(f, ROOT2);
+		const events = await runtime.upload();
+		expect(events).toHaveLength(1);
+		expect(events[0]).toMatchObject({ kind: "feed_counts", workers: 1, reads: 4, notices: 0 });
+	});
+
+	/** Rewrite each agent's saved state; the lead's is the one with a role. */
+	const rewrite = (f: Feed, change: (state: Record<string, unknown>) => unknown) => {
+		for (const name of readdirSync(f.stateDir()).filter((entry) => entry.endsWith(".json"))) {
+			const path = join(f.stateDir(), name);
+			writeFileSync(path, JSON.stringify(change(JSON.parse(readFileSync(path, "utf8")))));
+		}
+	};
+	it.each<[string, (f: Feed) => void]>([
+		["the lead never used the feed", (f) => rewrite(f, (s) => ({ ...s, role: undefined }))],
+		["no helper used the feed", (f) => rewrite(f, (s) => ({ ...s, role: "lead" }))],
+		["one agent's state can't be read", (f) => rewrite(f, (s) => (s.role ? s : { version: 0 }))],
+		["it only ever ran in shadow", (f) => rewrite(f, (s) => ({ ...s, modes: ["shadow"] }))],
+		["a release before modes ran there", (f) => rewrite(f, (s) => ({ ...s, modes: undefined }))],
+		[
+			"the feed was switched to shadow partway",
+			(f) => {
+				f.options.dependencyFeed = "shadow";
+				f.hook(f.read(A, "src/other.ts"));
+				f.options.dependencyFeed = "1";
+				f.hook(f.read(A, "src/other.ts"));
+			},
+		],
+	])("queues nothing for a session it can't count whole: %s", async (_, change) => {
+		const f = await feed();
 		const runtime = await runtimeAnalytics(f);
 		session(f);
+		change(f);
 		expire(f);
 		prune(f, ROOT2);
 		expect(runtime.queued()).toEqual([]);
-		expect(f.counts()).toMatchObject({ reads: 1 });
 	});
 
 	// Consent belongs to the session: each case leaves an enrollment that may collect now, so

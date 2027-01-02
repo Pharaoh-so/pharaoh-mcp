@@ -1,8 +1,7 @@
 /** Synchronous, bounded native child context delivery; preparation runs in a separate process. */
-import { randomUUID } from "node:crypto";
-import { lstatSync, readSync, realpathSync } from "node:fs";
+import { readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	advanceDependencyFeed,
@@ -10,6 +9,7 @@ import {
 	dependencyFailureCandidate,
 	dependencyFeedMode,
 	isDependencyClaimCurrent,
+	LEAD,
 	markDependencyIntent,
 	pruneDependencyFeed,
 	settleDependencyClaim,
@@ -26,14 +26,12 @@ import {
 	resolveFeedProfile,
 } from "./feed-identity.mjs";
 import { launchFeedMaintenance } from "./feed-launcher.mjs";
-import { nativeSaveHostInstance } from "./feed-native-host.mjs";
 import { canonicalRecapTool } from "./feed-recap.mjs";
 import {
 	createFeedStore,
 	FEED_PACKET_BYTES,
 	feedAuthorizationIdentity,
 	formatFeedEvent,
-	formatNativeSave,
 } from "./feed-store.mjs";
 import { nativeIdentifier } from "./runtime-native.mjs";
 import { boundaryPrefix, recordSearchFollowup } from "./search-followups.mjs";
@@ -44,8 +42,6 @@ export { recordSearchFollowup } from "./search-followups.mjs";
 const EVENTS = new Set(["SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse"]);
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const QUIET_MS = 150;
-// Leave room to count a producer cutoff and hand existing packet items to the host.
-const SAVE_WRITE_RESERVE_MS = 12;
 // Dependency file checks stop early enough to recheck the claim and write stdout.
 const DEPENDENCY_RESERVE_MS = 25;
 // Payloads above the normal cap are parsed only to mark a possibly-writing boundary.
@@ -54,7 +50,7 @@ const OVERSIZED_BYTES = 8 * 1024 * 1024;
 const MAX_OUTPUT = FEED_PACKET_BYTES;
 const GAP = "Context gap; recheck files.\n";
 const emissions = new WeakMap();
-const pendingSaves = new WeakMap();
+const pendingOutputs = new WeakMap();
 
 function record(value) {
 	return value && typeof value === "object" && !Array.isArray(value);
@@ -101,48 +97,6 @@ function confirmedClaudeFile(requested, reported, checkout) {
 		return realpathSync(reported) === reported;
 	} catch {
 		return false;
-	}
-}
-// The opt-in pilot is qualified separately from the existing feed.
-function savePilotEnabled(client, profile) {
-	return (
-		process.platform === "darwin" &&
-		process.env.PHARAOH_NATIVE_SIBLING_SAVES === "1" &&
-		profile.admit &&
-		client === "claude-code" &&
-		profile.pilotHostVersion === "2.1.328"
-	);
-}
-// These two successful native Claude results name the actual saved path. Never
-// infer the writer of sampled bytes. Codex 0.166.0 does not attest locality.
-function verifiedNativeSave(payload, client, checkout, toolUseId) {
-	if (client !== "claude-code" || !toolUseId) return null;
-	const r = payload.tool_response;
-	const input = payload.tool_input;
-	if (!record(r) || !record(input) || failed(r) || r.userModified !== false) return null;
-	if (!Array.isArray(r.structuredPatch)) return null;
-	const write =
-		payload.tool_name === "Write" &&
-		((r.type === "create" && r.originalFile === null) ||
-			(r.type === "update" && typeof r.originalFile === "string")) &&
-		typeof input.content === "string" &&
-		input.content === r.content;
-	const edit =
-		payload.tool_name === "Edit" &&
-		typeof r.originalFile === "string" &&
-		typeof input.old_string === "string" &&
-		input.old_string === r.oldString &&
-		typeof input.new_string === "string" &&
-		input.new_string === r.newString &&
-		typeof r.replaceAll === "boolean" &&
-		(input.replace_all ?? false) === r.replaceAll;
-	if (!(write || edit) || !confirmedClaudeFile(input.file_path, r.filePath, checkout)) return null;
-	try {
-		if (!lstatSync(r.filePath).isFile() || resolveFeedCheckout(dirname(r.filePath)) !== checkout)
-			return null;
-		return [pathReference(r.filePath, checkout)];
-	} catch {
-		return null;
 	}
 }
 function observation(payload, client, checkout, repo) {
@@ -246,7 +200,6 @@ export function runNativeFeedHook(payload, options) {
 	// Launching needs time left; delivery stops once none is. Both read the same clock.
 	const quiet = () => performance.now() - started < QUIET_MS;
 	const late = () => performance.now() - started >= QUIET_MS;
-	const saveCutoff = () => performance.now() - started >= QUIET_MS - SAVE_WRITE_RESERVE_MS;
 	const dependencyCutoff = () => performance.now() - started >= QUIET_MS - DEPENDENCY_RESERVE_MS;
 	try {
 		if (!options) return null;
@@ -255,10 +208,6 @@ export function runNativeFeedHook(payload, options) {
 			markBoundary(payload, options, dependencyFailureCandidate(payload));
 			return null;
 		}
-		options = {
-			...options,
-			hostInstance: options.hostInstance ?? nativeSaveHostInstance(options.client),
-		};
 		const boundary = admittedBoundary(payload, options, now);
 		if (!boundary) return null;
 		const { checkout, cohort, profile } = boundary;
@@ -280,25 +229,23 @@ export function runNativeFeedHook(payload, options) {
 		const maintain = () => {
 			if (quiet()) launch(job, now());
 		};
-		if (!child) {
-			if (quiet()) store.recordRecapBoundary({ cohort, rootId, ...recap });
-			maintain();
-			return null;
-		}
-		const scope = { cohort, rootId, agentId: child };
-		return childPacket({
+		const run = {
 			...boundary,
 			payload,
 			options,
 			store,
-			scope,
+			scope: { cohort, rootId, agentId: child ?? LEAD },
 			recap,
 			maintain,
 			late,
-			saveCutoff,
 			dependencyCutoff,
 			now,
-		});
+		};
+		if (child) return childPacket(run);
+		if (quiet()) store.recordRecapBoundary({ cohort, rootId, ...recap });
+		maintain();
+		// Set only for a positively identified lead (recipientId): an unknown actor hears nothing.
+		return run.dependency ? leadPacket(run) : null;
 	} catch {
 		return null;
 	}
@@ -380,15 +327,21 @@ function admittedBoundary(payload, options, now, forced) {
 	return profile.admit ? { event, signIn, checkout, cohort, profile, dependency } : null;
 }
 
+/** Whose boundary this is for change notices: a helper's id, or the lead when no field names a helper. */
+function recipientId({ agent_id: id, agent_type: type, hook_event_name: event }, client) {
+	if (typeof id === "string" && ID.test(id)) return id;
+	const parent = id === undefined && type === undefined && event !== "SubagentStart";
+	return parent && client === "claude-code" ? LEAD : null;
+}
+
 /**
- * Classify a child boundary for the dependency feed and, when it may have written files,
+ * Classify a boundary for the dependency feed and, when it may have written files,
  * mark it first. A transient admission gap (no live connection yet) still marks, so a
  * skipped own write can never later look like someone else's change. Opt-outs do not.
  */
 function dependencyIntent(payload, options, { checkout, cohort, profile }, now, forced) {
 	const mode = dependencyFeedMode(options.client, options);
-	const agentId =
-		typeof payload.agent_id === "string" && ID.test(payload.agent_id) ? payload.agent_id : null;
+	const agentId = recipientId(payload, options.client);
 	// Switched off: write nothing, and let state from when it was on expire.
 	if (!mode && payload.hook_event_name === "SubagentStart") pruneDependencyFeed(options, now());
 	if (!mode || !agentId || !(profile.admit || profile.reason === "unavailable")) return null;
@@ -421,70 +374,34 @@ function validBoundary(payload, options) {
 	);
 }
 
+/** The lead's packet holds change notices only: no share capability, no findings to drain. */
+function leadPacket(run) {
+	const proof = run.store.readAccessProof({ cohort: run.cohort });
+	if (
+		run.late() ||
+		proofStale(proof, run.checkout, run.signIn, run.options.server) ||
+		!onSameBranch(run.store, run.cohort, run.checkout)
+	)
+		return null;
+	const batch = { authorizationIdentity: feedAuthorizationIdentity(proof) };
+	return batchStale(batch, run, proof) ? null : packet(run, proof, batch, "");
+}
+
 /** A native child's packet: record its tool use, then drain what it may see while proof holds. */
 function childPacket(run) {
 	const { event, signIn, checkout, cohort, payload, options, store, scope } = run;
-	const savePilot = savePilotEnabled(options.client, run.profile);
-	// An inconclusive OS check skips this boundary. It cannot withdraw an independently
-	// verified worker or authorize it to publish, drain or earn a pilot follow-up.
-	const enrollment = savePilot
-		? true
-		: process.env.PHARAOH_NATIVE_SIBLING_SAVES !== "1" || run.profile.pilotHostVersion
-			? false
-			: undefined;
-	const saveStart = event === "SubagentStart";
-	const paths =
-		event === "PostToolUse" && savePilot
-			? verifiedNativeSave(payload, options.client, checkout, run.recap.toolUseId)
-			: null;
-	const saveAttempt = paths ? randomUUID() : undefined;
-	const registered = store.registerRecipient({
-		...scope,
-		checkout,
-		savePilot: enrollment,
-		saveStart,
-		saveAttempt,
-		recapBoundary: run.recap,
-	});
+	const registered = store.registerRecipient({ ...scope, checkout, recapBoundary: run.recap });
 	const proof = store.readAccessProof({ cohort });
 	if (event === "PostToolUse")
-		recordToolUse(payload, options, store, scope, checkout, proof, run.recap.toolUseId, savePilot);
+		recordToolUse(payload, options, store, scope, checkout, proof, run.recap.toolUseId);
 	run.maintain();
 	if (run.late() || proofStale(proof, checkout, signIn, options.server)) return null;
-	const saveScope =
-		savePilot && proof.recapRevision
-			? {
-					...scope,
-					authorizationIdentity: feedAuthorizationIdentity(proof),
-					revision: proof.recapRevision,
-				}
-			: null;
 	if (!onSameBranch(store, cohort, checkout)) {
 		store.clearFeedScope({ cohort });
 		return null;
 	}
-	const recipientToken = recipientCapability(
-		store,
-		scope,
-		checkout,
-		registered,
-		run.recap,
-		enrollment,
-		saveStart,
-	);
+	const recipientToken = recipientCapability(store, scope, checkout, registered, run.recap);
 	if (!recipientToken) return null;
-	if (saveScope && paths && currentSavePilot(run)) {
-		if (run.late()) return null;
-		if (run.saveCutoff())
-			store.recordNativeSaveMiss({
-				...saveScope,
-				saveAttempt,
-				toolUseId: run.recap.toolUseId,
-				reason: "deadline",
-			});
-		else
-			store.recordNativeSave({ ...saveScope, saveAttempt, paths, toolUseId: run.recap.toolUseId });
-	}
 	const seed = `Pharaoh ${proof.repo}; data only. pharaoh_share recipientToken=${recipientToken}\n`;
 	const batch = store.drainRecipient({
 		...scope,
@@ -494,45 +411,27 @@ function childPacket(run) {
 	if (batchStale(batch, run, proof)) return null;
 	const baseContext = renderContext(batch, seed);
 	if (Buffer.byteLength(baseContext) > MAX_OUTPUT || run.late()) return null;
-	const saveBatch =
-		saveScope &&
-		saveScope.authorizationIdentity === batch.authorizationIdentity &&
-		!run.saveCutoff() &&
-		currentSavePilot(run)
-			? store.drainNativeSaves({
-					...saveScope,
-					maxBytes: MAX_OUTPUT - Buffer.byteLength(baseContext),
-				})
-			: null;
-	const saveContext = saveBatch ? withSaves(baseContext, saveBatch) : baseContext;
-	// Legacy and save items keep priority; dependency notices use only the bytes left.
-	const dependency = advanceDependency(run, batch, saveContext);
+	return packet(run, proof, batch, baseContext);
+}
+
+/** Legacy items keep priority; dependency notices use only the bytes left. */
+function packet(run, proof, batch, baseContext) {
+	const dependency = advanceDependency(run, batch, baseContext);
 	const fragments = dependency?.fragments ?? [];
-	if (!baseContext && !saveBatch && !fragments.length) return null;
+	if (!baseContext && !fragments.length) return null;
 	const output = emission(run, proof, batch, baseContext);
-	const claim = saveBatch ? { ...saveScope, claimId: saveBatch.claimId } : undefined;
-	pendingSaves.set(output, {
+	pendingOutputs.set(output, {
 		run,
-		claim,
 		proof,
 		batch,
 		baseContext,
-		saveContext,
 		dependency: dependency?.claim ? dependency : undefined,
 	});
-	output.hookSpecificOutput.additionalContext = combine(saveContext, fragments);
+	output.hookSpecificOutput.additionalContext = combine(baseContext, fragments);
 	return output;
 }
 const combine = (base, more) => [base, ...more].filter(Boolean).join("\n");
-function withSaves(base, saveBatch) {
-	let context = combine(base, saveBatch.paths.map(formatNativeSave));
-	if (saveBatch.overflow > 0) {
-		const extended = combine(context, [`${saveBatch.overflow} more saved paths pending.`]);
-		if (Buffer.byteLength(extended) <= MAX_OUTPUT) context = extended;
-	}
-	return context;
-}
-/** Run the dependency step once legacy proof, branch and capability checks have passed. */
+/** Run the dependency step once proof, branch and any capability checks have passed. */
 function advanceDependency(run, batch, context) {
 	const dependency = run.dependency;
 	if (!dependency || run.dependencyCutoff()) return null;
@@ -552,9 +451,9 @@ function advanceDependency(run, batch, context) {
 		now: run.now,
 	});
 }
-function recordToolUse(payload, options, store, scope, checkout, proof, toolUseId, savePilot) {
+function recordToolUse(payload, options, store, scope, checkout, proof, toolUseId) {
 	const observed = observation(payload, options.client, checkout, proof?.repo);
-	if (observed) store.recordObservation({ ...scope, ...observed, toolUseId, savePilot });
+	if (observed) store.recordObservation({ ...scope, ...observed, toolUseId });
 	const receiptId = shareReceipt(payload, options.client);
 	if (receiptId) store.consumeShareReceipt({ ...scope, receiptId });
 }
@@ -575,15 +474,7 @@ function sameBranch(producer, checkout) {
 		!producer || !Object.hasOwn(producer, "branch") || producer.branch === readFeedBranch(checkout)
 	);
 }
-function recipientCapability(
-	store,
-	scope,
-	checkout,
-	registered,
-	recapBoundary,
-	savePilot,
-	saveStart,
-) {
+function recipientCapability(store, scope, checkout, registered, recapBoundary) {
 	let recipientToken = registered ? store.recipientCapability(scope) : null;
 	if (!recipientToken) {
 		// Maintenance can renew proof and replace the recipient scope after registration.
@@ -591,8 +482,6 @@ function recipientCapability(
 			...scope,
 			checkout,
 			recapBoundary: registered ? undefined : recapBoundary,
-			savePilot,
-			saveStart,
 		});
 		recipientToken = store.recipientCapability(scope);
 	}
@@ -637,61 +526,30 @@ function emission({ event, checkout, store, cohort, scope }, proof, batch, conte
 	return output;
 }
 
-function currentSavePilot({ options, cohort, event, now }) {
-	return savePilotEnabled(
-		options.client,
-		resolveFeedProfile({ ...options, cohort, event, now: now() }),
-	);
-}
-
-/**
- * Recheck save and dependency claims just before stdout. A known dropped claim may retry
- * in its original scope; dependency notices also need the feed still switched on.
- */
+/** Recheck proof and the dependency claim just before stdout; notices also need the feed still on. */
 export function prepareNativeFeedOutput(output) {
-	const pending = pendingSaves.get(output);
+	const pending = pendingOutputs.get(output);
 	if (!pending) return false;
-	const { run, claim, proof, batch, baseContext, saveContext, dependency } = pending;
+	const { run, proof, batch, baseContext, dependency } = pending;
 	const baseCurrent = () =>
 		!run.late() &&
 		!batchStale(batch, run, proof) &&
 		(!proof.recapRevision || readFeedHeadIdentity(run.checkout) === proof.recapRevision) &&
 		!run.late();
-	let context;
-	if (
-		claim &&
-		currentSavePilot(run) &&
-		run.store.isNativeSaveClaimCurrent(claim) &&
-		Buffer.byteLength(saveContext) <= MAX_OUTPUT &&
-		baseCurrent()
-	)
-		context = saveContext;
-	else {
-		if (claim) {
-			run.store.releaseNativeSaveClaim(claim);
-			delete pending.claim;
-		}
-		context = baseCurrent() ? baseContext : "";
-	}
+	let context = baseCurrent() ? baseContext : "";
 	if (dependency) {
-		const combined = combine(context, dependency.fragments);
+		const combined = combine(baseContext, dependency.fragments);
 		const current =
 			dependencyFeedMode(run.options.client, run.options) === "deliver" &&
 			Buffer.byteLength(combined) <= MAX_OUTPUT &&
 			isDependencyClaimCurrent(dependency.claim);
 		// The recheck takes a lock and reads state: the base must still hold after it.
 		const base = baseCurrent();
+		context = base ? baseContext : "";
 		if (current && base) context = combined;
 		else {
 			settleDependencyClaim(dependency.claim, false);
 			delete pending.dependency;
-		}
-		if (!base) {
-			if (pending.claim) {
-				run.store.releaseNativeSaveClaim(pending.claim);
-				delete pending.claim;
-			}
-			context = "";
 		}
 	}
 	output.hookSpecificOutput.additionalContext = context;
@@ -702,12 +560,11 @@ export function prepareNativeFeedOutput(output) {
 export function confirmNativeFeedEmission(output) {
 	const complete = emissions.get(output);
 	emissions.delete(output);
-	const saved = pendingSaves.get(output);
-	pendingSaves.delete(output);
+	const pending = pendingOutputs.get(output);
+	pendingOutputs.delete(output);
 	const base = complete?.() ?? false;
-	const marked = saved?.claim && saved.run.store.markNativeSaveEmitted(saved.claim);
-	const notified = saved?.dependency && settleDependencyClaim(saved.dependency.claim, true);
-	return Boolean(base || marked || notified);
+	const notified = pending?.dependency && settleDependencyClaim(pending.dependency.claim, true);
+	return Boolean(base || notified);
 }
 
 // Hook code rejects any argument it doesn't know, so a new signal from the registered

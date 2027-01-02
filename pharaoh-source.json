@@ -1,8 +1,8 @@
 {
   "version": 1,
   "repository": "Pharaoh-so/pharaoh",
-  "commit": "75d4bbecfd470d37fdbf10a8eae4c1b4f1379baf",
-  "payloadSha256": "6efd65e1d6127d96c309280dc10ecb62f93892f46e9cc5b1c8709120cda94ad6",
+  "commit": "d6191449cc3b3f38d8e3405299f4c0d9ce8e1e98",
+  "payloadSha256": "d35367ea2f6f2f576ced882f3cce442a6845a60d828d188dce43208666457b04",
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
@@ -26,7 +26,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "45ea79eee74cdbd73b9fb2de8c5162f3aaead757896f5c614977f7d79f9ba468",
+      "sha256": "4f07fec6a5fd915af80e0aeb67566e98038afddcbd2830f5d659bab42f1e5cdd",
       "mode": "100644"
     },
     {
@@ -266,7 +266,7 @@
     },
     {
       "path": "runtime/feed-dependency.source.mjs",
-      "sha256": "920ddcea124ba0d396b5f02eecc35b075d54ca0fbc201c82305663bfddd3817e",
+      "sha256": "ce15f75d79aceb06e61ee9001253bcfa8923e7f47ff1d33bb8d559a041490b95",
       "mode": "100644"
     },
     {
@@ -281,12 +281,12 @@
     },
     {
       "path": "runtime/feed-identity.d.mts",
-      "sha256": "6243326de4ee4320fa03c02bd41685256bbe74ef1b30684b036d5408c74ac4b5",
+      "sha256": "5ddb38462fad97c873690d9397ac717c0cb18e61c994a2fb88d3d35abb04d59c",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-identity.mjs",
-      "sha256": "81a9b1c1f060a22a77d7d1becb5032643388c707837f7c51a28ac1d4b14a9664",
+      "sha256": "851ef154bf7cfb88814b488c1bac054b989d5d516eed3ee819a40b1842c2bf96",
       "mode": "100644"
     },
     {
@@ -310,16 +310,6 @@
       "mode": "100644"
     },
     {
-      "path": "runtime/feed-native-host.d.mts",
-      "sha256": "4c4ae65dcb63a13a2ec138e0bbfe0398759e839cbed392ed3d66c8a0735b25b7",
-      "mode": "100644"
-    },
-    {
-      "path": "runtime/feed-native-host.mjs",
-      "sha256": "618f9941ee3cf1971124165b8330939f9649bde04f4de8b971dd2dc0ada0f2b4",
-      "mode": "100644"
-    },
-    {
       "path": "runtime/feed-profiles.d.mts",
       "sha256": "8ad46f9379c1ac094de369a06f8f7d15b119b1862ad4a531af29f5dcd926f906",
       "mode": "100644"
@@ -340,11 +330,6 @@
       "mode": "100644"
     },
     {
-      "path": "runtime/feed-saves.mjs",
-      "sha256": "2922774456bd48efae6d9a93ac36d929a2917b977ad92119d3774414dc677190",
-      "mode": "100644"
-    },
-    {
       "path": "runtime/feed-signin.d.mts",
       "sha256": "235fc56cc7d6724049c77da5971eb9fabf2fa2d3128e409d3d06a0578e804b7f",
       "mode": "100644"
@@ -356,12 +341,12 @@
     },
     {
       "path": "runtime/feed-store.d.mts",
-      "sha256": "2b5887d50e44a3039ef4c4344b47136d0f41f5de9f0b97955772ece36579eab9",
+      "sha256": "9262dca7af8cfac737959b5265ab79573a9b285e2ee7eb12d5243b363fb5b82f",
       "mode": "100644"
     },
     {
       "path": "runtime/feed-store.mjs",
-      "sha256": "53b3f8bbc63fb0d29c1a8de0d8cc18324d766de451efd148e6cbd9d8c2c67066",
+      "sha256": "ffdd2fa171c09f9cca919bbe9906b525378e27b9b0930783933978d0c9b7ecf7",
       "mode": "100644"
     },
     {
@@ -471,17 +456,17 @@
     },
     {
       "path": "runtime/native-feed-hook.d.mts",
-      "sha256": "9c1943188f514a55155ac19ad5f80897ff4c26144416512c6d64e157fed18b37",
+      "sha256": "e1fe9b9d2178c9b45e48bf6cce751b1350c8306cd6918cc8f1cdb783b23b4ca6",
       "mode": "100644"
     },
     {
       "path": "runtime/native-feed-hook.mjs",
-      "sha256": "3283ac77cbb090b7422125fe6bb755dc941815bbf33ec0b7b86f8fb350a9ae62",
+      "sha256": "c9b2e69408d07b59ca26802028fdb1b82645c634349d14ceb03c63a099e8394d",
       "mode": "100644"
     },
     {
       "path": "runtime/native-feed-hook.source.mjs",
-      "sha256": "bbffe99276cb63d27698b6e02dc1caa025980f1adedef31a8be64b525af5aac5",
+      "sha256": "d75efa4b4d3ba818e8a3a06103fe4f263b9d6826f7fb0e6f4641a3f653cc645a",
       "mode": "100644"
     },
     {
@@ -856,12 +841,12 @@
     },
     {
       "path": "src/native-feed-status.ts",
-      "sha256": "e7200862c8de8db6f6a60979718b0ecd0369e9b2b159dabef26240594e8ccf52",
+      "sha256": "efc5b94c112480d75733ced7343d57fdd86177a4a45bd834dbe30abfdeca8e6d",
       "mode": "100644"
     },
     {
       "path": "src/native-feed.ts",
-      "sha256": "35a0ab34529aecf8ef4e5bff542836830ea44446bfc47e411a4a2337ba131ca1",
+      "sha256": "7c03517dc4403e3e3656018e9cf28bae00b9abf57b769cdae8efebf8106c9328",
       "mode": "100644"
     },
     {
@@ -921,7 +906,7 @@
     },
     {
       "path": "tests/auth-flow-e2e.integration.test.ts",
-      "sha256": "036cdf6ac029b85b32fe63038eb9d2c3199a165ef8851f8d015b50a3704e7bc3",
+      "sha256": "984e869867e9ebca51018dd43ba3833835c8dafbd90c20bb25cf38275e7fe8f1",
       "mode": "100644"
     },
     {
@@ -996,7 +981,7 @@
     },
     {
       "path": "tests/fixtures/native-feed/README.md",
-      "sha256": "dce61665e54e36b31b34197c2a77e119e9b9bc1f58eaa1d4382117a539396555",
+      "sha256": "2ac013acd4bb72533cb0cc966c153e03774b06681b3cd171f5a8c74b015fdd4b",
       "mode": "100644"
     },
     {
@@ -1336,17 +1321,17 @@
     },
     {
       "path": "tests/native-feed-core.test.ts",
-      "sha256": "7ede319881e9cf93fdbca16d5a30afa62e7079811b03fbc88ba4ea4b0b210de8",
+      "sha256": "b6d9b98754a097981438e338338cb16172db34dd906a02e5f782b17005fc5ab3",
       "mode": "100644"
     },
     {
       "path": "tests/native-feed-dependency.test.ts",
-      "sha256": "c3a7fe9e0761c8b0a1b79293cc6ec6438a80c3e9446c54ec362863a38f0baf46",
+      "sha256": "1f785913ccad13e0bc43b411cf692558f46dbc851f2e1ed45a295b097118e3e6",
       "mode": "100644"
     },
     {
       "path": "tests/native-feed-hook.test.ts",
-      "sha256": "bd2aa79f55dc8d64369b8546d8f419deb32a3001a8a880bc1de7c0aefcf77973",
+      "sha256": "a5b1a37cea584b6a938daf75b2d4754b5f638617c1bf29d01fefe85927dbd423",
       "mode": "100644"
     },
     {
@@ -1356,17 +1341,17 @@
     },
     {
       "path": "tests/native-feed-runtime.test.ts",
-      "sha256": "4017d0690aea1defbcc6c8e4d43fdc6d4e70a630f653d33752ad9097a4c588a1",
+      "sha256": "4deea6a4e0258b9a4852516bc76fa156f6e5ca8e5bb7407152cb879fa1429006",
       "mode": "100644"
     },
     {
       "path": "tests/native-feed-status.test.ts",
-      "sha256": "26bcc1b0e2981f2a30cde423d484f968d017833d6306702296a816aa9201def4",
+      "sha256": "64bd0fc580e86d753ba42ee60f9cf14743a1094a09df78c22359c4b3663f64ac",
       "mode": "100644"
     },
     {
       "path": "tests/native-feed-test-support.ts",
-      "sha256": "d8adf8a6625196955cb75e215de6f7ae9edf3ea531af1c976d60ac3a4cf1896c",
+      "sha256": "effc4960a74bd49e02410b4a8ee8ddd7ed489ae3b48b3dcf0ee78d06735e5d5d",
       "mode": "100644"
     },
     {

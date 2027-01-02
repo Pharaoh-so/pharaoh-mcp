@@ -1,8 +1,10 @@
 /** Real private installation shared by native store, maintenance and status tests. */
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	deriveFeedCohortKey,
 	feedCheckoutIdentity,
@@ -128,4 +130,21 @@ export function claudeReleases() {
 		nextMajor: `${major + 1}.${minor}.${next}`,
 		previousMajor: `${major - 1}.${minor}.${next}`,
 	};
+}
+
+/** One boundary in a cold Node process. `installed` charges its startup, as the real hook does. */
+export function coldHook(
+	payload: unknown,
+	options: object,
+	installed = false,
+	env: NodeJS.ProcessEnv = {},
+) {
+	const module = pathToFileURL(join(import.meta.dirname, "../runtime/native-feed-hook.mjs")).href;
+	const driver = `import {readFileSync} from 'node:fs';import {runNativeFeedHook,prepareNativeFeedOutput,confirmNativeFeedEmission} from ${JSON.stringify(module)};const {payload,options}=JSON.parse(readFileSync(0,'utf8'));const output=runNativeFeedHook(payload,{...options,startedAt:performance.now()-${installed ? "process.uptime()*1000" : 0},launch:()=>{}});if(output&&prepareNativeFeedOutput(output)){process.stdout.write(JSON.stringify(output));confirmNativeFeedEmission(output);}`;
+	return spawnSync(process.execPath, ["--input-type=module", "-e", driver], {
+		input: JSON.stringify({ payload, options }),
+		env: { ...process.env, ...env },
+		encoding: "utf8",
+		timeout: 2_000,
+	});
 }
