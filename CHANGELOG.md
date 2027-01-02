@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.156] - 2027-01-01 (prepared)
+
 ### Added
 - In Claude Code on macOS and Linux, your lead agent now gets a one-line notice when a helper changes lines it read or a file it edited. A single helper working with the lead gets them too. Before, only helpers running beside other helpers did. It's on by default on the trial and Pro. To turn it off, run `npx @pharaoh-so/mcp@latest --disable-native-context --client claude-code`.
 
@@ -16,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 - The sibling save pilot (`PHARAOH_NATIVE_SIBLING_SAVES=1`), which was off unless you turned it on. The notices above replace it, and the variable now does nothing.
 
-## [0.3.155] - 2026-12-31 (prepared)
+## [0.3.155] - 2026-12-31
 
 ### Fixed
 - Everyday words such as "background", "radius" or "page" no longer make Pharaoh treat a request as design work. Before, they could bring up design references you didn't ask for, and that turned project memory off for the rest of the chat. Words inside a quoted reply no longer count either.
